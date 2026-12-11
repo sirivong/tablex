@@ -84,14 +84,17 @@ pub fn columns_of(conn: &mut Conn<'_>, database: &str, object: &str) -> Vec<Navi
         .nodes
 }
 
-/// The text of every cell of `sql`'s first page of `limit` rows, with the page's columns and whether more rows follow.
-pub fn page_of(conn: &mut Conn<'_>, sql: &str, limit: u64) -> Result<(Vec<PageColumn>, Vec<Vec<String>>, bool), engine_driver_host::LoaderError> {
+/// A page as the tests read it: its columns, the text of its cells by row, and whether more rows follow.
+pub type Page = (Vec<PageColumn>, Vec<Vec<String>>, bool);
+
+/// The text of every cell of `sql`'s first page of `limit` rows.
+pub fn page_of(conn: &mut Conn<'_>, sql: &str, limit: u64) -> Result<Page, engine_driver_host::LoaderError> {
     let page = conn.open_page(sql, 0, limit, false)?;
     let width = page.columns.len() as u64;
     let mut rows = vec![vec![String::new(); page.columns.len()]; page.row_count as usize];
     if page.row_count > 0 && width > 0 {
         let batch = conn.session.render_cell_batch(page.page_id, 0, page.row_count, 0, width).expect("render the page");
-        assert_eq!(batch.cell_count() as u64, page.row_count * width, "every cell of `{sql}` renders");
+        assert_eq!(batch.cell_count(), page.row_count * width, "every cell of `{sql}` renders");
         for index in 0..batch.cell_count() {
             if let Some(cell) = batch.cell(index) {
                 rows[cell.row as usize][cell.column as usize] = cell.text;

@@ -383,7 +383,7 @@ fn the_ddl_of_the_example_runs_again_and_builds_the_same_tables() {
 }
 
 /// The first page of a table or view as the app opens it: every column, in the order of the catalog.
-fn open_relation(conn: &mut Conn<'_>, name: &str, limit: u64) -> (Vec<engine_driver_api::PageColumn>, Vec<Vec<String>>, bool) {
+fn open_relation(conn: &mut Conn<'_>, name: &str, limit: u64) -> Page {
     page_of(conn, &format!("SELECT * FROM {}", quoted(name)), limit).unwrap_or_else(|error| panic!("open {name}: {error:?}"))
 }
 
