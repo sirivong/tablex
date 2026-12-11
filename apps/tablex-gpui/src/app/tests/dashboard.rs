@@ -1557,8 +1557,14 @@ fn live_cell<'a>(table: &'a crate::app::dashboard::Table, row: usize, head: &str
 #[gpui::test]
 #[ignore = "needs TABLEX_TEST_REPL_PG_PRIMARY_URI (the primary of a PostgreSQL streaming setup with a slot)"]
 fn live_replication_postgres_primary(cx: &mut TestAppContext) {
-    live_replication(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_REPL_PG_PRIMARY_URI", "a streaming standby and its slot", |status| {
-        let (Some(standbys), Some(slots)) = (live_table(status, "Connected standbys"), live_table(status, "Replication slots")) else { return false };
+    // With `TABLEX_TEST_REPL_EXPECT_DOWN` set the standby has been stopped: no standby is connected, and its slot is not active.
+    let down = std::env::var("TABLEX_TEST_REPL_EXPECT_DOWN").is_ok();
+    live_replication(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_REPL_PG_PRIMARY_URI", "a streaming standby and its slot", move |status| {
+        let Some(slots) = live_table(status, "Replication slots") else { return false };
+        if down {
+            return live_table(status, "Connected standbys").is_none() && live_cell(slots, 0, "Active") == Some("No") && status.level >= Level::Warn;
+        }
+        let Some(standbys) = live_table(status, "Connected standbys") else { return false };
         status.summary.starts_with("Primary") && live_cell(standbys, 0, "State") == Some("streaming") && live_cell(slots, 0, "Active") == Some("Yes") && live_cell(slots, 0, "Slot").is_some()
     });
 }
@@ -1583,8 +1589,13 @@ fn live_replication_mysql_source(cx: &mut TestAppContext) {
 #[gpui::test]
 #[ignore = "needs TABLEX_TEST_REPL_MYSQL_REPLICA_URI (the replica of a MySQL GTID setup)"]
 fn live_replication_mysql_replica(cx: &mut TestAppContext) {
-    live_replication(cx, ConnectionKind::Mysql, ("dbengine-mysql", "abi-v2"), "TABLEX_TEST_REPL_MYSQL_REPLICA_URI", "both threads running and no lag", |status| {
+    // With `TABLEX_TEST_REPL_EXPECT_DOWN` set the SQL thread has been stopped: critical, and no number of seconds behind.
+    let down = std::env::var("TABLEX_TEST_REPL_EXPECT_DOWN").is_ok();
+    live_replication(cx, ConnectionKind::Mysql, ("dbengine-mysql", "abi-v2"), "TABLEX_TEST_REPL_MYSQL_REPLICA_URI", "both threads running and no lag", move |status| {
         let Some(channels) = live_table(status, "Replication connections") else { return false };
+        if down {
+            return live_cell(channels, 0, "SQL thread") == Some("No") && status.level == Level::Crit && status.lag.is_none();
+        }
         live_cell(channels, 0, "I/O thread") == Some("Yes") && live_cell(channels, 0, "SQL thread") == Some("Yes") && status.lag.is_some() && live_cell(channels, 0, "GTID").is_some_and(|gtid| gtid.contains(':'))
     });
 }
