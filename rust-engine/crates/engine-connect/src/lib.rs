@@ -7,6 +7,7 @@
 //! | [`platform`] | where tablex keeps its files; the OS credential store's name |
 //! | [`records`] | the saved connection model, kinds, URI helpers, export / duplicate redaction |
 //! | [`preset`] | connection presets: a database that speaks a driver's protocol (TiDB, CockroachDB, ...), its defaults and quirks |
+//! | [`dashboard`] | user dashboards: one TOML file each, in a project folder or the app's data folder |
 //! | [`project`] | a team project: a folder of connection files without secrets and saved queries, kept in Git |
 //! | `project_agent` | the connections of the open projects as the agent tools see them (listed, trust gate, no secret) |
 //! | [`new_connection`] | the record of a connection made from plain values (`tablex-mcp`'s `add_connection`) |
@@ -32,6 +33,7 @@ pub mod agent_settings;
 pub mod app_channel;
 pub mod connect;
 pub mod credentials;
+pub mod dashboard;
 pub mod drivers;
 pub mod key_home;
 pub mod new_connection;
