@@ -85,7 +85,7 @@ fn live_verify_firebird_user_the_process_list_of_a_plain_account_lists_its_own_s
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     assert!(found, "its own long statement is listed: {:?}", rig.snapshot());
-    assert_eq!(firebird_listed_users(&mut rig), [account.clone()]);
+    assert_eq!(firebird_listed_users(&mut rig), std::slice::from_ref(&account));
     firebird_filter(&mut rig, &others.tag);
     rig.click("process-list-refresh");
     rig.wait_idle();
@@ -93,7 +93,7 @@ fn live_verify_firebird_user_the_process_list_of_a_plain_account_lists_its_own_s
     firebird_filter(&mut rig, "");
     rig.click("process-list-refresh");
     rig.wait_idle();
-    assert_eq!(firebird_listed_users(&mut rig), [account.clone()], "every session shown is the account's own");
+    assert_eq!(firebird_listed_users(&mut rig), std::slice::from_ref(&account), "every session shown is the account's own");
     assert!(rig.snapshot().cells.iter().any(|cells| cells[0].contains("(this app)")));
     assert!(rig.snapshot().error.is_none(), "{:?}", rig.snapshot());
 
