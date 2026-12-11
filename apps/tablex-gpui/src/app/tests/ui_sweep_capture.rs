@@ -322,6 +322,10 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("partitions-properties", "connection-tree", "sample", |c| sweep_partitions(c, "properties")),
     ("partitions-attach", "connection-tree", "sample", |c| sweep_partitions(c, "attach")),
     ("partitions-detach", "connection-tree", "sample", |c| sweep_partitions(c, "detach")),
+    ("gridfs-text", "connection-tree", "sample", |c| sweep_gridfs(c, "text")),
+    ("gridfs-image", "connection-tree", "sample", |c| sweep_gridfs(c, "image")),
+    ("gridfs-selection", "connection-tree", "sample", |c| sweep_gridfs(c, "selection")),
+    ("gridfs-needs-driver", "connection-tree", "sample", |c| sweep_gridfs(c, "needs-driver")),
     ("redis-slowlog", "redis", "sample", |c| sweep_redis_panel(c, "slowlog")),
     ("redis-pubsub-empty", "redis", "sample", |c| sweep_redis_panel(c, "pubsub-empty")),
     ("redis-pubsub", "redis", "sample", |c| sweep_redis_panel(c, "pubsub")),
@@ -2443,6 +2447,105 @@ fn sweep_redis_panel(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
 
 const SWEEP_PS_INPUT: (f32, f32) = (384.0, 182.0);
 const SWEEP_PS_ROW_Y: f32 = 257.0;
+
+/// The bucket the GridFS sweeps open: a dozen files of every kind a preview tells apart.
+struct SweepGridFs;
+
+fn sweep_gridfs_png() -> Vec<u8> {
+    let image = image::RgbaImage::from_fn(320, 200, |x, y| image::Rgba([(x * 255 / 319) as u8, (y * 255 / 199) as u8, 170, 255]));
+    let mut bytes = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).expect("a PNG");
+    bytes
+}
+
+fn sweep_gridfs_files() -> Vec<crate::app::gridfs::GridFile> {
+    let file = |n: u32, name: &str, content_type: Option<&str>, length: u64, minutes: i64, metadata: Option<&str>| crate::app::gridfs::GridFile {
+        id: serde_json::json!({ "$oid": format!("65a1f0c2e4b0a1b2c3{n:06x}") }),
+        id_text: format!("65a1f0c2e4b0a1b2c3{n:06x}"),
+        filename: name.into(),
+        length,
+        content_type: content_type.map(str::to_owned),
+        upload_date_ms: Some(1_765_000_000_000 + minutes * 60_000),
+        metadata: metadata.map(str::to_owned),
+    };
+    vec![
+        file(1, "diagram.png", Some("image/png"), 18_432, 5, Some(r#"{"owner":"design","tags":["arch","v2"]}"#)),
+        file(2, "invoice-2026-001.pdf", Some("application/pdf"), 482_113, 12, Some(r#"{"customer":"c-1042"}"#)),
+        file(3, "invoice-2026-002.pdf", Some("application/pdf"), 391_870, 19, Some(r#"{"customer":"c-2210"}"#)),
+        file(4, "notes.md", Some("text/markdown"), 1_212, 31, None),
+        file(5, "orders-export.csv", Some("text/csv"), 8_428_300, 44, Some(r#"{"rows":120044}"#)),
+        file(6, "photo-booth.jpg", Some("image/jpeg"), 2_904_221, 58, None),
+        file(7, "release.zip", Some("application/zip"), 31_457_280, 73, Some(r#"{"version":"0.1.22"}"#)),
+        file(8, "settings.json", Some("application/json"), 640, 90, None),
+        file(9, "teaser.mp4", Some("video/mp4"), 104_857_600, 120, None),
+        file(10, "thumbnail.webp", Some("image/webp"), 9_870, 150, None),
+        file(11, "users.xml", Some("application/xml"), 5_160, 181, None),
+        file(12, "wallpaper.png", Some("image/png"), 42_000_000, 240, None),
+    ]
+}
+
+impl crate::app::gridfs::GridFsApi for SweepGridFs {
+    fn list(&self, _: &crate::app::gridfs::ListQuery, _: &crate::app::gridfs::Transfer) -> Result<crate::app::gridfs::Listing, crate::app::gridfs::GridError> {
+        let files = sweep_gridfs_files();
+        let total = files.len() as u64;
+        Ok(crate::app::gridfs::Listing { files, total: Some(total) })
+    }
+
+    fn download(&self, id: &serde_json::Value, destination: &std::path::Path, _: Option<u64>, _: &crate::app::gridfs::Transfer) -> Result<crate::app::gridfs::Downloaded, crate::app::gridfs::GridError> {
+        let bytes = if id["$oid"].as_str().is_some_and(|oid| oid.ends_with("000001")) {
+            sweep_gridfs_png()
+        } else {
+            let mut text = String::from("# Release notes\n\nGridFS files are listed, previewed and moved without loading them whole.\n\n");
+            for line in 1..=60 {
+                text.push_str(&format!("- item {line}: streamed chunk by chunk, {} bytes in this one\n", line * 261_120));
+            }
+            text.into_bytes()
+        };
+        std::fs::write(destination, &bytes).map_err(|error| crate::app::gridfs::GridError::Failed(error.to_string()))?;
+        Ok(crate::app::gridfs::Downloaded { bytes: bytes.len() as u64, length: bytes.len() as u64, truncated: false })
+    }
+
+    fn upload(&self, _: &std::path::Path, _: &str, _: Option<&str>, _: bool, _: &crate::app::gridfs::Transfer) -> Result<(), crate::app::gridfs::GridError> {
+        Ok(())
+    }
+
+    fn delete(&self, _: &[serde_json::Value], _: bool, _: &crate::app::gridfs::Transfer) -> Result<crate::app::gridfs::DeleteReport, crate::app::gridfs::GridError> {
+        Ok(crate::app::gridfs::DeleteReport::default())
+    }
+
+    fn rename(&self, _: &serde_json::Value, _: &str, _: bool, _: &crate::app::gridfs::Transfer) -> Result<(), crate::app::gridfs::GridError> {
+        Ok(())
+    }
+}
+
+/// The GridFS tab of a bucket: a text file selected, an image selected, several selected, or a driver that is too old.
+fn sweep_gridfs(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
+    let name = c.name.clone();
+    c.with_app(|this, window, cx| {
+        if mode != "needs-driver" {
+            this.gridfs_injected = Some(Arc::new(|| -> Arc<dyn crate::app::gridfs::GridFsApi> { Arc::new(SweepGridFs) }) as Arc<crate::app::gridfs::InjectedGridFs>);
+        }
+        let target = crate::app::gridfs::BucketTarget { connection: crate::ui_fixture::MONGO_ID.into(), database: "fixture_db_0".into(), bucket: "fs".into() };
+        this.open_gridfs(&target, crate::app::gridfs::Start::Browse, window, cx);
+    });
+    for _ in 0..4 {
+        c.settle();
+    }
+    let view = c.with_app(|this, _, _| this.gridfs_views.values().next().cloned().expect("a GridFS tab"));
+    let rows: &[usize] = match mode {
+        "text" => &[3],
+        "image" => &[0],
+        "selection" => &[1, 2, 6],
+        _ => &[],
+    };
+    for (index, row) in rows.iter().enumerate() {
+        c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.row_clicked(*row, index > 0, false, cx))).unwrap();
+    }
+    for _ in 0..6 {
+        c.settle();
+    }
+    c.shot(&name, c.handle)
+}
 
 /// What a server answers a Server Dashboard: one PostgreSQL statistics row, or an `INFO`. The tab's own first reading is this; the
 /// 15 minutes of history behind it are fed in (`DashboardView::feed`), not waited for.
