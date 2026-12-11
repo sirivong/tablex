@@ -2135,6 +2135,38 @@ fn a_project_folder_of_format_1_reads_with_every_value_and_keeps_what_it_does_no
     assert!(std::fs::read_to_string(root.join("tablex-project.toml")).unwrap().contains("team_note"));
 }
 
+/// Dashboards (0.1.22): the files of a project's `dashboards/` folder. One written by this format reads with every value and keeps the
+/// keys it does not know through a save; one of a newer format opens read-only and is never written; one that does not parse is
+/// listed as broken and never overwritten.
+#[test]
+fn the_dashboards_of_a_project_read_keep_unknown_keys_and_are_never_written_over_when_newer_or_broken() {
+    use engine_connect::dashboard::{DashboardError, Entry, Every, FilterKind, Store, View};
+    let (_dir, root) = project_fixture();
+    let store = Store::of_project(&root);
+    let entries = store.list();
+    assert_eq!(entries.iter().map(Entry::slug).collect::<Vec<_>>(), ["broken", "from-the-future", "sales-overview"]);
+    let sales = store.load("sales-overview").unwrap();
+    assert_eq!((sales.name.as_str(), sales.format, sales.every()), ("Sales overview", 1, Every::M1));
+    assert_eq!(sales.filters.iter().map(|filter| (filter.name.as_str(), filter.filter_kind())).collect::<Vec<_>>(), [("region", FilterKind::Choice), ("period", FilterKind::DateRange)]);
+    assert_eq!((sales.widgets[0].view_kind(), sales.widgets[0].columns.y.clone(), sales.widgets[0].layout.w), (View::Line, vec!["orders".to_owned()], 8));
+    assert_eq!((sales.widgets[1].view_kind(), sales.widgets[1].row_limit(), sales.widgets[1].own_refresh()), (View::Number, 1, Some(Every::S30)));
+    // Saved back by this build: every value is where it was, and the keys this version does not know are still there.
+    store.save("sales-overview", &sales).unwrap();
+    let written = std::fs::read_to_string(root.join("dashboards/sales-overview.toml")).unwrap();
+    for kept in ["team_note", "owner = \"analytics\"", "pinned_by = \"ops\""] {
+        assert!(written.contains(kept), "{kept} lost:\n{written}");
+    }
+    assert_eq!(store.load("sales-overview").unwrap(), sales);
+    // A newer format and a broken file are read as they are and left byte for byte.
+    let before_future = std::fs::read_to_string(root.join("dashboards/from-the-future.toml")).unwrap();
+    assert!(store.load("from-the-future").unwrap().read_only());
+    assert_eq!(store.save("from-the-future", &sales), Err(DashboardError::Newer(2)));
+    let before_broken = std::fs::read_to_string(root.join("dashboards/broken.toml")).unwrap();
+    assert!(matches!(store.save("broken", &sales), Err(DashboardError::Unreadable(_))));
+    assert_eq!(std::fs::read_to_string(root.join("dashboards/from-the-future.toml")).unwrap(), before_future);
+    assert_eq!(std::fs::read_to_string(root.join("dashboards/broken.toml")).unwrap(), before_broken);
+}
+
 #[test]
 fn the_projects_state_file_of_format_1_reads_and_keeps_the_keys_of_newer_builds() {
     use engine_connect::project::ProjectsState;

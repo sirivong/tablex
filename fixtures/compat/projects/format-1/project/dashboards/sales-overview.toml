@@ -1,0 +1,50 @@
+format = 1
+name = "Sales overview"
+refresh = "1m"
+team_note = "keys this version does not know are kept"
+
+[[filter]]
+name = "region"
+type = "choice"
+default = "EU"
+choices = ["EU", "US"]
+owner = "analytics"
+
+[[filter]]
+name = "period"
+type = "date_range"
+default = "2026-01-01..2026-01-31"
+
+[[widget]]
+id = "w1a2b3c4"
+title = "Orders per day"
+connection = "orders"
+database = "orders"
+query = "SELECT day, count(*) AS orders FROM orders WHERE region = :region AND day BETWEEN :period_from AND :period_to GROUP BY day"
+view = "line"
+pinned_by = "ops"
+[widget.columns]
+x = "day"
+y = ["orders"]
+[widget.layout]
+x = 0
+y = 0
+w = 8
+h = 4
+
+[[widget]]
+id = "w5d6e7f8"
+title = "Open orders"
+connection = "orders"
+database = "orders"
+query = "SELECT count(*) AS open FROM orders WHERE status = 'open'"
+view = "number"
+limit = 1
+refresh = "30s"
+[widget.columns]
+value = "open"
+[widget.layout]
+x = 8
+y = 0
+w = 4
+h = 4

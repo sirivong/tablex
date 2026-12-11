@@ -102,6 +102,13 @@ From v0.1.20 on: nothing new. 0.1.20 is a Windows fix release (a file database o
 diff touches no setting, no sidebar field, no migration and no stored row, so the set is the v0.1.19 data written by the 0.1.20 build
 (the schema is still 11, `min_reader_version` 5), with `Drivers/v2/last-update-check-app` saying `0.1.20`.
 
+Dashboards (0.1.22): `projects/format-1/project/dashboards/` holds what the format-1 dashboard files look like (the files of a project's
+`dashboards/` folder; the app's own are the same files in `Projects/General/Dashboards/` of the data dir): `sales-overview.toml` (filters of a
+choice and a date range, a line and a number widget, a refresh, and keys this version does not know at the top, in a filter and in a widget),
+`from-the-future.toml` (`format = 2`: opens read-only, never written) and `broken.toml` (does not parse: listed as broken, never overwritten).
+`the_dashboards_of_a_project_read_keep_unknown_keys_and_are_never_written_over_when_newer_or_broken` (`app/upgrade_compat.rs`) reads them. The
+v0.1.22 release set should add one dashboard to its `tablex/Projects/General/Dashboards/` (made by the 0.1.22 build) and every later set keeps it.
+
 From v0.1.21 on: a Firebird connection and its password, one connection of each of the presets OceanBase, Databend and PGlite (see
 "0.1.21 adds three more presets" below), `results.plan_diagram` in `settings.json` (the plan viewer's Diagram choice, written only while on),
 and `Drivers/v2/last-update-check-app` saying `0.1.21`. The schema did not change (still 11, `min_reader_version` 5): the set is the v0.1.20
