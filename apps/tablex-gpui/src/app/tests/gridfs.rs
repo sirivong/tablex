@@ -7,10 +7,13 @@ use crate::settings::connection::PRODUCTION;
 use serde_json::Value;
 
 const GF_DB: &str = "fixture_db_0";
-const GF_PNG: &[u8] = &[
-    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xfc, 0xff, 0x9f, 0xa1,
-    0x1e, 0, 0x07, 0x82, 0x02, 0x7f, 0x3d, 0xc8, 0x48, 0xef, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
-];
+/// A real 48 x 30 picture (the preview decodes it): a PNG the tests upload, download and compare.
+static GF_PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let image = image::RgbaImage::from_fn(48, 30, |x, y| image::Rgba([(x * 5) as u8, (y * 8) as u8, 120, 255]));
+    let mut bytes = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).expect("a PNG");
+    bytes
+});
 
 struct GfFile {
     file: GridFile,
@@ -75,7 +78,7 @@ fn gf_bucket(extra: u32) -> GfState {
     }
     let mut files = vec![
         gf_file(1, "report.txt", Some("text/plain"), b"line one\nline two\nline three\n".to_vec(), 1_700_000_100_000),
-        gf_file(2, "photo.png", Some("image/png"), GF_PNG.to_vec(), 1_700_000_200_000),
+        gf_file(2, "photo.png", Some("image/png"), GF_PNG.clone(), 1_700_000_200_000),
         gf_file(3, "archive.zip", Some("application/zip"), vec![0u8; 5_000], 1_700_000_300_000),
         gf_file(4, "huge.png", Some("image/png"), Vec::new(), 1_700_000_400_000),
         json,
@@ -539,6 +542,50 @@ fn selecting_a_file_previews_text_images_and_says_so_for_the_rest_reading_only_a
 }
 
 #[gpui::test]
+fn a_text_preview_fills_the_pane_below_the_facts_draws_its_first_lines_and_only_those(cx: &mut TestAppContext) {
+    let mut rig = gf_rig(cx, 0);
+    rig.open();
+    let row = rig.row_of("log.txt");
+    rig.select(row);
+    assert_eq!(rig.snap().preview, "text 5000 cut");
+    let pane = rig.visual.debug_bounds("gridfs-preview").expect("the pane");
+    let facts = rig.visual.debug_bounds("gridfs-preview-facts").expect("the facts");
+    let lines = rig.visual.debug_bounds("gridfs-preview-lines").expect("the list of lines is drawn");
+    // The list has the height that is left below the facts (less the note that the text was cut), not none.
+    assert!(lines.size.height > gpui::px(200.0), "the lines get the rest of the pane: {lines:?}");
+    assert!(lines.origin.y >= facts.origin.y + facts.size.height - gpui::px(1.0), "below the facts: {lines:?} {facts:?}");
+    assert!(lines.origin.y + lines.size.height <= pane.origin.y + pane.size.height + gpui::px(1.0), "inside the pane");
+    // The first lines are on screen, one under the other, and only as many as fit (the list is virtual).
+    let first = rig.visual.debug_bounds("gridfs-preview-line-0").expect("the first line is drawn");
+    let second = rig.visual.debug_bounds("gridfs-preview-line-1").expect("the second line is drawn");
+    assert!(first.size.height > gpui::px(0.0) && second.origin.y > first.origin.y, "{first:?} {second:?}");
+    assert!(first.origin.y >= lines.origin.y && first.origin.y < lines.origin.y + lines.size.height);
+    assert!(rig.visual.debug_bounds("gridfs-preview-line-4999").is_none(), "5000 lines are not all built");
+    // Scrolling the list brings later lines in.
+    let center = lines.center();
+    rig.visual.simulate_event(gpui::ScrollEvent { position: center, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-3000.0))), ..Default::default() });
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("gridfs-preview-line-0").is_none(), "the first line scrolled away");
+}
+
+#[gpui::test]
+fn an_image_preview_starts_right_under_the_facts_as_wide_as_the_pane_and_keeps_its_aspect(cx: &mut TestAppContext) {
+    let mut rig = gf_rig(cx, 0);
+    rig.open();
+    let row = rig.row_of("photo.png");
+    rig.select(row);
+    wait_until(rig.visual, "the picture to be drawn", |visual| visual.debug_bounds("gridfs-preview-picture").is_some());
+    let pane = rig.visual.debug_bounds("gridfs-preview").unwrap();
+    let facts = rig.visual.debug_bounds("gridfs-preview-facts").unwrap();
+    let picture = rig.visual.debug_bounds("gridfs-preview-picture").unwrap();
+    let gap = f32::from(picture.origin.y) - f32::from(facts.origin.y + facts.size.height);
+    assert!((0.0..=16.0).contains(&gap), "the picture is top-aligned under the facts, not centred: gap {gap}");
+    let width = f32::from(picture.size.width);
+    assert!((width - (f32::from(pane.size.width) - 16.0)).abs() <= 2.0, "as wide as the pane: {width} in {}", f32::from(pane.size.width));
+    assert!((width / f32::from(picture.size.height) - 48.0 / 30.0).abs() < 0.05, "the aspect of the 48 x 30 picture is kept: {picture:?}");
+}
+
+#[gpui::test]
 fn the_preview_of_an_image_is_a_file_of_its_own_that_goes_when_another_file_is_shown(cx: &mut TestAppContext) {
     let mut rig = gf_rig(cx, 0);
     rig.open();
@@ -647,7 +694,7 @@ fn downloading_several_files_goes_to_a_folder_and_never_overwrites_a_file_there(
     rig.wait_job_end();
     assert_eq!(std::fs::read(rig.dir.path().join("report.txt")).unwrap(), b"mine", "the file that was there is untouched");
     assert_eq!(std::fs::read(rig.dir.path().join("report (2).txt")).unwrap(), b"line one\nline two\nline three\n");
-    assert_eq!(std::fs::read(rig.dir.path().join("photo.png")).unwrap(), GF_PNG);
+    assert_eq!(std::fs::read(rig.dir.path().join("photo.png")).unwrap(), *GF_PNG);
 }
 
 // ---- upload ----------------------------------------------------------------------------------------------------------------
@@ -659,14 +706,14 @@ fn upload_picks_files_guesses_the_content_type_and_reads_the_list_again(cx: &mut
     rig.click("gridfs-upload");
     wait_until(rig.visual, "the file picker", |visual| visual.did_prompt_for_paths());
     let (png, unknown) = (rig.dir.path().join("new.png"), rig.dir.path().join("blob.zzz"));
-    std::fs::write(&png, GF_PNG).unwrap();
+    std::fs::write(&png, &*GF_PNG).unwrap();
     std::fs::write(&unknown, b"abc").unwrap();
     rig.visual.simulate_path_prompt_response(|_| Some(vec![png.clone(), unknown.clone()]));
     rig.wait_for("both uploads", |bucket| bucket.uploads.len() == 2);
     rig.wait_job_end();
     rig.wait_idle();
     let uploads = rig.bucket.lock().unwrap().uploads.clone();
-    assert_eq!(uploads[0], ("new.png".to_owned(), GF_PNG.to_vec(), Some("image/png".to_owned()), false));
+    assert_eq!(uploads[0], ("new.png".to_owned(), GF_PNG.clone(), Some("image/png".to_owned()), false));
     assert_eq!((uploads[1].0.as_str(), uploads[1].2.clone()), ("blob.zzz", None));
     let snapshot = rig.snap();
     assert!(snapshot.names.contains(&"new.png".to_owned()) && snapshot.names.contains(&"blob.zzz".to_owned()));

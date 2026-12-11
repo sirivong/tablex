@@ -58,7 +58,7 @@ fn sort_label(key: SortKey) -> std::borrow::Cow<'static, str> {
 // ---- the table ---------------------------------------------------------------------------------------------------------------
 
 /// The columns: key, width, right-aligned.
-const COLUMNS: [(&str, f32, bool); 6] = [("name", 280.0, false), ("size", 90.0, true), ("type", 150.0, false), ("date", 160.0, false), ("id", 210.0, false), ("metadata", 340.0, false)];
+const COLUMNS: [(&str, f32, bool); 6] = [("name", 200.0, false), ("size", 80.0, true), ("type", 120.0, false), ("date", 150.0, false), ("id", 190.0, false), ("metadata", 340.0, false)];
 
 fn column_title(key: &str) -> std::borrow::Cow<'static, str> {
     match key {
@@ -1173,37 +1173,46 @@ impl GridFsView {
             PreviewState::NoPreview => muted(t!("gridfs.no_preview", size = files.first().map(|file| human_bytes(file.length)).unwrap_or_default()).into(), "gridfs-preview-none"),
             PreviewState::TooLarge => muted(t!("gridfs.image_too_large", size = files.first().map(|file| human_bytes(file.length)).unwrap_or_default(), limit = human_bytes(IMAGE_PREVIEW_BYTES)).into(), "gridfs-preview-too-large"),
             PreviewState::Failed(message) => div().size_full().p(px(12.0)).text_size(px(12.0)).text_color(theme::danger()).debug_selector(|| "gridfs-preview-failed".into()).child(message.clone()).into_any_element(),
+            // From the top of the pane, as wide as the pane (the aspect kept); a tall picture scrolls.
             PreviewState::Image(path) => div()
+                .id(("gridfs-preview-image-scroll", self.tab_id))
                 .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .overflow_y_scroll()
                 .p(px(8.0))
                 .debug_selector(|| "gridfs-preview-image".into())
-                .child(gpui::img(path.clone()).max_w_full().max_h_full().object_fit(gpui::ObjectFit::Contain).with_fallback(|| div().text_size(px(12.0)).text_color(theme::text_muted()).child(t!("gridfs.image_undecodable")).into_any_element()))
+                .child(
+                    gpui::img(path.clone())
+                        .w_full()
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .debug_selector(|| "gridfs-preview-picture".into())
+                        .with_fallback(|| div().text_size(px(12.0)).text_color(theme::text_muted()).child(t!("gridfs.image_undecodable")).into_any_element()),
+                )
                 .into_any_element(),
             PreviewState::Text { lines, cut, length } => {
                 let count = lines.len();
-                let mono = gpui_component::theme::Theme::global(cx).mono_font_family.clone();
                 let list = uniform_list(
                     "gridfs-preview-lines",
                     count,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let mono = gpui_component::theme::Theme::global(cx).mono_font_family.clone();
                         let PreviewState::Text { lines, .. } = &this.preview else { return Vec::new() };
-                        range.filter_map(|ix| lines.get(ix).map(|line| div().h(px(LINE_HEIGHT)).px(px(8.0)).whitespace_nowrap().font_family(mono.clone()).text_size(px(11.5)).text_color(theme::text()).child(line.clone()))).collect()
+                        range
+                            .filter_map(|ix| {
+                                lines.get(ix).map(|line| div().h(px(LINE_HEIGHT)).px(px(8.0)).whitespace_nowrap().font_family(mono.clone()).text_size(px(11.5)).text_color(theme::text()).debug_selector(move || format!("gridfs-preview-line-{ix}")).child(line.clone()))
+                            })
+                            .collect()
                     }),
                 )
                 .flex_1()
                 .min_h_0()
                 .track_scroll(&self.preview_scroll);
-                let _ = mono;
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .debug_selector(|| "gridfs-preview-text".into())
-                    .child(div().relative().flex_1().min_h_0().child(list).child(Scrollbar::vertical(&self.preview_scroll)))
+                    // A flex column of its own, so the list's `flex_1` has the pane's height to fill.
+                    .child(div().relative().flex().flex_col().flex_1().min_h_0().debug_selector(|| "gridfs-preview-lines".into()).child(list).child(Scrollbar::vertical(&self.preview_scroll)))
                     .children(cut.then(|| div().flex_shrink_0().px(px(8.0)).py(px(4.0)).border_t_1().border_color(theme::border()).text_size(px(11.0)).text_color(theme::text_muted()).debug_selector(|| "gridfs-preview-cut".into()).child(t!("gridfs.preview_cut", shown = human_bytes(TEXT_PREVIEW_BYTES.min(*length)), size = human_bytes(*length)))))
                     .into_any_element()
             }
@@ -1406,5 +1415,20 @@ impl Render for GridFsView {
                         .child(preview),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COLUMNS;
+
+    #[test]
+    fn the_id_column_ends_where_a_table_beside_the_preview_pane_still_shows_it_whole() {
+        // The table of a 1360 px window beside the sidebar and the preview pane is about 750 px wide: the columns up to the id
+        // (a 24 character ObjectId) fit in it, and the metadata column is the one that scrolls.
+        let to_id: f32 = COLUMNS.iter().take_while(|column| column.0 != "id").map(|column| column.1).sum();
+        let id = COLUMNS.iter().find(|column| column.0 == "id").unwrap().1;
+        assert!(to_id + id <= 750.0, "{}", to_id + id);
+        assert!(id >= 24.0 * 7.5, "room for 24 hex digits at 12 px: {id}");
     }
 }
