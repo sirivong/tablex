@@ -300,6 +300,18 @@ fn to_param(value: &Json, name: &str, column: Option<&ColumnInfo>) -> Result<Par
     })
 }
 
+/// A computed column takes no value. Firebird 3 refuses a write to one with `attempted update of read-only column @1`, which names
+/// no column: say which, before anything is sent.
+fn writable(column: Option<&ColumnInfo>) -> Result<(), BackendError> {
+    match column {
+        Some(column) if column.generated => Err(BackendError::with_code(
+            codes::MUTATION_VALUE_NOT_EDITABLE,
+            format!("column `{}` is computed (COMPUTED BY) and cannot be written", column.name),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A number literal; one with an exponent is an approximate literal to SQL, so it goes through
 /// `CAST` to keep the column's exactness (`NUMERIC`, `DECFLOAT`).
 fn number(text: &str, data_type: &str) -> Param {
@@ -403,6 +415,7 @@ pub(crate) fn statement(
                 let mut values = String::new();
                 for (index, (name, value)) in change.values.iter().enumerate() {
                     let column = find(columns, name)?;
+                    writable(column)?;
                     if index > 0 {
                         sql.push_str(", ");
                         values.push_str(", ");
@@ -448,6 +461,7 @@ pub(crate) fn statement(
             sql.push_str(" SET ");
             for (index, (name, value)) in change.values.iter().enumerate() {
                 let column = find(columns, name)?;
+                writable(column)?;
                 if index > 0 {
                     sql.push_str(", ");
                 }
@@ -833,6 +847,26 @@ mod tests {
         assert_eq!(update.params, [Param::Number("5".into()), Param::Number("7".into())]);
         assert!(statement(&change(json!({"op": "update", "key": {}, "values": {"qty": 1}})), "T", &columns, false).is_err());
         assert!(statement(&change(json!({"op": "delete", "key": {"nope": 1}})), "T", &columns, false).is_err());
+    }
+
+    #[test]
+    fn a_computed_column_takes_no_value_but_may_be_part_of_a_key() {
+        let mut total = column("TOTAL", "INTEGER");
+        total.generated = true;
+        total.computed = Some("(QTY * 2)".into());
+        let columns = [column("ID", "INTEGER"), column("QTY", "INTEGER"), total];
+        for change in [
+            json!({"op": "update", "key": {"id": 1}, "values": {"total": 4}}),
+            json!({"op": "update", "key": {"id": 1}, "values": {"total": null}}),
+            json!({"op": "insert", "values": {"id": 1, "TOTAL": 4}}),
+        ] {
+            let error = statement(&self::change(change), "T", &columns, false).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some(codes::MUTATION_VALUE_NOT_EDITABLE));
+            assert!(error.message.contains("`TOTAL` is computed"), "{}", error.message);
+        }
+        // Read in a key, it is a column like another: a table with no key is edited by all its columns.
+        let update = statement(&change(json!({"op": "update", "key": {"id": 1, "total": 2}, "values": {"qty": 1}})), "T", &columns, false).unwrap();
+        assert_eq!(update.sql, "UPDATE T SET \"QTY\" = ? WHERE \"ID\" = ? AND \"TOTAL\" = ?");
     }
 
     #[test]
