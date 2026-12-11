@@ -1,0 +1,22 @@
+_version: 2
+user_dashboard:
+  bind_unknown:
+    en: "The query uses %{name}, which is not a filter of this dashboard."
+    vi: "Truy vấn dùng %{name}, không phải là bộ lọc của dashboard này."
+    zh-CN: 查询使用了 %{name}，但它不是此仪表盘的筛选器。
+  bind_not_a_number:
+    en: "The filter %{filter} is not a number."
+    vi: "Bộ lọc %{filter} không phải là số."
+    zh-CN: 筛选器 %{filter} 不是数字。
+  bind_not_a_date:
+    en: "The filter %{filter} is not a date (use YYYY-MM-DD)."
+    vi: "Bộ lọc %{filter} không phải là ngày (dùng YYYY-MM-DD)."
+    zh-CN: 筛选器 %{filter} 不是日期（请使用 YYYY-MM-DD）。
+  bind_not_a_choice:
+    en: "The value of the filter %{filter} is not one of its choices."
+    vi: "Giá trị của bộ lọc %{filter} không nằm trong các lựa chọn của nó."
+    zh-CN: 筛选器 %{filter} 的值不在其选项中。
+  bind_nul:
+    en: "The filter %{filter} contains a NUL character."
+    vi: "Bộ lọc %{filter} chứa ký tự NUL."
+    zh-CN: 筛选器 %{filter} 含有 NUL 字符。

@@ -246,7 +246,7 @@ fn literal(name: &str, value: &Value, lex: &SqlLexOptions) -> Result<String, Bin
 
 /// `-12`, `+3.5`, `.5`, `1e-3`: digits with an optional sign, point and exponent. Nothing else
 /// (no `Infinity`, hex, separators or SQL) so a number field cannot carry a statement.
-fn is_number(text: &str) -> bool {
+pub(crate) fn is_number(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, Some(exponent)),

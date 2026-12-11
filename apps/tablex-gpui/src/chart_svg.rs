@@ -14,6 +14,9 @@ use std::fmt::Write as _;
 pub const WIDTH: f32 = 960.0;
 pub const HEIGHT: f32 = 540.0;
 
+/// The smallest document drawn: below it the axes have no room.
+const MIN_WIDTH: f32 = 240.0;
+const MIN_HEIGHT: f32 = 160.0;
 const MARGIN_LEFT: f32 = 76.0;
 const MARGIN_RIGHT: f32 = 28.0;
 const MARGIN_TOP: f32 = 56.0;
@@ -45,13 +48,13 @@ pub fn series_color(palette: &[Rgb; 5], background: Rgb, index: usize) -> Rgb {
     [blend(base[0], background[0]), blend(base[1], background[1]), blend(base[2], background[2])]
 }
 
-fn hex(color: Rgb) -> String {
+pub(crate) fn hex(color: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
 
 /// `text` as XML character data: markup escaped, and the characters XML 1.0 cannot hold at all
 /// (most control characters, U+FFFE, U+FFFF, lone surrogates cannot occur in `str`) dropped.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -67,14 +70,14 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn short(text: &str, max: usize) -> String {
+pub(crate) fn short(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_owned(),
     }
 }
 
-fn n(value: f32) -> String {
+pub(crate) fn n(value: f32) -> String {
     let text = format!("{value:.2}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
@@ -82,6 +85,8 @@ fn n(value: f32) -> String {
 struct Canvas<'s> {
     svg: String,
     style: &'s SvgStyle,
+    width: f32,
+    height: f32,
 }
 
 impl Canvas<'_> {
@@ -109,21 +114,27 @@ impl Canvas<'_> {
 
 /// The chart as an SVG document of [`WIDTH`] x [`HEIGHT`] logical pixels.
 pub fn render(model: &ChartModel, style: &SvgStyle) -> String {
-    let mut canvas = Canvas { svg: String::with_capacity(16 * 1024), style };
+    render_sized(model, style, WIDTH, HEIGHT)
+}
+
+/// The chart as an SVG document of `width` x `height` logical pixels (a dashboard tile draws it at the tile's size).
+pub fn render_sized(model: &ChartModel, style: &SvgStyle, width: f32, height: f32) -> String {
+    let (width, height) = (width.max(MIN_WIDTH), height.max(MIN_HEIGHT));
+    let mut canvas = Canvas { svg: String::with_capacity(16 * 1024), style, width, height };
     let _ = write!(
         canvas.svg,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><rect width=\"{w}\" height=\"{h}\" fill=\"{}\"/>",
         hex(style.background),
-        w = WIDTH,
-        h = HEIGHT
+        w = n(width),
+        h = n(height)
     );
     canvas.text(MARGIN_LEFT - 52.0, 30.0, 16.0, style.text, "start", "600", &short(&model.title, 90));
 
     // Notes along the bottom edge.
     let notes: Vec<String> = model.notes.iter().map(ToString::to_string).collect();
-    let mut bottom = HEIGHT - 14.0;
+    let mut bottom = canvas.height - 14.0;
     if !notes.is_empty() {
-        canvas.text(MARGIN_LEFT - 52.0, HEIGHT - 12.0, 11.0, style.muted, "start", "400", &short(&notes.join(" · "), 150));
+        canvas.text(MARGIN_LEFT - 52.0, canvas.height - 12.0, 11.0, style.muted, "start", "400", &short(&notes.join(" · "), 150));
         bottom -= 16.0;
     }
 
@@ -147,7 +158,7 @@ fn legend(canvas: &mut Canvas<'_>, names: &[String], bottom: f32) -> f32 {
     for (i, name) in names.iter().enumerate() {
         let name = short(name, 24);
         let width = 22.0 + name.chars().count() as f32 * 6.4 + 18.0;
-        if x + width > WIDTH - MARGIN_RIGHT {
+        if x + width > canvas.width - MARGIN_RIGHT {
             x = MARGIN_LEFT;
             y += 16.0;
             rows += 1.0;
@@ -204,7 +215,7 @@ fn y_axis(canvas: &mut Canvas<'_>, plot: &Plot, ticks: &[f64], y_of: &dyn Fn(f64
 fn categories(canvas: &mut Canvas<'_>, model: &ChartModel, data: &Categories, bottom: f32) {
     let names: Vec<String> = data.series.iter().map(|s| s.name.to_string()).collect();
     let legend_height = legend(canvas, &names, bottom);
-    let plot = Plot { left: MARGIN_LEFT, right: WIDTH - MARGIN_RIGHT, top: MARGIN_TOP, bottom: bottom - legend_height - 44.0 };
+    let plot = Plot { left: MARGIN_LEFT, right: canvas.width - MARGIN_RIGHT, top: MARGIN_TOP, bottom: bottom - legend_height - 44.0 };
     let count = data.labels.len().max(1);
     // What is drawn: a missing sum is 0, any other missing value is a gap in the line.
     let drawn: Vec<Vec<Option<f64>>> = data.series.iter().map(|s| drawn_values(&s.values, model.aggregation)).collect();
@@ -298,7 +309,7 @@ fn categories(canvas: &mut Canvas<'_>, model: &ChartModel, data: &Categories, bo
 fn scatter(canvas: &mut Canvas<'_>, model: &ChartModel, data: &Points, bottom: f32) {
     let names: Vec<String> = data.series.iter().map(|s| s.name.to_string()).collect();
     let legend_height = legend(canvas, &names, bottom);
-    let plot = Plot { left: MARGIN_LEFT, right: WIDTH - MARGIN_RIGHT, top: MARGIN_TOP, bottom: bottom - legend_height - 44.0 };
+    let plot = Plot { left: MARGIN_LEFT, right: canvas.width - MARGIN_RIGHT, top: MARGIN_TOP, bottom: bottom - legend_height - 44.0 };
     let all = data.series.iter().flat_map(|s| s.points.iter());
     let (x_lo, x_hi, y_lo, y_hi) = all.fold((f64::MAX, f64::MIN, f64::MAX, f64::MIN), |(a, b, c, d), p| (a.min(p[0]), b.max(p[0]), c.min(p[1]), d.max(p[1])));
     let widen = |lo: f64, hi: f64| if lo >= hi { (lo - 1.0, hi + 1.0) } else { (lo, hi) };

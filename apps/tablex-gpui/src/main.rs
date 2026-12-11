@@ -149,6 +149,8 @@ mod script_run;
 mod selection_stats;
 mod session;
 mod sessions;
+#[cfg(feature = "ui")]
+mod user_dashboard;
 #[cfg(all(feature = "ui", feature = "soak"))]
 mod soak_report;
 // A soak counts what Rust allocates (live bytes), to tell a leak from a heap that keeps what it freed.
