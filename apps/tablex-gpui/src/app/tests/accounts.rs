@@ -167,7 +167,7 @@ pub(super) fn ac_capture_server() -> impl Fn(Option<&str>) -> Box<dyn CatalogSes
     let server = ac_pg_server();
     {
         let mut state = server.lock().unwrap();
-        for name in ["analytics_ro", "billing_app", "ci_deploy", "etl_loader", "metabase", "pg_monitor_agent", "support_ro", "web_app"] {
+        for name in ["analytics_ro", "billing_app", "ci_deploy", "etl_loader", "jobs_runner", "pg_monitor_agent", "support_ro", "web_app"] {
             state.roles.push((name.to_owned(), true, false, false, -1));
         }
         state.roles.push(("data_science".to_owned(), false, false, false, -1));
