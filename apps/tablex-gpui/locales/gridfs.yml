@@ -1,0 +1,250 @@
+_version: 2
+gridfs:
+  title:
+    en: "GridFS · %{bucket}"
+    vi: "GridFS · %{bucket}"
+    zh-CN: "GridFS · %{bucket}"
+  tab_title:
+    en: "%{bucket} (GridFS)"
+    vi: "%{bucket} (GridFS)"
+    zh-CN: "%{bucket}（GridFS）"
+  header:
+    en: "%{database} · %{n} files"
+    vi: "%{database} · %{n} tệp"
+    zh-CN: "%{database} · %{n} 个文件"
+  select_a_bucket:
+    en: "Select a MongoDB GridFS bucket in the navigator first."
+    vi: "Hãy chọn một bucket GridFS của MongoDB trong trình duyệt trước."
+    zh-CN: 请先在导航器中选择 MongoDB GridFS 存储桶。
+  open_the_connection_first:
+    en: "Open the connection first: the files are read from the server."
+    vi: "Hãy mở kết nối trước: các tệp được đọc từ máy chủ."
+    zh-CN: 请先打开连接：文件从服务器读取。
+  connection_gone:
+    en: "This connection no longer exists."
+    vi: "Kết nối này không còn nữa."
+    zh-CN: 此连接已不存在。
+  connection_closed:
+    en: "The connection is closed. Open it, then refresh."
+    vi: "Kết nối đã đóng. Hãy mở lại rồi làm mới."
+    zh-CN: 连接已关闭。请重新打开后刷新。
+  window_closing:
+    en: "The window is closing."
+    vi: "Cửa sổ đang đóng."
+    zh-CN: 窗口正在关闭。
+  needs_driver:
+    en: "The GridFS browser needs the MongoDB driver %{version} or newer. Update it in the Driver Manager."
+    vi: "Trình duyệt GridFS cần driver MongoDB %{version} trở lên. Hãy cập nhật trong Driver Manager."
+    zh-CN: GridFS 浏览器需要 MongoDB 驱动 %{version} 或更新版本。请在驱动管理器中更新。
+  changing_is:
+    en: "Changing GridFS files is"
+    vi: "Việc thay đổi tệp GridFS bị"
+    zh-CN: 更改 GridFS 文件
+  reading:
+    en: "Reading…"
+    vi: "Đang đọc…"
+    zh-CN: 正在读取…
+  empty:
+    en: "This bucket has no files."
+    vi: "Bucket này chưa có tệp nào."
+    zh-CN: 此存储桶中没有文件。
+  no_match:
+    en: "No file matches the filter."
+    vi: "Không có tệp nào khớp với bộ lọc."
+    zh-CN: 没有文件符合筛选条件。
+  unreadable:
+    en: "The files could not be read."
+    vi: "Không đọc được các tệp."
+    zh-CN: 无法读取文件。
+  cancelled:
+    en: "Cancelled."
+    vi: "Đã huỷ."
+    zh-CN: 已取消。
+  read_timed_out:
+    en: "The server did not answer in %{seconds} s."
+    vi: "Máy chủ không trả lời sau %{seconds} giây."
+    zh-CN: 服务器在 %{seconds} 秒内没有响应。
+  filter_placeholder:
+    en: "Filter by file name…"
+    vi: "Lọc theo tên tệp…"
+    zh-CN: 按文件名筛选…
+  sort_name:
+    en: "Name"
+    vi: "Tên"
+    zh-CN: 名称
+  sort_size:
+    en: "Size"
+    vi: "Kích thước"
+    zh-CN: 大小
+  sort_date:
+    en: "Date"
+    vi: "Ngày"
+    zh-CN: 日期
+  ascending:
+    en: "Ascending"
+    vi: "Tăng dần"
+    zh-CN: 升序
+  descending:
+    en: "Descending"
+    vi: "Giảm dần"
+    zh-CN: 降序
+  col_name:
+    en: "Name"
+    vi: "Tên"
+    zh-CN: 名称
+  col_size:
+    en: "Size"
+    vi: "Kích thước"
+    zh-CN: 大小
+  col_type:
+    en: "Type"
+    vi: "Loại"
+    zh-CN: 类型
+  col_date:
+    en: "Uploaded"
+    vi: "Ngày tải lên"
+    zh-CN: 上传时间
+  col_id:
+    en: "ID"
+    vi: "ID"
+    zh-CN: ID
+  col_metadata:
+    en: "Metadata"
+    vi: "Metadata"
+    zh-CN: 元数据
+  upload:
+    en: "Upload…"
+    vi: "Tải lên…"
+    zh-CN: 上传…
+  upload_menu:
+    en: "Upload…"
+    vi: "Tải lên…"
+    zh-CN: 上传…
+  download:
+    en: "Download…"
+    vi: "Tải xuống…"
+    zh-CN: 下载…
+  rename:
+    en: "Rename…"
+    vi: "Đổi tên…"
+    zh-CN: 重命名…
+  delete:
+    en: "Delete…"
+    vi: "Xoá…"
+    zh-CN: 删除…
+  copy_name:
+    en: "Copy Name"
+    vi: "Sao chép tên"
+    zh-CN: 复制名称
+  copy_id:
+    en: "Copy ID"
+    vi: "Sao chép ID"
+    zh-CN: 复制 ID
+  choose_files:
+    en: "Upload to GridFS"
+    vi: "Tải lên GridFS"
+    zh-CN: 上传到 GridFS
+  choose_folder:
+    en: "Download here"
+    vi: "Tải xuống đây"
+    zh-CN: 下载到此处
+  busy:
+    en: "Wait for the running transfer or action to end first."
+    vi: "Hãy đợi lần truyền hoặc thao tác đang chạy kết thúc."
+    zh-CN: 请等待正在进行的传输或操作结束。
+  on_connection:
+    en: "On connection: %{subject}"
+    vi: "Trên kết nối: %{subject}"
+    zh-CN: 连接：%{subject}
+  run_it_on:
+    en: "Yes, change files on %{subject}"
+    vi: "Đồng ý, thay đổi tệp trên %{subject}"
+    zh-CN: 确认在 %{subject} 上更改文件
+  confirm_the_connection_first:
+    en: "Tick the confirmation for this connection first."
+    vi: "Hãy đánh dấu xác nhận cho kết nối này trước."
+    zh-CN: 请先勾选对此连接的确认。
+  and_more:
+    en: " and %{n} more"
+    vi: " và %{n} tệp khác"
+    zh-CN: " 等另外 %{n} 个"
+  delete_q:
+    en: "Delete %{n} files from the bucket?"
+    vi: "Xoá %{n} tệp khỏi bucket?"
+    zh-CN: 从存储桶中删除 %{n} 个文件？
+  rename_q:
+    en: "Rename %{name}"
+    vi: "Đổi tên %{name}"
+    zh-CN: 重命名 %{name}
+  upload_q:
+    en: "Upload %{n} files to %{bucket}?"
+    vi: "Tải %{n} tệp lên %{bucket}?"
+    zh-CN: 将 %{n} 个文件上传到 %{bucket}？
+  deleted:
+    en: "Deleted %{n} files."
+    vi: "Đã xoá %{n} tệp."
+    zh-CN: 已删除 %{n} 个文件。
+  delete_partial:
+    en: "Deleted %{n} files; %{failed} could not be deleted: %{first}"
+    vi: "Đã xoá %{n} tệp; không xoá được %{failed} tệp: %{first}"
+    zh-CN: 已删除 %{n} 个文件；%{failed} 个无法删除：%{first}
+  delete_failed:
+    en: "Delete failed: %{error}"
+    vi: "Xoá thất bại: %{error}"
+    zh-CN: 删除失败：%{error}
+  renamed:
+    en: "Renamed %{old} to %{new}."
+    vi: "Đã đổi tên %{old} thành %{new}."
+    zh-CN: 已将 %{old} 重命名为 %{new}。
+  rename_failed:
+    en: "Rename failed: %{error}"
+    vi: "Đổi tên thất bại: %{error}"
+    zh-CN: 重命名失败：%{error}
+  downloading:
+    en: "Downloading %{name} (%{i} of %{n})"
+    vi: "Đang tải xuống %{name} (%{i}/%{n})"
+    zh-CN: 正在下载 %{name}（%{i}/%{n}）
+  uploading:
+    en: "Uploading %{name} (%{i} of %{n})"
+    vi: "Đang tải lên %{name} (%{i}/%{n})"
+    zh-CN: 正在上传 %{name}（%{i}/%{n}）
+  downloaded:
+    en: "Downloaded %{n} files."
+    vi: "Đã tải xuống %{n} tệp."
+    zh-CN: 已下载 %{n} 个文件。
+  uploaded:
+    en: "Uploaded %{n} files."
+    vi: "Đã tải lên %{n} tệp."
+    zh-CN: 已上传 %{n} 个文件。
+  transfer_cancelled:
+    en: "Cancelled · %{done}"
+    vi: "Đã huỷ · %{done}"
+    zh-CN: 已取消 · %{done}
+  transfer_failed:
+    en: "%{n} files failed: %{first}"
+    vi: "%{n} tệp thất bại: %{first}"
+    zh-CN: "%{n} 个文件失败：%{first}"
+  select_to_preview:
+    en: "Select a file to preview it."
+    vi: "Chọn một tệp để xem trước."
+    zh-CN: 选择文件以预览。
+  n_selected:
+    en: "%{n} files selected · %{size}"
+    vi: "Đã chọn %{n} tệp · %{size}"
+    zh-CN: 已选择 %{n} 个文件 · %{size}
+  no_preview:
+    en: "No preview for this file · %{size}"
+    vi: "Không có bản xem trước cho tệp này · %{size}"
+    zh-CN: 此文件无法预览 · %{size}
+  image_too_large:
+    en: "This image is %{size}: too large to preview (the limit is %{limit}). Download it to open it."
+    vi: "Ảnh này nặng %{size}: quá lớn để xem trước (giới hạn là %{limit}). Hãy tải xuống để mở."
+    zh-CN: 此图片大小为 %{size}：过大，无法预览（上限为 %{limit}）。请下载后打开。
+  image_undecodable:
+    en: "This image cannot be decoded."
+    vi: "Không giải mã được ảnh này."
+    zh-CN: 无法解码此图片。
+  preview_cut:
+    en: "Showing the first %{shown} of %{size}."
+    vi: "Đang hiện %{shown} đầu tiên trong %{size}."
+    zh-CN: 显示前 %{shown}，共 %{size}。

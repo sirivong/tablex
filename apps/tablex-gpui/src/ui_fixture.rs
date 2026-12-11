@@ -2560,11 +2560,24 @@ fn provider_page(
             if database != database_id || !catalog.databases.iter().any(|name| name == database) {
                 return Err("Mongo provider parent payload does not match".into());
             }
+            let names = catalog.collection_names(database)?;
+            // A `<name>.files` collection with its `<name>.chunks` is a GridFS bucket, which the driver lists as a row of its own.
+            let buckets = names
+                .iter()
+                .filter_map(|name| name.strip_suffix(".files"))
+                .filter(|bucket| !bucket.is_empty() && names.iter().any(|name| name.strip_suffix(".chunks") == Some(*bucket)))
+                .map(|bucket| {
+                    provider_node(
+                        format!("{parent}:bucket:{bucket}"),
+                        "bucket",
+                        bucket.to_string(),
+                        false,
+                        serde_json::json!({ "database": database, "bucket": bucket }),
+                    )
+                });
             (
-                catalog
-                    .collection_names(database)?
-                    .iter()
-                    .map(|collection| {
+                buckets
+                    .chain(names.iter().map(|collection| {
                         let collection = collection.clone();
                         provider_node(
                             format!("{parent}:collection:{collection}"),
@@ -2576,7 +2589,7 @@ fn provider_page(
                                 "collection": collection
                             }),
                         )
-                    })
+                    }))
                     .collect::<Vec<_>>(),
                 parent.to_string(),
             )

@@ -67,6 +67,10 @@ pub enum TabKind {
     /// The slowlog of a Redis server (one tab per connection): the connection is in the tab's identity fields; the list is a
     /// `RedisSlowlogView` entity of the app. Never persisted: it is a live read of the server.
     RedisSlowlog,
+    /// The files of a MongoDB GridFS bucket (one tab per bucket): the connection and database are in the tab's identity fields, the
+    /// bucket in `collection`; the list and the preview are a `GridFsView` entity of the app. Never persisted: it is a live read of the
+    /// server and may hold a transfer.
+    GridFs,
     /// Live Pub/Sub of a Redis server (one tab per connection): the connection is in the tab's identity fields; the view is a
     /// `RedisPubSubView` entity of the app, which holds a subscription. Never persisted: a restart does not resume it.
     RedisPubSub,
@@ -782,7 +786,7 @@ fn session_tab(tab: &Tab) -> Option<crate::gpui_session::SessionTab> {
         // Singleton utility tab; reopened on demand.
         TabKind::DriverManager | TabKind::Settings => return None,
         // A wizard over a file and a load in flight: nothing to restore.
-        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
+        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
     };
     Some(SessionTab {
         kind: kind.into(),
@@ -1613,6 +1617,18 @@ impl WorkspaceState {
         let id = self.open_tab_with_kind(TabKind::ProcessList, title.to_string());
         if let Some(tab) = self.active_tab_mut() {
             tab.connection_id = connection_id.to_string();
+        }
+        self.normalize();
+        id
+    }
+
+    /// Opens the GridFS tab of a bucket.
+    pub fn open_gridfs_tab(&mut self, connection_id: &str, database: &str, bucket: &str, title: &str) -> u64 {
+        let id = self.open_tab_with_kind(TabKind::GridFs, title.to_string());
+        if let Some(tab) = self.active_tab_mut() {
+            tab.connection_id = connection_id.to_string();
+            tab.database = database.to_string();
+            tab.collection = bucket.to_string();
         }
         self.normalize();
         id

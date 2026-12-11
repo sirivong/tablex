@@ -106,6 +106,7 @@ mod panel_drag;
 mod window_buttons;
 mod panes_ui;
 mod params;
+mod gridfs;
 mod process_list;
 mod dashboard;
 mod recovery;
@@ -306,6 +307,7 @@ pub struct AppRoot {
     db2_explain_tables: HashMap<String, String>,
     /// The tab of each connection's Process List.
     process_lists: process_list::ProcessListViews,
+    gridfs_views: gridfs::GridFsViews,
     /// The tab of each connection's Server Dashboard.
     dashboards: dashboard::DashboardViews,
     /// Test double: where the Server Dashboard tabs get their session and their clock from.
@@ -343,6 +345,9 @@ pub struct AppRoot {
     /// Test double: where the Process List tabs get their session from.
     #[cfg(test)]
     process_list_injected: Option<Arc<process_list::InjectedSession>>,
+    /// Test double: the bucket every GridFS tab opens.
+    #[cfg(test)]
+    gridfs_injected: Option<Arc<gridfs::InjectedGridFs>>,
     /// Test probe: how often a Process List tab had to read its gate again.
     #[cfg(test)]
     process_list_gate_reads: std::cell::Cell<usize>,
@@ -686,6 +691,7 @@ impl AppRoot {
             partitions: Default::default(),
             db2_explain_tables: HashMap::new(),
             process_lists: HashMap::new(),
+            gridfs_views: HashMap::new(),
             dashboards: HashMap::new(),
             #[cfg(test)]
             dashboard_injected: None,
@@ -710,6 +716,8 @@ impl AppRoot {
             schema_compare_injected: None,
             #[cfg(test)]
             process_list_injected: None,
+            #[cfg(test)]
+            gridfs_injected: None,
             #[cfg(test)]
             process_list_gate_reads: std::cell::Cell::new(0),
             backup_controls: HashMap::new(),
@@ -1164,6 +1172,10 @@ mod tests {
         use super::*;
         include!("tests/process_list.rs");
         include!("tests/live_verify_firebird_user_process_list.rs");
+    }
+    mod gridfs_ui {
+        use super::*;
+        include!("tests/gridfs.rs");
     }
     mod redis_panels_ui {
         use super::*;

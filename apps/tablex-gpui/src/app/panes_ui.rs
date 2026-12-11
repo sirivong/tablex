@@ -314,6 +314,7 @@ impl AppRoot {
         let backup = matches!(tab.kind, TabKind::Backup | TabKind::Restore).then(|| self.backups.get(&tab_id).cloned()).flatten();
         let accounts = (tab.kind == TabKind::Accounts).then(|| self.accounts.get(&tab_id).cloned()).flatten();
         let process_list = (tab.kind == TabKind::ProcessList).then(|| self.process_lists.get(&tab_id).cloned()).flatten();
+        let gridfs = (tab.kind == TabKind::GridFs).then(|| self.gridfs_views.get(&tab_id).cloned()).flatten();
         let dashboard = (tab.kind == TabKind::Dashboard).then(|| self.dashboards.get(&tab_id).cloned()).flatten();
         let redis_slowlog = (tab.kind == TabKind::RedisSlowlog).then(|| self.redis_slowlogs.get(&tab_id).cloned()).flatten();
         let redis_pubsub = (tab.kind == TabKind::RedisPubSub).then(|| self.redis_pubsubs.get(&tab_id).cloned()).flatten();
@@ -501,6 +502,7 @@ impl AppRoot {
         let backup = backup.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let accounts = accounts.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let process_list = process_list.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
+        let gridfs = gridfs.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let dashboard = dashboard.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let redis_slowlog = redis_slowlog.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let redis_pubsub = redis_pubsub.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
@@ -609,6 +611,7 @@ impl AppRoot {
             .children(backup)
             .children(accounts)
             .children(process_list)
+            .children(gridfs)
             .children(dashboard)
             .children(redis_slowlog)
             .children(redis_pubsub)

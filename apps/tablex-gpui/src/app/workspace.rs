@@ -536,6 +536,7 @@ impl AppRoot {
         self.backups.remove(&tab_id);
         self.accounts.remove(&tab_id);
         self.process_lists.remove(&tab_id);
+        self.gridfs_views.remove(&tab_id);
         self.dashboards.remove(&tab_id);
         self.redis_slowlogs.remove(&tab_id);
         self.redis_pubsubs.remove(&tab_id);
@@ -922,6 +923,8 @@ impl AppRoot {
                 Some((source, table)) => utility(Some(source), table.to_owned()),
                 None => utility(None, String::new()),
             },
+            // The bucket is in the tab's `collection`.
+            TabKind::GridFs => utility(None, tab.collection.clone()),
             TabKind::Settings
             | TabKind::DriverManager
             | TabKind::Transfer
@@ -1087,6 +1090,7 @@ impl AppRoot {
             TabKind::Accounts => self.open_accounts(connection, window, cx),
             TabKind::ProcessList => self.open_process_list(connection, window, cx),
             TabKind::Dashboard => self.open_dashboard(connection, window, cx),
+            TabKind::GridFs => self.open_gridfs(&gridfs::BucketTarget { connection: connection.to_owned(), database: database.to_owned(), bucket: object.to_owned() }, gridfs::Start::Browse, window, cx),
             TabKind::RedisSlowlog => self.open_redis_slowlog(connection, window, cx),
             TabKind::RedisPubSub => self.open_redis_pubsub(connection, window, cx),
             // A view whose place was not known keeps only its connection: the first database it lists.

@@ -172,6 +172,11 @@ impl DriverCatalog {
         Err(ReadError::from_server(crate::sessions::redact_secrets(envelope["error"]["message"].as_str().unwrap_or("the driver refused the command"))))
     }
 
+    /// A runner for one request of the driver that does not borrow the session (a GridFS transfer runs for as long as the file takes).
+    pub(in crate::app) fn gridfs_runner(&self) -> Result<engine_driver_host::QueryRunner, ReadError> {
+        self.session.query_runner().map_err(|error| failure(&error))
+    }
+
     /// Runs one statement and drops what it answers (a `KILL`, a `pg_cancel_backend`).
     pub(in crate::app) fn run(&mut self, sql: &str) -> Result<(), ReadError> {
         let page = self.send(sql)?;

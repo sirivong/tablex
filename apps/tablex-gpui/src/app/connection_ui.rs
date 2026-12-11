@@ -1468,6 +1468,7 @@ impl AppRoot {
             self.refresh_tab_when_seen(tab_id, cx);
         }
         self.process_list_connection_reopened(connection, cx);
+        self.gridfs_connection_reopened(connection, cx);
         self.dashboard_connection_reopened(connection, cx);
         self.redis_panels_connection_reopened(connection, cx);
     }
@@ -1511,6 +1512,7 @@ impl AppRoot {
         self.navigator_ui.expand_after_connect.remove(connection_id);
         self.forget_db2_explain_tables(connection_id);
         self.process_list_connection_released(connection_id, cx);
+        self.gridfs_connection_released(connection_id, cx);
         self.dashboard_connection_released(connection_id, cx);
         self.redis_panels_connection_released(connection_id, cx);
         self.navigator_ui.create_database_after_connect.remove(connection_id);

@@ -635,6 +635,7 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         "diagram_connection_supported",
         "mongo_node_target",
         "mongo_index_target",
+        "gridfs_bucket_target",
         "object_drop_row_supported",
         "redis_node_target",
         "saved_aggregation_target",

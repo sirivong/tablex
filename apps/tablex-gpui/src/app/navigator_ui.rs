@@ -775,6 +775,11 @@ impl AppRoot {
                         {
                             self.open_saved_aggregate(connection, id, cx);
                         }
+                    } else if provider.kind == "bucket" {
+                        // A GridFS bucket opens its file browser (the window is not at hand in a click: the open follows).
+                        if let Some(target) = self.gridfs_bucket_target(&row.id) {
+                            self.open_gridfs_deferred(target, super::gridfs::Start::Browse, cx);
+                        }
                     } else if provider.kind == "collection" {
                         let database = provider
                             .payload
@@ -3101,6 +3106,19 @@ impl AppRoot {
                                             })
                                             .into_any_element();
                                     }
+                                }
+                                // A GridFS bucket: Open, Upload…, Refresh, Copy Name.
+                                if let Some(target) = this.gridfs_bucket_target(&row_id) {
+                                    let target_root = menu_root.clone();
+                                    let pin_id = row_id.clone();
+                                    return base
+                                        .context_menu(move |menu, _, cx| {
+                                            let menu = super::sidebar_pins::pin_menu_head(
+                                                menu, &target_root, &pin_id, cx,
+                                            );
+                                            super::gridfs::build_bucket_menu(menu, target_root.clone(), target.clone())
+                                        })
+                                        .into_any_element();
                                 }
                                 if let Some(target) = this.mongo_node_target(&row_id) {
                                     let target_root = menu_root.clone();

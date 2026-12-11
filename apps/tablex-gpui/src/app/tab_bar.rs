@@ -444,6 +444,7 @@ impl AppRoot {
             TabKind::Accounts => TabIcon::Plain("icons/key-round.svg"),
             TabKind::ProcessList => TabIcon::Plain("icons/list-checks.svg"),
             TabKind::Dashboard => TabIcon::Plain("icons/layout-dashboard.svg"),
+            TabKind::GridFs => TabIcon::Plain("icons/folder-open.svg"),
             TabKind::RedisSlowlog => TabIcon::Plain("icons/calendar-clock.svg"),
             TabKind::RedisPubSub => TabIcon::Plain("icons/arrow-left-right.svg"),
             TabKind::Compare | TabKind::SchemaCompare | TabKind::DataCompare => TabIcon::Plain("icons/git-compare.svg"),
@@ -514,7 +515,7 @@ fn tab_width(tab: &Tab, compact: bool) -> f32 {
         TabKind::Settings => 140.0,
         TabKind::Diagram => 200.0,
         TabKind::Source => 220.0,
-        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::MultiRun | TabKind::Profile | TabKind::DataCompare | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => 220.0,
+        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::MultiRun | TabKind::Profile | TabKind::DataCompare | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => 220.0,
     };
     if compact {
         (full - 40.0f32).max(120.0)

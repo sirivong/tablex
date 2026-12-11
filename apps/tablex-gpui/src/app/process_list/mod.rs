@@ -122,10 +122,15 @@ impl AppRoot {
 
     /// What `connection`'s settings allow: read-only refuses, Production asks for its confirmation.
     pub(super) fn process_list_action_gate(&self, connection: &str) -> ActionGate {
+        self.connection_action_gate(connection, tstatic!("process_list.cancelling_queries_and_killing"))
+    }
+
+    /// [`Self::process_list_action_gate`] for any action that changes a server: `what` names it in the read-only refusal.
+    pub(super) fn connection_action_gate(&self, connection: &str, what: &str) -> ActionGate {
         let effective = self.effective_for(connection);
         let production = effective.connection_type.as_ref().is_some_and(|ty| ty.is_production());
         ActionGate {
-            read_only: self.read_only_connection_message(connection, tstatic!("process_list.cancelling_queries_and_killing")),
+            read_only: self.read_only_connection_message(connection, what),
             needs_ack: effective.confirm_execute || production,
             subject: self.connection_subject(connection, &effective),
         }
@@ -135,8 +140,13 @@ impl AppRoot {
     pub(super) fn process_list_gate_cache(&self, connection: &str) -> GateCache {
         #[cfg(test)]
         self.process_list_gate_reads.set(self.process_list_gate_reads.get() + 1);
+        self.connection_gate_cache(connection, tstatic!("process_list.cancelling_queries_and_killing"))
+    }
+
+    /// [`Self::process_list_gate_cache`] for any action that changes a server (see [`Self::connection_action_gate`]).
+    pub(super) fn connection_gate_cache(&self, connection: &str, what: &str) -> GateCache {
         GateCache {
-            gate: self.process_list_action_gate(connection),
+            gate: self.connection_action_gate(connection, what),
             name: self.saved_connections.iter().find(|saved| saved.matches_id(connection)).map(|saved| saved.name.clone()),
             policy: self.connection_policy.revision(),
             settings: std::sync::Arc::clone(&self.settings),
