@@ -545,6 +545,11 @@ mod tests {
             comment: None,
             array: false,
             collation: None,
+            identity_start: None,
+            identity_step: None,
+            domain: false,
+            own_default: None,
+            own_not_null: false,
         };
         let column = column_node("employee", "T", &column);
         let payload: SqlColumnNode = serde_json::from_value(column.payload.clone()).unwrap();

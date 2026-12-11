@@ -97,6 +97,14 @@ pub(crate) struct ColumnInfo {
     /// The collation of a text column when it is not its character set's own (`UNICODE_CI`); for a column of a domain, the one the
     /// column itself names.
     pub collation: Option<String>,
+    /// The first value (`START WITH`) and the step (`INCREMENT BY`) of an identity column's generator.
+    pub identity_start: Option<String>,
+    pub identity_step: Option<String>,
+    /// The column is of a domain; its default and its `NOT NULL` may be the domain's, which the column's DDL does not repeat.
+    pub domain: bool,
+    /// The column's own default, and whether the column itself says `NOT NULL` (what is not the domain's).
+    pub own_default: Option<String>,
+    pub own_not_null: bool,
 }
 
 impl ColumnInfo {
@@ -194,7 +202,7 @@ pub(crate) enum ColumnScope<'a> {
     },
 }
 
-/// The statement behind [`columns`] and [`schema_columns`]: the same select list (cells 0 to 18) for
+/// The statement behind [`columns`] and [`schema_columns`]: the same select list (cells 0 to 21) for
 /// both, so a column is the same whichever way it was asked for.
 pub(crate) fn columns_sql(scope: ColumnScope<'_>) -> String {
     let (filter, order, limit, extra) = match scope {
@@ -229,7 +237,9 @@ pub(crate) fn columns_sql(scope: ColumnScope<'_>) -> String {
              WHERE rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY' AND rc.RDB$RELATION_NAME = rf.RDB$RELATION_NAME AND s.RDB$FIELD_NAME = rf.RDB$FIELD_NAME) \
              THEN 1 ELSE 0 END, \
            (SELECT c.RDB$COLLATION_NAME FROM RDB$COLLATIONS c WHERE c.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID AND c.RDB$COLLATION_ID = \
-             CASE WHEN f.RDB$FIELD_NAME STARTING WITH 'RDB$' THEN COALESCE(rf.RDB$COLLATION_ID, f.RDB$COLLATION_ID) ELSE rf.RDB$COLLATION_ID END){extra} \
+             CASE WHEN f.RDB$FIELD_NAME STARTING WITH 'RDB$' THEN COALESCE(rf.RDB$COLLATION_ID, f.RDB$COLLATION_ID) ELSE rf.RDB$COLLATION_ID END), \
+           (SELECT g.RDB$INITIAL_VALUE FROM RDB$GENERATORS g WHERE g.RDB$GENERATOR_NAME = rf.RDB$GENERATOR_NAME), \
+           (SELECT g.RDB$GENERATOR_INCREMENT FROM RDB$GENERATORS g WHERE g.RDB$GENERATOR_NAME = rf.RDB$GENERATOR_NAME){extra} \
          FROM RDB$RELATION_FIELDS rf \
          JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE \
          JOIN RDB$RELATIONS r ON r.RDB$RELATION_NAME = rf.RDB$RELATION_NAME \
@@ -287,10 +297,15 @@ pub(crate) fn column_info(row: &CatalogRow, dimensions: &HashMap<String, String>
         generated: computed.is_some(),
         computed,
         default: default_of(10).or_else(|| default_of(11)),
+        own_default: default_of(10),
+        own_not_null: int(row, 8) == 1,
+        domain,
         comment: raw_text(row, 12).map(|comment| comment.trim().to_owned()).filter(|comment| !comment.is_empty()),
         array,
         // The character set's own collation has the character set's name: nothing to say.
         collation: opt_text(row, 19).filter(|collation| opt_text(row, 17).as_deref() != Some(collation.as_str())),
+        identity_start: identity_type.and(opt_text(row, 20)),
+        identity_step: identity_type.and(opt_text(row, 21)),
     }
 }
 
@@ -359,7 +374,7 @@ pub(crate) fn schema_columns(
     Ok(found
         .iter()
         .zip(infos)
-        .map(|(row, info)| (text(row, 20), int(row, 21), info))
+        .map(|(row, info)| (text(row, 22), int(row, 23), info))
         .collect())
 }
 

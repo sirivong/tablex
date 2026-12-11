@@ -28,6 +28,7 @@ use engine_driver_kit::api::sql::{
 use engine_driver_kit::BackendError;
 use rsfbclient::SimpleConnection;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 fn bad_request(message: impl Into<String>) -> BackendError {
@@ -685,7 +686,22 @@ fn table_properties(conn: &mut SimpleConnection, object: &SqlObjectRef) -> Resul
     .filter(|comment| !comment.is_empty());
 
     let ddl = match found.kind {
-        RelationKind::Table => Some(table_ddl(&found, &columns, &keys, &foreign_keys_found, &index_list, comment.as_deref())),
+        RelationKind::Table => {
+            let using = constraint_indexes(conn, name)?;
+            // An identity column that says nothing starts at the first value the version gives it.
+            let identity_start = if columns.iter().any(|column| column.identity) {
+                let version = rows(conn, Area::Describe, "SELECT RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM RDB$DATABASE")?;
+                let major = version.first().and_then(|row| opt_text(row, 0)).and_then(|text| text.split('.').next().and_then(|major| major.parse::<u32>().ok()));
+                if major.is_some_and(|major| major >= 4) {
+                    "1"
+                } else {
+                    "0"
+                }
+            } else {
+                "0"
+            };
+            Some(table_ddl(&found, &columns, &keys, &foreign_keys_found, &index_list, comment.as_deref(), &DdlExtras { using: &using, identity_start }))
+        }
         RelationKind::View => {
             let view = rows(
                 conn,
@@ -750,6 +766,65 @@ fn constraint_start(name: &str) -> String {
     line
 }
 
+/// The `USING INDEX` clause of each key of `table` that needs one, by constraint name.
+fn constraint_indexes(conn: &mut SimpleConnection, table: &str) -> Result<HashMap<String, String>, BackendError> {
+    let found = rows(
+        conn,
+        Area::Describe,
+        &format!(
+            "SELECT rc.RDB$CONSTRAINT_NAME, rc.RDB$INDEX_NAME, i.RDB$INDEX_TYPE FROM RDB$RELATION_CONSTRAINTS rc \
+             JOIN RDB$INDICES i ON i.RDB$INDEX_NAME = rc.RDB$INDEX_NAME \
+             WHERE rc.RDB$RELATION_NAME = {} AND rc.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')",
+            lit(table)
+        ),
+    )?;
+    Ok(found
+        .iter()
+        .map(|row| (text(row, 0), using_index(&text(row, 0), &text(row, 1), int(row, 2) == 1)))
+        .filter(|(_, clause)| !clause.is_empty())
+        .collect())
+}
+
+/// The index the server makes for a constraint that names none: `RDB$PRIMARY<n>`, `RDB$FOREIGN<n>` or `RDB$<n>`.
+fn generated_index_name(name: &str) -> bool {
+    let digits = |rest: &str| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit());
+    name.strip_prefix("RDB$")
+        .is_some_and(|rest| digits(rest) || rest.strip_prefix("PRIMARY").is_some_and(digits) || rest.strip_prefix("FOREIGN").is_some_and(digits))
+}
+
+/// ` USING [DESC] INDEX name` for a constraint whose index is not what the server makes of it: one with a name of its own (the
+/// constraint's own name is the default) or a descending one. Empty for the rest.
+fn using_index(constraint: &str, index: &str, descending: bool) -> String {
+    if generated_index_name(index) || (index == constraint && !descending) {
+        return String::new();
+    }
+    format!(" USING {}INDEX {}", if descending { "DESC " } else { "" }, quote_name(index))
+}
+
+/// What `table_ddl` needs besides the table's own rows.
+struct DdlExtras<'a> {
+    /// The `USING INDEX` clause of each constraint, by constraint name (see [`using_index`]).
+    using: &'a HashMap<String, String>,
+    /// The first value of an identity column that says nothing: 0 on Firebird 3, 1 on 4 and 5.
+    identity_start: &'a str,
+}
+
+/// ` (START WITH n INCREMENT BY m)` of an identity column, with what is not the default.
+fn identity_options(column: &ColumnInfo, default_start: &str) -> String {
+    let start = column.identity_start.as_deref().filter(|start| *start != default_start);
+    let step = column.identity_step.as_deref().filter(|step| *step != "1");
+    let parts: Vec<String> = start
+        .map(|start| format!("START WITH {start}"))
+        .into_iter()
+        .chain(step.map(|step| format!("INCREMENT BY {step}")))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(" "))
+    }
+}
+
 /// `CREATE TABLE` rebuilt from the catalog, then the indexes and comments.
 fn table_ddl(
     table: &Object,
@@ -758,6 +833,7 @@ fn table_ddl(
     foreign: &[Fk],
     indexes: &[IndexInfo],
     comment: Option<&str>,
+    extras: &DdlExtras<'_>,
 ) -> String {
     let name = table.name.as_str();
     let mut out = String::new();
@@ -785,11 +861,17 @@ fn table_ddl(
         } else {
             let _ = write!(line, " {}", column.ddl_type);
             if column.identity {
-                let _ = write!(line, " GENERATED {} AS IDENTITY", if column.identity_always { "ALWAYS" } else { "BY DEFAULT" });
-            } else if let Some(default) = &column.default {
+                let _ = write!(
+                    line,
+                    " GENERATED {} AS IDENTITY{}",
+                    if column.identity_always { "ALWAYS" } else { "BY DEFAULT" },
+                    identity_options(column, extras.identity_start)
+                );
+            } else if let Some(default) = if column.domain { &column.own_default } else { &column.default } {
+                // (what the domain gives is not said again)
                 let _ = write!(line, " DEFAULT {default}");
             }
-            if !column.nullable {
+            if if column.domain { column.own_not_null } else { !column.nullable } {
                 line.push_str(" NOT NULL");
             }
             if let Some(collation) = &column.collation {
@@ -804,9 +886,11 @@ fn table_ddl(
         match key.kind {
             ConstraintKind::PrimaryKey => {
                 let _ = write!(line, "PRIMARY KEY ({})", list(&key.columns));
+                line.push_str(extras.using.get(&key.name).map_or("", String::as_str));
             }
             ConstraintKind::Unique => {
                 let _ = write!(line, "UNIQUE ({})", list(&key.columns));
+                line.push_str(extras.using.get(&key.name).map_or("", String::as_str));
             }
             _ => {
                 let _ = write!(line, "{}", key.definition.as_deref().unwrap_or("CHECK (/* unreadable */)"));
@@ -826,6 +910,7 @@ fn table_ddl(
         if let Some(rule) = &key.on_update {
             let _ = write!(line, " ON UPDATE {rule}");
         }
+        line.push_str(extras.using.get(&key.name).map_or("", String::as_str));
         lines.push(line);
     }
     out.push_str(&lines.join(",\n"));
@@ -898,6 +983,56 @@ mod tests {
         assert_eq!(constraint_start("INTEG_27"), "  ");
         assert_eq!(constraint_start("U_A"), "  CONSTRAINT \"U_A\" ");
         assert_eq!(constraint_start("a b"), "  CONSTRAINT \"a b\" ");
+    }
+
+    #[test]
+    fn an_index_is_said_when_it_is_not_the_one_the_server_makes() {
+        // The server's own names, and the constraint's own name, say nothing.
+        for index in ["RDB$PRIMARY12", "RDB$FOREIGN3", "RDB$7"] {
+            assert!(generated_index_name(index), "{index}");
+            assert_eq!(using_index("INTEG_5", index, false), "", "{index}");
+        }
+        assert!(!generated_index_name("RDB$PRIMARY") && !generated_index_name("RDB$X1") && !generated_index_name("IX_RDB$1") && !generated_index_name("PRIMARY1"));
+        assert_eq!(using_index("MY_UNIQUE", "MY_UNIQUE", false), "");
+        // A name of its own, or a descending index.
+        assert_eq!(using_index("INTEG_5", "BY_NAME", false), " USING INDEX BY_NAME");
+        assert_eq!(using_index("U_A", "U_A_IX", false), " USING INDEX U_A_IX");
+        assert_eq!(using_index("U_A", "U_A", true), " USING DESC INDEX U_A");
+        // The server's name cannot be asked for, whatever its direction.
+        assert_eq!(using_index("U_A", "RDB$4", true), "");
+    }
+
+    #[test]
+    fn an_identity_says_its_start_and_step_unless_they_are_the_versions_own() {
+        let identity = |start: Option<&str>, step: Option<&str>| ColumnInfo {
+            name: "ID".into(),
+            data_type: "BIGINT".into(),
+            base_type: "BIGINT".into(),
+            ddl_type: "BIGINT".into(),
+            nullable: false,
+            primary_key: true,
+            identity: true,
+            identity_always: false,
+            generated: false,
+            computed: None,
+            default: None,
+            comment: None,
+            array: false,
+            collation: None,
+            identity_start: start.map(str::to_owned),
+            identity_step: step.map(str::to_owned),
+            domain: false,
+            own_default: None,
+            own_not_null: false,
+        };
+        // Firebird 3 starts at 0, 4 and 5 at 1.
+        assert_eq!(identity_options(&identity(Some("0"), Some("1")), "0"), "");
+        assert_eq!(identity_options(&identity(Some("1"), Some("1")), "1"), "");
+        assert_eq!(identity_options(&identity(Some("100"), Some("1")), "1"), " (START WITH 100)");
+        assert_eq!(identity_options(&identity(Some("1"), Some("1")), "0"), " (START WITH 1)");
+        assert_eq!(identity_options(&identity(Some("1"), Some("5")), "1"), " (INCREMENT BY 5)");
+        assert_eq!(identity_options(&identity(Some("7"), Some("-2")), "1"), " (START WITH 7 INCREMENT BY -2)");
+        assert_eq!(identity_options(&identity(None, None), "1"), "");
     }
 
     #[test]

@@ -776,6 +776,11 @@ mod tests {
             comment: None,
             array: false,
             collation: None,
+            identity_start: None,
+            identity_step: None,
+            domain: false,
+            own_default: None,
+            own_not_null: false,
         }
     }
 
