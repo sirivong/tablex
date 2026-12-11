@@ -31,6 +31,7 @@ pub enum ToolName {
     MongoFind,
     MongoAggregate,
     MongoCount,
+    MongoGridfsList,
     MongoInsert,
     MongoUpdate,
     MongoDelete,
@@ -58,7 +59,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::ListConnections,
         Self::OpenSession,
         Self::CloseSession,
@@ -73,6 +74,7 @@ impl ToolName {
         Self::MongoFind,
         Self::MongoAggregate,
         Self::MongoCount,
+        Self::MongoGridfsList,
         Self::MongoInsert,
         Self::MongoUpdate,
         Self::MongoDelete,
@@ -117,6 +119,7 @@ impl ToolName {
                 | Self::MongoFind
                 | Self::MongoAggregate
                 | Self::MongoCount
+                | Self::MongoGridfsList
                 | Self::MongoInsert
                 | Self::MongoUpdate
                 | Self::MongoDelete
@@ -140,6 +143,7 @@ impl ToolName {
                 | Self::MongoFind
                 | Self::MongoAggregate
                 | Self::MongoCount
+                | Self::MongoGridfsList
                 | Self::MongoInsert
                 | Self::MongoUpdate
                 | Self::MongoDelete
@@ -196,6 +200,7 @@ impl ToolName {
             Self::MongoFind => "mongo_find",
             Self::MongoAggregate => "mongo_aggregate",
             Self::MongoCount => "mongo_count",
+            Self::MongoGridfsList => "mongo_gridfs_list",
             Self::MongoInsert => "mongo_insert",
             Self::MongoUpdate => "mongo_update",
             Self::MongoDelete => "mongo_delete",
@@ -268,6 +273,7 @@ impl ToolName {
             | Self::MongoFind
             | Self::MongoAggregate
             | Self::MongoCount
+            | Self::MongoGridfsList
             | Self::ListProcesses
             | Self::ObjectDependencies
             // The history of the connections the agent may read (one, or all of them).
@@ -323,6 +329,7 @@ impl ToolName {
             | Self::MongoFind
             | Self::MongoAggregate
             | Self::MongoCount
+            | Self::MongoGridfsList
             | Self::ListRoutines
             | Self::GetRoutineSource
             | Self::ListProcesses
@@ -891,6 +898,29 @@ pub struct MongoCountRequest {
     pub filter: Option<Map<String, Value>>,
 }
 
+/// `mongo_gridfs_list`: the GridFS buckets of a database and a page of the files of one of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MongoGridfsListRequest {
+    pub connection_id: String,
+    pub database: String,
+    /// The bucket (default `fs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    /// A case-insensitive substring of the file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `name` (default), `size` or `date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
 /// `mongo_insert`: `documents` are inserted in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1216,6 +1246,28 @@ pub struct MongoCountResult {
     pub elapsed_ms: u64,
 }
 
+/// Result of `mongo_gridfs_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MongoGridfsListResult {
+    /// The GridFS buckets of the database (a `<name>.files` collection with its `<name>.chunks`).
+    pub buckets: Vec<String>,
+    /// The bucket the files are of.
+    pub bucket: String,
+    /// The files, as relaxed Extended JSON: `_id`, `filename`, `length`, `chunkSize`, `uploadDate`, `contentType` and `metadata`.
+    pub files: Vec<Value>,
+    pub file_count: usize,
+    /// The files that match the name filter, when the server counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// More files exist than were returned.
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<Truncation>,
+    /// The file limit that applied.
+    pub limit: usize,
+    pub elapsed_ms: u64,
+}
+
 /// Result of `mongo_insert`, `mongo_update` and `mongo_delete`, from the server's reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MongoWriteResult {
@@ -1531,7 +1583,7 @@ mod hint_tests {
         let hints = |name: &str| ToolName::parse(name).unwrap().hints();
         let read = |name: &str| (hints(name).read_only, hints(name).open_world);
         assert_eq!(read("list_connections"), (true, false));
-        for name in ["list_tables", "describe_table", "get_schema_context", "explain_query", "mongo_find", "mongo_aggregate", "mongo_count"] {
+        for name in ["list_tables", "describe_table", "get_schema_context", "explain_query", "mongo_find", "mongo_aggregate", "mongo_count", "mongo_gridfs_list"] {
             assert_eq!(read(name), (true, true), "{name}");
         }
         // A statement may be anything, so the SQL tools are the worst case.

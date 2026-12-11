@@ -1644,6 +1644,43 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             output_schema: documents_output(),
             example: json!({"connection_id": "c3", "database": "shop", "collection": "orders", "pipeline": [{"$match": {"status": "paid"}}, {"$group": {"_id": "$customer", "total": {"$sum": "$total"}}}, {"$sort": {"total": -1}}], "limit": 10}),
         },
+        ToolName::MongoGridfsList => ToolSpec {
+            name: tool.as_str(),
+            description: "List the GridFS files of a MongoDB database: the buckets it has (a `<name>.files` collection with its \
+                `<name>.chunks`) and a page of the files of one of them, read from the files collection. Read-only: file contents \
+                are never read. Needs access `read` or more. `bucket` defaults to `fs`. `name` keeps the files whose name contains \
+                it (case-insensitive, literal text); `sort` is `name` (default), `size` or `date`; `skip` and `limit` page the \
+                result (default 200 files, at most 1000). Each file is `_id`, `filename`, `length` (bytes), `chunkSize`, \
+                `uploadDate`, `contentType` and `metadata`; `total` is how many files match.",
+            input_schema: object(
+                vec![
+                    connection,
+                    database("Database name."),
+                    ("bucket", string("Bucket name (default `fs`).")),
+                    ("name", string("Keep the files whose name contains this text.")),
+                    ("sort", string_enum(&["name", "size", "date"], "What to sort by (default `name`).")),
+                    ("descending", boolean("Sort the other way round (default false).")),
+                    ("skip", integer("Files to skip (default 0).")),
+                    ("limit", integer("Files to return (at least 1; default 200, at most 1000).")),
+                ],
+                &["connection_id", "database"],
+            ),
+            output_schema: object(
+                vec![
+                    ("buckets", array(string("A bucket name."), "The GridFS buckets of the database.")),
+                    ("bucket", string("The bucket the files are of.")),
+                    ("files", array(document("One file as relaxed Extended JSON."), "The files of the page.")),
+                    ("file_count", integer("Files returned.")),
+                    ("total", integer("Files that match the name filter, when the server counted them.")),
+                    ("truncated", boolean("More files exist than were returned.")),
+                    ("truncation", string_enum(&["row_limit", "byte_limit"], "Why the result was cut.")),
+                    ("limit", integer("The file limit that applied.")),
+                    ("elapsed_ms", integer("Time the query took.")),
+                ],
+                &["buckets", "bucket", "files", "file_count", "truncated", "limit", "elapsed_ms"],
+            ),
+            example: json!({"connection_id": "c3", "database": "shop", "bucket": "fs", "name": "invoice", "sort": "date", "descending": true, "limit": 20}),
+        },
         ToolName::MongoCount => ToolSpec {
             name: tool.as_str(),
             description: "Count the documents of a collection of a MongoDB connection that match `filter` (all of \
@@ -1895,6 +1932,7 @@ mod tests {
                 "mongo_find",
                 "mongo_aggregate",
                 "mongo_count",
+                "mongo_gridfs_list",
                 "mongo_insert",
                 "mongo_update",
                 "mongo_delete",
@@ -1923,20 +1961,20 @@ mod tests {
         );
         // Off by default: neither the tools nor `transaction_id` exist for the model.
         let plain = tool_specs_for(false, false, false, false, false);
-        assert_eq!(plain.len(), 19);
-        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 22);
+        assert_eq!(plain.len(), 20);
+        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 23);
         let with_app: Vec<_> = tool_specs_for(false, true, false, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_app.len(), 21);
-        assert_eq!(&with_app[19..], ["open_table", "execute_and_show"]);
+        assert_eq!(with_app.len(), 22);
+        assert_eq!(&with_app[20..], ["open_table", "execute_and_show"]);
         let with_admin: Vec<_> = tool_specs_for(false, false, true, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_admin.len(), 24);
+        assert_eq!(with_admin.len(), 25);
         assert_eq!(
-            &with_admin[19..],
+            &with_admin[20..],
             ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
         );
         let with_server: Vec<_> = tool_specs_for(false, false, false, false, true).iter().map(|spec| spec.name).collect();
-        assert_eq!(&with_server[19..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "generate_code"]);
-        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 38);
+        assert_eq!(&with_server[20..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "generate_code"]);
+        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 39);
         let execute = plain.iter().find(|spec| spec.name == "execute_query").unwrap();
         assert!(execute.input_schema["properties"].get("transaction_id").is_none());
         assert!(!execute.description.contains("transaction"));
@@ -1983,6 +2021,7 @@ mod tests {
                 ToolName::MongoFind => parses::<MongoFindRequest>(example),
                 ToolName::MongoAggregate => parses::<MongoAggregateRequest>(example),
                 ToolName::MongoCount => parses::<MongoCountRequest>(example),
+                ToolName::MongoGridfsList => parses::<MongoGridfsListRequest>(example),
                 ToolName::MongoInsert => parses::<MongoInsertRequest>(example),
                 ToolName::MongoUpdate => parses::<MongoUpdateRequest>(example),
                 ToolName::MongoDelete => parses::<MongoDeleteRequest>(example),
@@ -2242,6 +2281,20 @@ mod tests {
                     database: "shop".into(),
                     collection: "orders".into(),
                     pipeline: vec![Map::new()],
+                    limit: Some(1),
+                })
+                .unwrap(),
+            ),
+            (
+                ToolName::MongoGridfsList,
+                serde_json::to_value(MongoGridfsListRequest {
+                    connection_id: "c".into(),
+                    database: "shop".into(),
+                    bucket: Some("fs".into()),
+                    name: Some("a".into()),
+                    sort: Some("size".into()),
+                    descending: Some(true),
+                    skip: Some(0),
                     limit: Some(1),
                 })
                 .unwrap(),

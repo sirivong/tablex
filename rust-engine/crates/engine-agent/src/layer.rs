@@ -1250,6 +1250,10 @@ impl ToolLayer {
                 let request: MongoCountRequest = self.parse(tool, arguments)?;
                 to_value(self.mongo_count(request, cancel, trace)?)
             }
+            ToolName::MongoGridfsList => {
+                let request: MongoGridfsListRequest = self.parse(tool, arguments)?;
+                to_value(self.mongo_gridfs_list(request, cancel, trace)?)
+            }
             ToolName::MongoInsert => {
                 Self::refuse_mongo_transaction(&arguments)?;
                 let request: MongoInsertRequest = self.parse(tool, arguments)?;
@@ -3229,6 +3233,29 @@ impl ToolLayer {
         };
         let result = self.run_mongo(&call, cancel, trace, |target| mongo::count(target, &command))?;
         trace.rows = Some(result.count);
+        Ok(result)
+    }
+
+    fn mongo_gridfs_list(
+        &self,
+        request: MongoGridfsListRequest,
+        cancel: &CancelToken,
+        trace: &mut Trace,
+    ) -> Result<MongoGridfsListResult, AgentError> {
+        mongo::check_limit(request.limit)?;
+        let plan = mongo::gridfs_plan(&request, self.limits.rows_for(request.limit))?;
+        let files = format!("{}.files", plan.bucket);
+        let call = MongoCall {
+            tool: ToolName::MongoGridfsList,
+            connection_id: &request.connection_id,
+            database: &request.database,
+            collection: &files,
+            command: &plan.find,
+            dangerous: None,
+            schema: false,
+        };
+        let result = self.run_mongo(&call, cancel, trace, |target| mongo::gridfs_list(target, &plan))?;
+        trace.rows = Some(result.file_count as u64);
         Ok(result)
     }
 

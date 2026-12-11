@@ -106,6 +106,12 @@ impl Server {
                 Bson::Document(doc! { "n": self.documents.len() as i32, "ok": 1.0 })
                     .into_canonical_extjson()
             }
+            "listCollections" => {
+                let names = ["orders", "fs.files", "fs.chunks", "photos.files", "photos.chunks", "stray.files", "other.chunks"];
+                let batch: Vec<Bson> = names.iter().map(|name| Bson::Document(doc! { "name": *name, "type": "collection" })).collect();
+                Bson::Document(doc! { "cursor": { "firstBatch": batch, "id": 0_i64, "ns": "shop.$cmd.listCollections" }, "ok": 1.0 })
+                    .into_canonical_extjson()
+            }
             other => panic!("unexpected command {other}"),
         }
     }
@@ -320,6 +326,61 @@ fn count_sends_the_filter_as_the_query() {
             r#"{"count":"orders"}"#
         ]
     );
+}
+
+#[test]
+fn gridfs_list_names_the_buckets_and_pages_the_files_of_one_with_a_literal_name_filter() {
+    let rig = rig(Some(AgentAccess::Read), Limits::default(), vec![]);
+    rig.open();
+    let files: Vec<Document> = (0..5)
+        .map(|n| doc! { "_id": n, "filename": format!("scan-{n}.png"), "length": 100_i64 * (n as i64 + 1), "chunkSize": 261_120, "uploadDate": DateTime::from_millis(1_700_000_000_000), "metadata": { "contentType": "image/png" } })
+        .collect();
+    rig.serve(&Server::new(files));
+    let args = |extra: Value| {
+        let mut request = json!({"connection_id": MONGO, "database": "shop"});
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        request
+    };
+    let listed = rig.ok("mongo_gridfs_list", args(json!({"name": "a.b(c)", "sort": "size", "descending": true, "skip": 1, "limit": 2})));
+    assert_eq!(listed["buckets"], json!(["fs", "photos"]), "a `.files` without its `.chunks` is not a bucket");
+    assert_eq!((listed["bucket"].as_str(), listed["file_count"].as_u64(), listed["limit"].as_u64()), (Some("fs"), Some(2), Some(2)));
+    assert_eq!(listed["files"][0]["filename"], "scan-1.png");
+    assert_eq!(listed["files"][0]["uploadDate"], json!({"$date": "2023-11-14T22:13:20Z"}));
+    assert_eq!(listed["total"], 5);
+    assert_eq!(listed["truncated"], true, "more files exist than the page");
+    let commands = rig.commands();
+    assert!(commands[0].starts_with(r#"{"listCollections":1,"nameOnly":true"#), "{}", commands[0]);
+    assert_eq!(
+        commands[1],
+        r#"{"find":"fs.files","filter":{"filename":{"$regex":"a\\.b\\(c\\)","$options":"i"}},"projection":{"filename":1,"length":1,"chunkSize":1,"uploadDate":1,"contentType":1,"metadata":1},"sort":{"length":-1,"_id":-1},"skip":1,"limit":3,"batchSize":3}"#
+    );
+    assert_eq!(commands[2], r#"{"count":"fs.files","query":{"filename":{"$regex":"a\\.b\\(c\\)","$options":"i"}}}"#);
+    // Another bucket; and a bucket the database does not have lists no files (and reads none).
+    let photos = rig.ok("mongo_gridfs_list", args(json!({"bucket": "photos"})));
+    assert_eq!(photos["bucket"], "photos");
+    let before = rig.commands().len();
+    let none = rig.ok("mongo_gridfs_list", args(json!({"bucket": "nothing"})));
+    assert_eq!((none["file_count"].as_u64(), none["buckets"].clone()), (Some(0), json!(["fs", "photos"])));
+    assert_eq!(rig.commands().len() - before, 1, "only the listing of the collections was sent");
+}
+
+#[test]
+fn gridfs_list_refuses_what_it_cannot_ask_for_and_needs_read_access() {
+    let rig = rig(Some(AgentAccess::Read), Limits::default(), vec![]);
+    rig.open();
+    rig.serve(&Server::new(Vec::new()));
+    let args = |extra: Value| {
+        let mut request = json!({"connection_id": MONGO, "database": "shop"});
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        request
+    };
+    for bad in [json!({"sort": "colour"}), json!({"bucket": ""}), json!({"bucket": "a$b"}), json!({"limit": 0}), json!({"collection": "orders"})] {
+        assert_eq!(code(&rig.call("mongo_gridfs_list", args(bad.clone()))), "agent.invalid_arguments", "{bad}");
+    }
+    assert!(rig.commands().is_empty(), "nothing was sent");
+    let schema_only = self::rig(Some(AgentAccess::SchemaOnly), Limits::default(), vec![]);
+    schema_only.open();
+    assert_eq!(code(&schema_only.call("mongo_gridfs_list", args(json!({})))), "agent.access_denied");
 }
 
 // ------------------------------------------------------------------ results

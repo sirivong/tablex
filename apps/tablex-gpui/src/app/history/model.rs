@@ -108,7 +108,7 @@ impl McpCall {
     /// (open_session, list_connections, add_connection...).
     pub(in crate::app) fn kind(&self) -> Option<&'static str> {
         match self.tool.as_str() {
-            "mongo_find" | "mongo_aggregate" | "mongo_count" => Some(KIND_QUERY),
+            "mongo_find" | "mongo_aggregate" | "mongo_count" | "mongo_gridfs_list" => Some(KIND_QUERY),
             "mongo_insert" | "mongo_update" | "mongo_delete" => Some(KIND_DATA_CHANGE),
             "execute_redis_command" => self.statement.as_deref().filter(|text| !text.trim().is_empty()).map(redis_kind),
             "execute_query" | "execute_batch" | "execute_and_show" => {

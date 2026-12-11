@@ -170,7 +170,7 @@ fn the_tools_do_not_exist_unless_the_front_end_turns_them_on() {
         ..Options::default()
     });
     let names: Vec<&str> = off.layer.tools().iter().map(|tool| tool.name).collect();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     for tool in ["begin_transaction", "commit_transaction", "rollback_transaction"] {
         assert!(!names.contains(&tool), "{tool}");
         assert_eq!(
@@ -211,7 +211,7 @@ fn the_tools_do_not_exist_unless_the_front_end_turns_them_on() {
 
     let on = fixture(Options::default());
     let names: Vec<&str> = on.layer.tools().iter().map(|tool| tool.name).collect();
-    assert_eq!(names.len(), 22);
+    assert_eq!(names.len(), 23);
     for tool in ["begin_transaction", "commit_transaction", "rollback_transaction"] {
         assert!(names.contains(&tool), "{tool}");
     }

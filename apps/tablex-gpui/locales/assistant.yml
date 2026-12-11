@@ -120,6 +120,10 @@ assistant:
     en: Count documents
     vi: Đếm tài liệu
     zh-CN: 统计文档数
+  tool_mongo_gridfs_list:
+    en: List GridFS files
+    vi: Liệt kê tệp GridFS
+    zh-CN: 列出 GridFS 文件
   tool_mongo_insert:
     en: Insert documents
     vi: Thêm tài liệu

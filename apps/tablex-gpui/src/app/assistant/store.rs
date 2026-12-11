@@ -334,6 +334,7 @@ pub fn ran(name: &str, content: &str) -> Option<Ran> {
             | ToolName::MongoFind
             | ToolName::MongoAggregate
             | ToolName::MongoCount
+            | ToolName::MongoGridfsList
             | ToolName::MongoInsert
             | ToolName::MongoUpdate
             | ToolName::MongoDelete
@@ -1179,7 +1180,7 @@ mod tests {
             AgentAccess::ReadWrite
         );
         // The MongoDB read tools: a result of one is a read.
-        for tool in ["mongo_find", "mongo_aggregate", "mongo_count"] {
+        for tool in ["mongo_find", "mongo_aggregate", "mongo_count", "mongo_gridfs_list"] {
             let mongo = serde_json::from_value::<Conversation>(json!({
                 "scope": {"connection_id": CONNECTION}, "context": null,
                 "messages": [

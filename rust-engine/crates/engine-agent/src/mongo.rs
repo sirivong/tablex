@@ -16,8 +16,8 @@ use crate::ports::Session;
 use crate::result::Truncation;
 use crate::tools::{
     MongoAggregateRequest, MongoCountRequest, MongoCountResult, MongoDeleteRequest,
-    MongoDocumentsResult, MongoFindRequest, MongoInsertRequest, MongoUpdateRequest,
-    MongoWriteResult,
+    MongoDocumentsResult, MongoFindRequest, MongoGridfsListRequest, MongoGridfsListResult,
+    MongoInsertRequest, MongoUpdateRequest, MongoWriteResult,
 };
 use bson::{Bson, Document};
 use serde_json::{json, Map, Value};
@@ -97,6 +97,108 @@ pub(crate) fn count_command(request: &MongoCountRequest) -> Value {
         command.insert("query".into(), Value::Object(filter.clone()));
     }
     Value::Object(command)
+}
+
+/// The commands of one `mongo_gridfs_list`: the buckets of the database, the files of one bucket, and how many match.
+pub(crate) struct GridfsPlan {
+    pub bucket: String,
+    pub buckets: Value,
+    pub find: Value,
+    pub count: Value,
+    pub rows: usize,
+}
+
+/// Escapes the characters of `text` that a regular expression reads as syntax, so a name filter is a literal substring.
+fn escape_regex(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if "\\^$.|?*+()[]{}-".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// The commands of `mongo_gridfs_list` for at most `rows` files (one more is asked for, to see whether the result is cut).
+pub(crate) fn gridfs_plan(request: &MongoGridfsListRequest, rows: usize) -> Result<GridfsPlan, AgentError> {
+    let bucket = request.bucket.as_deref().unwrap_or("fs");
+    if bucket.is_empty() || bucket.contains(['\0', '$']) {
+        return Err(AgentError::invalid("`bucket` is not a valid bucket name"));
+    }
+    let field = match request.sort.as_deref().unwrap_or("name") {
+        "name" => "filename",
+        "size" => "length",
+        "date" => "uploadDate",
+        other => return Err(AgentError::invalid(format!("`sort` is `name`, `size` or `date`, not `{other}`"))),
+    };
+    let direction = if request.descending == Some(true) { -1 } else { 1 };
+    let filter = match request.name.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => json!({"filename": {"$regex": escape_regex(name), "$options": "i"}}),
+        None => json!({}),
+    };
+    let files = format!("{bucket}.files");
+    let mut find = Map::new();
+    find.insert("find".into(), json!(files));
+    find.insert("filter".into(), filter.clone());
+    find.insert("projection".into(), json!({"filename": 1, "length": 1, "chunkSize": 1, "uploadDate": 1, "contentType": 1, "metadata": 1}));
+    find.insert("sort".into(), json!({field: direction, "_id": direction}));
+    if let Some(skip) = request.skip.filter(|skip| *skip > 0) {
+        find.insert("skip".into(), json!(skip));
+    }
+    find.insert("limit".into(), json!(rows + 1));
+    find.insert("batchSize".into(), json!(rows + 1));
+    Ok(GridfsPlan {
+        bucket: bucket.to_owned(),
+        buckets: json!({"listCollections": 1, "nameOnly": true, "filter": {"name": {"$regex": "\\.(files|chunks)$"}}, "cursor": {"batchSize": 100_000}}),
+        find: Value::Object(find),
+        count: json!({"count": files, "query": filter}),
+        rows,
+    })
+}
+
+/// The buckets among collection names: each `<name>.files` that has a `<name>.chunks`, sorted.
+fn buckets_of(names: &[String]) -> Vec<String> {
+    let mut buckets: Vec<String> = names
+        .iter()
+        .filter_map(|name| name.strip_suffix(".files"))
+        .filter(|bucket| !bucket.is_empty() && names.iter().any(|name| name.strip_suffix(".chunks") == Some(*bucket)))
+        .map(str::to_owned)
+        .collect();
+    buckets.sort();
+    buckets
+}
+
+/// Runs the commands of a `mongo_gridfs_list`: the buckets, then (when the bucket exists) its files and their count.
+pub(crate) fn gridfs_list(target: &Target<'_>, plan: &GridfsPlan) -> Result<MongoGridfsListResult, AgentError> {
+    let started = Instant::now();
+    let (_, listed) = batch(run(target, &plan.buckets)?, "firstBatch")?;
+    let names: Vec<String> = listed
+        .iter()
+        .filter_map(|entry| match entry {
+            Bson::Document(entry) => entry.get_str("name").ok().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let buckets = buckets_of(&names);
+    let elapsed = |started: Instant| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !buckets.contains(&plan.bucket) {
+        return Ok(MongoGridfsListResult { buckets, bucket: plan.bucket.clone(), files: Vec::new(), file_count: 0, total: Some(0), truncated: false, truncation: None, limit: plan.rows, elapsed_ms: elapsed(started) });
+    }
+    let files = documents(target, &plan.find, plan.rows)?;
+    // The count is a courtesy: a server that cannot give it in time still lists the files.
+    let total = count(target, &plan.count).ok().map(|counted| counted.count);
+    Ok(MongoGridfsListResult {
+        buckets,
+        bucket: plan.bucket.clone(),
+        file_count: files.documents.len(),
+        files: files.documents,
+        total,
+        truncated: files.truncated,
+        truncation: files.truncation,
+        limit: plan.rows,
+        elapsed_ms: elapsed(started),
+    })
 }
 
 fn malformed() -> AgentError {

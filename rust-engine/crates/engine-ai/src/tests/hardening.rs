@@ -1038,6 +1038,7 @@ fn the_tool_schemas_stay_inside_the_strict_tool_limits() {
         "mongo_find",
         "mongo_aggregate",
         "mongo_count",
+        "mongo_gridfs_list",
         "mongo_insert",
         "mongo_update",
         "mongo_delete",
