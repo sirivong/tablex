@@ -363,6 +363,13 @@ fn populated_session() -> GpuiSession {
         },
         SessionTab { collection: "a2V5LTE=".into(), query_mode: Some(QueryMode::RedisKey), ..tab("query", "key-1", CACHE, "0") },
         SessionTab { query_mode: Some(QueryMode::Unknown("futureMode".into())), ..tab("query", "From the future", SHOP, "shop") },
+        // Since v0.1.22: the FILTER, SORT and projection of a find and the query builder's rules, groups and window.
+        SessionTab {
+            collection: "carts".into(),
+            query_mode: Some(QueryMode::MongoFind),
+            mongo_query: Some(saved_mongo_query()),
+            ..tab("query", "carts", ORDERS, "orders")
+        },
     ];
     GpuiSession {
         tabs,
@@ -380,7 +387,7 @@ fn populated_session() -> GpuiSession {
                         collapsed: vec![TabGroupKey { connection_id: SHOP.into(), database: String::new() }],
                         strip: Some(StripSettings { group_by: TabGroupBy::Connection, rows: true }),
                     },
-                    PaneNodeSpec::Pane { tabs: vec![4, 5, 6, 7, 8], active: Some(5), collapsed: Vec::new(), strip: None },
+                    PaneNodeSpec::Pane { tabs: vec![4, 5, 6, 7, 8, 9], active: Some(5), collapsed: Vec::new(), strip: None },
                 ],
             },
             focused: 0,
@@ -401,6 +408,39 @@ fn populated_session() -> GpuiSession {
             SessionTree { connection_id: ORDERS.into(), nodes: scoped_provider_nodes().iter().map(|node| serde_json::to_value(node).unwrap()).collect() },
         ],
         ..Default::default()
+    }
+}
+
+/// What a MongoDB find tab keeps since v0.1.22: an "any of" over a range rule and an array match with a rule of its own, a sort key, a
+/// projection and a skip and limit, applied.
+fn saved_mongo_query() -> crate::mongo_query::SavedMongoQuery {
+    use crate::mongo_query::{MongoProjection, MongoProjectionField, MongoSortKey, MongoWindow, SavedMongoQuery};
+    use crate::mongo_result::{MongoFilterMode, MongoFilterRule, MongoFilterValueType};
+    let rule = |id, field: &str, mode, value: &str| MongoFilterRule { id, mode, value: value.into(), ..MongoFilterRule::new(field) };
+    let filter = r#"{ "$or": [ { "total": { "$gte": 10 } }, { "items": { "$elemMatch": { "sku": "a-1" } } } ] }"#;
+    SavedMongoQuery {
+        filter: filter.into(),
+        sort: r#"{ "total": -1 }"#.into(),
+        project: r#"{ "total": 1, "items": 1 }"#.into(),
+        projection_columns: vec!["_id".into(), "items".into(), "total".into()],
+        rules_applied: Some(("{}".into(), filter.into())),
+        any: true,
+        rules: vec![
+            MongoFilterRule { value_type: MongoFilterValueType::Number, ..rule(1, "total", MongoFilterMode::GreaterThanOrEqual, "10") },
+            MongoFilterRule { children: vec![rule(3, "sku", MongoFilterMode::Equals, "a-1")], ..rule(2, "items", MongoFilterMode::ElemMatch, "") },
+        ],
+        sort_keys: vec![MongoSortKey { id: 4, field: "total".into(), descending: true }],
+        projection: MongoProjection {
+            hide: false,
+            fields: vec![
+                MongoProjectionField { id: 5, field: "total".into() },
+                MongoProjectionField { id: 6, field: "items".into() },
+            ],
+            show_id: true,
+        },
+        skip: "5".into(),
+        limit: "50".into(),
+        window: MongoWindow { skip: 5, limit: Some(50) },
     }
 }
 

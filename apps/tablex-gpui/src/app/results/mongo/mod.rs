@@ -1,5 +1,6 @@
 use super::super::*;
 
+pub(in crate::app) mod builder;
 pub(in crate::app) mod controls;
 pub(in crate::app) mod document_edit;
 pub(in crate::app) mod editors;
@@ -460,17 +461,30 @@ pub(in crate::app) fn mongo_filter_dropdown_button(
 pub(in crate::app) fn mongo_filter_mode_label(
     mode: crate::mongo_result::MongoFilterMode,
 ) -> &'static str {
+    use crate::mongo_result::MongoFilterMode as Mode;
     match mode {
-        crate::mongo_result::MongoFilterMode::Equals => "Equals",
-        crate::mongo_result::MongoFilterMode::NotEquals => "Does not equal",
-        crate::mongo_result::MongoFilterMode::Contains => "Contains",
-        crate::mongo_result::MongoFilterMode::NotContains => "Does not contain",
-        crate::mongo_result::MongoFilterMode::GreaterThan => "Greater than",
-        crate::mongo_result::MongoFilterMode::GreaterThanOrEqual => "Greater than or equal",
-        crate::mongo_result::MongoFilterMode::LessThan => "Less than",
-        crate::mongo_result::MongoFilterMode::LessThanOrEqual => "Less than or equal",
-        crate::mongo_result::MongoFilterMode::IsNull => "Is NULL",
-        crate::mongo_result::MongoFilterMode::IsNotNull => "Is not NULL",
+        Mode::Equals => tstatic!("mongo_view.op_equals"),
+        Mode::NotEquals => tstatic!("mongo_view.op_not_equals"),
+        Mode::Contains => tstatic!("mongo_view.op_contains"),
+        Mode::NotContains => tstatic!("mongo_view.op_not_contains"),
+        Mode::StartsWith => tstatic!("mongo_view.op_starts_with"),
+        Mode::EndsWith => tstatic!("mongo_view.op_ends_with"),
+        Mode::Regex => tstatic!("mongo_view.op_regex"),
+        Mode::GreaterThan => tstatic!("mongo_view.op_greater_than"),
+        Mode::GreaterThanOrEqual => tstatic!("mongo_view.op_greater_than_or_equal"),
+        Mode::LessThan => tstatic!("mongo_view.op_less_than"),
+        Mode::LessThanOrEqual => tstatic!("mongo_view.op_less_than_or_equal"),
+        Mode::In => tstatic!("mongo_view.op_in"),
+        Mode::NotIn => tstatic!("mongo_view.op_not_in"),
+        Mode::Exists => tstatic!("mongo_view.op_exists"),
+        Mode::NotExists => tstatic!("mongo_view.op_not_exists"),
+        Mode::IsNull => tstatic!("mongo_view.op_is_null"),
+        Mode::IsNotNull => tstatic!("mongo_view.op_is_not_null"),
+        Mode::ArraySize => tstatic!("mongo_view.op_array_size"),
+        Mode::ArrayAll => tstatic!("mongo_view.op_array_all"),
+        Mode::ElemMatch => tstatic!("mongo_view.op_elem_match"),
+        Mode::AllOf => tstatic!("mongo_view.group_all"),
+        Mode::AnyOf => tstatic!("mongo_view.group_any"),
     }
 }
 
@@ -488,15 +502,6 @@ pub(in crate::app) fn mongo_filter_type_label(
         crate::mongo_result::MongoFilterValueType::Int64 => "Int64",
         crate::mongo_result::MongoFilterValueType::Decimal128 => "Decimal128",
         crate::mongo_result::MongoFilterValueType::Json => "JSON",
-    }
-}
-
-pub(in crate::app) fn mongo_filter_conjunction_label(
-    conjunction: crate::mongo_result::MongoFilterConjunction,
-) -> &'static str {
-    match conjunction {
-        crate::mongo_result::MongoFilterConjunction::And => "AND",
-        crate::mongo_result::MongoFilterConjunction::Or => "OR",
     }
 }
 
@@ -545,8 +550,12 @@ pub(in crate::app) struct MongoUiState {
     pub(in crate::app) expanded_sort_editors: HashMap<u64, gpui::Entity<EditorState>>,
     pub(in crate::app) filter_field_editors: HashMap<(u64, u64), gpui::Entity<InputState>>,
     pub(in crate::app) filter_value_editors: HashMap<(u64, u64), gpui::Entity<InputState>>,
-    /// The field pickers of the filter builder's rules.
+    /// The field pickers of the filter builder's rules, sort keys and projection fields.
     pub(in crate::app) filter_field_picks: HashMap<(u64, u64), popovers::FieldPick>,
+    /// The builder's Skip (`false`) and Limit (`true`) boxes.
+    pub(in crate::app) window_editors: HashMap<(u64, bool), gpui::Entity<InputState>>,
+    /// The sample of a collection's documents that is being read for the builder's field lists.
+    pub(in crate::app) schema_tasks: HashMap<u64, gpui::Task<()>>,
 }
 
 /// Mongo toolbar / document-view state one tab's `TabView` owns.
@@ -860,12 +869,25 @@ impl AppRoot {
         filter: String,
         sort: String,
         project: String,
+        window: crate::mongo_query::MongoWindow,
         open: bool,
         trigger: Button,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let command =
-            crate::mongo_result::mongo_query_preview(&collection, &filter, &sort, &project);
+            crate::mongo_result::mongo_query_preview(&collection, &filter, &sort, &project, &window);
+        let open_script = command.clone().map(|text| {
+            Button::new(("mongo-query-preview-open-script", tab_id))
+                .debug_selector(|| "mongo-query-preview-open-script".into())
+                .with_size(gpui_component::Size::XSmall)
+                .label(t!("mongo_view.open_in_script"))
+                .compact()
+                .ghost()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_mongo_query_preview_open(tab_id, false, cx);
+                    this.open_mongo_text_in_script(tab_id, text.clone(), cx);
+                }))
+        });
         let close = Button::new(("mongo-query-preview-close", tab_id))
             .icon(Icon::new(IconName::Close).size(px(14.0)))
             .compact()
@@ -893,8 +915,15 @@ impl AppRoot {
                     .child(div().text_size(px(13.0)).child("Mongo Query Preview"))
                     .child(
                         div()
-                            .debug_selector(|| "mongo-query-preview-close".into())
-                            .child(close),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(open_script)
+                            .child(
+                                div()
+                                    .debug_selector(|| "mongo-query-preview-close".into())
+                                    .child(close),
+                            ),
                     ),
             )
             .child(super::query_preview_body(

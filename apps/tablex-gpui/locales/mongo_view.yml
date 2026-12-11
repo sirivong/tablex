@@ -100,3 +100,199 @@ mongo_view:
     en: "Commit or discard %{count} staged change%{s} to run"
     vi: "Hãy commit hoặc bỏ %{count} thay đổi%{s} đang chờ để chạy"
     zh-CN: "提交或放弃 %{count} 项暂存更改%{s}后才能运行"
+  filter_group_empty:
+    en: "A group needs at least one rule"
+    vi: "Nhóm cần ít nhất một điều kiện"
+    zh-CN: 分组至少需要一条规则
+  filter_elem_match_empty:
+    en: "Add a rule inside the array match of %{field}"
+    vi: "Thêm điều kiện vào phần khớp mảng của %{field}"
+    zh-CN: "请在 %{field} 的数组匹配中添加规则"
+  filter_size_invalid:
+    en: "%{field}: the array size must be a whole number, 0 or more"
+    vi: "%{field}: kích thước mảng phải là số nguyên từ 0 trở lên"
+    zh-CN: "%{field}：数组大小必须是不小于 0 的整数"
+  skip:
+    en: "Skip"
+    vi: "Bỏ qua"
+    zh-CN: 跳过
+  limit:
+    en: "Limit"
+    vi: "Giới hạn"
+    zh-CN: 限制
+  window_invalid:
+    en: "%{name} must be a whole number"
+    vi: "%{name} phải là số nguyên"
+    zh-CN: "%{name} 必须是整数"
+  op_equals:
+    en: "Equals"
+    vi: "Bằng"
+    zh-CN: 等于
+  op_not_equals:
+    en: "Does not equal"
+    vi: "Không bằng"
+    zh-CN: 不等于
+  op_contains:
+    en: "Contains"
+    vi: "Chứa"
+    zh-CN: 包含
+  op_not_contains:
+    en: "Does not contain"
+    vi: "Không chứa"
+    zh-CN: 不包含
+  op_starts_with:
+    en: "Starts with"
+    vi: "Bắt đầu bằng"
+    zh-CN: 开头是
+  op_ends_with:
+    en: "Ends with"
+    vi: "Kết thúc bằng"
+    zh-CN: 结尾是
+  op_regex:
+    en: "Matches regex"
+    vi: "Khớp regex"
+    zh-CN: 匹配正则
+  op_greater_than:
+    en: "Greater than"
+    vi: "Lớn hơn"
+    zh-CN: 大于
+  op_greater_than_or_equal:
+    en: "Greater than or equal"
+    vi: "Lớn hơn hoặc bằng"
+    zh-CN: 大于或等于
+  op_less_than:
+    en: "Less than"
+    vi: "Nhỏ hơn"
+    zh-CN: 小于
+  op_less_than_or_equal:
+    en: "Less than or equal"
+    vi: "Nhỏ hơn hoặc bằng"
+    zh-CN: 小于或等于
+  op_in:
+    en: "Is one of"
+    vi: "Là một trong"
+    zh-CN: 属于
+  op_not_in:
+    en: "Is none of"
+    vi: "Không thuộc"
+    zh-CN: 不属于
+  op_exists:
+    en: "Exists"
+    vi: "Tồn tại"
+    zh-CN: 存在
+  op_not_exists:
+    en: "Does not exist"
+    vi: "Không tồn tại"
+    zh-CN: 不存在
+  op_is_null:
+    en: "Is NULL"
+    vi: "Là NULL"
+    zh-CN: 为 NULL
+  op_is_not_null:
+    en: "Is not NULL"
+    vi: "Không phải NULL"
+    zh-CN: 不为 NULL
+  op_array_size:
+    en: "Array size is"
+    vi: "Kích thước mảng bằng"
+    zh-CN: 数组大小等于
+  op_array_all:
+    en: "Array has all of"
+    vi: "Mảng chứa tất cả"
+    zh-CN: 数组包含全部
+  op_elem_match:
+    en: "Array element matches"
+    vi: "Phần tử mảng khớp"
+    zh-CN: 数组元素匹配
+  group_all:
+    en: "All of these"
+    vi: "Tất cả điều sau"
+    zh-CN: 满足以下全部
+  group_any:
+    en: "Any of these"
+    vi: "Một trong các điều sau"
+    zh-CN: 满足以下任一
+  add_group:
+    en: "Add group"
+    vi: "Thêm nhóm"
+    zh-CN: 添加分组
+  remove_group:
+    en: "Remove group"
+    vi: "Xoá nhóm"
+    zh-CN: 移除分组
+  ignore_case:
+    en: "Ignore case"
+    vi: "Không phân biệt hoa thường"
+    zh-CN: 忽略大小写
+  list_hint:
+    en: "Values, separated by commas"
+    vi: "Các giá trị, cách nhau bằng dấu phẩy"
+    zh-CN: 多个值以逗号分隔
+  elem_match_hint:
+    en: "An element of the array matches"
+    vi: "Một phần tử của mảng khớp"
+    zh-CN: 数组中有一个元素匹配
+  builder_title:
+    en: "Query builder"
+    vi: "Trình tạo truy vấn"
+    zh-CN: 查询构建器
+  builder_fields:
+    en: "Fields"
+    vi: "Trường"
+    zh-CN: 字段
+  builder_sort:
+    en: "Sort"
+    vi: "Sắp xếp"
+    zh-CN: 排序
+  builder_query:
+    en: "Query"
+    vi: "Truy vấn"
+    zh-CN: 查询
+  show_only:
+    en: "Show only"
+    vi: "Chỉ hiện"
+    zh-CN: 仅显示
+  hide_fields:
+    en: "Hide"
+    vi: "Ẩn"
+    zh-CN: 隐藏
+  show_id:
+    en: "Show _id"
+    vi: "Hiện _id"
+    zh-CN: 显示 _id
+  add_field:
+    en: "Add field"
+    vi: "Thêm trường"
+    zh-CN: 添加字段
+  add_sort:
+    en: "Add sort"
+    vi: "Thêm sắp xếp"
+    zh-CN: 添加排序
+  remove_item:
+    en: "Remove"
+    vi: "Xoá"
+    zh-CN: 移除
+  sort_ascending:
+    en: "Ascending"
+    vi: "Tăng dần"
+    zh-CN: 升序
+  sort_descending:
+    en: "Descending"
+    vi: "Giảm dần"
+    zh-CN: 降序
+  open_in_script:
+    en: "Open in Script"
+    vi: "Mở trong Script"
+    zh-CN: 在脚本中打开
+  copy_find:
+    en: "Copy"
+    vi: "Sao chép"
+    zh-CN: 复制
+  schema_loading:
+    en: "Reading the fields of the collection…"
+    vi: "Đang đọc các trường của collection…"
+    zh-CN: 正在读取集合的字段…
+  pick_field:
+    en: "Pick a field"
+    vi: "Chọn một trường"
+    zh-CN: 选择一个字段

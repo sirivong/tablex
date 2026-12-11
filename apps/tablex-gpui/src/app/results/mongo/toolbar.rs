@@ -78,7 +78,7 @@ impl AppRoot {
             filter_open,
             filter_count,
             filter_error,
-            filter_rules,
+            window_applied,
         ) = self
             .workspace
             .runtime(tab_id)
@@ -101,20 +101,12 @@ impl AppRoot {
                     runtime.mongo.filter_sort_ratio_clamped(),
                     runtime.mongo.filter_open,
                     if runtime.mongo.applied_filter.is_some() {
-                        runtime
-                            .mongo
-                            .filter_rules
-                            .iter()
-                            .filter(|rule| {
-                                !rule.field.trim().is_empty()
-                                    && (!rule.mode.needs_value() || !rule.value.trim().is_empty())
-                            })
-                            .count()
+                        crate::mongo_result::MongoFilterRule::count_active(&runtime.mongo.filter_rules)
                     } else {
                         0
                     },
                     runtime.mongo.filter_error.clone(),
-                    runtime.mongo.filter_rules.clone(),
+                    runtime.mongo.window,
                 )
             })
             .unwrap_or_else(|| {
@@ -137,7 +129,7 @@ impl AppRoot {
                     false,
                     0,
                     None,
-                    Vec::new(),
+                    Default::default(),
                 )
             });
         let filter_input = self.mongo_filter_editor(tab_id, window, cx);
@@ -176,11 +168,8 @@ impl AppRoot {
             // Grey only while the builder is open: an applied filter shows in the icon and badge.
             .selected(filter_open)
             .tooltip(t!("editor.build_filter"));
-        let field_names = self.mongo_filter_fields(tab_id);
         let filter_popover = self.render_mongo_filter_popover(
             tab_id,
-            field_names,
-            filter_rules,
             filter_error,
             filter_open,
             filter_label_button,
@@ -236,6 +225,7 @@ impl AppRoot {
             filter.clone(),
             sort.clone(),
             project.clone(),
+            window_applied,
             query_preview_open,
             query_preview_button,
             cx,

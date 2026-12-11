@@ -1650,19 +1650,7 @@ impl AppRoot {
             let (tab_filter, tab_sort, tab_project) = self
                 .workspace
                 .runtime(tab_id)
-                .map(|runtime| {
-                    let filter = runtime
-                        .mongo
-                        .applied_filter
-                        .as_ref()
-                        .and_then(|filter| serde_json::to_string(filter).ok())
-                        .unwrap_or_else(|| runtime.mongo.filter.clone());
-                    (
-                        filter,
-                        runtime.mongo.sort.clone(),
-                        runtime.mongo.project.clone(),
-                    )
-                })
+                .map(|runtime| runtime.mongo.find_texts())
                 .unwrap_or_else(|| ("{}".into(), r#"{"_id":1}"#.into(), String::new()));
             self.run_active_mongo_query(
                 tab_id,

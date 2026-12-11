@@ -107,6 +107,9 @@ mod mongo_admin;
 #[allow(dead_code)]
 #[path = "../../../rust-engine/crates/dbengine-mongo/src/aggregate/mod.rs"]
 mod mongo_aggregate;
+#[cfg(test)]
+mod mongo_builder_tests;
+mod mongo_query;
 mod mongo_result;
 #[cfg(feature = "ui")]
 mod mock_data;

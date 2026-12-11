@@ -3,6 +3,11 @@ use engine_driver_api::MutationRequest;
 use engine_mongo_script::shell_value::{self, NumberTyping};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use crate::mongo_query::{
+    projection_document_text, sort_document_text, MongoProjection, MongoProjectionField, MongoSchemaState, MongoSortKey,
+    MongoWindow, SavedMongoQuery,
+};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,28 +277,133 @@ pub struct MongoDocumentSnapshot {
     pub json: Arc<str>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MongoFilterMode {
     #[default]
     Equals,
     NotEquals,
     Contains,
     NotContains,
+    StartsWith,
+    EndsWith,
+    Regex,
     GreaterThan,
     GreaterThanOrEqual,
     LessThan,
     LessThanOrEqual,
+    In,
+    NotIn,
+    Exists,
+    NotExists,
     IsNull,
     IsNotNull,
+    ArraySize,
+    ArrayAll,
+    ElemMatch,
+    /// A nested group, not an operator: its rules must all match.
+    AllOf,
+    /// A nested group, not an operator: one of its rules must match.
+    AnyOf,
 }
 
 impl MongoFilterMode {
+    /// The operators of a rule, in the order the menu lists them (the groups are added by their own buttons).
+    pub const OPERATORS: [Self; 20] = [
+        Self::Equals,
+        Self::NotEquals,
+        Self::Contains,
+        Self::NotContains,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::Regex,
+        Self::GreaterThan,
+        Self::GreaterThanOrEqual,
+        Self::LessThan,
+        Self::LessThanOrEqual,
+        Self::In,
+        Self::NotIn,
+        Self::Exists,
+        Self::NotExists,
+        Self::IsNull,
+        Self::IsNotNull,
+        Self::ArraySize,
+        Self::ArrayAll,
+        Self::ElemMatch,
+    ];
+
     pub fn needs_value(self) -> bool {
-        !matches!(self, Self::IsNull | Self::IsNotNull)
+        !matches!(
+            self,
+            Self::IsNull
+                | Self::IsNotNull
+                | Self::Exists
+                | Self::NotExists
+                | Self::ElemMatch
+                | Self::AllOf
+                | Self::AnyOf
+        )
+    }
+
+    /// The value is read as the rule's value type (a pattern, a size and a group have no use for one).
+    pub fn uses_value_type(self) -> bool {
+        self.needs_value() && !matches!(self, Self::Regex | Self::StartsWith | Self::EndsWith | Self::ArraySize)
+    }
+
+    pub fn is_group(self) -> bool {
+        matches!(self, Self::AllOf | Self::AnyOf)
+    }
+
+    /// The rule holds rules of its own: a group's, or what an array's documents must match.
+    pub fn has_children(self) -> bool {
+        self.is_group() || self == Self::ElemMatch
+    }
+
+    /// The value is a list (`a, b, c`), each item typed on its own.
+    pub fn is_list(self) -> bool {
+        matches!(self, Self::In | Self::NotIn | Self::ArrayAll)
+    }
+
+    /// The match is made on text, so the rule can ignore case.
+    pub fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::Contains | Self::NotContains | Self::StartsWith | Self::EndsWith | Self::Regex
+        )
+    }
+
+    /// Whether a field whose sampled values are of `types` (the names of [`crate::mongo_sample::type_name`]) can use the
+    /// operator. No types (not sampled, or typed in) fits every operator; the equality, list, existence and null
+    /// operators fit every field.
+    pub fn fits(self, types: &[&str]) -> bool {
+        if types.is_empty() {
+            return true;
+        }
+        let any = |names: &[&str]| types.iter().any(|kind| names.contains(kind));
+        match self {
+            Self::Equals
+            | Self::NotEquals
+            | Self::In
+            | Self::NotIn
+            | Self::Exists
+            | Self::NotExists
+            | Self::IsNull
+            | Self::IsNotNull
+            | Self::AllOf
+            | Self::AnyOf => true,
+            Self::Contains | Self::NotContains | Self::StartsWith | Self::EndsWith | Self::Regex => {
+                any(&["string", "symbol"])
+            }
+            Self::GreaterThan | Self::GreaterThanOrEqual | Self::LessThan | Self::LessThanOrEqual => any(&[
+                "string", "int", "long", "double", "decimal", "date", "timestamp", "objectId",
+            ]),
+            Self::ArraySize | Self::ArrayAll | Self::ElemMatch => any(&["array"]),
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MongoFilterValueType {
     #[default]
     Auto,
@@ -308,28 +418,37 @@ pub enum MongoFilterValueType {
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One rule of the filter builder, or a group of rules (`mode` is [`MongoFilterMode::AllOf`] / `AnyOf`; the field and the value are
+/// unused). `children` also holds what the documents of an array must match ([`MongoFilterMode::ElemMatch`]): their fields are
+/// relative to the array's elements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MongoFilterRule {
     pub id: u64,
     pub field: String,
     pub mode: MongoFilterMode,
     pub value_type: MongoFilterValueType,
     pub value: String,
-    pub conjunction: MongoFilterConjunction,
+    /// Text operators: match without regard to case (`$options: "i"`).
+    pub ignore_case: bool,
+    pub children: Vec<MongoFilterRule>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MongoFilterConjunction {
-    #[default]
-    And,
-    Or,
+impl Default for MongoFilterRule {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
+
+/// How many groups deep the builder nests (the root counts as the first level).
+pub const MAX_GROUP_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MongoFilterMenu {
     Mode(u64),
     ValueType(u64),
-    Conjunction(u64),
+    /// The all-of / any-of switch of a group; 0 is the root.
+    Group(u64),
 }
 
 impl MongoFilterRule {
@@ -340,65 +459,225 @@ impl MongoFilterRule {
             mode: MongoFilterMode::Equals,
             value_type: MongoFilterValueType::Auto,
             value: String::new(),
-            conjunction: MongoFilterConjunction::And,
+            ignore_case: true,
+            children: Vec::new(),
         }
+    }
+
+    pub fn group(id: u64, any: bool) -> Self {
+        Self {
+            id,
+            mode: if any { MongoFilterMode::AnyOf } else { MongoFilterMode::AllOf },
+            ..Self::new("")
+        }
+    }
+
+    /// Nothing to say yet (no field, or a group with nothing in it): left out of the filter without an error.
+    fn is_blank(&self) -> bool {
+        if self.mode.is_group() {
+            self.children.iter().all(Self::is_blank)
+        } else {
+            self.field.trim().is_empty()
+        }
+    }
+
+    /// The rule or group called `id`, anywhere below.
+    pub fn find_mut(rules: &mut [Self], id: u64) -> Option<&mut Self> {
+        for rule in rules {
+            if rule.id == id {
+                return Some(rule);
+            }
+            if let Some(found) = Self::find_mut(&mut rule.children, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// The largest id of the rules and of their children.
+    pub fn max_id(rules: &[Self]) -> u64 {
+        rules
+            .iter()
+            .map(|rule| rule.id.max(Self::max_id(&rule.children)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The ids of the rule and of everything below it.
+    pub fn collect_ids(&self, ids: &mut Vec<u64>) {
+        ids.push(self.id);
+        self.children.iter().for_each(|child| child.collect_ids(ids));
+    }
+
+    /// How many rules (groups not counted) have what they need to be part of the filter.
+    pub fn count_active(rules: &[Self]) -> usize {
+        rules
+            .iter()
+            .map(|rule| match rule.mode {
+                mode if mode.is_group() => Self::count_active(&rule.children),
+                mode if mode.has_children() => usize::from(!rule.field.trim().is_empty()),
+                mode => usize::from(
+                    !rule.field.trim().is_empty() && (!mode.needs_value() || !rule.value.trim().is_empty()),
+                ),
+            })
+            .sum()
     }
 }
 
+/// `field` as MongoDB reads it: the sample names an array's elements `tags[]` and `items[].sku`, the server `tags` and `items.sku`.
+pub fn mongo_field_path(field: &str) -> String {
+    field.trim().replace("[]", "")
+}
+
+/// The condition of one rule, or of a group (its own rules joined by AND / OR).
 pub fn build_mongo_filter_condition(rule: &MongoFilterRule) -> Result<serde_json::Value, String> {
-    if rule.field.trim().is_empty() {
+    if rule.mode.is_group() {
+        return build_mongo_filter_group(&rule.children, rule.mode == MongoFilterMode::AnyOf)?
+            .ok_or_else(|| t!("mongo_view.filter_group_empty").into_owned());
+    }
+    let path = mongo_field_path(&rule.field);
+    if path.is_empty() {
         return Err("Filter field is required".into());
     }
-    if rule.mode.needs_value() && rule.value.trim().is_empty() {
-        return Err(format!("Filter value is required for {}", rule.field));
+    if rule.mode == MongoFilterMode::ElemMatch {
+        let inner = build_mongo_filter_group(&rule.children, false)?
+            .ok_or_else(|| t!("mongo_view.filter_elem_match_empty", field = path.as_str()).into_owned())?;
+        return Ok(serde_json::json!({path: {"$elemMatch": inner}}));
     }
-    let value = rule
-        .mode
-        .needs_value()
-        .then(|| parse_mongo_filter_value(rule));
-    let value = value.transpose()?;
+    if rule.mode.needs_value() && rule.value.trim().is_empty() {
+        return Err(format!("Filter value is required for {path}"));
+    }
+    let field = path.clone();
+    let regex = |pattern: String| {
+        let mut regex = serde_json::json!({"$regex": pattern});
+        if rule.ignore_case {
+            regex["$options"] = "i".into();
+        }
+        regex
+    };
     let condition = match rule.mode {
-        MongoFilterMode::Equals => serde_json::json!({rule.field.clone(): value}),
-        MongoFilterMode::NotEquals => serde_json::json!({rule.field.clone(): {"$ne": value}}),
+        MongoFilterMode::Equals => serde_json::json!({field: parse_mongo_filter_value(rule)?}),
+        MongoFilterMode::NotEquals => serde_json::json!({field: {"$ne": parse_mongo_filter_value(rule)?}}),
         MongoFilterMode::Contains | MongoFilterMode::NotContains => {
-            let regex = serde_json::json!({rule.field.clone(): {
-                "$regex": regex_escape(rule.value.trim()), "$options": "i"
-            }});
+            let value = parse_mongo_filter_value(rule)?;
+            let pattern = regex_escape(rule.value.trim());
             // `$regex` only reads strings. A value that is not one (a number, an ObjectId…) also
             // matches by equality, which reaches the elements of an array and a scalar field alike.
             let typed = (rule.value_type != MongoFilterValueType::String)
                 .then_some(value)
-                .flatten()
                 .filter(|value| !value.is_string());
+            let matches = serde_json::json!({field.clone(): regex(pattern.clone())});
             match (rule.mode, typed) {
-                (MongoFilterMode::Contains, None) => regex,
+                (MongoFilterMode::Contains, None) => matches,
                 (MongoFilterMode::Contains, Some(value)) => {
-                    serde_json::json!({"$or": [{rule.field.clone(): value}, regex]})
+                    serde_json::json!({"$or": [{field: value}, matches]})
                 }
                 // A document matches only when neither does, `$nor` holds for arrays too.
-                (_, None) => serde_json::json!({rule.field.clone(): {
-                    "$not": {"$regex": regex_escape(rule.value.trim()), "$options": "i"}
-                }}),
-                (_, Some(value)) => serde_json::json!({"$nor": [{rule.field.clone(): value}, regex]}),
+                (_, None) => serde_json::json!({field: {"$not": regex(pattern)}}),
+                (_, Some(value)) => serde_json::json!({"$nor": [{field: value}, matches]}),
             }
         }
-        MongoFilterMode::GreaterThan => serde_json::json!({rule.field.clone(): {"$gt": value}}),
+        MongoFilterMode::StartsWith => {
+            serde_json::json!({field: regex(format!("^{}", regex_escape(rule.value.trim())))})
+        }
+        MongoFilterMode::EndsWith => {
+            serde_json::json!({field: regex(format!("{}$", regex_escape(rule.value.trim())))})
+        }
+        // The pattern is the user's own: nothing is escaped.
+        MongoFilterMode::Regex => serde_json::json!({field: regex(rule.value.trim().to_string())}),
+        MongoFilterMode::GreaterThan => serde_json::json!({field: {"$gt": parse_mongo_filter_value(rule)?}}),
         MongoFilterMode::GreaterThanOrEqual => {
-            serde_json::json!({rule.field.clone(): {"$gte": value}})
+            serde_json::json!({field: {"$gte": parse_mongo_filter_value(rule)?}})
         }
-        MongoFilterMode::LessThan => serde_json::json!({rule.field.clone(): {"$lt": value}}),
+        MongoFilterMode::LessThan => serde_json::json!({field: {"$lt": parse_mongo_filter_value(rule)?}}),
         MongoFilterMode::LessThanOrEqual => {
-            serde_json::json!({rule.field.clone(): {"$lte": value}})
+            serde_json::json!({field: {"$lte": parse_mongo_filter_value(rule)?}})
         }
-        MongoFilterMode::IsNull => serde_json::json!({rule.field.clone(): null}),
-        MongoFilterMode::IsNotNull => serde_json::json!({rule.field.clone(): {"$ne": null}}),
+        MongoFilterMode::In => serde_json::json!({field: {"$in": parse_mongo_filter_list(rule)?}}),
+        MongoFilterMode::NotIn => serde_json::json!({field: {"$nin": parse_mongo_filter_list(rule)?}}),
+        MongoFilterMode::ArrayAll => serde_json::json!({field: {"$all": parse_mongo_filter_list(rule)?}}),
+        MongoFilterMode::Exists => serde_json::json!({field: {"$exists": true}}),
+        MongoFilterMode::NotExists => serde_json::json!({field: {"$exists": false}}),
+        MongoFilterMode::IsNull => serde_json::json!({field: null}),
+        MongoFilterMode::IsNotNull => serde_json::json!({field: {"$ne": null}}),
+        MongoFilterMode::ArraySize => {
+            let size = rule
+                .value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(|size| i32::try_from(size).ok())
+                .ok_or_else(|| t!("mongo_view.filter_size_invalid", field = path.as_str()).into_owned())?;
+            serde_json::json!({field: {"$size": canonical(Bson::Int32(size))}})
+        }
+        MongoFilterMode::ElemMatch | MongoFilterMode::AllOf | MongoFilterMode::AnyOf => {
+            unreachable!("handled above")
+        }
     };
     Ok(condition)
+}
+
+/// The rules joined by AND (`any` false) or OR; `None` when none of them has anything to say yet. A blank rule is left out.
+pub fn build_mongo_filter_group(
+    rules: &[MongoFilterRule],
+    any: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    let conditions = rules
+        .iter()
+        .filter(|rule| !rule.is_blank())
+        .map(build_mongo_filter_condition)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(join_conditions(conditions, any))
+}
+
+/// One condition for the conditions: the only one as it is, OR as `$or`, AND as one plain object when no two of them
+/// say something about the same key (or only add operators to a key), else as `$and`.
+pub fn join_conditions(mut conditions: Vec<serde_json::Value>, any: bool) -> Option<serde_json::Value> {
+    match conditions.len() {
+        0 => None,
+        1 => conditions.pop(),
+        _ if any => Some(serde_json::json!({"$or": conditions})),
+        _ => {
+            let mut merged = serde_json::Map::new();
+            for condition in &conditions {
+                let Some(members) = condition.as_object() else {
+                    return Some(serde_json::json!({"$and": conditions}));
+                };
+                for (key, value) in members {
+                    match merged.get_mut(key) {
+                        None => {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                        Some(held) => {
+                            if !add_operators(held, value) {
+                                return Some(serde_json::json!({"$and": conditions}));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(serde_json::Value::Object(merged))
+        }
+    }
+}
+
+/// `{$gte: 18}` and `{$lt: 30}` on one field are `{$gte: 18, $lt: 30}`; anything else is not mergeable.
+fn add_operators(held: &mut serde_json::Value, more: &serde_json::Value) -> bool {
+    let (Some(held), Some(more)) = (held.as_object_mut(), more.as_object()) else {
+        return false;
+    };
+    let operators = |members: &serde_json::Map<String, serde_json::Value>| members.keys().all(|key| key.starts_with('$'));
+    if !operators(held) || !operators(more) || more.keys().any(|key| held.contains_key(key)) {
+        return false;
+    }
+    held.extend(more.iter().map(|(key, value)| (key.clone(), value.clone())));
+    true
 }
 
 pub fn merge_mongo_filters(
     manual_filter: &str,
     rules: &[MongoFilterRule],
+    any: bool,
 ) -> Result<serde_json::Value, String> {
     // The find bar takes the same text the driver reads: JSON5, shell
     // constructors and Extended JSON. Typed values travel as canonical
@@ -413,27 +692,9 @@ pub fn merge_mongo_filters(
             })?;
         Some(canonical(Bson::Document(document)))
     };
-    let mut filtered_rules = rules.iter().filter(|rule| !rule.field.trim().is_empty());
-    let structured = filtered_rules
-        .next()
-        .map(build_mongo_filter_condition)
-        .transpose()?;
-    let structured = filtered_rules.try_fold(structured, |left, rule| {
-        let right = build_mongo_filter_condition(rule)?;
-        Ok::<_, String>(Some(match (left, rule.conjunction) {
-            (Some(left), MongoFilterConjunction::Or) => serde_json::json!({"$or": [left, right]}),
-            (Some(left), MongoFilterConjunction::And) => {
-                serde_json::json!({"$and": [left, right]})
-            }
-            (None, _) => right,
-        }))
-    })?;
-    match (manual, structured) {
-        (Some(manual), Some(structured)) => Ok(serde_json::json!({"$and": [manual, structured]})),
-        (Some(manual), None) => Ok(manual),
-        (None, Some(structured)) => Ok(structured),
-        (None, None) => Ok(serde_json::json!({})),
-    }
+    let structured = build_mongo_filter_group(rules, any)?;
+    Ok(join_conditions(manual.into_iter().chain(structured).collect(), false)
+        .unwrap_or_else(|| serde_json::json!({})))
 }
 
 /// What is wrong with a FILTER or SORT text (blank is fine): the parser's message with its line and
@@ -479,7 +740,19 @@ fn canonical(value: Bson) -> serde_json::Value {
 }
 
 fn parse_mongo_filter_value(rule: &MongoFilterRule) -> Result<serde_json::Value, String> {
-    let raw = rule.value.trim();
+    parse_mongo_filter_item(rule, rule.value.trim())
+}
+
+/// The items of a list value, each typed like a single value of the rule: at least one.
+fn parse_mongo_filter_list(rule: &MongoFilterRule) -> Result<Vec<serde_json::Value>, String> {
+    let items = crate::mongo_query::split_list(&rule.value);
+    if items.is_empty() {
+        return Err(format!("Filter value is required for {}", mongo_field_path(&rule.field)));
+    }
+    items.into_iter().map(|item| parse_mongo_filter_item(rule, item)).collect()
+}
+
+fn parse_mongo_filter_item(rule: &MongoFilterRule, raw: &str) -> Result<serde_json::Value, String> {
     let field = &rule.field;
     let parsed = |what: &str| {
         shell_value::parse_value(raw, NumberTyping::Filter)
@@ -1035,7 +1308,18 @@ pub struct MongoResultState {
     pub query_preview_open: bool,
     /// FILTER share of the toolbar query capsule (0.15..=0.85). SORT gets the rest.
     pub filter_sort_ratio: f64,
+    /// The rules of the filter builder (groups and rules, nested), joined by AND, or by OR when `filter_any`.
     pub filter_rules: Vec<MongoFilterRule>,
+    pub filter_any: bool,
+    /// The builder's sort, projection, skip and limit: what Apply writes into SORT, the projection and the run.
+    pub sort_keys: Vec<MongoSortKey>,
+    pub projection: MongoProjection,
+    pub skip_text: String,
+    pub limit_text: String,
+    /// The skip and limit the runs of the tab apply (the last Apply's).
+    pub window: MongoWindow,
+    /// What a sample of the collection says of its fields, for the builder's pickers and its operators.
+    pub schema: MongoSchemaState,
     pub applied_filter: Option<serde_json::Value>,
     /// The last Apply Filter: the FILTER text the rules were merged onto, and the merged text
     /// it put in FILTER. Applying again while FILTER still shows that text merges onto the
@@ -1176,21 +1460,111 @@ impl MongoResultState {
 
     pub fn ensure_filter_rule(&mut self, field: impl Into<String>) {
         if self.filter_rules.is_empty() {
-            self.filter_rules.push(MongoFilterRule::new(field));
+            self.add_filter_rule(field);
         }
     }
 
-    pub fn add_filter_rule(&mut self, field: impl Into<String>) {
-        let id = self
-            .filter_rules
-            .iter()
-            .map(|rule| rule.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+    /// An id no rule, sort key or projection field of the builder has.
+    pub fn next_node_id(&self) -> u64 {
+        MongoFilterRule::max_id(&self.filter_rules)
+            .max(self.sort_keys.iter().map(|key| key.id).max().unwrap_or(0))
+            .max(self.projection.fields.iter().map(|field| field.id).max().unwrap_or(0))
+            .saturating_add(1)
+    }
+
+    pub fn add_filter_rule(&mut self, field: impl Into<String>) -> u64 {
+        self.add_filter_rule_in(0, field).unwrap_or_default()
+    }
+
+    /// A rule at the end of the group (or the array match) `parent`; 0 is the root. `None` when there is no such group.
+    pub fn add_filter_rule_in(&mut self, parent: u64, field: impl Into<String>) -> Option<u64> {
         let mut rule = MongoFilterRule::new(field);
-        rule.id = id;
-        self.filter_rules.push(rule);
+        rule.id = self.next_node_id();
+        let id = rule.id;
+        self.rules_in(parent)?.push(rule);
+        Some(id)
+    }
+
+    /// A group at the end of `parent`; `None` when there is no such group or it is already [`MAX_GROUP_DEPTH`] deep.
+    pub fn add_filter_group_in(&mut self, parent: u64, any: bool) -> Option<u64> {
+        let depth = if parent == 0 { 1 } else { Self::list_depth(&self.filter_rules, parent, 1)? + 1 };
+        if depth >= MAX_GROUP_DEPTH {
+            return None;
+        }
+        let id = self.next_node_id();
+        self.rules_in(parent)?.push(MongoFilterRule::group(id, any));
+        Some(id)
+    }
+
+    /// How deep the list holding `id` is (the root list is 1).
+    fn list_depth(rules: &[MongoFilterRule], id: u64, depth: usize) -> Option<usize> {
+        if rules.iter().any(|rule| rule.id == id) {
+            return Some(depth);
+        }
+        rules.iter().find_map(|rule| Self::list_depth(&rule.children, id, depth + 1))
+    }
+
+    fn rules_in(&mut self, parent: u64) -> Option<&mut Vec<MongoFilterRule>> {
+        if parent == 0 {
+            Some(&mut self.filter_rules)
+        } else {
+            MongoFilterRule::find_mut(&mut self.filter_rules, parent).map(|rule| &mut rule.children)
+        }
+    }
+
+    pub fn filter_rule_mut(&mut self, id: u64) -> Option<&mut MongoFilterRule> {
+        MongoFilterRule::find_mut(&mut self.filter_rules, id)
+    }
+
+    /// Takes the rule or group `id` out; the ids of it and of everything it held (their editors go with them).
+    pub fn remove_filter_node(&mut self, id: u64) -> Vec<u64> {
+        fn remove(rules: &mut Vec<MongoFilterRule>, id: u64, removed: &mut Vec<u64>) -> bool {
+            if let Some(at) = rules.iter().position(|rule| rule.id == id) {
+                rules.remove(at).collect_ids(removed);
+                return true;
+            }
+            rules.iter_mut().any(|rule| remove(&mut rule.children, id, removed))
+        }
+        let mut removed = Vec::new();
+        remove(&mut self.filter_rules, id, &mut removed);
+        removed
+    }
+
+    pub fn add_sort_key(&mut self, field: impl Into<String>) -> u64 {
+        let id = self.next_node_id();
+        self.sort_keys.push(MongoSortKey { id, field: field.into(), descending: false });
+        id
+    }
+
+    pub fn add_projection_field(&mut self, field: impl Into<String>) -> u64 {
+        let id = self.next_node_id();
+        self.projection.fields.push(MongoProjectionField { id, field: field.into() });
+        id
+    }
+
+    /// Sets the field of the rule, sort key or projection field `id`; `false` when none has that id.
+    pub fn set_node_field(&mut self, id: u64, field: &str) -> bool {
+        if let Some(rule) = self.filter_rule_mut(id) {
+            rule.field = field.to_owned();
+        } else if let Some(key) = self.sort_keys.iter_mut().find(|key| key.id == id) {
+            key.field = field.to_owned();
+        } else if let Some(entry) = self.projection.fields.iter_mut().find(|entry| entry.id == id) {
+            entry.field = field.to_owned();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// The FILTER, SORT and projection a run sends: an applied filter travels as canonical Extended JSON (every typed value
+    /// keeps its type), a typed one as the text it is.
+    pub fn find_texts(&self) -> (String, String, String) {
+        let filter = self
+            .applied_filter
+            .as_ref()
+            .and_then(|filter| serde_json::to_string(filter).ok())
+            .unwrap_or_else(|| self.filter.clone());
+        (filter, self.sort.clone(), self.project.clone())
     }
 
     pub fn mark_filter_draft(&mut self) {
@@ -1199,13 +1573,135 @@ impl MongoResultState {
         self.filter_menu = None;
     }
 
+    /// The FILTER text the rules are merged onto: while FILTER still shows what the last Apply put there, what it held before.
+    pub fn filter_base(&self) -> &str {
+        match &self.rules_applied {
+            Some((base, shown)) if *shown == self.filter => base,
+            _ => &self.filter,
+        }
+    }
+
+    /// The query the builder describes: the filter (the FILTER text and the rules), the SORT and projection texts when the
+    /// builder has keys or fields (else the bars' own stay), and the skip and limit.
+    pub fn build_query(&self) -> Result<MongoBuiltQuery, String> {
+        Ok(MongoBuiltQuery {
+            filter: merge_mongo_filters(self.filter_base(), &self.filter_rules, self.filter_any)?,
+            sort: sort_document_text(&self.sort_keys),
+            project: projection_document_text(&self.projection),
+            window: MongoWindow::parse(&self.skip_text, &self.limit_text)?,
+        })
+    }
+
+    /// The `db.<collection>.find(…)` the builder describes, in the shell syntax; the message when it cannot be built.
+    pub fn builder_preview(&self, collection: &str) -> Result<String, String> {
+        let built = self.build_query()?;
+        mongo_query_preview(
+            collection,
+            &mongo_filter_text(&built.filter),
+            built.sort.as_deref().unwrap_or(&self.sort),
+            built.project.as_deref().unwrap_or(&self.project),
+            &built.window,
+        )
+        .ok_or_else(|| t!("grid.no_collection_selected").into_owned())
+    }
+
+    /// Makes `built` what the tab runs: its SORT and projection (when it has them) and its window. The filter is the caller's.
+    pub fn adopt_built_query(&mut self, built: &MongoBuiltQuery) {
+        if let Some(sort) = &built.sort {
+            self.sort.clone_from(sort);
+        }
+        if let Some(project) = &built.project {
+            self.project.clone_from(project);
+            let columns = self.projection_shown(&self.known_columns);
+            if !columns.is_empty() {
+                self.projection_columns = columns;
+                self.projection_draft_columns = self.projection_columns.clone();
+            }
+        }
+        self.window = built.window;
+    }
+
+    /// The top-level fields the builder's projection leaves in a document that has `known`.
+    fn projection_shown(&self, known: &[String]) -> HashSet<String> {
+        let top = |field: &str| mongo_field_path(field).split('.').next().unwrap_or_default().to_owned();
+        let listed: HashSet<String> = self.projection.fields.iter().map(|entry| top(&entry.field)).collect();
+        let mut shown: HashSet<String> = if self.projection.hide {
+            known.iter().filter(|name| !listed.contains(*name)).cloned().collect()
+        } else {
+            listed
+        };
+        shown.remove("");
+        shown.remove("_id");
+        if self.projection.show_id && (!self.projection.hide || known.iter().any(|name| name == "_id")) {
+            shown.insert("_id".into());
+        }
+        shown
+    }
+
     pub fn clear_filters(&mut self) {
         self.filter = "{}".into();
         self.filter_rules.clear();
+        self.filter_any = false;
+        self.skip_text.clear();
+        self.limit_text.clear();
+        self.window = MongoWindow::default();
         self.applied_filter = None;
         self.rules_applied = None;
         self.filter_error = None;
         self.filter_menu = None;
+    }
+
+    /// "Start over": nothing of the builder's drafts is left (what runs stays until Apply).
+    pub fn reset_builder(&mut self) {
+        self.filter_rules.clear();
+        self.filter_any = false;
+        self.sort_keys.clear();
+        self.projection = MongoProjection::default();
+        self.skip_text.clear();
+        self.limit_text.clear();
+        self.mark_filter_draft();
+    }
+
+    /// What the tab keeps of its query between sessions; `None` while it is what a new tab has.
+    pub fn saved_query(&self) -> Option<SavedMongoQuery> {
+        let mut columns: Vec<String> = self.projection_columns.iter().cloned().collect();
+        columns.sort();
+        let saved = SavedMongoQuery {
+            filter: self.filter.clone(),
+            sort: self.sort.clone(),
+            project: self.project.clone(),
+            projection_columns: columns,
+            rules_applied: self.rules_applied.clone(),
+            any: self.filter_any,
+            rules: self.filter_rules.clone(),
+            sort_keys: self.sort_keys.clone(),
+            projection: self.projection.clone(),
+            skip: self.skip_text.clone(),
+            limit: self.limit_text.clone(),
+            window: self.window,
+        };
+        let fresh = Self::new();
+        let fresh = SavedMongoQuery { filter: fresh.filter, sort: fresh.sort, ..SavedMongoQuery::default() };
+        // The columns of the projection are what the results make known, not something the user set.
+        let compared = SavedMongoQuery { projection_columns: Vec::new(), ..saved.clone() };
+        (compared != fresh).then_some(saved)
+    }
+
+    /// Takes back what [`Self::saved_query`] kept.
+    pub fn restore_query(&mut self, saved: &SavedMongoQuery) {
+        self.filter = if saved.filter.trim().is_empty() { "{}".into() } else { saved.filter.clone() };
+        self.sort.clone_from(&saved.sort);
+        self.project.clone_from(&saved.project);
+        self.projection_columns = saved.projection_columns.iter().cloned().collect();
+        self.projection_draft_columns = self.projection_columns.clone();
+        self.rules_applied.clone_from(&saved.rules_applied);
+        self.filter_any = saved.any;
+        self.filter_rules.clone_from(&saved.rules);
+        self.sort_keys.clone_from(&saved.sort_keys);
+        self.projection.clone_from(&saved.projection);
+        self.skip_text.clone_from(&saved.skip);
+        self.limit_text.clone_from(&saved.limit);
+        self.window = saved.window;
     }
 
     #[cfg(test)]
@@ -1249,6 +1745,7 @@ pub fn mongo_query_preview(
     filter: &str,
     sort: &str,
     project: &str,
+    window: &MongoWindow,
 ) -> Option<String> {
     let collection = collection.trim();
     if collection.is_empty() {
@@ -1273,7 +1770,23 @@ pub fn mongo_query_preview(
         query.push_str(&sort);
         query.push(')');
     }
+    if window.skip > 0 {
+        query.push_str(&format!(".skip({})", window.skip));
+    }
+    if let Some(limit) = window.limit {
+        query.push_str(&format!(".limit({limit})"));
+    }
     Some(query)
+}
+
+/// What the builder's drafts say a run is: the merged filter, the SORT and projection texts when the builder has them
+/// (else the bars' stay), and the skip and limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MongoBuiltQuery {
+    pub filter: serde_json::Value,
+    pub sort: Option<String>,
+    pub project: Option<String>,
+    pub window: MongoWindow,
 }
 
 fn mongo_collection_reference(collection: &str) -> String {
@@ -1355,7 +1868,7 @@ mod tests {
     #[test]
     fn mongo_query_preview_builds_find_sort_and_projection() {
         assert_eq!(
-            mongo_query_preview("users", "", "{}", "").as_deref(),
+            mongo_query_preview("users", "", "{}", "", &MongoWindow::default()).as_deref(),
             Some("db.users.find({})")
         );
         assert_eq!(
@@ -1363,20 +1876,30 @@ mod tests {
                 "sales-orders",
                 "{id: \"abc\"}",
                 "{createdAt: -1}",
-                "{\"name\":1}"
+                "{\"name\":1}",
+                &MongoWindow::default(),
             )
             .as_deref(),
             Some("db[\"sales-orders\"].find({id: \"abc\"}, {\"name\":1}).sort({createdAt: -1})")
+        );
+        // The skip and the limit follow the sort, the way the shell chains them.
+        assert_eq!(
+            mongo_query_preview("users", "{}", "{a: 1}", "", &MongoWindow { skip: 20, limit: Some(10) }).as_deref(),
+            Some("db.users.find({}).sort({a: 1}).skip(20).limit(10)")
+        );
+        assert_eq!(
+            mongo_query_preview("users", "{}", "", "", &MongoWindow { skip: 0, limit: Some(5) }).as_deref(),
+            Some("db.users.find({}).limit(5)")
         );
     }
 
     #[test]
     fn mongo_query_preview_escapes_collection_names_and_rejects_empty_collection() {
         assert_eq!(
-            mongo_query_preview("a\\b\"c", "{}", "", "").as_deref(),
+            mongo_query_preview("a\\b\"c", "{}", "", "", &MongoWindow::default()).as_deref(),
             Some("db[\"a\\\\b\\\"c\"].find({})")
         );
-        assert_eq!(mongo_query_preview("", "{}", "", ""), None);
+        assert_eq!(mongo_query_preview("", "{}", "", "", &MongoWindow::default()), None);
     }
 
     #[test]
@@ -1629,26 +2152,26 @@ mod tests {
     #[test]
     fn contains_filter_text_stays_valid_and_readable() {
         let rule = contains_rule(MongoFilterMode::Contains, MongoFilterValueType::Auto, "1234");
-        let filter = merge_mongo_filters("", &[rule]).expect("merged filter");
+        let filter = merge_mongo_filters("", &[rule], false).expect("merged filter");
         let text = mongo_filter_text(&filter);
         assert_eq!(
             text,
             r#"{ "$or": [ { "scores": 1234 }, { "scores": { "$regex": "1234", "$options": "i" } } ] }"#
         );
         // The bar reads its own text back to the same filter.
-        assert_eq!(merge_mongo_filters(&text, &[]).expect("read back"), filter);
+        assert_eq!(merge_mongo_filters(&text, &[], false).expect("read back"), filter);
     }
 
     #[test]
     fn invalid_filter_text_says_it_is_the_text_above() {
-        let error = merge_mongo_filters(r#"{"field": $in: {1}}"#, &[]).expect_err("invalid text");
+        let error = merge_mongo_filters(r#"{"field": $in: {1}}"#, &[], false).expect_err("invalid text");
         assert!(error.starts_with("The FILTER text above is invalid: "), "{error}");
         assert!(error.contains(r#"unknown name "$in""#), "{error}");
         assert!(error.contains(r#"{"field": {"$in": [ … ]}}"#), "hint missing: {error}");
 
         // An unknown name that is no operator, or not after a colon, gets no hint.
         for text in [r#"{"field": abc}"#, r#"{"a": [$in]}"#] {
-            let error = merge_mongo_filters(text, &[]).expect_err("invalid text");
+            let error = merge_mongo_filters(text, &[], false).expect_err("invalid text");
             assert!(error.starts_with("The FILTER text above is invalid: "), "{error}");
             assert!(!error.contains("[ … ]"), "{text}: {error}");
         }
@@ -1662,14 +2185,15 @@ mod tests {
             ..MongoFilterRule::new("status")
         };
 
+        // Fields that differ stay one plain object ...
         assert_eq!(
-            merge_mongo_filters(r#"{"tenant":"acme"}"#, &[rule]).expect("merged filter"),
-            serde_json::json!({
-                "$and": [
-                    {"tenant": "acme"},
-                    {"status": "active"}
-                ]
-            })
+            merge_mongo_filters(r#"{"tenant":"acme"}"#, std::slice::from_ref(&rule), false).expect("merged filter"),
+            serde_json::json!({"tenant": "acme", "status": "active"})
+        );
+        // ... and `$and` is only for a field the two both say something about.
+        assert_eq!(
+            merge_mongo_filters(r#"{"status":"paid"}"#, &[rule], false).expect("merged filter"),
+            serde_json::json!({"$and": [{"status": "paid"}, {"status": "active"}]})
         );
     }
 

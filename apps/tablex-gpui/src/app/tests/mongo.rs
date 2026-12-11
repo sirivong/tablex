@@ -319,7 +319,7 @@ fn mongo_applied_filter_rules_show_in_the_filter_box_and_the_query_preview(cx: &
         app.update(cx, |this, cx| {
             let mongo = &this.workspace.runtime(tab_id).expect("query runtime").mongo;
             let editor = this.mongo_ui.filter_editors.get(&tab_id).expect("filter editor").read(cx).value().to_string();
-            let preview = crate::mongo_result::mongo_query_preview("orders", &mongo.filter, "", "").expect("preview");
+            let preview = crate::mongo_result::mongo_query_preview("orders", &mongo.filter, "", "", &Default::default()).expect("preview");
             (mongo.filter.clone(), editor, preview, mongo.applied_filter.clone())
         })
     };
@@ -353,7 +353,7 @@ fn mongo_applied_filter_rules_show_in_the_filter_box_and_the_query_preview(cx: &
         this.apply_mongo_filter_rules(tab_id, window, cx);
     });
     let (filter, editor, preview, _) = shown(&app, cx, tab_id);
-    assert_eq!(filter, r#"{ "$and": [ { "status": "paid" }, { "_id": "dd" } ] }"#);
+    assert_eq!(filter, r#"{ "status": "paid", "_id": "dd" }"#);
     assert_eq!(editor, filter);
     assert!(preview.contains(&filter), "{preview}");
 
@@ -1499,7 +1499,7 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
             .expect("filter popover should render")
             .size
             .width,
-        gpui::px(468.0)
+        gpui::px(640.0)
     );
     assert!(
         cx.debug_bounds("mongo-filter-overlay").is_some(),
@@ -1508,7 +1508,8 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
     for selector in [
         "mongo-filter-header",
         "mongo-filter-rule-row",
-        "mongo-filter-conjunction-row",
+        "mongo-filter-group-0",
+        "mongo-filter-group-switch-0",
         "mongo-filter-footer",
     ] {
         assert!(
@@ -1524,18 +1525,11 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
         gpui::px(32.0)
     );
     assert_eq!(
-        cx.debug_bounds("mongo-filter-conjunction-row")
-            .expect("conjunction row should render")
-            .size
-            .height,
-        gpui::px(20.0)
-    );
-    assert_eq!(
         cx.debug_bounds("mongo-filter-mode-control")
             .expect("mode control should render")
             .size
             .width,
-        gpui::px(94.0)
+        gpui::px(150.0)
     );
     assert_eq!(
         cx.debug_bounds("mongo-filter-field-control-1")
@@ -1551,12 +1545,15 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
             .width,
         gpui::px(88.0)
     );
-    assert_eq!(
-        cx.debug_bounds("mongo-filter-value-control-1")
-            .expect("value control should render")
-            .size
-            .width,
-        gpui::px(104.0)
+    // The value box takes what the other controls of the row leave.
+    let value_width = cx
+        .debug_bounds("mongo-filter-value-control-1")
+        .expect("value control should render")
+        .size
+        .width;
+    assert!(
+        value_width > gpui::px(104.0) && value_width < gpui::px(300.0),
+        "the value box fills the row: {value_width:?}"
     );
     let mode_label_width = cx
         .debug_bounds("mongo-filter-mode-label-1")
@@ -1564,7 +1561,7 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
         .size
         .width;
     assert!(
-        mode_label_width <= gpui::px(68.0),
+        mode_label_width <= gpui::px(124.0),
         "long operator label must leave room for the caret: {mode_label_width:?}"
     );
     assert!(
@@ -1572,7 +1569,7 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
             .expect("second mode label should render")
             .size
             .width
-            <= gpui::px(68.0),
+            <= gpui::px(124.0),
         "long comparison label must leave room for the caret"
     );
 
@@ -1598,8 +1595,9 @@ fn mongo_filter_popover_matches_compact_layout(cx: &mut TestAppContext) {
     let overlay = cx
         .debug_bounds("mongo-filter-overlay")
         .expect("filter overlay should render");
-    assert!(overlay.contains(&Point::new(px(850.0), px(550.0))));
-    cx.simulate_click(Point::new(px(850.0), px(550.0)), Default::default());
+    // Left of the panel (it keeps inside the window's right edge): the overlay's own area.
+    assert!(overlay.contains(&Point::new(px(100.0), px(550.0))));
+    cx.simulate_click(Point::new(px(100.0), px(550.0)), Default::default());
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     app.read_with(cx, |this, _| {

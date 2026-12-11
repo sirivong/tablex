@@ -59,6 +59,10 @@ pub struct SessionTab {
     pub file_saved: Option<String>,
     /// Pipeline of a `mongoAggregate` tab.
     pub aggregate: Option<SessionAggregate>,
+    /// The FILTER, SORT and projection of a `mongoFind` tab and the query builder's state; absent in the
+    /// session of an earlier release, and while the tab is what a new one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mongo_query: Option<crate::mongo_query::SavedMongoQuery>,
     /// The schema object a `source` tab shows (its text is fetched again).
     pub source: Option<engine_driver_api::sql::SchemaObjectRef>,
 }
@@ -113,6 +117,7 @@ impl Default for SessionTab {
             file_path: None,
             file_saved: None,
             aggregate: None,
+            mongo_query: None,
             source: None,
         }
     }
@@ -747,6 +752,54 @@ mod tests {
             panic!("reload");
         };
         assert_eq!(again, session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every value of `old` is at the same place in `new` (which may hold more).
+    fn holds(new: &serde_json::Value, old: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (new, old) {
+            (Value::Object(new), Value::Object(old)) => old.iter().all(|(key, old)| new.get(key).is_some_and(|new| holds(new, old))),
+            (Value::Array(new), Value::Array(old)) => new.len() == old.len() && new.iter().zip(old).all(|(new, old)| holds(new, old)),
+            (new, old) => new == old,
+        }
+    }
+
+    #[test]
+    fn a_find_tab_keeps_its_query_and_the_session_of_an_earlier_release_loads() {
+        let dir = temp_dir();
+        let path = dir.join(FILE_NAME);
+
+        // The session 0.1.21 wrote: a find tab with no query of its own.
+        plant(&path, include_str!("../../../fixtures/compat/mongo-find-query/session-v0.1.21.json"));
+        let LoadOutcome::Loaded(old) = load(&path) else { panic!("0.1.21 session") };
+        assert_eq!(old.tabs[0].mongo_query, None);
+        assert_eq!(old.tabs[0].query_mode, Some(crate::query_mode::QueryMode::MongoFind));
+        assert_eq!(old.tabs[1].table_filter_rules.len(), 1, "the rest of the file reads as before");
+        // What a find tab starts with comes from the restore, and is what a new tab has.
+        let mut state = crate::mongo_result::MongoResultState::new();
+        assert_eq!(state.saved_query(), None);
+        if let Some(query) = &old.tabs[0].mongo_query {
+            state.restore_query(query);
+        }
+        assert_eq!((state.filter.as_str(), state.sort.as_str(), state.project.as_str()), ("{}", r#"{"_id":1}"#, ""));
+
+        // The session 0.1.22 writes: the rules, groups, sort, projection and window come back, and what the file holds is still there
+        // when the current code writes it again.
+        let text = include_str!("../../../fixtures/compat/mongo-find-query/session-v0.1.22.json");
+        plant(&path, text);
+        let LoadOutcome::Loaded(session) = load(&path) else { panic!("0.1.22 session") };
+        let query = session.tabs[0].mongo_query.clone().expect("the query of the find tab");
+        assert_eq!(query.rules.len(), 3);
+        assert_eq!(query.rules[1].children[0].field, "sku");
+        assert_eq!(query.rules[2].children.len(), 2);
+        assert_eq!(query.sort_keys[0].field, "total");
+        assert_eq!(query.window, crate::mongo_query::MongoWindow { skip: 5, limit: Some(50) });
+        state.restore_query(&query);
+        assert_eq!(state.saved_query(), Some(query));
+        let written: serde_json::Value = serde_json::from_slice(&encode(&session).unwrap()).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(holds(&written, &fixture), "{written:#}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

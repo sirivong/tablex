@@ -114,6 +114,13 @@ From v0.1.21 on: a Firebird connection and its password, one connection of each 
 and `Drivers/v2/last-update-check-app` saying `0.1.21`. The schema did not change (still 11, `min_reader_version` 5): the set is the v0.1.20
 one with more rows.
 
+The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
+changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
+find tab with a filter, sort, projection and the query builder's rules (`tabs[].mongo_query`, left out of the file while the tab is what a new
+one is). `a_find_tab_keeps_its_query_and_the_session_of_an_earlier_release_loads` (`gpui_session.rs`) reads both and checks that every value
+of the 0.1.22 file is still in what the current code writes back. The v0.1.22 data dir (made at release time, as above) gets the same tab from
+`populated_session` in `app/upgrade_compat.rs`.
+
 Named (free-form) diagrams, one document each of the kind `named-diagram` in the `documents` table
 of `tablex.db` (name: the diagram's id; no schema change, so `min_reader_version` is what it was). Its JSON is a
 diagram document (`key.named` holds the id, `database` and `schema` of the key are empty) with `name`, `members`

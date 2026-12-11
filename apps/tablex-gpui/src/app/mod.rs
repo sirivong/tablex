@@ -206,7 +206,7 @@ use results::grid_column_type_color;
 use results::mongo::mongo_duplicate_text;
 use results::mongo::{
     build_inline_mongo_update, mongo_columns_button_label, mongo_detail_value, mongo_edit_refusal,
-    mongo_document_preview, mongo_filter_conjunction_label, mongo_filter_dropdown_button,
+    mongo_document_preview, mongo_filter_dropdown_button,
     mongo_filter_element_id, mongo_filter_mode_label, mongo_filter_type_label,
     mongo_json_display_value, mongo_query_payload,
     mongo_query_signature, mongo_query_signature_from_parts, mongo_tree_value_color,
@@ -1084,6 +1084,7 @@ mod tests {
     use gpui_component::WindowExt;
 
     include!("tests/aggregate.rs");
+    include!("tests/mongo_builder.rs");
     include!("tests/query_lifecycle.rs");
     include!("tests/presets_live.rs");
     include!("tests/navigator_batch.rs");

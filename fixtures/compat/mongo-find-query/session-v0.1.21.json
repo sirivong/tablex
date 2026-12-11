@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "tabs": [
+    {
+      "kind": "query",
+      "title": "carts",
+      "connection_id": "00000000-0000-4000-8000-0000000000a2",
+      "database": "orders",
+      "collection": "carts",
+      "query_mode": "mongoFind",
+      "is_pinned": false,
+      "sql": "{}",
+      "output_limit": 100
+    },
+    {
+      "kind": "query",
+      "title": "orders",
+      "connection_id": "00000000-0000-4000-8000-0000000000a1",
+      "database": "shop",
+      "schema": "public",
+      "collection": "orders",
+      "query_mode": "sqlTable",
+      "table_where": "total > 10",
+      "table_order_by": "id DESC",
+      "table_filter_rules": [
+        { "id": 1, "column": "status", "mode": "not-equals", "value": "cancelled", "conjunction": "or", "disabled": true }
+      ],
+      "table_filter_where": "status <> 'cancelled'"
+    }
+  ],
+  "active": 0
+}

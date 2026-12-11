@@ -229,11 +229,14 @@ impl AppRoot {
                 // A find replaces what a shell run showed.
                 runtime.shell = None;
                 runtime.driver_page_id = Some(page.page_id);
-                runtime.pagination.set_page_result_count(
-                    page.row_count as usize,
+                // The builder's skip and limit shape the total the pager shows.
+                let (total, exact) = runtime.mongo.window.clamp_page(
+                    runtime.pagination.offset().max(0) as u64,
+                    page.row_count,
                     page.total_count,
                     page.total_is_exact,
                 );
+                runtime.pagination.set_page_result_count(page.row_count as usize, total, exact);
                 runtime.grid = grid;
             }
             page_guard.disarm();

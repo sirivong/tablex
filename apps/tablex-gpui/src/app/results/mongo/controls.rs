@@ -57,24 +57,20 @@ impl AppRoot {
     }
 
     pub(in crate::app) fn apply_mongo_filter_rules(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((base, rules)) = self.workspace.runtime(tab_id).map(|runtime| {
-            let mongo = &runtime.mongo;
+        let Some((base, built)) = self.workspace.runtime(tab_id).map(|runtime| {
             // FILTER still shows what the last apply put there: merge onto what it held before.
-            let base = match &mongo.rules_applied {
-                Some((base, shown)) if *shown == mongo.filter => base.clone(),
-                _ => mongo.filter.clone(),
-            };
-            (base, mongo.filter_rules.clone())
+            (runtime.mongo.filter_base().to_owned(), runtime.mongo.build_query())
         }) else {
             return;
         };
-        match crate::mongo_result::merge_mongo_filters(&base, &rules) {
-            Ok(filter) => {
-                let text = crate::mongo_result::mongo_filter_text(&filter);
+        match built {
+            Ok(built) => {
+                let text = crate::mongo_result::mongo_filter_text(&built.filter);
                 if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
                     runtime.mongo.filter = text.clone();
                     runtime.mongo.rules_applied = Some((base, text.clone()));
-                    runtime.mongo.applied_filter = Some(filter);
+                    runtime.mongo.applied_filter = Some(built.filter.clone());
+                    runtime.mongo.adopt_built_query(&built);
                     runtime.mongo.filter_error = None;
                     runtime.mongo.filter_open = false;
                     runtime.pagination.reset();
@@ -89,6 +85,19 @@ impl AppRoot {
                 {
                     if editor.read(cx).value().as_ref() != text {
                         editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                    }
+                }
+                if let Some(sort) = built.sort {
+                    for editor in [
+                        self.mongo_ui.sort_editors.get(&tab_id).cloned(),
+                        self.mongo_ui.expanded_sort_editors.get(&tab_id).cloned(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if editor.read(cx).value().as_ref() != sort {
+                            editor.update(cx, |state, cx| state.set_value(sort.clone(), window, cx));
+                        }
                     }
                 }
                 self.run_tab_query(tab_id, cx);
@@ -725,12 +734,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
-            if let Some(rule) = runtime
-                .mongo
-                .filter_rules
-                .iter_mut()
-                .find(|rule| rule.id == rule_id)
-            {
+            if let Some(rule) = runtime.mongo.filter_rule_mut(rule_id) {
                 patch(rule);
                 runtime.mongo.mark_filter_draft();
             }
@@ -738,6 +742,7 @@ impl AppRoot {
         self.notify_tab(tab_id, cx);
     }
 
+    /// Sets the field of a rule, a sort key or a projection field of the builder (all share one id space).
     pub(in crate::app) fn select_mongo_filter_field(
         &mut self,
         tab_id: u64,
@@ -747,13 +752,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
-            if let Some(rule) = runtime
-                .mongo
-                .filter_rules
-                .iter_mut()
-                .find(|rule| rule.id == rule_id)
-            {
-                rule.field.clone_from(&field);
+            if runtime.mongo.set_node_field(rule_id, &field) {
                 runtime.mongo.mark_filter_draft();
             }
         }
@@ -765,24 +764,33 @@ impl AppRoot {
         self.notify_tab(tab_id, cx);
     }
 
+    /// Takes a rule or a group (and what it holds) out; the editors of the removed ones go too.
     pub(in crate::app) fn remove_mongo_filter_rule(
         &mut self,
         tab_id: u64,
         rule_id: u64,
         cx: &mut Context<Self>,
     ) {
-        if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
-            runtime.mongo.filter_rules.retain(|rule| rule.id != rule_id);
-            runtime.mongo.mark_filter_draft();
+        let removed = self
+            .workspace
+            .runtime_mut(tab_id)
+            .map(|runtime| {
+                let removed = runtime.mongo.remove_filter_node(rule_id);
+                runtime.mongo.mark_filter_draft();
+                removed
+            })
+            .unwrap_or_default();
+        for id in removed {
+            self.forget_mongo_builder_row(tab_id, id);
         }
-        self.mongo_ui
-            .filter_field_editors
-            .remove(&(tab_id, rule_id));
-        self.mongo_ui
-            .filter_value_editors
-            .remove(&(tab_id, rule_id));
-        self.mongo_ui.filter_field_picks.remove(&(tab_id, rule_id));
         self.notify_tab(tab_id, cx);
+    }
+
+    /// The editors and the field picker of the builder row `id` are not needed any more.
+    pub(in crate::app) fn forget_mongo_builder_row(&mut self, tab_id: u64, id: u64) {
+        self.mongo_ui.filter_field_editors.remove(&(tab_id, id));
+        self.mongo_ui.filter_value_editors.remove(&(tab_id, id));
+        self.mongo_ui.filter_field_picks.remove(&(tab_id, id));
     }
 
     pub(in crate::app) fn reset_mongo_filter_builder(
@@ -793,9 +801,8 @@ impl AppRoot {
         self.clear_mongo_filter_rule_editors(tab_id);
         let field = self.grid(tab_id).column_name(0).unwrap_or("").to_string();
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
-            runtime.mongo.filter_rules.clear();
+            runtime.mongo.reset_builder();
             runtime.mongo.ensure_filter_rule(field);
-            runtime.mongo.mark_filter_draft();
         }
         self.notify_tab(tab_id, cx);
     }
@@ -810,6 +817,10 @@ impl AppRoot {
         self.mongo_ui
             .filter_field_picks
             .retain(|(pick_tab_id, _), _| *pick_tab_id != tab_id);
+        // Made again from the (cleared) texts when the builder draws.
+        self.mongo_ui
+            .window_editors
+            .retain(|(editor_tab_id, _), _| *editor_tab_id != tab_id);
     }
 }
 

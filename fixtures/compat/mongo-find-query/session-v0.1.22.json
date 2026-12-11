@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "tabs": [
+    {
+      "kind": "query",
+      "title": "carts",
+      "connection_id": "00000000-0000-4000-8000-0000000000a2",
+      "database": "orders",
+      "collection": "carts",
+      "query_mode": "mongoFind",
+      "is_pinned": false,
+      "sql": "{}",
+      "output_limit": 100,
+      "mongo_query": {
+        "filter": "{ \"$or\": [ { \"total\": { \"$gte\": 10 } }, { \"items\": { \"$elemMatch\": { \"sku\": \"a-1\" } } } ] }",
+        "sort": "{ \"total\": -1 }",
+        "project": "{ \"total\": 1, \"items\": 1 }",
+        "projection_columns": ["_id", "items", "total"],
+        "rules_applied": ["{}", "{ \"$or\": [ { \"total\": { \"$gte\": 10 } }, { \"items\": { \"$elemMatch\": { \"sku\": \"a-1\" } } } ] }"],
+        "any": true,
+        "rules": [
+          {
+            "id": 1, "field": "total", "mode": "greater_than_or_equal", "value_type": "number", "value": "10",
+            "ignore_case": true, "children": []
+          },
+          {
+            "id": 2, "field": "items", "mode": "elem_match", "value_type": "auto", "value": "", "ignore_case": true,
+            "children": [
+              { "id": 3, "field": "sku", "mode": "equals", "value_type": "auto", "value": "a-1", "ignore_case": true, "children": [] }
+            ]
+          },
+          {
+            "id": 7, "field": "", "mode": "all_of", "value_type": "auto", "value": "", "ignore_case": true,
+            "children": [
+              { "id": 8, "field": "tags", "mode": "in", "value_type": "string", "value": "a, b", "ignore_case": true, "children": [] },
+              { "id": 9, "field": "name", "mode": "regex", "value_type": "auto", "value": "^ab", "ignore_case": false, "children": [] }
+            ]
+          }
+        ],
+        "sort_keys": [{ "id": 4, "field": "total", "descending": true }],
+        "projection": {
+          "hide": false,
+          "fields": [{ "id": 5, "field": "total" }, { "id": 6, "field": "items" }],
+          "show_id": true
+        },
+        "skip": "5",
+        "limit": "50",
+        "window": { "skip": 5, "limit": 50 }
+      }
+    }
+  ],
+  "active": 0
+}

@@ -416,12 +416,7 @@ impl AppRoot {
                 }
                 let value = editor.read(cx).value().to_string();
                 if let Some(runtime) = this.workspace.runtime_mut(tab_id) {
-                    if let Some(rule) = runtime
-                        .mongo
-                        .filter_rules
-                        .iter_mut()
-                        .find(|rule| rule.id == rule_id)
-                    {
+                    if let Some(rule) = runtime.mongo.filter_rule_mut(rule_id) {
                         if field {
                             rule.field = value;
                         } else {
@@ -435,6 +430,49 @@ impl AppRoot {
         )
         .detach();
         editors.insert((tab_id, rule_id), editor.clone());
+        editor
+    }
+
+    /// The builder's Skip (`limit` false) or Limit box: kept by the tab as text, read when the query is built.
+    pub(in crate::app) fn mongo_window_editor(
+        &mut self,
+        tab_id: u64,
+        limit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<InputState> {
+        if let Some(editor) = self.mongo_ui.window_editors.get(&(tab_id, limit)) {
+            return editor.clone();
+        }
+        let value = self
+            .workspace
+            .runtime(tab_id)
+            .map(|runtime| if limit { runtime.mongo.limit_text.clone() } else { runtime.mongo.skip_text.clone() })
+            .unwrap_or_default();
+        let editor = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        cx.subscribe(
+            &editor,
+            move |this: &mut Self,
+                  editor: gpui::Entity<InputState>,
+                  event: &gpui_component::input::InputEvent,
+                  cx: &mut Context<Self>| {
+                if !matches!(event, gpui_component::input::InputEvent::Change) {
+                    return;
+                }
+                let value = editor.read(cx).value().to_string();
+                if let Some(runtime) = this.workspace.runtime_mut(tab_id) {
+                    if limit {
+                        runtime.mongo.limit_text = value;
+                    } else {
+                        runtime.mongo.skip_text = value;
+                    }
+                    runtime.mongo.mark_filter_draft();
+                }
+                this.notify_tab(tab_id, cx);
+            },
+        )
+        .detach();
+        self.mongo_ui.window_editors.insert((tab_id, limit), editor.clone());
         editor
     }
 }

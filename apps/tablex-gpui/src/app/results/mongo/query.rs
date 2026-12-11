@@ -54,6 +54,16 @@ pub(in crate::app) fn mongo_request(
     }
 }
 
+/// Where a page of a find starts and how many documents it asks for, once the builder's skip and limit are in: the skip moves
+/// every page on, the limit ends the last one. Both are the server's (`offset` is the page's, counted from the first document
+/// that is not skipped; `page` the page size).
+pub(in crate::app) fn find_page(window: crate::mongo_query::MongoWindow, offset: u64, page: u64) -> (u64, u64) {
+    (
+        offset.saturating_add(window.skip),
+        window.limit.map_or(page, |limit| page.min(limit.saturating_sub(offset))),
+    )
+}
+
 /// `mongo_aggregate` full-run request (one page of the Run output).
 pub(in crate::app) fn mongo_aggregate_request(
     operation_id: OperationId,
@@ -123,7 +133,7 @@ impl AppRoot {
         if pending_run.is_none() {
             self.supersede_live_run(tab_id, cx);
         }
-        let (run, offset) = {
+        let (run, offset, window) = {
             let Some(runtime) = self.workspace.runtime_mut(tab_id) else {
                 return;
             };
@@ -137,7 +147,7 @@ impl AppRoot {
             let Some(run) = run else {
                 return;
             };
-            (run, runtime.pagination.offset().max(0) as u64)
+            (run, runtime.pagination.offset().max(0) as u64, runtime.mongo.window)
         };
         if !self.query_tasks.registry.register(tab_id, run) {
             if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
@@ -190,6 +200,7 @@ impl AppRoot {
             mongo_find_statement(&collection, &filter, &sort, &project),
             limit,
         ));
+        let (find_offset, find_limit) = find_page(window, offset, limit.max(1) as u64);
         let mut request = match aggregate {
             Some(payload) => mongo_aggregate_request(
                 operation_id,
@@ -203,8 +214,8 @@ impl AppRoot {
                 operation_id,
                 &database,
                 &collection,
-                offset,
-                limit.max(1) as u64,
+                find_offset,
+                find_limit,
                 &filter,
                 &sort,
                 &project,

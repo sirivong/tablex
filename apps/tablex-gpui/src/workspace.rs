@@ -786,7 +786,7 @@ pub enum TabCloseScope {
 }
 
 /// The persisted form of `tab`; `None` for tabs the session leaves out (nothing to restore).
-fn session_tab(tab: &Tab) -> Option<crate::gpui_session::SessionTab> {
+fn session_tab(tab: &Tab, runtime: Option<&TabRuntime>) -> Option<crate::gpui_session::SessionTab> {
     use crate::gpui_session::SessionTab;
     let kind = match tab.kind {
         TabKind::Welcome => "welcome",
@@ -826,6 +826,10 @@ fn session_tab(tab: &Tab) -> Option<crate::gpui_session::SessionTab> {
         pinned_columns: tab.pinned_columns.clone(),
         // Only the object: the text is fetched again when the tab opens.
         source: tab.source.clone(),
+        // The FILTER, SORT and projection of a find, and the builder's rules.
+        mongo_query: runtime
+            .filter(|_| tab.query_mode.is_mongo_find())
+            .and_then(|runtime| runtime.mongo.saved_query()),
         // A path that is not UTF-8 cannot go into the JSON: that tab is saved unbound.
         file_path: tab
             .file
@@ -909,6 +913,15 @@ fn tab_of(id: u64, kind: TabKind, saved: &crate::gpui_session::SessionTab) -> Ta
     tab
 }
 
+/// The runtime a saved tab starts with: new, except for the query of a find (its FILTER, SORT, projection and builder rules).
+fn runtime_of(saved: &crate::gpui_session::SessionTab) -> TabRuntime {
+    let mut runtime = TabRuntime::new();
+    if let Some(query) = saved.mongo_query.as_ref().filter(|_| saved.query_mode.is_mongo_find()) {
+        runtime.mongo.restore_query(query);
+    }
+    runtime
+}
+
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self::new()
@@ -958,12 +971,12 @@ impl WorkspaceState {
         let tabs = self
             .tabs
             .iter()
-            .filter_map(session_tab)
+            .filter_map(|tab| session_tab(tab, self.runtimes.get(&tab.id)))
             .collect::<Vec<_>>();
         let persisted: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|tab| session_tab(tab).is_some())
+            .filter(|tab| session_tab(tab, None).is_some())
             .map(|tab| tab.id)
             .collect();
         // Index within the persisted list (tabs the session leaves out are skipped).
@@ -1023,7 +1036,7 @@ impl WorkspaceState {
             self.next_tab_id += 1;
             let tab = tab_of(id, kind, saved);
             self.tabs.push(tab);
-            self.runtimes.insert(id, TabRuntime::new());
+            self.runtimes.insert(id, runtime_of(saved));
             restored.push(Some(id));
         }
         self.panes = PaneTree::restore_with(
@@ -1050,7 +1063,7 @@ impl WorkspaceState {
     /// What "Reopen Closed Tab" needs to recreate `id`, in the session's form; `None` for tabs
     /// the session leaves out (see [`session_tab`]).
     pub fn closed_snapshot(&self, id: u64) -> Option<crate::gpui_session::SessionTab> {
-        self.tab(id).and_then(session_tab)
+        self.tab(id).and_then(|tab| session_tab(tab, self.runtimes.get(&id)))
     }
 
     /// The open tab `saved` would duplicate, if any: one with the same file (a file is in one tab, or
@@ -1091,7 +1104,7 @@ impl WorkspaceState {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = tab_of(id, kind, saved);
-        let mut runtime = TabRuntime::new();
+        let mut runtime = runtime_of(saved);
         runtime.pagination = PaginationState::new(tab.output_limit);
         self.tabs.push(tab);
         self.runtimes.insert(id, runtime);
