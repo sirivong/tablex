@@ -55,11 +55,13 @@ pub enum ToolName {
     QueryHistory,
     ListSnippets,
     GetSnippet,
+    ListDashboards,
+    GetDashboard,
     GenerateCode,
 }
 
 impl ToolName {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 41] = [
         Self::ListConnections,
         Self::OpenSession,
         Self::CloseSession,
@@ -98,6 +100,8 @@ impl ToolName {
         Self::QueryHistory,
         Self::ListSnippets,
         Self::GetSnippet,
+        Self::ListDashboards,
+        Self::GetDashboard,
         Self::GenerateCode,
     ];
 
@@ -167,7 +171,7 @@ impl ToolName {
     /// `with_server_tools` offers (the MCP server's; the in-app assistant has the app's own
     /// Process List).
     pub const fn is_server_tool(self) -> bool {
-        matches!(self, Self::ListProcesses | Self::KillProcess | Self::ServerStats | Self::GetDdl | Self::ObjectDependencies | Self::QueryHistory | Self::ListSnippets | Self::GetSnippet | Self::GenerateCode)
+        matches!(self, Self::ListProcesses | Self::KillProcess | Self::ServerStats | Self::GetDdl | Self::ObjectDependencies | Self::QueryHistory | Self::ListSnippets | Self::GetSnippet | Self::ListDashboards | Self::GetDashboard | Self::GenerateCode)
     }
 
     /// The tools only a layer built with `with_connection_admin` offers (they change the user's
@@ -222,6 +226,8 @@ impl ToolName {
             Self::QueryHistory => "query_history",
             Self::ListSnippets => "list_snippets",
             Self::GetSnippet => "get_snippet",
+            Self::ListDashboards => "list_dashboards",
+            Self::GetDashboard => "get_dashboard",
             Self::GenerateCode => "generate_code",
             Self::GetAgentSettings => "get_agent_settings",
             Self::UpdateAgentSettings => "update_agent_settings",
@@ -252,9 +258,11 @@ impl ToolName {
             | Self::RemoveConnection
             | Self::GetAgentSettings
             | Self::UpdateAgentSettings
-            // The user's snippets belong to no connection.
+            // The user's snippets and dashboards belong to no connection.
             | Self::ListSnippets
-            | Self::GetSnippet => AgentAccess::Off,
+            | Self::GetSnippet
+            | Self::ListDashboards
+            | Self::GetDashboard => AgentAccess::Off,
             Self::OpenSession
             | Self::ListNamespaces
             | Self::ListTables
@@ -319,7 +327,7 @@ impl ToolName {
         }
         match self {
             // Local reads: the saved connections, the query history and the snippets.
-            Self::ListConnections | Self::QueryHistory | Self::ListSnippets | Self::GetSnippet => hints(true, false, true, false),
+            Self::ListConnections | Self::QueryHistory | Self::ListSnippets | Self::GetSnippet | Self::ListDashboards | Self::GetDashboard => hints(true, false, true, false),
             // Read the database server.
             Self::ListNamespaces
             | Self::ListTables
@@ -648,6 +656,48 @@ pub struct GetSnippetResult {
     pub body: String,
     /// The text was cut to the byte limit.
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListDashboardsRequest {
+    /// Words that must all be in the name or the project's name (any case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Dashboards to return (default 50, at most 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSummary {
+    pub id: String,
+    pub name: String,
+    pub project: Option<String>,
+    pub widgets: usize,
+    pub filters: usize,
+    pub refresh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDashboardsResult {
+    pub dashboards: Vec<DashboardSummary>,
+    pub count: usize,
+    /// More dashboards match than were returned.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetDashboardRequest {
+    /// The `id` or the name of a dashboard from list_dashboards.
+    pub dashboard: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetDashboardResult {
+    #[serde(flatten)]
+    pub dashboard: crate::stores::DashboardRecord,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -26,7 +26,7 @@ use crate::limits::truncate_text;
 use crate::sanitize::{clean, clean_multiline, clean_name, is_shapeless, name_form, MAX_NAME_CHARS};
 use crate::schema::{self, ToolSpec};
 use crate::secret::SecretText;
-use crate::stores::{HistoryReader, SnippetReader};
+use crate::stores::{DashboardReader, HistoryReader, SnippetReader};
 use crate::tools::*;
 use engine_driver_api::sql::SchemaObjectRef;
 use engine_driver_kit::sql::{Keyword, SqlLexOptions};
@@ -573,6 +573,8 @@ pub struct ToolLayer {
     /// (see [`with_history`](Self::with_history) and [`with_snippets`](Self::with_snippets)).
     history: Option<Arc<dyn HistoryReader>>,
     snippets: Option<Arc<dyn SnippetReader>>,
+    /// The user's dashboards, read by `list_dashboards` and `get_dashboard` (see [`with_dashboards`](Self::with_dashboards)).
+    dashboards: Option<Arc<dyn DashboardReader>>,
     session_idle: Duration,
     txs: Mutex<TxTable>,
     /// `close_all` calls in progress: a transaction is not begun meanwhile (and one that got in
@@ -630,6 +632,7 @@ impl ToolLayer {
             server_tools: false,
             history: None,
             snippets: None,
+            dashboards: None,
             session_idle: DEFAULT_SESSION_IDLE,
             txs: Mutex::new(TxTable::default()),
             closing_all: AtomicUsize::new(0),
@@ -722,6 +725,14 @@ impl ToolLayer {
     #[must_use]
     pub fn with_snippets(mut self, snippets: Arc<dyn SnippetReader>) -> Self {
         self.snippets = Some(snippets);
+        self
+    }
+
+    /// Lets `list_dashboards` and `get_dashboard` read the user's dashboards through `dashboards` (read only, definitions only:
+    /// no query of a widget is run).
+    #[must_use]
+    pub fn with_dashboards(mut self, dashboards: Arc<dyn DashboardReader>) -> Self {
+        self.dashboards = Some(dashboards);
         self
     }
 
@@ -1342,6 +1353,14 @@ impl ToolLayer {
             ToolName::GetSnippet => {
                 let request: GetSnippetRequest = self.parse(tool, arguments)?;
                 to_value(self.get_snippet(request, cancel)?)
+            }
+            ToolName::ListDashboards => {
+                let request: ListDashboardsRequest = self.parse(tool, arguments)?;
+                to_value(self.list_dashboards(request, cancel)?)
+            }
+            ToolName::GetDashboard => {
+                let request: GetDashboardRequest = self.parse(tool, arguments)?;
+                to_value(self.get_dashboard(request, cancel)?)
             }
             ToolName::GenerateCode => {
                 let request: GenerateCodeRequest = self.parse(tool, arguments)?;

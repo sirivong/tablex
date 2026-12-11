@@ -271,7 +271,7 @@ the columns the driver describes: `rust` (serde struct), `go` (struct with `db` 
 |---|---|---|---|
 | `generate_code` | yes | not applicable: a collection declares no columns (`get_schema_context` shows the fields found in a sample) | not applicable: keys have no columns |
 
-## The user's history and snippets: `query_history`, `list_snippets`, `get_snippet`
+## The user's history, snippets and dashboards: `query_history`, `list_snippets`, `get_snippet`, `list_dashboards`, `get_dashboard`
 
 Local reads of the files the app keeps in its data folder; none of them talks to a database server, and none
 writes.
@@ -289,11 +289,19 @@ writes.
   are hidden, a long body is cut). They need no connection, so they work whatever the connections' access;
   the user can switch them off with `ai.mcp_tools` like any tool. The snippets that come from a project
   folder are not listed. A `snippets.json` written by a newer tablex is refused and left alone.
+* `list_dashboards` lists the user's dashboards (the TOML files of `Projects/General/Dashboards/` in the app's data
+  folder, and of `dashboards/` in each project open in the app): name, project, how many widgets and filters,
+  the refresh. `get_dashboard` reads one by `id` or name: the filters, and for each widget its connection,
+  database, query text, view, columns, row limit, refresh and place on the grid. They read the **definition
+  only**: no query of a widget is run (use `execute_query` on the widget's connection for that); secrets in a
+  query are hidden and a long query is cut. A file that does not read is left out. Like the snippets they
+  need no connection and can be switched off with `ai.mcp_tools`.
 
 | | PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird | MongoDB | Redis |
 |---|---|---|---|
 | `query_history` | yes | yes (a find's filter is the statement) | yes (the commands) |
 | `list_snippets`, `get_snippet` | not about a connection | | |
+| `list_dashboards`, `get_dashboard` | not about a connection | | |
 
 ## Connections that come from a project
 

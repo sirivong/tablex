@@ -125,6 +125,8 @@ pub fn build_layer_with_channel(
         // `query_history`, `list_snippets` and `get_snippet`: the app's history and snippets, read only.
         .with_history(Arc::new(crate::local_stores::StoredHistory))
         .with_snippets(Arc::new(crate::local_stores::StoredSnippets::in_app_data_dir()))
+        // `list_dashboards` and `get_dashboard`: the definitions of the user's dashboards, read only (no widget is run).
+        .with_dashboards(Arc::new(crate::local_stores::StoredDashboards::in_app_data_dir()))
         .with_approver(approver)
         .with_audit(audit)
 }

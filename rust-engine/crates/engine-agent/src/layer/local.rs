@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::history_mask::mask_statement;
-use crate::stores::{self, HistoryQuery, HistoryScope, SnippetRecord};
+use crate::stores::{self, DashboardRecord, HistoryQuery, HistoryScope, SnippetRecord};
 
 const DEFAULT_RUNS: usize = 20;
 const MAX_RUNS: usize = 100;
@@ -16,6 +16,8 @@ const DEFAULT_SNIPPETS: usize = 50;
 const MAX_SNIPPETS: usize = 200;
 /// Characters of the first line of a body a listing shows.
 const PREVIEW_CHARS: usize = 100;
+const DEFAULT_DASHBOARDS: usize = 50;
+const MAX_DASHBOARDS: usize = 200;
 const KINDS: [&str; 4] = ["query", "data_change", "schema_change", "redis_command"];
 
 impl ToolLayer {
@@ -202,5 +204,80 @@ impl ToolLayer {
             truncated: cut.is_some(),
             body: cut.unwrap_or(body),
         })
+    }
+
+    fn dashboards(&self) -> Result<Vec<DashboardRecord>, AgentError> {
+        let Some(store) = &self.dashboards else {
+            return Err(AgentError::Unsupported("this front end has no dashboards to read".into()));
+        };
+        store.list()
+    }
+
+    pub(super) fn list_dashboards(&self, request: ListDashboardsRequest, cancel: &CancelToken) -> Result<ListDashboardsResult, AgentError> {
+        Self::check_not_cancelled(cancel)?;
+        let limit = request.limit.unwrap_or(DEFAULT_DASHBOARDS);
+        if limit == 0 || limit > MAX_DASHBOARDS {
+            return Err(AgentError::invalid(format!("`limit` is from 1 to {MAX_DASHBOARDS}")));
+        }
+        let words: Vec<String> = request.text.as_deref().unwrap_or_default().split_whitespace().map(str::to_lowercase).collect();
+        let mut found: Vec<DashboardRecord> = self
+            .dashboards()?
+            .into_iter()
+            .filter(|dashboard| {
+                let hay = format!("{} {}", dashboard.name, dashboard.project.as_deref().unwrap_or_default()).to_lowercase();
+                words.iter().all(|word| hay.contains(word))
+            })
+            .collect();
+        found.sort_by_cached_key(|dashboard| (dashboard.name.to_lowercase(), dashboard.id.clone()));
+        let truncated = found.len() > limit;
+        let dashboards: Vec<DashboardSummary> = found
+            .into_iter()
+            .take(limit)
+            .map(|dashboard| DashboardSummary {
+                id: clean_name(&dashboard.id, MAX_NAME_CHARS),
+                name: clean_name(&dashboard.name, MAX_NAME_CHARS),
+                project: dashboard.project.as_deref().map(|project| clean_name(project, MAX_NAME_CHARS)),
+                widgets: dashboard.widgets.len(),
+                filters: dashboard.filters.len(),
+                refresh: dashboard.refresh.clone(),
+            })
+            .collect();
+        Ok(ListDashboardsResult { count: dashboards.len(), dashboards, truncated })
+    }
+
+    pub(super) fn get_dashboard(&self, request: GetDashboardRequest, cancel: &CancelToken) -> Result<GetDashboardResult, AgentError> {
+        Self::check_not_cancelled(cancel)?;
+        let wanted = request.dashboard.trim();
+        if wanted.is_empty() {
+            return Err(AgentError::invalid("`dashboard` is the id or the name list_dashboards shows"));
+        }
+        let all = self.dashboards()?;
+        let mut dashboard = match all.iter().find(|dashboard| dashboard.id == wanted) {
+            Some(dashboard) => dashboard.clone(),
+            None => {
+                let by_name: Vec<&DashboardRecord> = all.iter().filter(|dashboard| dashboard.name == wanted).collect();
+                match by_name.as_slice() {
+                    [only] => (*only).clone(),
+                    [] => return Err(AgentError::driver("describe.not_found", format!("no dashboard has the id or name `{}`; list_dashboards shows them", clean_name(wanted, MAX_NAME_CHARS)), false)),
+                    several => {
+                        return Err(AgentError::invalid(format!(
+                            "{} dashboards are called `{}`: use the `id` of one ({})",
+                            several.len(),
+                            clean_name(wanted, MAX_NAME_CHARS),
+                            several.iter().take(5).map(|dashboard| clean_name(&dashboard.id, MAX_NAME_CHARS)).collect::<Vec<_>>().join(", ")
+                        )))
+                    }
+                }
+            }
+        };
+        // The queries are the user's text: secrets in them are hidden as in a snippet, control characters dropped, and one is cut.
+        let masks = Masks::new(&[]);
+        for widget in &mut dashboard.widgets {
+            let query = clean_multiline(&masks.redact(&mask_statement(&widget.query)));
+            widget.query = truncate_text(&query, self.limits.max_ddl_bytes).unwrap_or(query);
+            widget.title = clean_name(&widget.title, MAX_NAME_CHARS);
+        }
+        dashboard.name = clean_name(&dashboard.name, MAX_NAME_CHARS);
+        Ok(GetDashboardResult { dashboard })
     }
 }

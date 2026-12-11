@@ -40,6 +40,8 @@ async fn tools_list_is_exactly_what_the_layer_says() {
         "query_history",
         "list_snippets",
         "get_snippet",
+        "list_dashboards",
+        "get_dashboard",
         "generate_code",
     ] {
         assert!(listed.iter().any(|tool| tool.name == name), "{name} is listed");
@@ -100,6 +102,8 @@ async fn the_server_identifies_itself_and_says_where_access_is_set() {
         "query_history",
         "list_snippets",
         "get_snippet",
+        "list_dashboards",
+        "get_dashboard",
         "generate_code",
     ] {
         assert!(instructions.contains(tool), "{tool}: {instructions}");

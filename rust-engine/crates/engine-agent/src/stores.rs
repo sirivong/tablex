@@ -70,6 +70,63 @@ pub trait SnippetReader: Send + Sync {
     fn list(&self) -> Result<Vec<SnippetRecord>, AgentError>;
 }
 
+/// One filter of a user dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardFilter {
+    pub name: String,
+    /// `text`, `number`, `date`, `date_range` or `choice`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub default: String,
+    pub choices: Vec<String>,
+}
+
+/// One widget of a user dashboard: its saved read query and how it is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardWidget {
+    pub id: String,
+    pub title: String,
+    /// A saved connection's id; in a project dashboard, the slug of one of the project's connections.
+    pub connection: String,
+    pub database: String,
+    pub query: String,
+    /// `number`, `line`, `bar`, `area`, `pie` or `table`.
+    pub view: String,
+    pub limit: u32,
+    /// Empty: follows the dashboard.
+    pub refresh: String,
+    pub x: String,
+    pub y: Vec<String>,
+    pub group: String,
+    pub value: String,
+    pub aggregate: String,
+    /// Place on the 12 column grid.
+    pub column: u32,
+    pub row: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A user dashboard, as its file says it (the definition only: nothing is run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardRecord {
+    /// What `get_dashboard` takes: the file's name, with the project's name before it for a project's.
+    pub id: String,
+    pub name: String,
+    pub project: Option<String>,
+    /// `off`, `30s`, `1m`, `5m` or `15m`.
+    pub refresh: String,
+    /// The file is of a newer format than this build reads fully.
+    pub newer_format: bool,
+    pub filters: Vec<DashboardFilter>,
+    pub widgets: Vec<DashboardWidget>,
+}
+
+/// The user's dashboards (the files of the app's data folder and of the open projects). Read only.
+pub trait DashboardReader: Send + Sync {
+    fn list(&self) -> Result<Vec<DashboardRecord>, AgentError>;
+}
+
 /// Seconds since the epoch of an ISO 8601 date or date and time in UTC: `2026-12-08`,
 /// `2026-12-08T14:30`, `2026-12-08T14:30:05`, `2026-12-08 14:30:05Z`, `2026-12-08T14:30:05.250Z`. A
 /// zone other than `Z` is not read (`None`).

@@ -91,3 +91,53 @@ async fn the_snippets_file_of_the_app_is_listed_and_read_with_secrets_hidden() {
     std::fs::remove_file(folder.join("snippets.json")).unwrap();
     assert_eq!(structured(&harness.call("list_snippets", json!({})).await)["count"], 0);
 }
+
+#[tokio::test]
+async fn the_dashboards_of_the_app_are_listed_and_read_as_definitions_with_secrets_hidden() {
+    let folder = shared().data_dir().join("tablex").join("Projects").join("General").join("Dashboards");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("sales.toml"),
+        r#"format = 1
+name = "Sales overview"
+refresh = "5m"
+
+[[filter]]
+name = "region"
+type = "choice"
+default = "EU"
+choices = ["EU", "US"]
+
+[[widget]]
+id = "w1"
+title = "Orders"
+connection = "c1"
+database = "shop"
+query = "SELECT day, count(*) AS n FROM orders WHERE region = :region AND token = 'password=hunter2xyz'"
+view = "line"
+[widget.columns]
+x = "day"
+y = ["n"]
+[widget.layout]
+x = 0
+y = 0
+w = 6
+h = 4
+"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("broken.toml"), "[[widget").unwrap();
+    let harness = Harness::start(Fixture::new()).await;
+    let listed = structured(&harness.call("list_dashboards", json!({"text": "sales"})).await);
+    assert_eq!((listed["count"].as_u64(), listed["dashboards"][0]["id"].as_str(), listed["dashboards"][0]["widgets"].as_u64(), listed["dashboards"][0]["refresh"].as_str()), (Some(1), Some("sales"), Some(1), Some("5m")), "{listed}");
+    let one = harness.call("get_dashboard", json!({"dashboard": "Sales overview"})).await;
+    assert_eq!(code(&one), "ok", "{}", text(&one));
+    let body = structured(&one);
+    assert_eq!((body["filters"][0]["name"].as_str(), body["widgets"][0]["view"].as_str(), body["widgets"][0]["y"][0].as_str(), body["widgets"][0]["width"].as_u64()), (Some("region"), Some("line"), Some("n"), Some(6)), "{body}");
+    assert!(body["widgets"][0]["query"].as_str().unwrap().contains(":region"));
+    assert!(!body.to_string().contains("hunter2xyz"), "{body}");
+    let missing = harness.call("get_dashboard", json!({"dashboard": "nope"})).await;
+    assert_eq!(code(&missing), "describe.not_found", "{}", text(&missing));
+    // Reading never writes: the broken file is as it was.
+    assert_eq!(std::fs::read_to_string(folder.join("broken.toml")).unwrap(), "[[widget");
+}

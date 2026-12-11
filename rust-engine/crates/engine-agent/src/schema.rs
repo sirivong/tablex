@@ -1526,6 +1526,106 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             ),
             example: json!({"snippet": "sel"}),
         },
+        ToolName::ListDashboards => ToolSpec {
+            name: tool.as_str(),
+            description: "List the user's dashboards (Dashboards in the tablex app: a grid of widgets, each a saved read query shown as a \
+                chart, a number or a table): the name, the project it belongs to, how many widgets and filters it has and how often it \
+                refreshes. Read only and local; it needs no connection and runs no widget. Read one with get_dashboard.",
+            input_schema: object(
+                vec![
+                    ("text", string("Words that must all be in the name or the project's name (any case).")),
+                    ("limit", integer("Dashboards to return (default 50, at most 200).")),
+                ],
+                &[],
+            ),
+            output_schema: object(
+                vec![
+                    (
+                        "dashboards",
+                        array(
+                            object(
+                                vec![
+                                    ("id", string("What get_dashboard takes (the name does too).")),
+                                    ("name", string("The dashboard's name.")),
+                                    ("project", string("The Git project it is kept in, absent for the app's own.")),
+                                    ("widgets", integer("Widgets on the grid.")),
+                                    ("filters", integer("Shared filters.")),
+                                    ("refresh", string("`off`, `30s`, `1m`, `5m` or `15m`.")),
+                                ],
+                                &["id", "name", "widgets", "filters", "refresh"],
+                            ),
+                            "The dashboards, by name.",
+                        ),
+                    ),
+                    ("count", integer("Dashboards returned.")),
+                    ("truncated", boolean("More dashboards match than were returned.")),
+                ],
+                &["dashboards", "count", "truncated"],
+            ),
+            example: json!({"text": "sales", "limit": 20}),
+        },
+        ToolName::GetDashboard => ToolSpec {
+            name: tool.as_str(),
+            description: "Read the definition of one dashboard by its `id` or name from list_dashboards: its filters and each widget's \
+                connection, database, query text, view, columns, row limit, refresh and place on the 12 column grid. Read only and local: \
+                it runs no query and returns no data. Secrets in a query are hidden and a long query is cut. Run a widget's query yourself \
+                with execute_query on its connection (in a project dashboard `connection` is the slug of a project connection).",
+            input_schema: object(vec![("dashboard", string("The `id` or the name of a dashboard from list_dashboards."))], &["dashboard"]),
+            output_schema: object(
+                vec![
+                    ("id", string("The dashboard's id.")),
+                    ("name", string("Its name.")),
+                    ("project", string("The Git project it is kept in, absent for the app's own.")),
+                    ("refresh", string("`off`, `30s`, `1m`, `5m` or `15m`.")),
+                    ("newer_format", boolean("The file is of a newer format than this build reads fully.")),
+                    (
+                        "filters",
+                        array(
+                            object(
+                                vec![
+                                    ("name", string("What a query writes: `:name` (SQL) or `${name}` (MongoDB, Redis).")),
+                                    ("type", string("`text`, `number`, `date`, `date_range` or `choice`.")),
+                                    ("default", string("The value it starts with.")),
+                                    ("choices", array(string("A choice."), "The choices of a `choice` filter.")),
+                                ],
+                                &["name", "type", "default", "choices"],
+                            ),
+                            "The shared filters.",
+                        ),
+                    ),
+                    (
+                        "widgets",
+                        array(
+                            object(
+                                vec![
+                                    ("id", string("The widget's id.")),
+                                    ("title", string("Its title.")),
+                                    ("connection", string("The saved connection it reads.")),
+                                    ("database", string("The database it reads.")),
+                                    ("query", string("The read: SQL, a MongoDB find or aggregate, or a Redis command.")),
+                                    ("view", string("`number`, `line`, `bar`, `area`, `pie` or `table`.")),
+                                    ("limit", integer("Rows it keeps.")),
+                                    ("refresh", string("Its own refresh; empty follows the dashboard.")),
+                                    ("x", string("The category or time column.")),
+                                    ("y", array(string("A value column."), "The value columns.")),
+                                    ("group", string("One series per value of this column.")),
+                                    ("value", string("The column of a number.")),
+                                    ("aggregate", string("`none`, `count`, `sum`, `avg`, `min` or `max`.")),
+                                    ("column", integer("Grid column of its left edge (0 to 11).")),
+                                    ("row", integer("Grid row of its top edge.")),
+                                    ("width", integer("Columns wide.")),
+                                    ("height", integer("Rows tall.")),
+                                ],
+                                &["id", "title", "connection", "database", "query", "view", "limit", "refresh", "x", "y", "group", "value", "aggregate", "column", "row", "width", "height"],
+                            ),
+                            "The widgets.",
+                        ),
+                    ),
+                ],
+                &["id", "name", "refresh", "newer_format", "filters", "widgets"],
+            ),
+            example: json!({"dashboard": "sales-overview"}),
+        },
         ToolName::GenerateCode => ToolSpec {
             name: tool.as_str(),
             description: "Write a table or view as a type of a programming language, from the columns the database reports, the \
@@ -1956,6 +2056,8 @@ mod tests {
                 "query_history",
                 "list_snippets",
                 "get_snippet",
+                "list_dashboards",
+                "get_dashboard",
                 "generate_code",
             ]
         );
@@ -1973,8 +2075,8 @@ mod tests {
             ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
         );
         let with_server: Vec<_> = tool_specs_for(false, false, false, false, true).iter().map(|spec| spec.name).collect();
-        assert_eq!(&with_server[20..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "generate_code"]);
-        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 39);
+        assert_eq!(&with_server[20..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
+        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 41);
         let execute = plain.iter().find(|spec| spec.name == "execute_query").unwrap();
         assert!(execute.input_schema["properties"].get("transaction_id").is_none());
         assert!(!execute.description.contains("transaction"));
@@ -2044,6 +2146,8 @@ mod tests {
                 ToolName::QueryHistory => parses::<QueryHistoryRequest>(example),
                 ToolName::ListSnippets => parses::<ListSnippetsRequest>(example),
                 ToolName::GetSnippet => parses::<GetSnippetRequest>(example),
+                ToolName::ListDashboards => parses::<ListDashboardsRequest>(example),
+                ToolName::GetDashboard => parses::<GetDashboardRequest>(example),
                 ToolName::GenerateCode => parses::<GenerateCodeRequest>(example),
                 ToolName::GetAgentSettings => parses::<GetAgentSettingsRequest>(example),
                 ToolName::UpdateAgentSettings => parses::<UpdateAgentSettingsRequest>(example),
@@ -2392,6 +2496,14 @@ mod tests {
             (
                 ToolName::GetSnippet,
                 serde_json::to_value(GetSnippetRequest { snippet: "s".into() }).unwrap(),
+            ),
+            (
+                ToolName::ListDashboards,
+                serde_json::to_value(ListDashboardsRequest { text: Some("t".into()), limit: Some(5) }).unwrap(),
+            ),
+            (
+                ToolName::GetDashboard,
+                serde_json::to_value(GetDashboardRequest { dashboard: "d".into() }).unwrap(),
             ),
             (
                 ToolName::GenerateCode,
