@@ -1137,11 +1137,13 @@ mod tests {
         table.head.iter().position(|name| name == head).unwrap_or_else(|| panic!("a column {head} in {:?}", table.head))
     }
 
+    type Named = (Vec<String>, TextRows);
+
     /// What a session answers a statement with, by a word of the statement.
     #[derive(Default)]
     struct Fake {
         answers: Vec<(&'static str, Result<TextRows, ReadError>)>,
-        names: Vec<(&'static str, Result<(Vec<String>, TextRows), ReadError>)>,
+        names: Vec<(&'static str, Result<Named, ReadError>)>,
         mongo: Vec<(&'static str, Result<Value, ReadError>)>,
         asked: Vec<String>,
     }
