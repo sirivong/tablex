@@ -212,6 +212,7 @@ impl ToolLayer {
         if let Some(why) = stats::not_available(kind) {
             return Err(AgentError::Unsupported(format!("server_stats: {why}")));
         }
+        let mut redis_info = None;
         let (stats, note) = match kind {
             ConnectionKind::MongoDb => {
                 let command = serde_json::json!({"serverStatus": 1});
@@ -226,11 +227,13 @@ impl ToolLayer {
                 match processes::per_node(&result) {
                     Some(nodes) => (
                         stats::redis_items_summed(nodes.iter().map(|(_, text)| text.as_str())),
-                        Some("a cluster: the numbers of its masters added up, the uptime the shortest of them"),
+                        Some("a cluster: the numbers of its masters added up, the uptime the shortest of them; replication is per node and not shown"),
                     ),
                     None => {
                         let text = result.rows.iter().flatten().cloned().collect::<Vec<_>>().join("\n");
-                        (stats::redis_items(&text), None)
+                        let items = stats::redis_items(&text);
+                        redis_info = Some(text);
+                        (items, None)
                     }
                 }
             }
@@ -250,14 +253,77 @@ impl ToolLayer {
                 (stats::from_rows(kind, map, &result.rows), note)
             }
         };
+        // The replication numbers are an extra: what goes wrong reading them (no privilege, an older server, nothing replicates) is a
+        // line of the note, never a failed call.
+        let mut stats = stats;
+        let (replication, replication_note) = self.replication_stats(&info, &slot, kind, redis_info.as_deref(), cancel);
+        stats.extend(replication);
+        let note = match (note, replication_note) {
+            (Some(note), Some(extra)) => Some(format!("{note}; replication: {extra}")),
+            (Some(note), None) => Some(note.to_owned()),
+            (None, Some(extra)) => Some(format!("replication: {extra}")),
+            (None, None) => None,
+        };
         trace.rows = Some(stats.len() as u64);
         Ok(ServerStatsResult {
             connection_id: info.id,
             kind,
             stats,
             sampled_at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs()),
-            note: note.map(str::to_owned),
+            note,
         })
+    }
+
+    /// The `replication_*` numbers of the server (see [`stats`]), read-only, and a line for what could not be read.
+    fn replication_stats(
+        &self,
+        info: &ConnectionInfo,
+        slot: &OpenSession,
+        kind: ConnectionKind,
+        redis_info: Option<&str>,
+        cancel: &CancelToken,
+    ) -> (Vec<stats::StatItem>, Option<String>) {
+        let words = |error: &AgentError| error.to_string().lines().next().unwrap_or_default().to_owned();
+        match kind {
+            ConnectionKind::MongoDb => {
+                let command = serde_json::json!({"replSetGetStatus": 1});
+                match self.run_own_mongo(info, slot, &command, false, cancel) {
+                    Ok(reply) => match stats::mongo_replication_items(&reply) {
+                        Ok(items) => (items, None),
+                        Err(note) => (Vec::new(), Some(note)),
+                    },
+                    Err(error) => (Vec::new(), Some(words(&error))),
+                }
+            }
+            ConnectionKind::Redis => (redis_info.map(stats::redis_replication_items).unwrap_or_default(), None),
+            ConnectionKind::MySql | ConnectionKind::MariaDb => {
+                // The statement of today first, the one of before the rename when the server does not know it.
+                let first_ok = |statements: [&str; 2]| {
+                    let mut failure = None;
+                    for sql in statements {
+                        match self.run_own_statement(info, slot, sql, 200, false, cancel) {
+                            Ok(result) => return Ok(result),
+                            Err(error) => failure = failure.or(Some(error)),
+                        }
+                    }
+                    Err(failure.expect("two statements"))
+                };
+                match first_ok(stats::replica_status_sql(kind)) {
+                    Ok(status) => {
+                        let hosts = first_ok(stats::replica_hosts_sql(kind)).ok();
+                        (stats::mysql_replication_items(&status, hosts.as_ref()), None)
+                    }
+                    Err(error) => (Vec::new(), Some(format!("needs REPLICATION CLIENT; {}", words(&error)))),
+                }
+            }
+            _ => match stats::replication_sql(kind) {
+                Some(sql) => match self.run_own_statement(info, slot, sql, 50, false, cancel) {
+                    Ok(result) => (stats::from_rows(kind, &[], &result.rows), None),
+                    Err(error) => (Vec::new(), Some(words(&error))),
+                },
+                None => (Vec::new(), None),
+            },
+        }
     }
 
     pub(super) fn kill_process(

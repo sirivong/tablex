@@ -367,7 +367,7 @@ fn server_stats_is_one_snapshot_of_named_numbers_with_units() {
     assert_eq!(mongo["stats"][0]["name"], "connections_current");
     assert_eq!(mongo["stats"][1]["unit"], "counter");
     // Read-only runs; Db2, SQLite and the rest say why not.
-    assert!(fx.ran.lock().unwrap().iter().all(|(text, flag, confirmed)| text.contains("serverStatus") || (*flag && !*confirmed)));
+    assert!(fx.ran.lock().unwrap().iter().all(|(text, flag, confirmed)| text.contains("serverStatus") || text.contains("replSetGetStatus") || (*flag && !*confirmed)));
     let refused = fx.layer.call("server_stats", json!({"connection_id": "lite"}));
     assert_eq!(code(&refused), "agent.unsupported");
     // Db2 has them now: its rows are `(name, value)` from the dashboard's monitor elements.
@@ -410,4 +410,128 @@ fn oracle_marking_a_busy_session_for_kill_is_a_kill_that_was_accepted() {
     // Only a terminate is read that way: the same text from a cancel is an error.
     let cancelled = layer.call("kill_process", json!({"connection_id": "ora", "id": "50,43995", "mode": "cancel"}));
     assert_eq!(code(&cancelled), "query.failed", "{}", message(&cancelled));
+}
+
+fn named_table(names: &[&str], rows: Vec<Vec<&str>>) -> QueryResult {
+    let mut result = table(rows);
+    result.columns = names.iter().map(|name| ResultColumn { name: (*name).into(), data_type: "text".into() }).collect();
+    result
+}
+
+type Script = dyn Fn(&str) -> Result<QueryResult, engine_agent::AgentError> + Send + Sync;
+
+/// What a session ran: the text, and whether it ran read-only.
+type Ran = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// One connection of `kind` whose session answers by `script`, and `server_stats` through the layer.
+fn stats_of(kind: ConnectionKind, script: Box<Script>, mongo: Option<Value>) -> (Value, Ran) {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&ran);
+    let session = FakeSession::new(kind).arc();
+    session.set_behavior(Behavior::Script(Box::new(move |request: &RunRequest<'_>, _| {
+        log.lock().unwrap().push((request.text.to_owned(), request.read_only));
+        script(request.text)
+    })));
+    if let Some(status) = mongo {
+        let log = Arc::clone(&ran);
+        session.set_mongo(move |_database, command, _cancel| {
+            log.lock().unwrap().push((command.to_string(), true));
+            if command.get("serverStatus").is_some() { Ok(json!({"ok": 1})) } else { Ok(status.clone()) }
+        });
+    }
+    let provider = FakeProvider::new().with_session("c", session);
+    let catalog = FakeCatalog::new(vec![connection("c", kind, Some(AgentAccess::Read))]);
+    let layer = ToolLayer::new(catalog, provider, "test").with_server_tools();
+    assert!(!layer.call("open_session", json!({"connection_id": "c"})).is_error());
+    (value(layer.call("server_stats", json!({"connection_id": "c"}))), ran)
+}
+
+fn stat(stats: &Value, name: &str) -> Option<f64> {
+    stats["stats"].as_array().unwrap().iter().find(|item| item["name"] == name).and_then(|item| item["value"].as_f64())
+}
+
+#[test]
+fn server_stats_adds_the_replication_numbers_of_a_replica_read_only() {
+    let (my, ran) = stats_of(
+        ConnectionKind::MySql,
+        Box::new(|sql| {
+            Ok(if sql.starts_with("SHOW GLOBAL STATUS") {
+                table(vec![vec!["Threads_connected", "12"]])
+            } else if sql.starts_with("SHOW REPLICA STATUS") {
+                named_table(&["Replica_IO_Running", "Replica_SQL_Running", "Seconds_Behind_Source"], vec![vec!["Yes", "No", "12"]])
+            } else if sql.starts_with("SHOW REPLICAS") {
+                named_table(&["Server_Id"], vec![])
+            } else {
+                table(vec![])
+            })
+        }),
+        None,
+    );
+    assert_eq!(
+        (stat(&my, "replication_channels"), stat(&my, "replication_threads_stopped"), stat(&my, "replication_lag_seconds"), stat(&my, "replication_replicas_connected")),
+        (Some(1.0), Some(1.0), Some(12.0), Some(0.0))
+    );
+    assert!(my["note"].is_null(), "{my}");
+    assert!(ran.lock().unwrap().iter().all(|(_, read_only)| *read_only), "every statement runs read-only");
+    // A server that does not know the new words is asked in the old ones; one that refuses is a note, and the numbers stay.
+    let (old, _) = stats_of(
+        ConnectionKind::MySql,
+        Box::new(|sql| {
+            if sql.starts_with("SHOW GLOBAL STATUS") {
+                Ok(table(vec![vec!["Threads_connected", "12"]]))
+            } else if sql.starts_with("SHOW SLAVE STATUS") {
+                Ok(named_table(&["Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master"], vec![vec!["Yes", "Yes", "0"]]))
+            } else {
+                Err(engine_agent::AgentError::driver("query.failed", "You have an error in your SQL syntax", false))
+            }
+        }),
+        None,
+    );
+    assert_eq!((stat(&old, "replication_channels"), stat(&old, "replication_threads_stopped")), (Some(1.0), Some(0.0)));
+    let (denied, _) = stats_of(
+        ConnectionKind::MySql,
+        Box::new(|sql| {
+            if sql.starts_with("SHOW GLOBAL STATUS") {
+                Ok(table(vec![vec!["Threads_connected", "12"]]))
+            } else {
+                Err(engine_agent::AgentError::driver("query.failed", "Access denied; you need REPLICATION CLIENT", false))
+            }
+        }),
+        None,
+    );
+    assert_eq!(stat(&denied, "sessions_connected"), Some(12.0));
+    assert!(denied["note"].as_str().unwrap().contains("replication: needs REPLICATION CLIENT"), "{denied}");
+    // PostgreSQL: the statement answers named rows; MongoDB: replSetGetStatus; Redis: the INFO it read anyway.
+    let (pg, _) = stats_of(
+        ConnectionKind::PostgreSql,
+        Box::new(|sql| {
+            Ok(if sql.starts_with("SELECT 'sessions_active'") {
+                table(vec![vec!["sessions_active", "3"]])
+            } else if sql.starts_with("SELECT 'replication_is_standby'") {
+                table(vec![vec!["replication_is_standby", "1"], vec!["replication_replay_delay_seconds", "2.5"], vec!["replication_slots_retained_bytes", "2048"]])
+            } else {
+                table(vec![])
+            })
+        }),
+        None,
+    );
+    assert_eq!(
+        (stat(&pg, "replication_is_standby"), stat(&pg, "replication_replay_delay_seconds"), stat(&pg, "replication_slots_retained_bytes")),
+        (Some(1.0), Some(2.5), Some(2048.0))
+    );
+    let (mongo, ran) = stats_of(
+        ConnectionKind::MongoDb,
+        Box::new(|_| Ok(table(vec![]))),
+        Some(json!({"ok": 1, "myState": 2, "members": [{"stateStr": "PRIMARY", "health": 1, "lastAppliedWallTime": {"$date": 10_000}}, {"stateStr": "SECONDARY", "health": 1, "lastAppliedWallTime": {"$date": 7_000}}]})),
+    );
+    assert_eq!((stat(&mongo, "replication_members"), stat(&mongo, "replication_is_replica"), stat(&mongo, "replication_lag_seconds")), (Some(2.0), Some(1.0), Some(3.0)));
+    assert!(ran.lock().unwrap().iter().any(|(text, _)| text.contains("replSetGetStatus")));
+    let (standalone, _) = stats_of(ConnectionKind::MongoDb, Box::new(|_| Ok(table(vec![]))), Some(json!({"ok": 0, "code": 76, "errmsg": "not running with --replSet"})));
+    assert!(standalone["note"].as_str().unwrap().contains("not a replica set"), "{standalone}");
+    let (redis, _) = stats_of(
+        ConnectionKind::Redis,
+        Box::new(|sql| Ok(if sql == "INFO" { table(vec![vec!["connected_clients:4\r\nrole:slave\r\nmaster_link_status:up\r\nconnected_slaves:0"]]) } else { table(vec![]) })),
+        None,
+    );
+    assert_eq!((stat(&redis, "replication_is_replica"), stat(&redis, "replication_link_up")), (Some(1.0), Some(1.0)));
 }

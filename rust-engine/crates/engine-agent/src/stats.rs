@@ -319,6 +319,135 @@ pub(crate) fn mongo_items(reply: &Value) -> Result<Vec<StatItem>, AgentError> {
         .collect())
 }
 
+// ---- replication ----------------------------------------------------------------------------------------------------------------
+//
+// What the app's Server Dashboard shows in its Replication section, as the same kind of numbers (`replication_*`), read-only: how many
+// replicas a server has, whether it is one, the worst lag, and what a broken replication looks like (stopped threads, members that are
+// down). Per engine the read can fail (no privilege, an older server, no replication at all): that is a note, never a failed call.
+
+/// The statement that answers `(name, value)` rows of the replication numbers, for the engines whose numbers a `SELECT` gives. The names
+/// are ours already. PostgreSQL needs version 10 (the lag columns).
+pub(crate) fn replication_sql(kind: ConnectionKind) -> Option<&'static str> {
+    Some(match kind {
+        ConnectionKind::PostgreSql => {
+            "SELECT 'replication_is_standby', CASE WHEN pg_catalog.pg_is_in_recovery() THEN '1' ELSE '0' END \
+             UNION ALL SELECT 'replication_standbys_connected', count(*)::text FROM pg_catalog.pg_stat_replication \
+             UNION ALL SELECT 'replication_lag_seconds', COALESCE(round(max(EXTRACT(EPOCH FROM COALESCE(replay_lag, flush_lag, write_lag)))::numeric, 3), 0)::text FROM pg_catalog.pg_stat_replication \
+             UNION ALL SELECT 'replication_replay_delay_seconds', round((CASE WHEN pg_catalog.pg_last_wal_receive_lsn() = pg_catalog.pg_last_wal_replay_lsn() THEN 0 ELSE EXTRACT(EPOCH FROM now() - pg_catalog.pg_last_xact_replay_timestamp()) END)::numeric, 3)::text WHERE pg_catalog.pg_is_in_recovery() \
+             UNION ALL SELECT 'replication_slots_retained_bytes', COALESCE(max(pg_catalog.pg_wal_lsn_diff(CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() ELSE pg_catalog.pg_current_wal_lsn() END, restart_lsn)), 0)::bigint::text FROM pg_catalog.pg_replication_slots"
+        }
+        ConnectionKind::ClickHouse => {
+            "SELECT 'replication_tables', toString(count()) FROM system.replicas \
+             UNION ALL SELECT 'replication_lag_seconds', toString(max(absolute_delay)) FROM system.replicas \
+             UNION ALL SELECT 'replication_readonly_tables', toString(countIf(is_readonly OR is_session_expired)) FROM system.replicas \
+             UNION ALL SELECT 'replication_queue_size', toString(sum(queue_size)) FROM system.replicas"
+        }
+        ConnectionKind::Mssql => {
+            "SELECT 'replication_databases', CAST(COUNT(*) AS varchar(20)) FROM sys.dm_hadr_database_replica_states \
+             UNION ALL SELECT 'replication_databases_unhealthy', CAST(COUNT(*) AS varchar(20)) FROM sys.dm_hadr_database_replica_states WHERE synchronization_health_desc <> 'HEALTHY' \
+             UNION ALL SELECT 'replication_send_queue_bytes', CAST(COALESCE(SUM(CAST(log_send_queue_size AS bigint)), 0) * 1024 AS varchar(40)) FROM sys.dm_hadr_database_replica_states \
+             UNION ALL SELECT 'replication_redo_queue_bytes', CAST(COALESCE(SUM(CAST(redo_queue_size AS bigint)), 0) * 1024 AS varchar(40)) FROM sys.dm_hadr_database_replica_states"
+        }
+        // The two lags of a Data Guard standby (`+dd hh:mm:ss`), in seconds; a database that is not one has no rows.
+        ConnectionKind::Oracle => {
+            "SELECT 'replication_apply_lag_seconds', TO_CHAR(EXTRACT(DAY FROM TO_DSINTERVAL(value)) * 86400 + EXTRACT(HOUR FROM TO_DSINTERVAL(value)) * 3600 \
+             + EXTRACT(MINUTE FROM TO_DSINTERVAL(value)) * 60 + EXTRACT(SECOND FROM TO_DSINTERVAL(value))) FROM v$dataguard_stats WHERE name = 'apply lag' AND value IS NOT NULL \
+             UNION ALL SELECT 'replication_transport_lag_seconds', TO_CHAR(EXTRACT(DAY FROM TO_DSINTERVAL(value)) * 86400 + EXTRACT(HOUR FROM TO_DSINTERVAL(value)) * 3600 \
+             + EXTRACT(MINUTE FROM TO_DSINTERVAL(value)) * 60 + EXTRACT(SECOND FROM TO_DSINTERVAL(value))) FROM v$dataguard_stats WHERE name = 'transport lag' AND value IS NOT NULL"
+        }
+        _ => return None,
+    })
+}
+
+/// MySQL and MariaDB: the statement of the replica side (the one a server of today speaks, and the one of before the rename), and the
+/// one that lists the replicas connected to a source.
+pub(crate) fn replica_status_sql(kind: ConnectionKind) -> [&'static str; 2] {
+    if kind == ConnectionKind::MariaDb { ["SHOW ALL REPLICAS STATUS", "SHOW ALL SLAVES STATUS"] } else { ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"] }
+}
+
+pub(crate) fn replica_hosts_sql(kind: ConnectionKind) -> [&'static str; 2] {
+    if kind == ConnectionKind::MariaDb { ["SHOW SLAVE HOSTS", "SHOW SLAVE HOSTS"] } else { ["SHOW REPLICAS", "SHOW SLAVE HOSTS"] }
+}
+
+fn count_item(name: &str, value: usize) -> StatItem {
+    item(name, value as f64)
+}
+
+/// The replication numbers of `SHOW REPLICA STATUS` (a row per channel, columns by name; the names of before the rename read too) and
+/// of the list of connected replicas.
+pub(crate) fn mysql_replication_items(status: &crate::result::QueryResult, hosts: Option<&crate::result::QueryResult>) -> Vec<StatItem> {
+    let column = |names: &[&str]| names.iter().find_map(|wanted| status.columns.iter().position(|column| column.name.eq_ignore_ascii_case(wanted)));
+    let (io, sql, behind) = (column(&["Replica_IO_Running", "Slave_IO_Running"]), column(&["Replica_SQL_Running", "Slave_SQL_Running"]), column(&["Seconds_Behind_Source", "Seconds_Behind_Master"]));
+    let running = |row: &Vec<String>, at: Option<usize>| at.and_then(|at| row.get(at)).is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+    let stopped = status.rows.iter().filter(|row| !running(row, io) || !running(row, sql)).count();
+    let lag = behind.and_then(|at| status.rows.iter().filter_map(|row| row.get(at)?.trim().parse::<f64>().ok()).filter(|value| value.is_finite()).reduce(f64::max));
+    let mut items = vec![count_item("replication_channels", status.rows.len()), count_item("replication_threads_stopped", stopped)];
+    items.extend(lag.map(|lag| item("replication_lag_seconds", lag)));
+    if let Some(hosts) = hosts {
+        items.push(count_item("replication_replicas_connected", hosts.rows.len()));
+    }
+    items
+}
+
+/// The replication numbers of a Redis `INFO` text, for one server: `role`, the replicas a master has (and the worst of their `lag`),
+/// the link of a replica. A text with no role says nothing.
+pub(crate) fn redis_replication_items(text: &str) -> Vec<StatItem> {
+    let lines: Vec<(&str, &str)> = text.lines().filter_map(|line| line.trim_end().split_once(':')).collect();
+    let get = |key: &str| lines.iter().find(|(name, _)| *name == key).map(|(_, value)| value.trim());
+    let number = |key: &str| get(key).and_then(|value| value.parse::<f64>().ok()).filter(|value| value.is_finite());
+    let Some(role) = get("role") else { return Vec::new() };
+    let replica = role != "master";
+    let mut items = vec![item("replication_is_replica", f64::from(u8::from(replica)))];
+    if replica {
+        items.push(item("replication_link_up", f64::from(u8::from(get("master_link_status") == Some("up")))));
+        items.extend(number("master_last_io_seconds_ago").map(|ago| item("replication_last_io_seconds", ago)));
+    }
+    items.extend(number("connected_slaves").map(|count| item("replication_replicas_connected", count)));
+    let lag = lines
+        .iter()
+        .filter(|(name, _)| name.strip_prefix("slave").or_else(|| name.strip_prefix("replica")).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())))
+        .filter_map(|(_, value)| value.split(',').find_map(|part| part.trim().strip_prefix("lag=")?.parse::<f64>().ok()))
+        .reduce(f64::max);
+    items.extend(lag.map(|lag| item("replication_lag_seconds", lag)));
+    items
+}
+
+/// Milliseconds of a date of Extended JSON (canonical `{"$date": {"$numberLong": "…"}}` or a plain number).
+fn ejson_date_ms(value: &Value) -> Option<f64> {
+    ejson_number(&value["$date"])
+}
+
+/// The replication numbers of a `replSetGetStatus` reply: the members, those that are down, whether there is a primary, and the worst lag of
+/// a member behind the primary. A server that is no replica set (code 76) or refuses is the note.
+pub(crate) fn mongo_replication_items(reply: &Value) -> Result<Vec<StatItem>, String> {
+    if ejson_number(&reply["ok"]).is_none_or(|ok| ok == 0.0) {
+        let code = ejson_number(&reply["code"]).unwrap_or(0.0) as i64;
+        return Err(match code {
+            76 => "not a replica set: this server runs on its own".to_owned(),
+            13 => "needs the clusterMonitor role".to_owned(),
+            _ => reply["errmsg"].as_str().unwrap_or("replSetGetStatus did not answer").to_owned(),
+        });
+    }
+    let members: &[Value] = reply["members"].as_array().map_or(&[], Vec::as_slice);
+    let primary = members.iter().find(|member| member["stateStr"].as_str() == Some("PRIMARY"));
+    let applied = |member: &Value| ejson_date_ms(&member["lastAppliedWallTime"]).or_else(|| ejson_date_ms(&member["optimeDate"]));
+    let lag = primary.and_then(applied).and_then(|primary| {
+        members
+            .iter()
+            .filter(|member| !matches!(member["stateStr"].as_str(), Some("PRIMARY" | "ARBITER")))
+            .filter_map(|member| Some(((primary - applied(member)?) / 1000.0).max(0.0)))
+            .reduce(f64::max)
+    });
+    let mut items = vec![
+        count_item("replication_members", members.len()),
+        count_item("replication_members_down", members.iter().filter(|member| ejson_number(&member["health"]) != Some(1.0)).count()),
+        item("replication_has_primary", f64::from(u8::from(primary.is_some()))),
+        item("replication_is_replica", f64::from(u8::from(ejson_number(&reply["myState"]) == Some(2.0)))),
+    ];
+    items.extend(lag.map(|lag| item("replication_lag_seconds", lag)));
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +500,70 @@ mod tests {
         assert_eq!(get("deletes_total"), None);
         let denied = serde_json::json!({"ok": 0, "errmsg": "not authorized"});
         assert!(mongo_items(&denied).unwrap_err().to_string().contains("not authorized"));
+    }
+
+    fn named_result(names: &[&str], rows: &[&[&str]]) -> crate::result::QueryResult {
+        crate::result::QueryResult {
+            columns: names.iter().map(|name| crate::result::ResultColumn { name: (*name).into(), data_type: "text".into() }).collect(),
+            rows: rows.iter().map(|row| row.iter().map(|cell| (*cell).to_owned()).collect()).collect(),
+            row_count: rows.len(),
+            truncated: false,
+            truncation: None,
+            cells_truncated: 0,
+            affected_rows: None,
+            row_limit: 100,
+            read_only_enforced: true,
+            elapsed_ms: 1,
+        }
+    }
+
+    fn named(items: &[StatItem], name: &str) -> Option<f64> {
+        items.iter().find(|item| item.name == name).map(|item| item.value)
+    }
+
+    #[test]
+    fn replication_numbers_of_mysql_and_mariadb_read_by_column_name() {
+        let status = named_result(&["Replica_IO_Running", "Replica_SQL_Running", "Seconds_Behind_Source"], &[&["Yes", "Yes", "4"], &["No", "Yes", ""], &["Yes", "Connecting", "9"]]);
+        let hosts = named_result(&["Server_Id", "Host"], &[&["2", "r1"]]);
+        let items = mysql_replication_items(&status, Some(&hosts));
+        assert_eq!((named(&items, "replication_channels"), named(&items, "replication_threads_stopped"), named(&items, "replication_lag_seconds"), named(&items, "replication_replicas_connected")), (Some(3.0), Some(2.0), Some(9.0), Some(1.0)));
+        assert_eq!(items.iter().find(|item| item.name == "replication_lag_seconds").unwrap().unit, "seconds");
+        // MariaDB's names, a source with no channel and no replica.
+        let old = named_result(&["Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master"], &[&["Yes", "Yes", "0"]]);
+        assert_eq!(named(&mysql_replication_items(&old, None), "replication_threads_stopped"), Some(0.0));
+        let none = mysql_replication_items(&named_result(&["Replica_IO_Running"], &[]), Some(&named_result(&["Server_Id"], &[])));
+        assert_eq!((named(&none, "replication_channels"), named(&none, "replication_lag_seconds"), named(&none, "replication_replicas_connected")), (Some(0.0), None, Some(0.0)));
+        assert_eq!(replica_status_sql(ConnectionKind::MariaDb)[0], "SHOW ALL REPLICAS STATUS");
+        assert_eq!(replica_hosts_sql(ConnectionKind::MySql), ["SHOW REPLICAS", "SHOW SLAVE HOSTS"]);
+    }
+
+    #[test]
+    fn replication_numbers_of_redis_and_mongodb() {
+        let master = redis_replication_items("role:master\r\nconnected_slaves:2\r\nslave0:ip=a,port=1,state=online,offset=5,lag=1\r\nslave1:ip=b,port=1,state=online,offset=5,lag=7,type=replica\r\n");
+        assert_eq!((named(&master, "replication_is_replica"), named(&master, "replication_replicas_connected"), named(&master, "replication_lag_seconds")), (Some(0.0), Some(2.0), Some(7.0)));
+        let replica = redis_replication_items("role:slave\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:31\r\nconnected_slaves:0\r\n");
+        assert_eq!((named(&replica, "replication_is_replica"), named(&replica, "replication_link_up"), named(&replica, "replication_last_io_seconds")), (Some(1.0), Some(0.0), Some(31.0)));
+        assert!(redis_replication_items("connected_clients:4\r\n").is_empty());
+        let date = |ms: i64| serde_json::json!({"$date": {"$numberLong": ms.to_string()}});
+        let member = |state: &str, health: i32, ms: i64| serde_json::json!({"stateStr": state, "health": {"$numberInt": health.to_string()}, "lastAppliedWallTime": date(ms), "optimeDate": date(ms / 1000 * 1000)});
+        let reply = serde_json::json!({"ok": {"$numberDouble": "1.0"}, "myState": {"$numberInt": "1"}, "members": [member("PRIMARY", 1, 100_000), member("SECONDARY", 1, 99_000), member("(not reachable/healthy)", 0, 40_000), member("ARBITER", 1, 0)]});
+        let items = mongo_replication_items(&reply).unwrap();
+        assert_eq!((named(&items, "replication_members"), named(&items, "replication_members_down"), named(&items, "replication_has_primary"), named(&items, "replication_lag_seconds")), (Some(4.0), Some(1.0), Some(1.0), Some(60.0)));
+        let standalone = serde_json::json!({"ok": 0, "errmsg": "not running with --replSet", "code": 76});
+        assert!(mongo_replication_items(&standalone).unwrap_err().contains("not a replica set"));
+        assert!(mongo_replication_items(&serde_json::json!({"ok": 0, "code": 13})).unwrap_err().contains("clusterMonitor"));
+    }
+
+    #[test]
+    fn the_replication_statements_only_read_and_name_their_numbers() {
+        for kind in [ConnectionKind::PostgreSql, ConnectionKind::ClickHouse, ConnectionKind::Mssql, ConnectionKind::Oracle] {
+            let sql = replication_sql(kind).unwrap();
+            assert!(sql.starts_with("SELECT") && sql.contains("replication_"), "{kind:?}");
+            assert!(!sql.to_ascii_uppercase().contains("INSERT") && !sql.to_ascii_uppercase().contains("ALTER"));
+        }
+        assert!(replication_sql(ConnectionKind::MySql).is_none() && replication_sql(ConnectionKind::Db2).is_none());
+        assert_eq!(unit_of("replication_lag_seconds"), "seconds");
+        assert_eq!(unit_of("replication_slots_retained_bytes"), "bytes");
+        assert_eq!(unit_of("replication_members_down"), "count");
     }
 }

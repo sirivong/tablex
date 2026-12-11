@@ -1173,7 +1173,10 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 ClickHouse, SQL Server, Oracle, Db2, MongoDB and Redis (not SQLite or DuckDB). A name ending in \
                 `_total` is a counter that grows since the server started: a rate needs two calls, so take \
                 `sampled_at` of both and divide the difference of the counter by the difference of the times. \
-                Other names are levels read now; units are `count`, `bytes`, `seconds`, `percent` and `counter`.",
+                Other names are levels read now; units are `count`, `bytes`, `seconds`, `percent` and `counter`. \
+                Where the server replicates it also gives `replication_*` numbers (replicas connected, whether this \
+                server is a replica, `replication_lag_seconds`, stopped threads, members that are down), read-only; \
+                what could not be read (a missing privilege, a server that does not replicate) is told in `note`.",
             input_schema: object(vec![connection.clone()], &["connection_id"]),
             output_schema: object(
                 vec![

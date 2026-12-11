@@ -212,6 +212,15 @@ access `read`. On Db2 the numbers come from `MON_GET_DATABASE` and
 `MON$ATTACHMENTS`, `MON$IO_STATS`, `MON$RECORD_STATS`, `MON$MEMORY_USAGE`): counters since the database was opened by its
 first attachment, and an account that is not SYSDBA or the owner sees its own attachments only.
 
+Where the server replicates, the snapshot also has `replication_*` numbers (read-only, the ones of the dashboard's
+Replication section): `replication_replicas_connected`, `replication_is_replica` (or `replication_is_standby`),
+`replication_lag_seconds` (the worst), and what a broken replication looks like (`replication_threads_stopped` on MySQL
+and MariaDB, `replication_link_up` on Redis, `replication_members_down` on MongoDB, `replication_slots_retained_bytes` on
+PostgreSQL, `replication_readonly_tables` on ClickHouse, `replication_databases_unhealthy` on SQL Server). PostgreSQL 10 and later,
+MySQL, MariaDB, MongoDB, Redis and Valkey (not a cluster: replication is per node), SQL Server (Always On), Oracle (Data Guard) and
+ClickHouse. What cannot be read (no `pg_monitor`, `REPLICATION CLIENT` or `clusterMonitor`, a server that does not replicate) is a line of the `note`,
+never a failed call.
+
 ## Structure: `get_ddl`
 
 The statement that creates one object, as the driver prints it (the text of the app's DDL tab):
