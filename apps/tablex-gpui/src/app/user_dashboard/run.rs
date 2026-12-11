@@ -267,6 +267,29 @@ mod tests {
     }
 
     #[test]
+    fn the_forms_the_live_tests_use_are_reads() {
+        let mut refused: Vec<String> = Vec::new();
+        let mongo = |text: &str| refusal(&Language::Mongo, text);
+        for text in [
+            "db.c.find({n: {$gte: 2}}).sort({n: 1})",
+            "db.c.find({tag: \"x'y\\\"z\"})",
+            "db.c.find({n: {$gte: 2}})",
+            "db.c.aggregate([{$group: {_id: null, total: {$sum: \"$n\"}}}])",
+        ] {
+            if mongo(text).is_some() {
+                refused.push(text.to_owned());
+            }
+        }
+        let redis = |text: &str| refusal(&Language::Redis, text);
+        for text in ["SCAN 0 MATCH tablex_dash_ab12* COUNT 1000", "GET \"tablex_dash_ab12\"", "DBSIZE", "TTL a", "EXISTS a", "SCAN 0", "TYPE a", "LRANGE a 0 -1", "SMEMBERS a", "ZRANGE a 0 -1", "INFO", "HGETALL a"] {
+            if redis(text).is_some() {
+                refused.push(text.to_owned());
+            }
+        }
+        assert!(refused.is_empty(), "refused reads: {refused:#?}");
+    }
+
+    #[test]
     fn redis_runs_one_read_command() {
         let redis = |text: &str| refusal(&Language::Redis, text);
         assert_eq!(redis("DBSIZE"), None);

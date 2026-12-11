@@ -1195,6 +1195,7 @@ mod tests {
     mod user_dashboard_ui {
         use super::*;
         include!("tests/user_dashboard.rs");
+        include!("tests/user_dashboard_live.rs");
     }
     mod server_tools_coverage_ui {
         use super::*;

@@ -51,6 +51,7 @@ pub fn tile_origin(rect: Rect) -> (f32, f32) {
     (MARGIN + rect.x as f32 * (pitch + GAP), MARGIN + HEADER + rect.y as f32 * (ROW_HEIGHT + GAP))
 }
 
+#[allow(clippy::too_many_arguments)] // the attributes of one SVG text
 fn text(svg: &mut String, x: f32, y: f32, size: f32, color: Rgb, anchor: &str, weight: &str, content: &str) {
     let _ = write!(
         svg,

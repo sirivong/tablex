@@ -80,7 +80,7 @@ pub fn number_text(batches: &[std::sync::Arc<RecordBatch>], columns: &[ChartColu
     let index = column_index(columns, &named.value)
         .or_else(|| columns.iter().position(|column| column.class == ColumnClass::Numeric))
         .or(if columns.is_empty() { None } else { Some(0) })?;
-    let reader = ArrowCellReader::new(batch.column(index).as_ref(), BinaryDisplay::Hex);
+    let reader = ArrowCellReader::new(batch.column(index).as_ref(), BinaryDisplay::ByteString);
     if reader.is_null(0) {
         return None;
     }
@@ -93,7 +93,7 @@ pub fn table_cells(batches: &[std::sync::Arc<RecordBatch>], limit: usize) -> Vec
     let mut rows = Vec::new();
     let mut buffer = String::new();
     for batch in batches {
-        let readers: Vec<ArrowCellReader<'_>> = batch.columns().iter().map(|column| ArrowCellReader::new(column.as_ref(), BinaryDisplay::Hex)).collect();
+        let readers: Vec<ArrowCellReader<'_>> = batch.columns().iter().map(|column| ArrowCellReader::new(column.as_ref(), BinaryDisplay::ByteString)).collect();
         for row in 0..batch.num_rows() {
             if rows.len() >= limit {
                 return rows;

@@ -108,14 +108,17 @@ impl Scheduler {
     }
 
     /// Runs in flight or waiting.
+    #[cfg(test)]
     pub fn busy(&self) -> usize {
         self.running.len() + self.queue.len()
     }
 
+    #[cfg(test)]
     pub fn running(&self) -> usize {
         self.running.len()
     }
 
+    #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.queue.len()
     }

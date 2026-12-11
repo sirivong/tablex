@@ -58,6 +58,16 @@ pub(in crate::app) struct WidgetContext {
     pub(in crate::app) read_only: bool,
 }
 
+impl UserDashboardsUi {
+    /// The reader the tests put in place of the driver's.
+    fn runner_override(&self) -> Option<run::Runner> {
+        #[cfg(test)]
+        return self.runner.clone();
+        #[cfg(not(test))]
+        None
+    }
+}
+
 impl AppRoot {
     /// The folders dashboards are kept in: the app's own data, then each open project.
     pub(in crate::app) fn user_dashboard_places(&self) -> Vec<Place> {
@@ -145,12 +155,8 @@ impl AppRoot {
         let title = loaded.as_ref().map_or_else(|_| slug.to_owned(), |dashboard| if dashboard.name.trim().is_empty() { slug.to_owned() } else { dashboard.name.clone() });
         let tab_id = self.workspace.open_user_dashboard_tab(&title);
         let root = cx.entity().downgrade();
-        #[cfg(test)]
-        let runner = self.user_dashboards.runner.clone();
-        #[cfg(not(test))]
-        let runner: Option<run::Runner> = None;
         let pool = Arc::new(run::Pool::default());
-        let runner = runner.unwrap_or_else(|| {
+        let runner = self.user_dashboards.runner_override().unwrap_or_else(|| {
             let pool = Arc::clone(&pool);
             Arc::new(move |job| run::run_on_driver(&pool, job))
         });
@@ -160,7 +166,7 @@ impl AppRoot {
         self.activate_tab_ui(tab_id, cx);
         // The first runs ask the app for connections: not while the app is being updated.
         cx.spawn(async move |_, cx| {
-            let _ = view.update(cx, |view, cx| {
+            view.update(cx, |view, cx| {
                 view.refresh_all(cx);
                 view.ensure_clock(cx);
             });

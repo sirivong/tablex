@@ -70,7 +70,6 @@ struct WidgetEditor {
     _subscriptions: Vec<Subscription>,
 }
 
-const AGGREGATES: [&str; 6] = ["none", "count", "sum", "avg", "min", "max"];
 
 impl UserDashboardView {
     /// The editor of widget `id`, or of a new one.
@@ -183,7 +182,7 @@ impl WidgetEditor {
         let at_view = View::ALL.iter().position(|candidate| *candidate == widget.view_kind()).unwrap_or(0);
         let view_kind = choice(labels(View::ALL.iter().map(|view| view_label(*view))), at_view, window, cx);
         let (x, y, group, value) = (text("", widget.columns.x.clone(), window, cx), text("", widget.columns.y.join(", "), window, cx), text("", widget.columns.group.clone(), window, cx), text("", widget.columns.value.clone(), window, cx));
-        let at_aggregate = AGGREGATES.iter().position(|name| *name == widget.columns.aggregate).unwrap_or(0);
+        let at_aggregate = crate::chart_data::Aggregation::ALL.iter().position(|aggregation| spec::aggregation_name(*aggregation) == widget.columns.aggregate).unwrap_or(0);
         let aggregate = choice(labels(crate::chart_data::Aggregation::ALL.iter().map(|aggregation| aggregation.label().to_owned())), at_aggregate, window, cx);
         let limit = text("", widget.limit.to_string(), window, cx);
         let at_refresh = widget.own_refresh().map_or(0, |every| 1 + Every::ALL.iter().position(|candidate| *candidate == every).unwrap_or(0));
@@ -232,7 +231,7 @@ impl WidgetEditor {
         widget.columns.y = read(&self.y).split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect();
         widget.columns.group = read(&self.group);
         widget.columns.value = read(&self.value);
-        let aggregate = AGGREGATES[row_of(&self.aggregate, cx).min(AGGREGATES.len() - 1)];
+        let aggregate = spec::aggregation_name(crate::chart_data::Aggregation::ALL[row_of(&self.aggregate, cx).min(crate::chart_data::Aggregation::ALL.len() - 1)]);
         widget.columns.aggregate = if aggregate == "none" && self.original.columns.aggregate.is_empty() { String::new() } else { aggregate.to_owned() };
         widget.limit = read(&self.limit).parse::<u32>().ok().filter(|limit| (1..=MAX_LIMIT).contains(limit)).ok_or_else(|| t!("user_dashboard.limit_invalid", max = MAX_LIMIT).into_owned())?;
         let at = row_of(&self.refresh, cx);

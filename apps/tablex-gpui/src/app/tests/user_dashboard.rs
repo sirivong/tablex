@@ -493,3 +493,118 @@ fn the_dashboard_exports_as_svg_and_png_with_every_widget(cx: &mut TestAppContex
     let png = crate::app::results::diagram::export::rasterize(&svg).expect("the PNG renders");
     assert_eq!(&png[1..4], b"PNG");
 }
+
+// ---- the measurement: 12 widgets of 10,000 rows ---------------------------------------------------------------------
+
+fn big_batch(rows: usize) -> RecordBatch {
+    use arrow_array::Float64Array;
+    let regions = ["EU", "US", "APAC", "LATAM", "MEA"];
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, false),
+        Field::new("y", DataType::Float64, true),
+        Field::new("cat", DataType::Utf8, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, true),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+        Arc::new(Float64Array::from_iter_values((0..rows).map(|i| ((i * 7919) % 1000) as f64))),
+        Arc::new(StringArray::from_iter_values((0..rows).map(|i| format!("category-{}", i % 50)))),
+        Arc::new(StringArray::from_iter_values((0..rows).map(|i| regions[i % 5]))),
+        Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i as i64))),
+    ];
+    RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted.get(((sorted.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0)
+}
+
+fn summary(label: &str, mut values: Vec<f64>) -> String {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mean = values.iter().sum::<f64>() / values.len().max(1) as f64;
+    format!("{label}: n={} mean={mean:.2} ms p50={:.2} p95={:.2} max={:.2}", values.len(), percentile(&values, 0.5), percentile(&values, 0.95), percentile(&values, 1.0))
+}
+
+/// `cargo nextest run -p tablex-gpui --run-ignored only --no-capture -E 'test(twelve_widgets_of_ten_thousand_rows)'` (a debug build: see the report for the optimised dependencies).
+#[gpui::test]
+#[ignore = "a measurement: prints frame times while 12 widgets of 10,000 rows refresh"]
+fn twelve_widgets_of_ten_thousand_rows_measurement(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let prepare_ms = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let recorded = prepare_ms.clone();
+    let runner: Runner = Arc::new(move |job: Job| {
+        let batch = big_batch(job.widget.row_limit() as usize);
+        let began = std::time::Instant::now();
+        let data = WidgetData::new(&job.widget, batch, &[None, None, None, None, None], false, 1, 1024, &job.cancelled);
+        recorded.lock().unwrap().push(began.elapsed().as_secs_f64() * 1000.0);
+        Ok(data)
+    });
+    app.update(visual, |this, _| this.user_dashboards.runner = Some(runner));
+    let mut dashboard = Dashboard::new("Twelve by ten thousand");
+    let views = ["line", "line", "line", "line", "area", "area", "bar", "bar", "pie", "pie", "number", "table"];
+    for (index, view) in views.iter().enumerate() {
+        let mut widget = widget(&format!("Widget {index}"), &format!("SELECT {index}"), view, (index as u32 % 3) * 4, (index as u32 / 3) * 4);
+        widget.layout.w = 4;
+        widget.limit = 10_000;
+        match *view {
+            "line" | "area" => {
+                widget.columns.x = "x".into();
+                widget.columns.y = vec!["y".into()];
+                if index % 2 == 1 {
+                    widget.columns.group = "region".into();
+                }
+            }
+            "bar" | "pie" => {
+                widget.columns.x = "cat".into();
+                widget.columns.y = vec!["y".into()];
+                widget.columns.aggregate = "sum".into();
+            }
+            "number" => widget.columns.value = "n".into(),
+            _ => {}
+        }
+        dashboard.widgets.push(widget);
+    }
+    crate::app::user_dashboard::view::UI_TIMES.lock().unwrap().0.clear();
+    crate::app::user_dashboard::view::UI_TIMES.lock().unwrap().1.clear();
+    let first = std::time::Instant::now();
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    println!("first load of 12 x 10,000 rows, to all drawn: {:.0} ms", first.elapsed().as_secs_f64() * 1000.0);
+
+    let frame = |visual: &mut gpui::VisualTestContext| {
+        let began = std::time::Instant::now();
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        began.elapsed().as_secs_f64() * 1000.0
+    };
+    let idle: Vec<f64> = (0..40).map(|_| frame(visual)).collect();
+    println!("{}", summary("idle frames (12 widgets drawn)", idle));
+
+    // Refresh everything and draw frames until every widget has answered: the frames while the runs land.
+    crate::app::user_dashboard::view::UI_TIMES.lock().unwrap().0.clear();
+    crate::app::user_dashboard::view::UI_TIMES.lock().unwrap().1.clear();
+    prepare_ms.lock().unwrap().clear();
+    view.update(visual, |view, cx| view.refresh_all(cx));
+    let mut refreshing = Vec::new();
+    let began = std::time::Instant::now();
+    loop {
+        refreshing.push(frame(visual));
+        let done = view.read_with(visual, |view, _| {
+            let (running, waiting) = view.scheduler_busy();
+            running == 0 && waiting == 0 && view.dashboard().widgets.iter().all(|widget| matches!(view.status_of(&widget.id), Some(Status::Ready)))
+        });
+        if done || began.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    println!("refresh of all 12 to all drawn: {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+    println!("{}", summary("frames while refreshing", refreshing));
+    let (answers, renders) = {
+        let times = crate::app::user_dashboard::view::UI_TIMES.lock().unwrap();
+        (times.0.clone(), times.1.clone())
+    };
+    println!("{}", summary("UI thread, handling one answer (scene + notify)", answers));
+    println!("{}", summary("UI thread, render of the view while refreshing (element tree)", renders));
+    println!("{}", summary("worker thread, prepare of one widget (chart_data::prepare)", prepare_ms.lock().unwrap().clone()));
+}

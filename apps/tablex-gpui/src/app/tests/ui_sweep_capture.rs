@@ -318,6 +318,9 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("connection-presets", "new-connection", "sample", sweep_connection_presets),
     ("process-list-blocking-tree", "connection-tree", "sample", |c| sweep_process_list(c, "tree")),
     ("process-list-locks", "connection-tree", "sample", |c| sweep_process_list(c, "locks")),
+    ("dashboards-view", "connection-tree", "sample", |c| sweep_dashboards(c, "view")),
+    ("dashboards-edit", "connection-tree", "sample", |c| sweep_dashboards(c, "edit")),
+    ("dashboards-widget-editor", "connection-tree", "sample", |c| sweep_dashboards(c, "widget-editor")),
     ("partitions-tree", "connection-tree", "sample", |c| sweep_partitions(c, "tree")),
     ("partitions-properties", "connection-tree", "sample", |c| sweep_partitions(c, "properties")),
     ("partitions-attach", "connection-tree", "sample", |c| sweep_partitions(c, "attach")),
@@ -5058,5 +5061,97 @@ fn sweep_v019_run_split(c: &mut SweepCapture, sql: bool) -> Result<(), String> {
     };
     c.mouse(caret.0, caret.1, gpui::MouseButton::Left);
     let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+// ---- user dashboards (0.1.22): view mode, edit mode and the widget editor, with scripted data --------------------------------
+
+/// What the dashboards of the sweep read: a table per widget, by the marker its query carries.
+fn sweep_dashboard_runner(job: crate::app::user_dashboard::run::Job) -> Result<crate::app::user_dashboard::run::WidgetData, String> {
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    let text = |name: &str| Field::new(name, DataType::Utf8, false);
+    let int = |name: &str| Field::new(name, DataType::Int64, true);
+    let batch = if job.statement.contains("by_day") {
+        let days: Vec<String> = (1..=14).map(|day| format!("2026-03-{day:02}")).collect();
+        let orders: Vec<i64> = [42, 51, 47, 60, 72, 66, 80, 77, 91, 85, 99, 104, 96, 112].to_vec();
+        RecordBatch::try_new(Arc::new(Schema::new(vec![text("day"), int("orders")])), vec![Arc::new(StringArray::from(days)) as ArrayRef, Arc::new(Int64Array::from(orders))])
+    } else if job.statement.contains("by_region") {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![text("region"), Field::new("revenue", DataType::Float64, true)])),
+            vec![Arc::new(StringArray::from(vec!["EU", "US", "APAC", "LATAM"])) as ArrayRef, Arc::new(Float64Array::from(vec![182_400.5, 241_000.0, 96_250.25, 41_980.0]))],
+        )
+    } else if job.statement.contains("open_orders") {
+        RecordBatch::try_new(Arc::new(Schema::new(vec![int("open_orders")])), vec![Arc::new(Int64Array::from(vec![1_284])) as ArrayRef])
+    } else {
+        let ids: Vec<i64> = (1001..=1012).collect();
+        let who: Vec<String> = ids.iter().map(|id| format!("customer-{id}")).collect();
+        let total: Vec<i64> = ids.iter().map(|id| (id % 7 + 1) * 120).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(vec![int("id"), text("customer"), int("total")])), vec![Arc::new(Int64Array::from(ids)) as ArrayRef, Arc::new(StringArray::from(who)), Arc::new(Int64Array::from(total))])
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(crate::app::user_dashboard::run::WidgetData::new(&job.widget, batch, &[None, None, None], false, 7, 512, &job.cancelled))
+}
+
+fn sweep_user_dashboard_file() -> engine_connect::dashboard::Dashboard {
+    use engine_connect::dashboard::{Dashboard, Filter, FilterKind, Widget};
+    let mut dashboard = Dashboard::new("Sales overview");
+    dashboard.refresh = "1m".into();
+    let mut region = Filter::new("region", FilterKind::Choice);
+    region.default = "EU".into();
+    region.choices = vec!["EU".into(), "US".into(), "APAC".into()];
+    dashboard.filters.push(region);
+    let mut period = Filter::new("period", FilterKind::DateRange);
+    period.default = "2026-03-01..2026-03-14".into();
+    dashboard.filters.push(period);
+    let place = |title: &str, query: &str, view: &str, x: u32, y: u32, w: u32, h: u32, columns: (&str, &[&str])| {
+        let mut widget = Widget::new(title);
+        widget.connection = crate::ui_fixture::POSTGRES_ID.into();
+        widget.database = "warehouse".into();
+        widget.query = query.into();
+        widget.view = view.into();
+        widget.columns.x = columns.0.into();
+        widget.columns.y = columns.1.iter().map(|name| (*name).to_owned()).collect();
+        widget.layout = engine_connect::dashboard::Layout { x, y, w, h, ..Default::default() };
+        widget
+    };
+    dashboard.widgets.push(place("Orders per day", "SELECT day, orders FROM by_day WHERE region = :region", "line", 0, 0, 8, 4, ("day", &["orders"])));
+    let mut open = place("Open orders", "SELECT count(*) AS open_orders FROM open_orders", "number", 8, 0, 4, 2, ("", &[]));
+    open.columns.value = "open_orders".into();
+    dashboard.widgets.push(open);
+    dashboard.widgets.push(place("Revenue by region", "SELECT region, revenue FROM by_region", "pie", 8, 2, 4, 4, ("region", &["revenue"])));
+    dashboard.widgets.push(place("Revenue", "SELECT region, revenue FROM by_region", "bar", 0, 4, 4, 4, ("region", &["revenue"])));
+    dashboard.widgets.push(place("Latest orders", "SELECT id, customer, total FROM latest", "table", 4, 4, 4, 4, ("", &[])));
+    dashboard
+}
+
+fn sweep_dashboards(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
+    let name = c.name.clone();
+    c.with_app(|this, window, cx| {
+        this.user_dashboards.runner = Some(Arc::new(sweep_dashboard_runner));
+        let data = crate::platform::app_data_dir().expect("a data dir");
+        let store = engine_connect::dashboard::Store::general(&data);
+        let slug = store.create(&sweep_user_dashboard_file()).expect("the dashboard file is written");
+        let place = this.user_dashboard_places().into_iter().next().expect("a place");
+        this.open_user_dashboard(&place, &slug, window, cx);
+    });
+    for _ in 0..10 {
+        c.settle();
+    }
+    let view = c.with_app(|this, _, _| this.user_dashboards.views.values().next().cloned().expect("a dashboard tab"));
+    let id = view.read_with(&c.cx, |view, _| view.dashboard().widgets[0].id.clone());
+    c.cx.update_window(c.handle, |_, window, app| {
+        view.update(app, |view, cx| {
+            match mode {
+                "view" => {}
+                "edit" => view.set_edit_for_test(true, cx),
+                _ => view.open_widget_editor(Some(id.clone()), window, cx),
+            }
+        })
+    })
+    .map_err(|error| error.to_string())?;
+    for _ in 0..10 {
+        c.settle();
+    }
     c.shot(&name, c.handle)
 }

@@ -34,6 +34,21 @@ use crate::user_dashboard::export::{self, Body, Tile};
 use crate::user_dashboard::layout::{self, Rect, COLUMNS};
 use crate::user_dashboard::schedule::{Requested, Scheduler};
 
+/// What the UI thread spent in the handler of an answer and in `render` (milliseconds), for the measurement of the tests.
+#[cfg(test)]
+pub(in crate::app) static UI_TIMES: Mutex<(Vec<f64>, Vec<f64>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Records how long `render` took when it ends.
+#[cfg(test)]
+struct RenderTimer(Instant);
+
+#[cfg(test)]
+impl Drop for RenderTimer {
+    fn drop(&mut self) {
+        UI_TIMES.lock().unwrap().1.push(self.0.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
 /// Pixels of one grid row (a widget keeps a gap inside its own box).
 pub(in crate::app) const ROW_HEIGHT: f32 = 72.0;
 const GAP: f32 = 6.0;
@@ -168,7 +183,7 @@ impl UserDashboardView {
             Err(error) => (Dashboard::new(&slug), Some(error.to_string())),
         };
         // A file written by hand may overlap: the grid is made right in memory (and written when the user changes something).
-        let mut rects: Vec<Rect> = dashboard.widgets.iter().map(|widget| rect_of(widget)).collect();
+        let mut rects: Vec<Rect> = dashboard.widgets.iter().map(rect_of).collect();
         layout::settle(&mut rects, None);
         for (widget, rect) in dashboard.widgets.iter_mut().zip(&rects) {
             set_rect(widget, *rect);
@@ -408,6 +423,8 @@ impl UserDashboardView {
     }
 
     fn finished(&mut self, id: &str, generation: u64, result: Result<WidgetData, String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        let began = Instant::now();
         let current = self.scheduler.finished(id, generation);
         self.tasks.remove(&(id.to_owned(), generation));
         if current {
@@ -432,6 +449,8 @@ impl UserDashboardView {
         }
         self.pump(cx);
         cx.notify();
+        #[cfg(test)]
+        UI_TIMES.lock().unwrap().0.push(began.elapsed().as_secs_f64() * 1000.0);
     }
 
     /// The refresh clock: asks for the widgets whose interval has passed; drops itself when nothing is shown.
@@ -634,6 +653,7 @@ impl UserDashboardView {
     }
 
     /// The dashboard as an SVG document (what the export writes).
+    #[cfg(test)]
     pub(in crate::app) fn svg(&self) -> String {
         export::compose(&self.dashboard.name, &self.filters_line(), &self.tiles(), &super::super::results::chart::svg_style())
     }
@@ -684,6 +704,21 @@ impl UserDashboardView {
         self.widgets.get(id).map(|state| &state.status)
     }
 
+    /// What the widget shows, as one line (tests): `loading`, `failed: <why>`, `number: <text>` or `ready`.
+    #[cfg(test)]
+    pub(in crate::app) fn status_text(&self, id: &str) -> String {
+        let Some(state) = self.widgets.get(id) else { return "missing".into() };
+        match (&state.status, &state.data) {
+            (Status::Failed(why), _) => format!("failed: {why}"),
+            (Status::Ready, Some(data)) => match &data.shown {
+                Shown::Number(value) => format!("number: {}", value.clone().unwrap_or_default()),
+                _ => "ready".into(),
+            },
+            (Status::Idle, _) => "idle".into(),
+            _ => "loading".into(),
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn data_of(&self, id: &str) -> Option<Arc<WidgetData>> {
         self.widgets.get(id).and_then(|state| state.data.clone())
@@ -698,6 +733,13 @@ impl UserDashboardView {
     #[cfg(test)]
     pub(in crate::app) fn window_active_for_test(&mut self, active: bool) {
         self.window_active = active;
+    }
+
+    /// Edit mode on or off (the sweep).
+    #[cfg(all(test, feature = "bench"))]
+    pub(in crate::app) fn set_edit_for_test(&mut self, edit: bool, cx: &mut Context<Self>) {
+        self.edit = edit;
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -719,6 +761,8 @@ impl UserDashboardView {
 impl Drop for UserDashboardView {
     /// Closing the tab cancels what runs and lets go of the sessions.
     fn drop(&mut self) {
+        // Whatever is still queued never starts, and what runs ends stale.
+        self.scheduler.stop_all();
         let ids: Vec<String> = self.widgets.keys().cloned().collect();
         for id in ids {
             self.cancel_run(&id);
@@ -955,7 +999,7 @@ impl UserDashboardView {
             cx.processor(move |this: &mut Self, range: Range<usize>, _, _| {
                 let Some(data) = this.widgets.get(&widget_id).and_then(|state| state.data.clone()) else { return Vec::new() };
                 let Some(batch) = data.batches.first() else { return Vec::new() };
-                let readers: Vec<crate::grid_arrow::ArrowCellReader<'_>> = batch.columns().iter().map(|column| crate::grid_arrow::ArrowCellReader::new(column.as_ref(), crate::grid_arrow::BinaryDisplay::Hex)).collect();
+                let readers: Vec<crate::grid_arrow::ArrowCellReader<'_>> = batch.columns().iter().map(|column| crate::grid_arrow::ArrowCellReader::new(column.as_ref(), crate::grid_arrow::BinaryDisplay::ByteString)).collect();
                 let mut buffer = String::new();
                 range
                     .map(|row| {
@@ -989,6 +1033,8 @@ impl UserDashboardView {
 
 impl Render for UserDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        let _timer = RenderTimer(Instant::now());
         // Drawn: the tab is shown, so the clock runs (and catches up with what is overdue) if it was dropped while hidden.
         if self.timer.is_none() && self.window_active {
             self.ensure_clock(cx);
