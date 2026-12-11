@@ -224,6 +224,8 @@ mod mongo_builder_ui {
         assert_eq!(request.payload["project"], r#"{ "status": 1, "customer.name": 1, "_id": 0 }"#);
         // A skip that is not a number is said and nothing runs.
         open_builder(visual);
+        let blank = builder_state(&app, visual, tab_id, |mongo| mongo.filter_rules[0].id);
+        click_selector(visual, &format!("mongo-filter-remove-{blank}"));
         type_into(visual, "mongo-builder-skip", "many");
         assert_eq!(builder_state(&app, visual, tab_id, |mongo| mongo.skip_text.clone()), "5many");
         click_debug(visual, "mongo-filter-apply");

@@ -60,19 +60,25 @@ impl AppRoot {
             return;
         };
         let (connection, database, collection) = (tab.connection_id.clone(), tab.database.clone(), tab.collection.clone());
-        match self.workspace.runtime_mut(tab_id) {
-            Some(runtime) if matches!(runtime.mongo.schema, MongoSchemaState::Idle) => {
-                runtime.mongo.schema = MongoSchemaState::Loading;
-            }
+        match self.workspace.runtime(tab_id) {
+            Some(runtime) if matches!(runtime.mongo.schema, MongoSchemaState::Idle) => {}
             _ => return,
         }
-        let source = self.data_dictionary_mongo_source(&connection, &database, None);
+        // No session to read from (a connection that is not open): the results' own fields are all there is.
+        let mut source = match self.data_dictionary_mongo_source(&connection, &database, None) {
+            Ok(source) => source,
+            Err(_) => {
+                if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
+                    runtime.mongo.schema = MongoSchemaState::Failed;
+                }
+                return;
+            }
+        };
+        if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
+            runtime.mongo.schema = MongoSchemaState::Loading;
+        }
         let work = cx.background_executor().spawn(async move {
-            smol::unblock(move || {
-                let mut source = source?;
-                source.sample(&collection, crate::mongo_sample::DEFAULT_SIZE, &std::sync::atomic::AtomicBool::new(false))
-            })
-            .await
+            smol::unblock(move || source.sample(&collection, crate::mongo_sample::DEFAULT_SIZE, &std::sync::atomic::AtomicBool::new(false))).await
         });
         let task = cx.spawn(async move |this, cx| {
             let sample = work.await;
