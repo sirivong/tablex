@@ -264,3 +264,27 @@ fn the_monitoring_tables_show_a_plain_account_its_own_sessions_and_an_admin_all_
     let page = as_admin.run("DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = 2147483000").unwrap();
     assert_eq!(page.row_count, 0);
 }
+
+#[test]
+#[ignore = "needs TABLEX_TEST_FIREBIRD_USER_URI (an account that may do nothing by itself)"]
+fn a_plain_account_cancels_its_own_statement_with_the_servers_cancel_and_goes_on() {
+    use std::time::{Duration, Instant};
+    let ctx = load(&env_uri(USER_URI));
+    let mut conn = ok(ctx.connect());
+    for sql in [
+        "SELECT COUNT(*) FROM RDB$RELATION_FIELDS a, RDB$RELATION_FIELDS b, RDB$FIELDS c WHERE a.RDB$FIELD_POSITION + b.RDB$FIELD_POSITION + c.RDB$FIELD_TYPE < 0",
+        "EXECUTE BLOCK AS DECLARE VARIABLE i BIGINT = 0; BEGIN WHILE (i < 4000000000) DO i = i + 1; END",
+    ] {
+        let running = ok(conn.spawn_query(sql));
+        std::thread::sleep(Duration::from_millis(700));
+        let started = Instant::now();
+        conn.cancel(running.operation.id()).unwrap();
+        let (code, retryable, message) = rejected(conn.join(running, Duration::from_secs(15)));
+        assert_eq!((code.as_str(), retryable), ("query.cancelled", false), "{sql}: {message}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    }
+    assert_eq!(ok(conn.scalar("SELECT 1 FROM RDB$DATABASE")), "1", "the session goes on");
+    // A run that may not write, as an account that may not either.
+    let page = conn.open_page_with("SELECT 1 FROM RDB$DATABASE", 0, 10, json!({"read_only": true})).unwrap();
+    assert_eq!(page.row_count, 1);
+}
