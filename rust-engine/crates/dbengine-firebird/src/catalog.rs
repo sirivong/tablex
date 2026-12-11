@@ -252,7 +252,8 @@ pub(crate) fn column_info(row: &CatalogRow, dimensions: &HashMap<String, String>
     let (data_type, ddl_type) = if domain {
         (quote_domain(&field), quote_domain(&field))
     } else {
-        (format!("{plain}{bounds}"), format!("{with_charset}{bounds}"))
+        // The bounds follow the size, the character set follows the bounds: `VARCHAR(15)[1:5] CHARACTER SET UTF8`.
+        (format!("{plain}{bounds}"), format!("{plain}{bounds}{}", &with_charset[plain.len()..]))
     };
     let computed = raw_text(row, 13).map(|source| source.trim().to_owned()).filter(|source| !source.is_empty());
     let default_of = |index: usize| {
@@ -441,5 +442,21 @@ mod tests {
         );
         assert!(array.array);
         assert_eq!((array.data_type.as_str(), array.base_type.as_str()), ("INTEGER[1:3]", "ARRAY"));
+    }
+
+    #[test]
+    fn an_array_of_text_has_its_bounds_before_its_character_set() {
+        let mut bounds = HashMap::new();
+        bounds.insert("RDB$4".to_owned(), "[1:5]".to_owned());
+        // VARCHAR(15) of UTF8 (4 bytes a character), an array of five.
+        let names = column_info(
+            &row(&[
+                Some("NAMES"), Some("37"), Some("0"), Some("0"), Some("60"), Some("15"), None, Some("4"), None, None, None, None, None, None, None,
+                Some("RDB$4"), Some("1"), Some("UTF8"), Some("0"),
+            ]),
+            &bounds,
+        );
+        assert_eq!(names.data_type, "VARCHAR(15)[1:5]");
+        assert_eq!(names.ddl_type, "VARCHAR(15)[1:5] CHARACTER SET UTF8");
     }
 }
