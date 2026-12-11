@@ -201,7 +201,7 @@ mongo_view:
     vi: "Mảng chứa tất cả"
     zh-CN: 数组包含全部
   op_elem_match:
-    en: "Array element matches"
+    en: "Element matches"
     vi: "Phần tử mảng khớp"
     zh-CN: 数组元素匹配
   group_all:

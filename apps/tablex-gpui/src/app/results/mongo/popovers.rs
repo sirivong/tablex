@@ -531,12 +531,16 @@ impl AppRoot {
                         cx,
                     ))),
             )
-            .child(
+            .child(if mode == MongoFilterMode::ElemMatch {
+                // An array match has no value: its rules are below. The space keeps the columns of the rows aligned.
+                div().w(px(88.0)).flex_shrink_0().into_any_element()
+            } else {
                 div()
                     .debug_selector(move || format!("mongo-filter-type-control-{rule_id}"))
                     .flex_shrink_0()
-                    .child(self.render_mongo_filter_menu(tab_id, MongoFilterMenu::ValueType(rule_id), rule, Vec::new(), type_button, cx)),
-            );
+                    .child(self.render_mongo_filter_menu(tab_id, MongoFilterMenu::ValueType(rule_id), rule, Vec::new(), type_button, cx))
+                    .into_any_element()
+            });
         if let Some(value_editor) = value_editor {
             let editor = value_editor.clone();
             row = row.child(
@@ -554,6 +558,8 @@ impl AppRoot {
                         px(32.0),
                     )),
             );
+        } else if mode == MongoFilterMode::ElemMatch {
+            row = row.child(div().flex_1().min_w(px(80.0)));
         } else {
             row = row.child(
                 div()
@@ -568,7 +574,7 @@ impl AppRoot {
                     .border_color(theme::border())
                     .text_size(px(12.0))
                     .text_color(theme::text_muted())
-                    .child(if mode == MongoFilterMode::ElemMatch { t!("mongo_view.elem_match_hint") } else { t!("grid.no_value") }),
+                    .child(t!("grid.no_value")),
             );
         }
         if mode.is_text() {
