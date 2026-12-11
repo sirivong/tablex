@@ -351,6 +351,15 @@ command_palette:
       en: "Search what was run on every connection, and the calls MCP clients made"
       vi: "Tìm những gì đã chạy trên mọi kết nối, và các lời gọi của client MCP"
       zh-CN: 搜索所有连接上运行过的内容，以及 MCP 客户端发出的调用
+  dashboards:
+    title:
+      en: "Dashboards"
+      vi: "Dashboard"
+      zh-CN: 仪表盘
+    detail:
+      en: "Your dashboards: widgets that run saved read queries as charts, numbers and tables, with filters and refresh"
+      vi: "Các dashboard của bạn: widget chạy truy vấn đọc đã lưu thành biểu đồ, số và bảng, có bộ lọc và tự làm mới"
+      zh-CN: 你的仪表盘：以图表、数字和表格显示已保存只读查询的组件，带筛选器和自动刷新
   tasks:
     title:
       en: "Tasks"

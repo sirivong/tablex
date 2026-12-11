@@ -1,0 +1,495 @@
+// User dashboards: the real list, tab, widget editor, filters, refresh clock, drag and resize, against a scripted reader (a fake
+// that answers each statement from a table the tests move, counts how many run at once and can be held), and, at the end,
+// `#[ignore]`d live tests against real servers (see `TABLEX_TEST_*`).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::app::command_palette::StaticAction;
+use crate::app::user_dashboard::run::{Job, Runner, Shown, WidgetData};
+use crate::app::user_dashboard::view::{Status, UserDashboardView};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use engine_connect::dashboard::{Dashboard, Every, Filter, FilterKind, Store, Widget};
+
+#[derive(Default)]
+struct Fake {
+    statements: Mutex<Vec<String>>,
+    /// A run waits (until released or cancelled).
+    hold: AtomicBool,
+    running: AtomicUsize,
+    most_running: AtomicUsize,
+    cancelled: AtomicUsize,
+}
+
+impl Fake {
+    fn statements(&self) -> Vec<String> {
+        self.statements.lock().unwrap().clone()
+    }
+}
+
+fn orders_batch() -> RecordBatch {
+    let schema = Schema::new(vec![Field::new("day", DataType::Utf8, false), Field::new("orders", DataType::Int64, true)]);
+    let columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["mon", "tue", "wed"])), Arc::new(Int64Array::from(vec![3, 5, 4]))];
+    RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+}
+
+fn fake_runner(fake: Arc<Fake>) -> Runner {
+    Arc::new(move |job: Job| {
+        fake.statements.lock().unwrap().push(job.statement.clone());
+        let now = fake.running.fetch_add(1, Ordering::SeqCst) + 1;
+        fake.most_running.fetch_max(now, Ordering::SeqCst);
+        while fake.hold.load(Ordering::SeqCst) && !job.cancelled.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        fake.running.fetch_sub(1, Ordering::SeqCst);
+        if job.cancelled.load(Ordering::Relaxed) {
+            fake.cancelled.fetch_add(1, Ordering::SeqCst);
+            return Err("Cancelled.".to_owned());
+        }
+        if job.statement.contains("boom") {
+            return Err("relation \"boom\" does not exist".to_owned());
+        }
+        Ok(WidgetData::new(&job.widget, orders_batch(), &[None, None], false, 1, 512, &job.cancelled))
+    })
+}
+
+const PG: &str = crate::ui_fixture::POSTGRES_ID;
+
+/// The Postgres fixture app with the scripted reader in place of the driver.
+fn dash_app(cx: &mut TestAppContext) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext, Arc<Fake>) {
+    let (app, visual, _, _) = oa_pg(cx);
+    let fake = Arc::new(Fake::default());
+    app.update(visual, |this, _| {
+        // The Select of the widget editor starts on the first connection: the PostgreSQL one.
+        this.saved_connections.sort_by_key(|saved| saved.id.to_string() != PG);
+        this.user_dashboards.runner = Some(fake_runner(fake.clone()));
+    });
+    (app, visual, fake)
+}
+
+fn widget(title: &str, query: &str, view: &str, x: u32, y: u32) -> Widget {
+    let mut widget = Widget::new(title);
+    widget.connection = PG.into();
+    widget.database = "warehouse".into();
+    widget.query = query.into();
+    widget.view = view.into();
+    widget.columns.x = "day".into();
+    widget.columns.y = vec!["orders".into()];
+    widget.layout.x = x;
+    widget.layout.y = y;
+    widget
+}
+
+/// Writes a dashboard to the app's own folder and opens it.
+fn open_dashboard(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, dashboard: &Dashboard) -> (gpui::Entity<UserDashboardView>, Store, String) {
+    let data = crate::platform::app_data_dir().expect("a data dir");
+    let store = Store::general(&data);
+    let slug = store.create(dashboard).expect("the file is written");
+    let place = app.read_with(visual, |this, _| this.user_dashboard_places().into_iter().next().expect("the general place"));
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_user_dashboard(&place, &slug, window, cx)));
+    settle(visual);
+    let view = view_of(app, visual);
+    wait_ready(visual, &view);
+    (view, store, slug)
+}
+
+fn view_of(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) -> gpui::Entity<UserDashboardView> {
+    let view = app.read_with(visual, |this, _| this.user_dashboards.views.values().next().cloned().expect("a dashboard tab is open"));
+    view.update(visual, |view, _| view.window_active_for_test(true));
+    view
+}
+
+/// Waits until no widget is loading.
+fn wait_ready(visual: &mut gpui::VisualTestContext, view: &gpui::Entity<UserDashboardView>) {
+    let view = view.clone();
+    wait_until(visual, "the widgets to be read", |visual| {
+        view.read_with(visual, |view, _| {
+            let (running, waiting) = view.scheduler_busy();
+            running == 0 && waiting == 0 && view.dashboard().widgets.iter().all(|widget| !matches!(view.status_of(&widget.id), Some(Status::Loading) | Some(Status::Idle) | None))
+        })
+    });
+    settle(visual);
+}
+
+fn sample() -> Dashboard {
+    let mut dashboard = Dashboard::new("Sales overview");
+    dashboard.widgets.push(widget("Orders per day", "SELECT day, orders FROM sales", "bar", 0, 0));
+    dashboard
+}
+
+fn selector(prefix: &str, id: &str) -> &'static str {
+    Box::leak(format!("{prefix}-{id}").into_boxed_str())
+}
+
+// ---- the list and the tab -----------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_list_creates_opens_renames_duplicates_and_deletes_with_a_confirmation(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let data = crate::platform::app_data_dir().expect("a data dir");
+    let store = Store::general(&data);
+    // From the command palette's command.
+    visual.update(|window, cx| app.update(cx, |this, cx| StaticAction::Dashboards.run(this, window, cx)));
+    settle(visual);
+    assert!(visual.debug_bounds("udash-new-name").is_some() && visual.debug_bounds("udash-list").is_some(), "the list is open");
+    oa_type(visual, "udash-new-name", "Created by the list");
+    oa_click(visual, "udash-new");
+    let (kind, title) = app.read_with(visual, |this, _| {
+        let tab = this.workspace.active_tab().unwrap();
+        (tab.kind, tab.title.clone())
+    });
+    assert_eq!((kind, title.as_str()), (TabKind::UserDashboard, "Created by the list"));
+    assert!(visual.debug_bounds("udash-view").is_some());
+    let slug = store.list().iter().find(|entry| entry.name() == "Created by the list").expect("its file").slug().to_owned();
+    let file = std::fs::read_to_string(store.dir().join(format!("{slug}.toml"))).unwrap();
+    assert!(file.contains("format = 1"), "{file}");
+
+    // Back in the list: it is a row; Open shows the tab that is open; Duplicate adds a copy.
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_dashboards_dialog(window, cx)));
+    settle(visual);
+    let rows = |visual: &mut gpui::VisualTestContext| (0..8).filter(|index| visual.debug_bounds(selector("udash-row", &index.to_string())).is_some()).count();
+    assert_eq!(rows(visual), 1);
+    oa_click(visual, "udash-duplicate-0");
+    assert_eq!(rows(visual), 2, "the copy is listed");
+    assert!(store.list().iter().any(|entry| entry.name() == "Created by the list copy"));
+
+    // Delete asks first; Cancel keeps it, the confirmation deletes it and closes its tab.
+    oa_click(visual, "udash-delete-0");
+    assert!(store.list().len() >= 2, "nothing is deleted before the confirmation");
+    visual.simulate_keystrokes("escape");
+    settle(visual);
+    assert_eq!(store.list().len(), 2);
+    oa_click(visual, "udash-delete-0");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(store.list().len(), 1, "one file is gone");
+}
+
+#[gpui::test]
+fn a_dashboard_tab_runs_its_widgets_and_each_view_draws_what_it_is(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Views");
+    dashboard.widgets.push(widget("Line", "SELECT 1 AS line", "line", 0, 0));
+    dashboard.widgets.push(widget("Number", "SELECT 2 AS number", "number", 6, 0));
+    dashboard.widgets.push(widget("Table", "SELECT 3 AS table_view", "table", 0, 4));
+    dashboard.widgets.push(widget("Pie", "SELECT 4 AS pie", "pie", 6, 4));
+    dashboard.widgets[1].columns.value = "orders".into();
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let ids: Vec<String> = view.read_with(visual, |view, _| view.dashboard().widgets.iter().map(|widget| widget.id.clone()).collect());
+    assert_eq!(fake.statements().len(), 4, "one run per widget");
+    for (index, prefix) in [(0, "udash-chart"), (1, "udash-number"), (2, "udash-table"), (3, "udash-chart")] {
+        assert!(visual.debug_bounds(selector(prefix, &ids[index])).is_some(), "{prefix} of widget {index}");
+    }
+    let shown = view.read_with(visual, |view, _| view.data_of(&ids[1]).map(|data| matches!(&data.shown, Shown::Number(Some(text)) if text == "3")));
+    assert_eq!(shown, Some(true), "the number is the first row of its column");
+}
+
+#[gpui::test]
+fn a_widget_added_through_the_editor_runs_and_its_view_changes_with_the_real_select(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let (view, store, slug) = open_dashboard(&app, visual, &Dashboard::new("Editor test"));
+    oa_click(visual, "udash-edit-mode");
+    oa_click(visual, "udash-add-widget");
+    assert!(visual.debug_bounds("udash-field-query").is_some(), "the editor is open");
+    oa_type(visual, "udash-field-title", "Orders");
+    oa_type(visual, "udash-field-database", "warehouse");
+    click_selector(visual, "udash-field-query");
+    visual.simulate_input("SELECT day, orders FROM sales");
+    settle(visual);
+    // The view Select starts on Table: four steps up is Line.
+    pick_with_keys(visual, "udash-field-view", -4);
+    // Preview runs the query as the widget will.
+    oa_click(visual, "udash-preview");
+    wait_until(visual, "the preview", |visual| visual.debug_bounds("udash-preview-ready").is_some());
+    assert_eq!(fake.statements(), ["SELECT day, orders FROM sales"]);
+    oa_click(visual, "udash-editor-save");
+    wait_ready(visual, &view);
+    let id = view.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    assert!(visual.debug_bounds(selector("udash-chart", &id)).is_some(), "a line chart is drawn");
+    let saved = store.load(&slug).unwrap();
+    assert_eq!((saved.widgets[0].title.as_str(), saved.widgets[0].view.as_str(), saved.widgets[0].database.as_str()), ("Orders", "line", "warehouse"));
+    assert_eq!(saved.widgets[0].query, "SELECT day, orders FROM sales");
+
+    // Edit it: the same Select changes the view to Number; the widget is drawn as one.
+    oa_click(visual, selector("udash-edit", &id));
+    pick_with_keys(visual, "udash-field-view", -1);
+    oa_type(visual, "udash-field-value", "orders");
+    oa_click(visual, "udash-editor-save");
+    wait_ready(visual, &view);
+    assert!(visual.debug_bounds(selector("udash-number", &id)).is_some(), "now a number");
+    assert!(visual.debug_bounds(selector("udash-chart", &id)).is_none());
+    assert_eq!(store.load(&slug).unwrap().widgets[0].view, "number");
+    assert_eq!(fake.statements().len(), 3, "preview, first run, run after the edit");
+}
+
+#[gpui::test]
+fn a_statement_that_would_change_data_is_refused_in_that_widget_and_never_sent(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Guard");
+    dashboard.widgets.push(widget("Fine", "SELECT day, orders FROM sales", "table", 0, 0));
+    dashboard.widgets.push(widget("Delete", "DELETE FROM sales", "table", 6, 0));
+    dashboard.widgets.push(widget("Two", "SELECT 1; DROP TABLE sales", "table", 0, 4));
+    dashboard.widgets.push(widget("Into", "SELECT * INTO copy FROM sales", "table", 6, 4));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let ids: Vec<String> = view.read_with(visual, |view, _| view.dashboard().widgets.iter().map(|widget| widget.id.clone()).collect());
+    assert_eq!(fake.statements(), ["SELECT day, orders FROM sales"], "only the read reached the reader");
+    for id in &ids[1..] {
+        let failed = view.read_with(visual, |view, _| matches!(view.status_of(id), Some(Status::Failed(_))));
+        assert!(failed, "{id} is refused");
+        assert!(visual.debug_bounds(selector("udash-error", id)).is_some(), "the refusal is drawn in the widget");
+    }
+    assert!(visual.debug_bounds(selector("udash-table", &ids[0])).is_some(), "the others are drawn");
+}
+
+#[gpui::test]
+fn an_error_shows_in_its_widget_only_and_the_others_go_on(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Errors");
+    dashboard.widgets.push(widget("Good", "SELECT day, orders FROM sales", "bar", 0, 0));
+    dashboard.widgets.push(widget("Bad", "SELECT * FROM boom", "bar", 6, 0));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let ids: Vec<String> = view.read_with(visual, |view, _| view.dashboard().widgets.iter().map(|widget| widget.id.clone()).collect());
+    let statuses = view.read_with(visual, |view, _| (matches!(view.status_of(&ids[0]), Some(Status::Ready)), matches!(view.status_of(&ids[1]), Some(Status::Failed(why)) if why.contains("boom"))));
+    assert_eq!(statuses, (true, true));
+    assert!(visual.debug_bounds(selector("udash-chart", &ids[0])).is_some() && visual.debug_bounds(selector("udash-error", &ids[1])).is_some());
+}
+
+// ---- filters -----------------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn changing_a_filter_runs_again_only_the_widgets_that_use_it(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Filters");
+    let mut region = Filter::new("region", FilterKind::Choice);
+    region.default = "EU".into();
+    region.choices = vec!["EU".into(), "US".into(), "APAC".into()];
+    dashboard.filters.push(region);
+    dashboard.filters.push(Filter::new("min", FilterKind::Number));
+    dashboard.widgets.push(widget("Regional", "SELECT day, orders FROM sales WHERE region = :region", "bar", 0, 0));
+    dashboard.widgets.push(widget("Everything", "SELECT day, orders FROM sales", "bar", 6, 0));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    assert_eq!(fake.statements().len(), 2);
+    assert!(fake.statements().contains(&"SELECT day, orders FROM sales WHERE region = 'EU'".to_owned()), "{:?}", fake.statements());
+
+    // The real Select: open, one step down, Enter.
+    pick_with_keys(visual, "udash-filter-region", 1);
+    wait_ready(visual, &view);
+    assert_eq!(view.read_with(visual, |view, _| view.filter_value("region")).as_deref(), Some("US"));
+    let statements = fake.statements();
+    assert_eq!(statements.len(), 3, "one run: {statements:?}");
+    assert_eq!(statements[2], "SELECT day, orders FROM sales WHERE region = 'US'");
+
+    // A number typed and applied with Enter: no widget writes :min, so nothing runs.
+    click_selector(visual, "udash-filter-min");
+    visual.simulate_input("12");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(view.read_with(visual, |view, _| view.filter_value("min")).as_deref(), Some("12"));
+    assert_eq!(fake.statements().len(), 3);
+}
+
+#[gpui::test]
+fn a_filter_value_is_written_as_data_and_a_bad_one_stops_that_widget(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Binding");
+    dashboard.filters.push(Filter::new("who", FilterKind::Text));
+    dashboard.filters.push(Filter::new("min", FilterKind::Number));
+    dashboard.widgets.push(widget("Who", "SELECT day, orders FROM sales WHERE who = :who AND n >= :min", "bar", 0, 0));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let id = view.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    click_selector(visual, "udash-filter-who");
+    visual.simulate_input("x'; DROP TABLE sales; --");
+    visual.simulate_keystrokes("enter");
+    wait_ready(visual, &view);
+    let sent = fake.statements().last().cloned().unwrap();
+    assert!(sent.contains("who = 'x''; DROP TABLE sales; --'") && sent.contains("n >= NULL"), "{sent}");
+    click_selector(visual, "udash-filter-min");
+    visual.simulate_input("1 OR 1=1");
+    visual.simulate_keystrokes("enter");
+    wait_ready(visual, &view);
+    let failed = view.read_with(visual, |view, _| matches!(view.status_of(&id), Some(Status::Failed(why)) if why.contains("min")));
+    assert!(failed, "a number that is not one is refused");
+    assert_eq!(fake.statements().len(), 2, "and nothing was sent for it");
+}
+
+// ---- runs: cap, cancel, stale -------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn twelve_widgets_never_run_more_than_four_at_once_and_all_finish(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    fake.hold.store(true, Ordering::SeqCst);
+    let mut dashboard = Dashboard::new("Twelve");
+    for index in 0..12u32 {
+        dashboard.widgets.push(widget(&format!("W{index}"), &format!("SELECT {index}"), "bar", (index % 2) * 6, (index / 2) * 4));
+    }
+    let data = crate::platform::app_data_dir().expect("a data dir");
+    let store = Store::general(&data);
+    let slug = store.create(&dashboard).unwrap();
+    let place = app.read_with(visual, |this, _| this.user_dashboard_places().into_iter().next().unwrap());
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_user_dashboard(&place, &slug, window, cx)));
+    let view = view_of(&app, visual);
+    wait_until(visual, "four runs", |visual| fake.running.load(Ordering::SeqCst) == 4 && view.read_with(visual, |view, _| view.scheduler_busy() == (4, 8)));
+    assert_eq!(fake.running.load(Ordering::SeqCst), 4);
+    fake.hold.store(false, Ordering::SeqCst);
+    wait_ready(visual, &view);
+    assert_eq!(fake.most_running.load(Ordering::SeqCst), 4, "the cap held");
+    assert_eq!(fake.statements().len(), 12);
+}
+
+#[gpui::test]
+fn asking_again_cancels_the_run_in_flight_and_its_late_answer_is_dropped(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    fake.hold.store(true, Ordering::SeqCst);
+    let data = crate::platform::app_data_dir().expect("a data dir");
+    let store = Store::general(&data);
+    let slug = store.create(&sample()).unwrap();
+    let place = app.read_with(visual, |this, _| this.user_dashboard_places().into_iter().next().unwrap());
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_user_dashboard(&place, &slug, window, cx)));
+    let view = view_of(&app, visual);
+    wait_until(visual, "the first run", |visual| fake.running.load(Ordering::SeqCst) == 1 && view.read_with(visual, |view, _| view.scheduler_busy().0 == 1));
+    // Refresh now: the run in flight is cancelled, a new one is queued.
+    oa_click(visual, "udash-refresh-now");
+    wait_until(visual, "the cancel", |_| fake.cancelled.load(Ordering::SeqCst) == 1);
+    fake.hold.store(false, Ordering::SeqCst);
+    wait_ready(visual, &view);
+    let id = view.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    assert!(matches!(view.read_with(visual, |view, _| view.status_of(&id).map(|status| matches!(status, Status::Ready))), Some(true)), "the newest run's answer is shown, not the cancelled one's error");
+    assert_eq!(fake.statements().len(), 2);
+}
+
+// ---- refresh clock -----------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_refresh_menu_sets_the_clock_which_runs_what_is_due_and_pauses_while_hidden(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    let (view, store, slug) = open_dashboard(&app, visual, &sample());
+    assert!(!view.read_with(visual, |view, _| view.clock_running()), "off: no clock at all");
+    // The real Select: Off, 30 s, 1 min...
+    pick_with_keys(visual, "udash-refresh", 1);
+    assert_eq!(store.load(&slug).unwrap().every(), Every::S30, "the choice is in the file");
+    assert!(view.read_with(visual, |view, _| view.clock_running()));
+    let before = fake.statements().len();
+    // 31 seconds pass on the dashboard's clock: a tick runs the widget again.
+    view.update(visual, |view, cx| {
+        view.age_for_test(31);
+        view.tick_for_test(cx);
+    });
+    wait_ready(visual, &view);
+    assert_eq!(fake.statements().len(), before + 1);
+    // Another tab comes to the front: the next tick finds the dashboard hidden, drops the clock and runs nothing.
+    app.update(visual, |this, cx| {
+        this.workspace.open_tab("Elsewhere");
+        cx.notify();
+    });
+    settle(visual);
+    view.update(visual, |view, cx| {
+        view.age_for_test(120);
+        view.tick_for_test(cx);
+    });
+    settle(visual);
+    assert!(!view.read_with(visual, |view, _| view.clock_running()), "paused while hidden");
+    assert_eq!(fake.statements().len(), before + 1, "nothing ran while hidden");
+    // Back on screen: drawn again, the clock starts, and what is overdue runs at its next tick.
+    let tab_id = view.read_with(visual, |view, _| view.tab_id);
+    app.update(visual, |this, cx| this.activate_tab_ui(tab_id, cx));
+    settle(visual);
+    assert!(view.read_with(visual, |view, _| view.clock_running()), "running again");
+    view.update(visual, |view, cx| view.tick_for_test(cx));
+    wait_ready(visual, &view);
+    assert_eq!(fake.statements().len(), before + 2, "the overdue run happened once");
+}
+
+// ---- grid -------------------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn a_tile_is_moved_by_its_title_bar_and_resized_by_its_corner_and_the_file_follows(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Grid");
+    dashboard.widgets.push(widget("A", "SELECT 1", "table", 0, 0));
+    dashboard.widgets.push(widget("B", "SELECT 2", "table", 6, 0));
+    let (view, store, slug) = open_dashboard(&app, visual, &dashboard);
+    let ids: Vec<String> = view.read_with(visual, |view, _| view.dashboard().widgets.iter().map(|widget| widget.id.clone()).collect());
+    assert!(visual.debug_bounds(selector("udash-handle", &ids[0])).is_some());
+    oa_click(visual, "udash-edit-mode");
+    let grid = visual.debug_bounds("udash-grid").expect("the grid");
+    let column = f32::from(grid.size.width) / 12.0;
+
+    // Drag A's title bar two columns right and one row down: it lands on B, which is pushed below it.
+    let handle = visual.debug_bounds(selector("udash-handle", &ids[0])).unwrap().center() - gpui::point(gpui::px(30.0), gpui::px(0.0));
+    visual.simulate_mouse_down(handle, gpui::MouseButton::Left, Default::default());
+    for step in [3.0, 8.0, 14.0] {
+        visual.simulate_mouse_move(handle + gpui::point(gpui::px(step), gpui::px(0.0)), Some(gpui::MouseButton::Left), Default::default());
+    }
+    visual.simulate_mouse_move(handle + gpui::point(gpui::px(column * 6.0), gpui::px(0.0)), Some(gpui::MouseButton::Left), Default::default());
+    settle(visual);
+    assert!(view.read_with(visual, |view, _| view.drag_active()), "the drag started");
+    visual.simulate_mouse_up(handle + gpui::point(gpui::px(column * 6.0), gpui::px(0.0)), gpui::MouseButton::Left, Default::default());
+    settle(visual);
+    assert!(!view.read_with(visual, |view, _| view.drag_active()), "the drop ended the drag");
+    let moved = store.load(&slug).unwrap();
+    let place = |id: &str| moved.widgets.iter().find(|widget| widget.id == id).map(|widget| (widget.layout.x, widget.layout.y)).unwrap();
+    assert_eq!(place(&ids[0]), (6, 0), "A is where it was dropped");
+    assert_eq!(place(&ids[1]), (6, 4), "B was pushed below it");
+
+    // Resize A by its corner: two columns narrower.
+    let corner = visual.debug_bounds(selector("udash-resize", &ids[0])).unwrap().center();
+    visual.simulate_mouse_down(corner, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(corner + gpui::point(gpui::px(-6.0), gpui::px(0.0)), Some(gpui::MouseButton::Left), Default::default());
+    visual.simulate_mouse_move(corner + gpui::point(gpui::px(-column * 2.0), gpui::px(0.0)), Some(gpui::MouseButton::Left), Default::default());
+    visual.simulate_mouse_up(corner + gpui::point(gpui::px(-column * 2.0), gpui::px(0.0)), gpui::MouseButton::Left, Default::default());
+    settle(visual);
+    let resized = store.load(&slug).unwrap();
+    assert_eq!(resized.widgets.iter().find(|widget| widget.id == ids[0]).map(|widget| widget.layout.w), Some(4));
+
+    // Remove B: gone from the file, and the grid closes up.
+    oa_click(visual, selector("udash-remove", &ids[1]));
+    assert_eq!(store.load(&slug).unwrap().widgets.len(), 1);
+}
+
+// ---- the file ---------------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn a_newer_file_opens_read_only_and_a_broken_one_is_never_written_over(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let data = crate::platform::app_data_dir().expect("a data dir");
+    let store = Store::general(&data);
+    std::fs::create_dir_all(store.dir()).unwrap();
+    let newer = "format = 2\nname = \"From the future\"\nnew_key = 1\n[[widget]]\ntitle = \"W\"\nquery = \"SELECT 1\"\nconnection = \"22222222-2222-4222-8222-222222222222\"\n";
+    std::fs::write(store.dir().join("future.toml"), newer).unwrap();
+    let place = app.read_with(visual, |this, _| this.user_dashboard_places().into_iter().next().unwrap());
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_user_dashboard(&place, "future", window, cx)));
+    settle(visual);
+    let view = view_of(&app, visual);
+    assert!(view.read_with(visual, |view, _| view.read_only()));
+    // Edit mode is refused, and nothing a click can do writes the file.
+    oa_click(visual, "udash-edit-mode");
+    assert!(!view.read_with(visual, |view, _| view.edit_mode()));
+    pick_with_keys(visual, "udash-refresh", 1);
+    assert_eq!(std::fs::read_to_string(store.dir().join("future.toml")).unwrap(), newer);
+
+    // A file that does not parse: shown with the reason, never overwritten.
+    let broken = "name = \"half\n[[widget\n";
+    std::fs::write(store.dir().join("broken.toml"), broken).unwrap();
+    visual.update(|window, cx| app.update(cx, |this, cx| this.open_user_dashboard(&place, "broken", window, cx)));
+    settle(visual);
+    assert!(visual.debug_bounds("udash-subtitle").is_some());
+    assert_eq!(std::fs::read_to_string(store.dir().join("broken.toml")).unwrap(), broken);
+}
+
+#[gpui::test]
+fn the_dashboard_exports_as_svg_and_png_with_every_widget(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Export <me>");
+    dashboard.widgets.push(widget("Chart", "SELECT 1", "bar", 0, 0));
+    dashboard.widgets.push(widget("Number", "SELECT 2", "number", 6, 0));
+    dashboard.widgets.push(widget("Rows", "SELECT 3", "table", 0, 4));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let svg = view.read_with(visual, |view, _| view.svg());
+    assert!(roxmltree::Document::parse(&svg).is_ok(), "well-formed XML");
+    for needle in ["Export &lt;me&gt;", "Chart", "Number", "Rows", "mon"] {
+        assert!(svg.contains(needle), "{needle}");
+    }
+    let png = crate::app::results::diagram::export::rasterize(&svg).expect("the PNG renders");
+    assert_eq!(&png[1..4], b"PNG");
+}

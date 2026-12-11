@@ -33,7 +33,7 @@ use std::rc::Rc;
 mod plots;
 mod view;
 
-pub(in crate::app) use view::plain_bars;
+pub(in crate::app) use view::{chart_body, plain_bars};
 
 /// Rows looked at to decide whether the category repeats (Sum instead of None by default).
 const REPEAT_SAMPLE_ROWS: usize = 2_000;
@@ -93,7 +93,7 @@ pub(in crate::app) struct ChartScene {
 }
 
 impl ChartScene {
-    fn new(model: Arc<ChartModel>) -> Self {
+    pub(in crate::app) fn new(model: Arc<ChartModel>) -> Self {
         let (axis_labels, drawn) = match &model.data {
             chart_data::ChartData::Categories(categories) => (
                 categories.labels.iter().map(|label| axis_label(label)).collect(),

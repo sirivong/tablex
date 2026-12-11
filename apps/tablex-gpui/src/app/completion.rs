@@ -72,8 +72,14 @@ struct CaretStop {
 impl TabCompletion {
     /// Provider for the `role` editor of `tab`, created from the root's context.
     pub(super) fn for_tab(cx: &gpui::Context<AppRoot>, tab: u64, role: Role) -> Self {
+        Self::for_root(cx.entity().downgrade(), tab, role)
+    }
+
+    /// [`Self::for_tab`] from a handle on the root, for an editor that is not built in the root's own context (the tab may be a
+    /// detached one: see `AppRoot::completion_tabs`).
+    pub(super) fn for_root(root: WeakEntity<AppRoot>, tab: u64, role: Role) -> Self {
         Self {
-            root: cx.entity().downgrade(),
+            root,
             tab,
             role,
             editor: None,
@@ -690,7 +696,7 @@ fn suggest(
     at: Snapshot<'_>,
 ) -> Option<(Vec<CompletionItem>, Warm)> {
     let Snapshot { text, cursor, base, rope, manual } = at;
-    let tab = root.workspace.tab(tab_id)?;
+    let tab = root.workspace.tab(tab_id).or_else(|| root.completion_tabs.get(&tab_id))?;
     let kind = root
         .saved_connections
         .iter()

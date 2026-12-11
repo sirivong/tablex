@@ -14,6 +14,15 @@ use crate::sql_account::catalog::{self, AccountCatalog, CatalogSession, Privileg
 use crate::sql_account::{AccountEngine, AccountId};
 use crate::sql_ddl::dialect_in_mode;
 
+/// What [`DriverCatalog::query_batch`] read.
+pub(in crate::app) struct RowsRead {
+    pub(in crate::app) batch: arrow_array::RecordBatch,
+    /// The driver's type name of each column.
+    pub(in crate::app) types: Vec<Option<String>>,
+    /// The driver stopped at the row limit: there are more.
+    pub(in crate::app) truncated: bool,
+}
+
 /// The most rows one catalog query returns (the roles of a server, the tables the editor lists).
 const ROW_LIMIT: u64 = 50_000;
 
@@ -175,6 +184,44 @@ impl DriverCatalog {
     /// A runner for one request of the driver that does not borrow the session (a GridFS transfer runs for as long as the file takes).
     pub(in crate::app) fn gridfs_runner(&self) -> Result<engine_driver_host::QueryRunner, ReadError> {
         self.session.query_runner().map_err(|error| failure(&error))
+    }
+
+    /// One read of any kind of connection as a typed batch (a user dashboard's widget): `kind` is the driver's query kind (`sql`,
+    /// `redis.command`, `mongo_script`, `mongo_aggregate`), `payload` its payload. `started` is handed a function that cancels
+    /// the read (callable from any thread) before it is sent. Blocking.
+    #[allow(clippy::too_many_arguments)] // the fields of one driver query request
+    pub(in crate::app) fn query_batch(
+        &mut self,
+        kind: &str,
+        database: Option<String>,
+        object: Option<String>,
+        limit: u64,
+        payload: serde_json::Value,
+        started: Option<&dyn Fn(CancelOperation)>,
+    ) -> Result<RowsRead, ReadError> {
+        let operation = self.session.begin_operation().map_err(|error| failure(&error))?;
+        if let (Some(started), Some(handle)) = (started, &self.handle) {
+            let (handle, connection_id, operation_id) = (std::sync::Arc::clone(handle), self.session.connection_id(), operation.id());
+            started(std::sync::Arc::new(move || {
+                let _ = handle.cancel_operation(connection_id, &engine_driver_api::CancelRequest { operation_id });
+            }));
+        }
+        let request = QueryRequest { kind: kind.into(), operation_id: operation.id(), database, object, offset: 0, limit, payload };
+        let json = serde_json::to_string(&request).map_err(|error| ReadError::Malformed(error.to_string()))?;
+        let page = self.session.open_query(&json).map_err(|error| failure(&error))?;
+        let types: Vec<Option<String>> = page.columns.iter().map(|column| Some(column.data_type.clone()).filter(|name| !name.is_empty())).collect();
+        let read = (|| {
+            if kind.starts_with("mongo") {
+                let lease = self.session.acquire_page(page.page_id, 0, page.row_count).map_err(|error| ReadError::Malformed(error.to_string()))?;
+                let source = crate::grid_bson::BsonGridSource::new(lease, page.columns.clone(), page.row_count);
+                return source.to_record_batch().ok_or_else(|| ReadError::Malformed("the documents have no fields".into()));
+            }
+            let lease = self.session.acquire_arrow_page(page.page_id, 0, page.row_count).map_err(|error| ReadError::Malformed(error.to_string()))?;
+            // SAFETY: the lease holds the Arrow C Data pair the driver exported for this page; import consumes it once.
+            unsafe { lease.into_record_batch() }.map(|imported| imported.batch).map_err(|error| ReadError::Malformed(error.to_string()))
+        })();
+        let _ = self.session.release_page(page.page_id);
+        Ok(RowsRead { batch: read?, types, truncated: page.flags.truncated })
     }
 
     /// Runs one statement and drops what it answers (a `KILL`, a `pg_cancel_backend`).

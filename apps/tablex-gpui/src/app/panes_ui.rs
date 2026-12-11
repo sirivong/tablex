@@ -316,6 +316,7 @@ impl AppRoot {
         let process_list = (tab.kind == TabKind::ProcessList).then(|| self.process_lists.get(&tab_id).cloned()).flatten();
         let gridfs = (tab.kind == TabKind::GridFs).then(|| self.gridfs_views.get(&tab_id).cloned()).flatten();
         let dashboard = (tab.kind == TabKind::Dashboard).then(|| self.dashboards.get(&tab_id).cloned()).flatten();
+        let user_dashboard = (tab.kind == TabKind::UserDashboard).then(|| self.user_dashboards.views.get(&tab_id).cloned()).flatten();
         let redis_slowlog = (tab.kind == TabKind::RedisSlowlog).then(|| self.redis_slowlogs.get(&tab_id).cloned()).flatten();
         let redis_pubsub = (tab.kind == TabKind::RedisPubSub).then(|| self.redis_pubsubs.get(&tab_id).cloned()).flatten();
         let schema_compare = (tab.kind == TabKind::SchemaCompare).then(|| self.schema_compares.get(&tab_id).cloned()).flatten();
@@ -504,6 +505,7 @@ impl AppRoot {
         let process_list = process_list.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let gridfs = gridfs.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let dashboard = dashboard.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
+        let user_dashboard = user_dashboard.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let redis_slowlog = redis_slowlog.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let redis_pubsub = redis_pubsub.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
         let schema_compare = schema_compare.map(|view| div().flex_1().min_h_0().min_w_0().child(view));
@@ -613,6 +615,7 @@ impl AppRoot {
             .children(process_list)
             .children(gridfs)
             .children(dashboard)
+            .children(user_dashboard)
             .children(redis_slowlog)
             .children(redis_pubsub)
             .children(schema_compare)

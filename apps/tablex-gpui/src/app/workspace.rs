@@ -538,6 +538,7 @@ impl AppRoot {
         self.process_lists.remove(&tab_id);
         self.gridfs_views.remove(&tab_id);
         self.dashboards.remove(&tab_id);
+        self.user_dashboards.views.remove(&tab_id);
         self.redis_slowlogs.remove(&tab_id);
         self.redis_pubsubs.remove(&tab_id);
         self.schema_compares.remove(&tab_id);
@@ -934,6 +935,7 @@ impl AppRoot {
             | TabKind::Accounts
             | TabKind::ProcessList
             | TabKind::Dashboard
+            | TabKind::UserDashboard
             | TabKind::RedisSlowlog
             | TabKind::RedisPubSub
             | TabKind::ErrorLog
@@ -1122,7 +1124,7 @@ impl AppRoot {
                     None => return Reopened::Skipped,
                 }
             }
-            TabKind::Welcome | TabKind::Query | TabKind::Connection | TabKind::Diagram | TabKind::Source | TabKind::DataDictionary | TabKind::Compare | TabKind::Results | TabKind::CellDetail => return Reopened::Skipped,
+            TabKind::Welcome | TabKind::Query | TabKind::Connection | TabKind::Diagram | TabKind::Source | TabKind::DataDictionary | TabKind::Compare | TabKind::Results | TabKind::CellDetail | TabKind::UserDashboard => return Reopened::Skipped,
         }
         // An opener that refuses (the connection is not open) tells why and opens nothing.
         if singleton || self.workspace.tabs().len() > tabs { Reopened::Back } else { Reopened::Refused }

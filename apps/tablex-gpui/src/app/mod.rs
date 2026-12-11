@@ -109,6 +109,7 @@ mod params;
 mod gridfs;
 mod process_list;
 mod dashboard;
+mod user_dashboard;
 mod recovery;
 mod redis;
 mod redis_pubsub;
@@ -310,6 +311,9 @@ pub struct AppRoot {
     gridfs_views: gridfs::GridFsViews,
     /// The tab of each connection's Server Dashboard.
     dashboards: dashboard::DashboardViews,
+    /// The user dashboards' tabs' views, and the detached tabs the completion of their widget editors reads.
+    user_dashboards: user_dashboard::UserDashboardsUi,
+    completion_tabs: HashMap<u64, crate::workspace::Tab>,
     /// Test double: where the Server Dashboard tabs get their session and their clock from.
     #[cfg(test)]
     dashboard_injected: Option<Arc<dashboard::Injected>>,
@@ -693,6 +697,8 @@ impl AppRoot {
             process_lists: HashMap::new(),
             gridfs_views: HashMap::new(),
             dashboards: HashMap::new(),
+            user_dashboards: user_dashboard::UserDashboardsUi::default(),
+            completion_tabs: HashMap::new(),
             #[cfg(test)]
             dashboard_injected: None,
             redis_slowlogs: HashMap::new(),
@@ -1185,6 +1191,10 @@ mod tests {
         use super::*;
         include!("tests/dashboard.rs");
         include!("tests/live_verify_firebird_user_dashboard.rs");
+    }
+    mod user_dashboard_ui {
+        use super::*;
+        include!("tests/user_dashboard.rs");
     }
     mod server_tools_coverage_ui {
         use super::*;

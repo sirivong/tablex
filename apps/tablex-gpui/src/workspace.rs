@@ -64,6 +64,9 @@ pub enum TabKind {
     /// The live charts of a connection's server (one tab per connection): the connection is in the tab's identity fields; the charts
     /// are a `DashboardView` entity of the app. Never persisted: the history is a live read of the server and stays in memory.
     Dashboard,
+    /// A user's dashboard (a grid of saved read queries): its file is in the tab's view, not in the tab's identity. Never
+    /// persisted: it reads again when it is opened.
+    UserDashboard,
     /// The slowlog of a Redis server (one tab per connection): the connection is in the tab's identity fields; the list is a
     /// `RedisSlowlogView` entity of the app. Never persisted: it is a live read of the server.
     RedisSlowlog,
@@ -207,6 +210,16 @@ pub struct TabMetadata {
 }
 
 impl Tab {
+    /// A tab that is in no workspace: what the completion of an editor that is not a tab's (a dashboard widget's) reads the
+    /// connection, database and language from.
+    pub fn detached(id: u64, connection_id: &str, database: &str, query_mode: Option<crate::query_mode::QueryMode>) -> Self {
+        let mut tab = Self::new(id, TabKind::Query, String::new());
+        tab.connection_id = connection_id.to_owned();
+        tab.database = database.to_owned();
+        tab.query_mode = query_mode;
+        tab
+    }
+
     fn new(id: u64, kind: TabKind, title: String) -> Self {
         Self {
             id,
@@ -786,7 +799,7 @@ fn session_tab(tab: &Tab) -> Option<crate::gpui_session::SessionTab> {
         // Singleton utility tab; reopened on demand.
         TabKind::DriverManager | TabKind::Settings => return None,
         // A wizard over a file and a load in flight: nothing to restore.
-        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
+        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::UserDashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
     };
     Some(SessionTab {
         kind: kind.into(),
@@ -1197,6 +1210,11 @@ impl WorkspaceState {
             return id;
         }
         self.open_tab_with_kind(TabKind::History, title.to_string())
+    }
+
+    /// Opens a tab for a user dashboard (the caller looks for the one already open).
+    pub fn open_user_dashboard_tab(&mut self, title: &str) -> u64 {
+        self.open_tab_with_kind(TabKind::UserDashboard, title.to_string())
     }
 
     /// Opens the Tasks tab, or shows the one that is open.

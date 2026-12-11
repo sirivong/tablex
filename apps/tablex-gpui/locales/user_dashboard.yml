@@ -1,5 +1,301 @@
 _version: 2
 user_dashboard:
+  menu:
+    en: "Dashboards"
+    vi: "Dashboard"
+    zh-CN: "仪表盘"
+  general:
+    en: "General"
+    vi: "Chung"
+    zh-CN: "常规"
+  new:
+    en: "New"
+    vi: "Tạo"
+    zh-CN: "新建"
+  new_placeholder:
+    en: "Name of a new dashboard"
+    vi: "Tên dashboard mới"
+    zh-CN: "新仪表盘的名称"
+  open:
+    en: "Open"
+    vi: "Mở"
+    zh-CN: "打开"
+  rename:
+    en: "Rename"
+    vi: "Đổi tên"
+    zh-CN: "重命名"
+  rename_title:
+    en: "Rename dashboard"
+    vi: "Đổi tên dashboard"
+    zh-CN: "重命名仪表盘"
+  duplicate:
+    en: "Duplicate"
+    vi: "Nhân bản"
+    zh-CN: "创建副本"
+  delete:
+    en: "Delete"
+    vi: "Xoá"
+    zh-CN: "删除"
+  save:
+    en: "Save"
+    vi: "Lưu"
+    zh-CN: "保存"
+  delete_title:
+    en: "Delete dashboard?"
+    vi: "Xoá dashboard?"
+    zh-CN: "删除仪表盘？"
+  delete_confirm:
+    en: "The dashboard \"%{name}\" and its file are deleted. Its queries are not run again."
+    vi: "Dashboard \"%{name}\" và tệp của nó sẽ bị xoá. Các truy vấn của nó sẽ không chạy nữa."
+    zh-CN: "仪表盘“%{name}”及其文件将被删除，其查询不会再运行。"
+  copy_name:
+    en: "%{name} copy"
+    vi: "%{name} (bản sao)"
+    zh-CN: "%{name} 副本"
+  name_needed:
+    en: "Give the dashboard a name."
+    vi: "Hãy đặt tên cho dashboard."
+    zh-CN: "请为仪表盘命名。"
+  no_place:
+    en: "There is no folder to keep dashboards in."
+    vi: "Không có thư mục để lưu dashboard."
+    zh-CN: "没有可保存仪表盘的文件夹。"
+  none_yet:
+    en: "No dashboards yet. Type a name above and press New."
+    vi: "Chưa có dashboard nào. Nhập tên ở trên rồi nhấn Tạo."
+    zh-CN: "还没有仪表盘。请在上方输入名称并点击新建。"
+  widgets_count:
+    en: "%{count} widgets"
+    vi: "%{count} widget"
+    zh-CN: "%{count} 个组件"
+  newer_format:
+    en: "This dashboard was made by a newer tablex: it is open read-only."
+    vi: "Dashboard này do bản tablex mới hơn tạo: chỉ mở ở chế độ chỉ đọc."
+    zh-CN: "此仪表盘由更新版本的 tablex 创建：仅以只读方式打开。"
+  not_saved_broken:
+    en: "The file cannot be read, so nothing is saved over it."
+    vi: "Không đọc được tệp nên sẽ không ghi đè lên nó."
+    zh-CN: "无法读取该文件，因此不会覆盖它。"
+  too_many_widgets:
+    en: "A dashboard holds at most %{max} widgets."
+    vi: "Một dashboard chứa tối đa %{max} widget."
+    zh-CN: "一个仪表盘最多包含 %{max} 个组件。"
+  loading:
+    en: "Loading…"
+    vi: "Đang tải…"
+    zh-CN: "加载中…"
+  cancelled:
+    en: "Cancelled."
+    vi: "Đã huỷ."
+    zh-CN: "已取消。"
+  window_closing:
+    en: "The window is closing."
+    vi: "Cửa sổ đang đóng."
+    zh-CN: "窗口正在关闭。"
+  truncated:
+    en: "The first %{rows} rows (the row limit of this widget)."
+    vi: "%{rows} dòng đầu (giới hạn dòng của widget này)."
+    zh-CN: "前 %{rows} 行（此组件的行数上限）。"
+  refresh_every:
+    en: "Refresh"
+    vi: "Làm mới"
+    zh-CN: "刷新"
+  refresh_now:
+    en: "Refresh now"
+    vi: "Làm mới ngay"
+    zh-CN: "立即刷新"
+  every_off:
+    en: "Off"
+    vi: "Tắt"
+    zh-CN: "关闭"
+  follow_dashboard:
+    en: "Follow the dashboard"
+    vi: "Theo dashboard"
+    zh-CN: "跟随仪表盘"
+  filters:
+    en: "Filters"
+    vi: "Bộ lọc"
+    zh-CN: "筛选器"
+  filters_title:
+    en: "Dashboard filters"
+    vi: "Bộ lọc của dashboard"
+    zh-CN: "仪表盘筛选器"
+  filters_hint:
+    en: "A query writes a filter as :name (SQL) or ${name} (MongoDB, Redis); a date range is :name_from and :name_to. An empty number or date is NULL. Several choices are separated by commas."
+    vi: "Truy vấn viết bộ lọc là :name (SQL) hoặc ${name} (MongoDB, Redis); khoảng ngày là :name_from và :name_to. Số hoặc ngày để trống là NULL. Các lựa chọn cách nhau bằng dấu phẩy."
+    zh-CN: "查询中以 :name（SQL）或 ${name}（MongoDB、Redis）引用筛选器；日期范围为 :name_from 和 :name_to。空的数字或日期为 NULL。多个选项用逗号分隔。"
+  filter_name:
+    en: "Name"
+    vi: "Tên"
+    zh-CN: "名称"
+  filter_default:
+    en: "Default"
+    vi: "Mặc định"
+    zh-CN: "默认值"
+  filter_choices:
+    en: "Choices (comma separated)"
+    vi: "Lựa chọn (cách nhau bằng dấu phẩy)"
+    zh-CN: "选项（以逗号分隔）"
+  filter_name_invalid:
+    en: "\"%{name}\" is not a usable filter name: use letters, digits and _ (not starting with a digit), and each name once."
+    vi: "\"%{name}\" không dùng được làm tên bộ lọc: dùng chữ, số và _ (không bắt đầu bằng số), và mỗi tên một lần."
+    zh-CN: "“%{name}”不能作为筛选器名称：请使用字母、数字和 _（不能以数字开头），且名称不能重复。"
+  add_filter:
+    en: "Add filter"
+    vi: "Thêm bộ lọc"
+    zh-CN: "添加筛选器"
+  kind_text:
+    en: "Text"
+    vi: "Văn bản"
+    zh-CN: "文本"
+  kind_number:
+    en: "Number"
+    vi: "Số"
+    zh-CN: "数字"
+  kind_date:
+    en: "Date"
+    vi: "Ngày"
+    zh-CN: "日期"
+  kind_date_range:
+    en: "Date range"
+    vi: "Khoảng ngày"
+    zh-CN: "日期范围"
+  kind_choice:
+    en: "Choice"
+    vi: "Lựa chọn"
+    zh-CN: "选项"
+  edit:
+    en: "Edit"
+    vi: "Sửa"
+    zh-CN: "编辑"
+  done:
+    en: "Done"
+    vi: "Xong"
+    zh-CN: "完成"
+  add_widget:
+    en: "Add widget"
+    vi: "Thêm widget"
+    zh-CN: "添加组件"
+  edit_widget:
+    en: "Edit widget"
+    vi: "Sửa widget"
+    zh-CN: "编辑组件"
+  remove_widget:
+    en: "Remove widget"
+    vi: "Gỡ widget"
+    zh-CN: "移除组件"
+  new_widget:
+    en: "New widget"
+    vi: "Widget mới"
+    zh-CN: "新组件"
+  widget_title:
+    en: "Widget"
+    vi: "Widget"
+    zh-CN: "组件"
+  field_title:
+    en: "Title"
+    vi: "Tiêu đề"
+    zh-CN: "标题"
+  field_connection:
+    en: "Connection"
+    vi: "Kết nối"
+    zh-CN: "连接"
+  field_database:
+    en: "Database"
+    vi: "Cơ sở dữ liệu"
+    zh-CN: "数据库"
+  field_query:
+    en: "Query (a read: SQL, a MongoDB find or aggregate, a Redis read command)"
+    vi: "Truy vấn (chỉ đọc: SQL, find hoặc aggregate của MongoDB, lệnh đọc của Redis)"
+    zh-CN: "查询（只读：SQL、MongoDB 的 find 或 aggregate、Redis 读取命令）"
+  field_view:
+    en: "View"
+    vi: "Kiểu hiển thị"
+    zh-CN: "视图"
+  field_value:
+    en: "Value column"
+    vi: "Cột giá trị"
+    zh-CN: "数值列"
+  field_limit:
+    en: "Row limit"
+    vi: "Giới hạn dòng"
+    zh-CN: "行数上限"
+  field_refresh:
+    en: "Refresh"
+    vi: "Làm mới"
+    zh-CN: "刷新"
+  view_number:
+    en: "Number"
+    vi: "Số"
+    zh-CN: "数字"
+  view_table:
+    en: "Table"
+    vi: "Bảng"
+    zh-CN: "表格"
+  preview:
+    en: "Preview"
+    vi: "Xem trước"
+    zh-CN: "预览"
+  preview_hint:
+    en: "Preview runs the query as the widget will, with the filters' current values."
+    vi: "Xem trước chạy truy vấn như widget sẽ chạy, với giá trị hiện tại của các bộ lọc."
+    zh-CN: "预览会按组件的方式运行查询，使用筛选器的当前值。"
+  preview_rows:
+    en: "%{rows} rows in %{ms} ms"
+    vi: "%{rows} dòng trong %{ms} ms"
+    zh-CN: "%{rows} 行，用时 %{ms} ms"
+  title_needed:
+    en: "Give the widget a title."
+    vi: "Hãy đặt tiêu đề cho widget."
+    zh-CN: "请为组件设置标题。"
+  pick_connection:
+    en: "Pick a connection."
+    vi: "Hãy chọn một kết nối."
+    zh-CN: "请选择连接。"
+  limit_invalid:
+    en: "The row limit is a whole number from 1 to %{max}."
+    vi: "Giới hạn dòng là số nguyên từ 1 đến %{max}."
+    zh-CN: "行数上限为 1 到 %{max} 之间的整数。"
+  connection_missing:
+    en: "The connection of this widget no longer exists."
+    vi: "Kết nối của widget này không còn tồn tại."
+    zh-CN: "此组件的连接已不存在。"
+  connection_closed:
+    en: "The connection is not open: open it, then refresh."
+    vi: "Kết nối chưa mở: hãy mở rồi làm mới."
+    zh-CN: "连接未打开：请先打开，然后刷新。"
+  driver_too_old:
+    en: "The driver of this connection is too old for dashboards; update it in the Driver Manager."
+    vi: "Driver của kết nối này quá cũ để dùng với dashboard; hãy cập nhật trong Driver Manager."
+    zh-CN: "此连接的驱动版本太旧，不支持仪表盘；请在驱动管理器中更新。"
+  refuse_script:
+    en: "A widget runs one statement."
+    vi: "Một widget chỉ chạy một câu lệnh."
+    zh-CN: "一个组件只能运行一条语句。"
+  refuse_write:
+    en: "A widget only reads: %{why}"
+    vi: "Widget chỉ đọc: %{why}"
+    zh-CN: "组件只能读取：%{why}"
+  refuse_not_select:
+    en: "A widget only reads: this statement is not a plain SELECT."
+    vi: "Widget chỉ đọc: câu lệnh này không phải SELECT thường."
+    zh-CN: "组件只能读取：此语句不是普通的 SELECT。"
+  refuse_empty:
+    en: "The query is empty."
+    vi: "Truy vấn đang trống."
+    zh-CN: "查询为空。"
+  refuse_mongo:
+    en: "A widget runs one find or one read-only aggregate."
+    vi: "Một widget chạy một find hoặc một aggregate chỉ đọc."
+    zh-CN: "一个组件只能运行一个 find 或一个只读 aggregate。"
+  refuse_redis:
+    en: "A widget only reads: this Redis command is not a read command."
+    vi: "Widget chỉ đọc: lệnh Redis này không phải lệnh đọc."
+    zh-CN: "组件只能读取：此 Redis 命令不是读取命令。"
+  refuse_redis_script:
+    en: "A widget runs one Redis command."
+    vi: "Một widget chạy một lệnh Redis."
+    zh-CN: "一个组件只能运行一条 Redis 命令。"
   bind_unknown:
     en: "The query uses %{name}, which is not a filter of this dashboard."
     vi: "Truy vấn dùng %{name}, không phải là bộ lọc của dashboard này."

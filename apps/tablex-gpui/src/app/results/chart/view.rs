@@ -83,9 +83,8 @@ fn slices(scene: &ChartScene) -> &[Slice] {
 }
 
 /// The official chart (or the custom plot) for the scene, filling its parent.
-fn plot_element(scene: &Rc<ChartScene>, tab_id: u64, cx: &App) -> AnyElement {
+fn plot_element(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> AnyElement {
     let model: &ChartModel = &scene.model;
-    let id: ElementId = ElementId::from(("chart-plot-element", tab_id));
     match model.kind {
         ChartKind::Pie => {
             let colors: Vec<Hsla> = {
@@ -328,7 +327,7 @@ impl AppRoot {
         let body = match &outcome {
             None => message(&t!("chart.preparing"), false),
             Some(Err(issue)) => message(&issue.to_string(), !matches!(issue, ChartIssue::Cancelled)),
-            Some(Ok(scene)) => chart_body(scene, tab_id, cx),
+            Some(Ok(scene)) => chart_body(scene, ElementId::from(("chart-plot-element", tab_id)), cx),
         };
 
         let notes: Vec<String> = match &outcome {
@@ -386,7 +385,7 @@ fn message(text: &str, warning: bool) -> Div {
 }
 
 /// The plot filling the pane, and the legend under it.
-fn chart_body(scene: &Rc<ChartScene>, tab_id: u64, cx: &mut Context<AppRoot>) -> Div {
+pub(in crate::app) fn chart_body(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> Div {
     let model = &scene.model;
     let names = model.series_names();
     let legend = (names.len() > 1 || model.kind == ChartKind::Pie).then(|| {
@@ -435,7 +434,7 @@ fn chart_body(scene: &Rc<ChartScene>, tab_id: u64, cx: &mut Context<AppRoot>) ->
                 .min_h_0()
                 .relative()
                 .debug_selector(|| "chart-plot".into())
-                .child(div().absolute().top_0().left_0().right_0().bottom_0().child(plot_element(scene, tab_id, cx))),
+                .child(div().absolute().top_0().left_0().right_0().bottom_0().child(plot_element(scene, id, cx))),
         )
         .children(legend)
 }
