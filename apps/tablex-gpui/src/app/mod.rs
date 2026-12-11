@@ -1137,6 +1137,8 @@ mod tests {
     include!("tests/live_verify_firebird.rs");
     include!("tests/live_verify_firebird_flows.rs");
     include!("tests/live_verify_firebird_3b.rs");
+    include!("tests/live_verify_firebird_employee.rs");
+    include!("tests/live_verify_firebird_user.rs");
     include!("tests/sql_table.rs");
     include!("tests/sql_filter.rs");
     include!("tests/sql_columns.rs");
@@ -1161,6 +1163,7 @@ mod tests {
     mod process_list_ui {
         use super::*;
         include!("tests/process_list.rs");
+        include!("tests/live_verify_firebird_user_process_list.rs");
     }
     mod redis_panels_ui {
         use super::*;
@@ -1169,6 +1172,7 @@ mod tests {
     mod dashboard_ui {
         use super::*;
         include!("tests/dashboard.rs");
+        include!("tests/live_verify_firebird_user_dashboard.rs");
     }
     mod server_tools_coverage_ui {
         use super::*;
