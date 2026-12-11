@@ -142,10 +142,30 @@ pub struct ServerQuirks {
     /// The server takes no `LIMIT .. OFFSET ..` on a subquery with a column alias list (QuestDB): a read is not wrapped to be paged,
     /// it runs as written and the rows before the page are skipped here.
     pub no_subquery_paging: bool,
+    /// openGauss (a PostgreSQL 9.2 fork, told by the v2 driver from `version()` when it connects, never by the app): no
+    /// `relispartition`, `attgenerated`, `attidentity`, `WITH ORDINALITY` or `conparentid`; [`Self::adapt`] writes them the way it has them.
+    pub open_gauss: bool,
 }
 
 const TRIGGER_DEFINITION: &str = "pg_get_triggerdef(trigger_class.oid, true)";
 const GENERATED_COLUMN: &str = "a.attgenerated <> ''";
+
+/// What [`ServerQuirks::adapt`] writes differently for openGauss: `(PostgreSQL's, openGauss's)`. A generated column is a
+/// `pg_attrdef` row with `adgencol = 's'`; the position of a key column is an index of the key array, not `WITH ORDINALITY`.
+const OPEN_GAUSS_REWRITES: [(&str, &str); 6] = [
+    (GENERATED_COLUMN, "COALESCE(ad.adgencol = 's', false)"),
+    ("a.attidentity <> '' OR ", ""),
+    ("NOT COALESCE(c.relispartition, false)", "true"),
+    (
+        "unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)",
+        "(SELECT con.conkey[i] AS attnum, i AS ord FROM generate_series(1, array_length(con.conkey, 1)) AS i) AS k",
+    ),
+    (
+        "unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)",
+        "(SELECT con.confkey[i] AS attnum, i AS ord FROM generate_series(1, array_length(con.confkey, 1)) AS i) AS k",
+    ),
+    ("AND con.conparentid = 0", "AND true"),
+];
 
 impl ServerQuirks {
     /// `sql` for this server: a catalog statement with what the server lacks taken out.
@@ -159,6 +179,13 @@ impl ServerQuirks {
         }
         if self.no_generated_columns && text.contains(GENERATED_COLUMN) {
             text = text.replace(GENERATED_COLUMN, "false").into();
+        }
+        if self.open_gauss {
+            for (postgres, open_gauss) in OPEN_GAUSS_REWRITES {
+                if text.contains(postgres) {
+                    text = text.replace(postgres, open_gauss).into();
+                }
+            }
         }
         text
     }
@@ -1976,6 +2003,33 @@ mod tests {
         assert_eq!(ServerQuirks::from_ids(["from-the-future"]), ServerQuirks::default());
     }
 
+    /// openGauss has no `relispartition`, `attgenerated`, `attidentity`, `WITH ORDINALITY` or `conparentid`; the statements that use
+    /// them are written the way it has them, and a real PostgreSQL's are the very strings it always got (no copy is made).
+    #[test]
+    fn opengauss_gets_the_catalog_statements_it_can_run() {
+        let plain = ServerQuirks::default();
+        let og = ServerQuirks { open_gauss: true, ..plain };
+        let statements = [
+            POSTGRES_TABLE_COLUMNS_SQL,
+            POSTGRES_PROPS_CONSTRAINTS_SQL,
+            POSTGRES_PROPS_FOREIGN_KEYS_SQL,
+            POSTGRES_PROPS_REFERENCES_SQL,
+        ];
+        for sql in statements {
+            assert!(matches!(plain.adapt(sql), std::borrow::Cow::Borrowed(same) if std::ptr::eq(same, sql)), "PostgreSQL: {sql}");
+            let adapted = og.adapt(sql);
+            for missing in ["relispartition", "attgenerated", "attidentity", "WITH ORDINALITY", "conparentid"] {
+                assert!(!adapted.contains(missing), "{missing} left in {adapted}");
+            }
+        }
+        let columns = og.adapt(POSTGRES_TABLE_COLUMNS_SQL);
+        assert!(columns.contains("COALESCE(ad.adgencol = 's', false) AS is_generated"), "{columns}");
+        assert!(columns.contains("COALESCE(pg_get_expr(ad.adbin, ad.adrelid) LIKE 'nextval(%', false) AS auto_increment"), "{columns}");
+        let keys = og.adapt(POSTGRES_PROPS_FOREIGN_KEYS_SQL);
+        assert!(keys.contains("array_length(con.conkey, 1)") && keys.contains("array_length(con.confkey, 1)"), "{keys}");
+        assert!(keys.contains("JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum"), "{keys}");
+    }
+
     #[test]
     fn a_server_without_a_catalog_feature_gets_the_statement_without_it() {
         let plain = ServerQuirks::default();
@@ -2186,6 +2240,9 @@ impl PostgresConn {
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&schema, &table];
         let triggers_sql = self.quirks.adapt(POSTGRES_TABLE_TRIGGERS_SQL);
         let columns_sql = self.quirks.adapt(POSTGRES_TABLE_COLUMNS_SQL);
+        let constraints_sql = self.quirks.adapt(POSTGRES_PROPS_CONSTRAINTS_SQL);
+        let foreign_keys_sql = self.quirks.adapt(POSTGRES_PROPS_FOREIGN_KEYS_SQL);
+        let references_sql = self.quirks.adapt(POSTGRES_PROPS_REFERENCES_SQL);
         let fail = |error: tokio_postgres::Error| postgres_error_detail(&error);
 
         let (
@@ -2200,9 +2257,9 @@ impl PostgresConn {
         ) = tokio::try_join!(
             client.query_opt(POSTGRES_PROPS_OBJECT_SQL, params),
             client.query(&*columns_sql, params),
-            client.query(POSTGRES_PROPS_CONSTRAINTS_SQL, params),
-            client.query(POSTGRES_PROPS_FOREIGN_KEYS_SQL, params),
-            client.query(POSTGRES_PROPS_REFERENCES_SQL, params),
+            client.query(&*constraints_sql, params),
+            client.query(&*foreign_keys_sql, params),
+            client.query(&*references_sql, params),
             client.query(POSTGRES_PROPS_INDEXES_SQL, params),
             client.query(&*triggers_sql, params),
             client.query(POSTGRES_PROPS_COLUMN_COMMENTS_SQL, params),

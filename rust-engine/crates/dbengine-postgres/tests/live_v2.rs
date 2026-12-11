@@ -4776,3 +4776,272 @@ fn schema_properties_equal_describe_object() {
         .unwrap_err();
     assert_eq!(rejected_code(&bad), "navigator.bad_request");
 }
+
+// ---------------------------------------------------------------------------
+// openGauss (a PostgreSQL 9.2 fork: the driver tells it from `version()` and writes its catalog statements the way it has them)
+// ---------------------------------------------------------------------------
+
+/// A dedicated openGauss server (an `openGauss-lite` or `opengauss/opengauss` container; the user `gaussdb`, whose objects
+/// land in the schema `gaussdb`, creates the tests' own schemas):
+/// `postgres://gaussdb:<password>@127.0.0.1:5432/postgres?sslmode=disable`. Run with
+/// `TABLEX_TEST_OPENGAUSS_URI=... cargo test -p dbengine-postgres --features abi-v2 --test live_v2 opengauss -- --ignored`.
+fn opengauss_uri() -> String {
+    std::env::var("TABLEX_TEST_OPENGAUSS_URI")
+        .unwrap_or_else(|_| panic!("set TABLEX_TEST_OPENGAUSS_URI (an openGauss server, user gaussdb)"))
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn opengauss_sidebar_lists_every_kind_and_describes_a_table() {
+    use engine_driver_kit::api::sql::{SchemaObjectRef, SchemaObjectSource};
+    let uri = opengauss_uri();
+    let mut h = Harness::new(&uri);
+    assert!(h.scalar("SELECT version()").to_lowercase().contains("opengauss"), "not an openGauss server");
+    h.exec("CREATE TABLE {s}.parent (id bigint PRIMARY KEY, label text UNIQUE)");
+    h.exec(
+        "CREATE TABLE {s}.child (id serial PRIMARY KEY, parent_id bigint NOT NULL REFERENCES {s}.parent(id) ON DELETE CASCADE,
+            qty int CHECK (qty > 0), note text DEFAULT 'n', twice int GENERATED ALWAYS AS (qty * 2) STORED)",
+    );
+    h.exec("CREATE INDEX child_note_idx ON {s}.child USING btree (note)");
+    h.exec("COMMENT ON TABLE {s}.child IS 'a child'");
+    h.exec("COMMENT ON COLUMN {s}.child.note IS 'the note'");
+    h.exec("CREATE FUNCTION {s}.audit() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql");
+    h.exec("CREATE TRIGGER child_audit AFTER INSERT OR UPDATE ON {s}.child FOR EACH ROW EXECUTE PROCEDURE {s}.audit()");
+    h.exec("CREATE FUNCTION {s}.add(a int, b int) RETURNS int AS $$ SELECT a + b $$ LANGUAGE sql");
+    h.exec("CREATE FUNCTION {s}.add(a text, b text) RETURNS text AS $$ SELECT a || b $$ LANGUAGE sql");
+    h.exec("CREATE PROCEDURE {s}.touch(n int) AS BEGIN NULL; END");
+    h.exec("CREATE VIEW {s}.child_v AS SELECT id FROM {s}.child");
+    h.exec("CREATE MATERIALIZED VIEW {s}.totals AS SELECT qty FROM {s}.child");
+    h.exec("CREATE SEQUENCE {s}.ticket_seq INCREMENT BY 5 START WITH 100 MINVALUE 100 MAXVALUE 1000 CACHE 3 CYCLE");
+    h.exec("CREATE TYPE {s}.mood AS ENUM ('sad', 'it''s ok', 'happy')");
+    h.exec("CREATE TYPE {s}.pair AS (a int, b text)");
+    h.exec("CREATE DOMAIN {s}.positive AS int CONSTRAINT positive_check CHECK (VALUE > 0)");
+    let schema = h.schema.clone();
+    let database = h.scalar("SELECT current_database()");
+
+    // Databases, schemas, and the objects of a schema in native order.
+    let databases = h.nav(json!({"parent":null,"database":null,"payload":null,"cursor":null,"limit":100}));
+    assert!(names(&databases).contains(&database), "{:?}", names(&databases));
+    let database_node = databases.nodes.iter().find(|n| n.label == database).unwrap();
+    let schemas = h.nav(json!({
+        "parent": database_node.id, "database": database, "payload": database_node.payload, "cursor": null, "limit": 500
+    }));
+    assert!(names(&schemas).contains(&schema), "{:?}", names(&schemas));
+    let schema_node = schemas.nodes.iter().find(|n| n.label == schema).unwrap();
+    let objects_request = |filter: Option<&str>, cursor: Option<&str>, limit: u64| {
+        let mut payload = json!({"database": database, "schema": schema, "exclude_partitions": true});
+        if let Some(filter) = filter {
+            payload["filter"] = json!(filter);
+        }
+        json!({"parent": schema_node.id, "database": database, "payload": payload, "cursor": cursor, "limit": limit})
+    };
+    let all = h.nav(objects_request(None, None, 100));
+    let kinds: Vec<(&str, &str)> = all.nodes.iter().map(|n| (n.kind.as_str(), n.label.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [("materialized_view", "totals"), ("table", "child"), ("table", "parent"), ("view", "child_v")],
+        "the implicit sequence and the indexes are not tables"
+    );
+    assert_eq!(names(&h.nav(objects_request(Some("CHILD"), None, 100))), ["child", "child_v"]);
+    let first = h.nav(objects_request(None, None, 3));
+    let second = h.nav(objects_request(None, first.next_cursor.as_deref(), 3));
+    assert_eq!([names(&first), names(&second)].concat(), names(&all));
+
+    // The columns of a table (the per-table list) and of the whole schema (one page after another) say the same.
+    let child = all.nodes.iter().find(|n| n.label == "child").unwrap();
+    let columns = h.nav(json!({"parent": child.id, "database": database, "payload": child.payload, "cursor": null, "limit": 100}));
+    assert_eq!(names(&columns), ["id", "parent_id", "qty", "note", "twice"]);
+    assert_eq!(columns.nodes[0].payload["primary_key"], true);
+    assert_eq!(columns.nodes[0].payload["auto_increment"], true);
+    assert_eq!(columns.nodes[3].payload["default_expression"], "'n'::text");
+    assert_eq!(columns.nodes[4].payload["is_generated"], true, "{}", columns.nodes[4].payload);
+    assert_eq!(columns.nodes[3].payload["is_generated"], false);
+    let mut whole = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = h.nav(json!({
+            "parent": null, "database": database,
+            "payload": {"database": database, "schema": schema, "columns": true}, "cursor": cursor, "limit": 4
+        }));
+        whole.extend(page.nodes.into_iter().map(|node| {
+            let column: SqlColumnNode = serde_json::from_value(node.payload).unwrap();
+            (column.object.object, column.column)
+        }));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let child_columns: Vec<&str> = whole.iter().filter(|(table, _)| table == "child").map(|(_, column)| column.as_str()).collect();
+    assert_eq!(child_columns, ["id", "parent_id", "qty", "note", "twice"]);
+    assert!(whole.iter().any(|(table, column)| table == "totals" && column == "qty"), "{whole:?}");
+
+    // Properties of a table: keys, foreign keys, indexes, triggers, the DDL.
+    let described = h.session.describe_object(&json!({"schema": schema, "object": "child"})).expect("describe child");
+    let typed: TableProperties = serde_json::from_value(described.clone()).expect("typed TableProperties");
+    assert_eq!(typed.columns.len(), 5);
+    assert_eq!(described["columns"][0]["auto_increment"], true);
+    assert_eq!(described["columns"][4]["is_generated"], true);
+    assert_eq!(described["columns"][3]["comment"], "the note");
+    let keys: Vec<(&str, &str)> =
+        described["keys"].as_array().unwrap().iter().map(|k| (k["kind"].as_str().unwrap(), k["name"].as_str().unwrap())).collect();
+    assert_eq!(keys[0], ("primary_key", "child_pkey"));
+    assert!(keys.iter().any(|(kind, _)| *kind == "check"), "{keys:?}");
+    assert_eq!(described["keys"][0]["columns"], json!(["id"]));
+    let fks = described["foreign_keys"].as_array().unwrap();
+    assert_eq!(fks.len(), 1, "{fks:?}");
+    assert_eq!(fks[0]["columns"], json!(["parent_id"]));
+    assert_eq!(fks[0]["referenced_table"], format!("{schema}.parent"));
+    assert_eq!(fks[0]["referenced_columns"], json!(["id"]));
+    assert_eq!(fks[0]["on_delete"], "CASCADE");
+    let indexes = described["indexes"].as_array().unwrap();
+    let note_index = indexes.iter().find(|i| i["name"] == "child_note_idx").expect("index");
+    assert_eq!((note_index["method"].as_str(), &note_index["columns"]), (Some("btree"), &json!(["note"])));
+    assert!(indexes.iter().any(|i| i["primary"] == true));
+    assert_eq!(described["triggers"][0]["name"], "child_audit");
+    assert_eq!(described["triggers"][0]["timing"], "AFTER");
+    let ddl = described["ddl"].as_str().unwrap();
+    assert!(ddl.starts_with(&format!("CREATE TABLE \"{schema}\".\"child\" (")) && ddl.contains("CREATE INDEX child_note_idx"), "{ddl}");
+    // The table the foreign key points at lists who points at it.
+    let parent = h.session.describe_object(&json!({"schema": schema, "object": "parent"})).expect("describe parent");
+    assert_eq!(parent["references"].as_array().unwrap().len(), 1, "{}", parent["references"]);
+    assert_eq!(parent["references"][0]["table"], format!("{schema}.child"));
+    // A view describes through its definition; the schema-wide properties page lists every table-like object.
+    let view = h.session.describe_object(&json!({"schema": schema, "object": "child_v"})).expect("describe view");
+    assert!(view["ddl"].as_str().unwrap().starts_with(&format!("CREATE VIEW \"{schema}\".\"child_v\" AS")));
+    let properties = h.nav(json!({
+        "parent": null, "database": database,
+        "payload": {"database": database, "schema": schema, "properties": true}, "cursor": null, "limit": 50
+    }));
+    assert_eq!(properties.nodes.len(), 4);
+    let error = h.session.describe_object(&json!({"schema": schema, "object": "nope"})).expect_err("missing");
+    assert_eq!(rejected_code(&error), "describe.not_found");
+
+    // Functions (overloads), procedures, triggers, sequences, types and a materialized view: listed, each with its source.
+    let list = |h: &mut Harness, kind: &str| {
+        let payload = json!({"database": database, "schema": schema, "kind": kind});
+        h.nav(json!({"parent": schema_node.id, "database": database, "payload": payload, "cursor": null, "limit": 100}))
+    };
+    let source_of = |h: &mut Harness, node: &engine_driver_kit::api::NavigatorNode| -> String {
+        let described = h.session.describe_object(&node.payload).unwrap_or_else(|error| panic!("{}: {error}", node.label));
+        serde_json::from_value::<SchemaObjectSource>(described).expect("typed source").source
+    };
+    let functions = list(&mut h, "function");
+    assert_eq!(names(&functions), ["add(integer, integer)", "add(text, text)", "audit()"]);
+    let ints = source_of(&mut h, &functions.nodes[0]);
+    assert!(ints.contains("a integer, b integer") && ints.contains("SELECT a + b") && ints.ends_with(';'), "{ints}");
+    assert!(source_of(&mut h, &functions.nodes[1]).contains("a || b"));
+    assert!(source_of(&mut h, &functions.nodes[2]).contains("audit"), "a function without arguments has its source too");
+    let procedures = list(&mut h, "procedure");
+    assert_eq!(names(&procedures), ["touch(integer)"]);
+    assert!(source_of(&mut h, &procedures.nodes[0]).contains("CREATE OR REPLACE PROCEDURE"));
+    let triggers = list(&mut h, "trigger");
+    assert_eq!(names(&triggers), ["child_audit on child"]);
+    assert!(source_of(&mut h, &triggers.nodes[0]).starts_with("CREATE TRIGGER child_audit AFTER INSERT OR UPDATE ON"));
+    let sequences = list(&mut h, "sequence");
+    assert_eq!(names(&sequences), ["child_id_seq", "ticket_seq"], "the serial column's own sequence is listed as well");
+    let ticket = source_of(&mut h, &sequences.nodes[1]);
+    assert!(
+        ticket.contains("INCREMENT BY 5 MINVALUE 100 MAXVALUE 1000 START WITH 100 CACHE 3 CYCLE;") && ticket.contains("ticket_seq"),
+        "{ticket}"
+    );
+    let types = list(&mut h, "type");
+    assert_eq!(names(&types), ["mood", "pair", "positive"]);
+    assert!(source_of(&mut h, &types.nodes[0]).ends_with("AS ENUM ('sad', 'it''s ok', 'happy');"));
+    assert!(source_of(&mut h, &types.nodes[1]).contains("a integer"));
+    assert!(source_of(&mut h, &types.nodes[2]).contains("CONSTRAINT positive_check CHECK ((VALUE > 0))"));
+    let matviews = list(&mut h, "materialized_view");
+    assert_eq!(names(&matviews), ["totals"]);
+    let reference = SchemaObjectRef {
+        database: Some(database.clone()),
+        schema: Some(schema.clone()),
+        kind: engine_driver_kit::api::sql::SchemaObjectKind::MaterializedView,
+        name: "totals".into(),
+        arguments: None,
+        table: None,
+        identity: None,
+    };
+    let described = h.session.describe_object(&serde_json::to_value(&reference).unwrap()).expect("matview source");
+    let matview = serde_json::from_value::<SchemaObjectSource>(described).unwrap().source;
+    assert!(matview.starts_with("CREATE MATERIALIZED VIEW") && matview.contains("SELECT") && matview.ends_with(';'), "{matview}");
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn opengauss_browse_edit_round_trip_and_cancel() {
+    let uri = opengauss_uri();
+    let mut h = Harness::new(&uri);
+    h.exec("CREATE TABLE {s}.items (id serial PRIMARY KEY, name text, qty int NOT NULL DEFAULT 0, price numeric(10,2), at timestamptz)");
+    h.exec("INSERT INTO {s}.items (name, qty) VALUES ('one', 1), ('two', 2), ('three', 3)");
+    let schema = h.schema.clone();
+    let identity = serde_json::to_value(SqlTableIdentity { schema: Some(schema.clone()) }).unwrap();
+    let change = |op: &str, key: Value, values: Value| json!({"op": op, "key": key, "values": values});
+
+    // Browse: a page, then the next one.
+    let (page, batch) = h.query("SELECT id, name FROM {s}.items ORDER BY id", 0, 2);
+    assert_eq!((page.row_count, text(&batch, 1, 0).as_str()), (2, "one"));
+    let (page, batch) = h.query("SELECT id, name FROM {s}.items ORDER BY id", 2, 2);
+    assert_eq!((page.row_count, text(&batch, 1, 0).as_str()), (1, "three"));
+
+    // Edit round trip: update, insert (reporting the key the server made), delete; a failing batch rolls back.
+    let updated = h
+        .mutate("update", Some("items"), identity.clone(), change("update", json!({"id": 2}), json!({"name": "dos", "price": 12.5})))
+        .expect("update");
+    assert_eq!(updated.affected_rows, 1);
+    assert_eq!(h.scalar("SELECT name || ':' || price::text FROM {s}.items WHERE id = 2"), "dos:12.50");
+    let inserted = h
+        .mutate(
+            "batch",
+            Some("items"),
+            identity.clone(),
+            json!({"changes": [{"op": "insert", "values": {"name": "four", "at": "2024-01-02 03:04:05+00"}}], "report_inserted_keys": true}),
+        )
+        .expect("insert");
+    assert_eq!(inserted.affected_rows, 1);
+    assert_eq!(inserted.inserted_keys.len(), 1, "{:?}", inserted.inserted_keys);
+    let key = inserted.inserted_keys[0]["id"].as_str().expect("a key").to_owned();
+    assert_eq!(h.scalar(&format!("SELECT name FROM {{s}}.items WHERE id = {key}")), "four");
+    let deleted = h
+        .mutate("delete", Some("items"), identity.clone(), change("delete", json!({"id": key.parse::<i64>().unwrap()}), json!({})))
+        .expect("delete");
+    assert_eq!(deleted.affected_rows, 1);
+    let error = h
+        .mutate(
+            "batch",
+            Some("items"),
+            identity.clone(),
+            json!({"changes": [
+                change("update", json!({"id": 1}), json!({"name": "CHANGED"})),
+                change("update", json!({"id": 999}), json!({"name": "nobody"}))
+            ]}),
+        )
+        .expect_err("the second change affects no row");
+    assert_eq!(rejected_code(&error), "mutation.no_rows_affected");
+    assert_eq!(h.scalar("SELECT name FROM {s}.items WHERE id = 1"), "one", "the batch rolled back");
+
+    // A mutation inside a user transaction joins it through a savepoint and leaves the commit to the user.
+    h.exec("BEGIN");
+    h.mutate("update", Some("items"), identity.clone(), change("update", json!({"id": 3}), json!({"name": "tres"}))).expect("joined");
+    h.exec("ROLLBACK");
+    assert_eq!(h.scalar("SELECT name FROM {s}.items WHERE id = 3"), "three", "the user's rollback undid it");
+
+    // Explain reads as the plan the app shows: JSON, one document.
+    let (_, plan) = h.query("EXPLAIN (FORMAT JSON) SELECT * FROM {s}.items WHERE id = 1", 0, 10);
+    let plan = cell_string(&plan, 0, 0);
+    assert!(plan.contains("\"Plan\"") && plan.contains("\"Node Type\""), "{plan}");
+
+    // Cancel: a running query stops quickly, and the connection stays usable.
+    let operation = h.session.begin_operation().unwrap();
+    let id = operation.id();
+    let runner = h.session.query_runner().unwrap();
+    let request = sleep_request(id, 10);
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || runner.open_query(&request));
+    std::thread::sleep(Duration::from_millis(400));
+    h.handle.cancel_operation(h.session.connection_id(), &CancelRequest { operation_id: id }).expect("cancel_operation");
+    let error = worker.join().expect("query thread").expect_err("cancelled query fails");
+    assert_eq!(rejected_code(&error), "query.cancelled", "{error}");
+    assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
+    drop(operation);
+    assert_eq!(h.scalar("SELECT (41 + 1)::text"), "42");
+}

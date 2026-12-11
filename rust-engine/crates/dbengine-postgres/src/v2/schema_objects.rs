@@ -19,12 +19,17 @@
 //! lookup uses their OIDs (`proargtypes::text`, carried as the reference's
 //! `identity`), which a changed `search_path` cannot alter.
 //!
+//! openGauss (a PostgreSQL 9.2 fork, told by `version()` when the session opens) has `prokind`, procedures and sequences as
+//! relations of one row, but no `pg_sequence`, no `pg_class.relispopulated`, and a `pg_get_functiondef` that returns a row set
+//! (`headerlines`, `definition`); it has its own statements below.
+//!
 //! Server versions: PostgreSQL 11 added `prokind` and procedures; before it
 //! aggregates are `proisagg` and there are no procedures. `pg_sequence` is 10+; an
 //! older server lists no sequences. Both are chosen from `server_version_num`
 //! (see [`Catalog`]).
 
 use crate::db::postgres::{pg_like_contains_pattern, v2_error_detail, PostgresConn};
+use crate::db::sql_builder::quote_qualified_table;
 use engine_driver_kit::api::sql::{SchemaObjectKind, SchemaObjectRef};
 use engine_driver_kit::api::NavigatorNode;
 use serde_json::Value;
@@ -35,6 +40,20 @@ const FUNCTIONS_SQL: &str = "SELECT p.proname::text, oidvectortypes(p.proargtype
      JOIN pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = $1
        AND p.prokind::text = ANY($5)
+       AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                       WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+       AND ($2::text IS NULL OR p.proname ILIKE $2::text)
+     ORDER BY p.proname, 2
+     LIMIT $3 OFFSET $4";
+
+/// openGauss: `prokind` has `f` and `p` only, aggregates are `proisagg` (and counted as `f`); a function without arguments has
+/// no printed types at all in a database of Oracle compatibility (where an empty string is NULL).
+const OPEN_GAUSS_FUNCTIONS_SQL: &str = "SELECT p.proname::text, oidvectortypes(p.proargtypes)::text, NULL::text, p.proargtypes::text
+     FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = $1
+       AND p.prokind::text = ANY($5)
+       AND NOT p.proisagg
        AND NOT EXISTS (SELECT 1 FROM pg_depend d
                        WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
        AND ($2::text IS NULL OR p.proname ILIKE $2::text)
@@ -96,6 +115,16 @@ const FUNCTION_SOURCE_SQL: &str = "SELECT pg_get_functiondef(p.oid)
        AND (p.proargtypes::text = $3::text
             OR ($3::text IS NULL AND oidvectortypes(p.proargtypes) = $4::text))
        AND p.prokind::text = ANY($5)";
+
+/// openGauss (`$1`..`$5` as above): `pg_get_functiondef` is a row set.
+const OPEN_GAUSS_FUNCTION_SOURCE_SQL: &str = "SELECT (SELECT definition FROM pg_get_functiondef(p.oid))
+     FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = $1 AND p.proname = $2
+       AND (p.proargtypes::text = $3::text
+            OR ($3::text IS NULL AND oidvectortypes(p.proargtypes) = $4::text))
+       AND p.prokind::text = ANY($5)
+       AND NOT p.proisagg";
 
 /// PostgreSQL before 11 (`$1`..`$4` as above, no kind).
 const LEGACY_FUNCTION_SOURCE_SQL: &str = "SELECT pg_get_functiondef(p.oid)
@@ -168,16 +197,29 @@ const MATERIALIZED_VIEW_SOURCE_SQL: &str = "SELECT format(E'CREATE MATERIALIZED 
      JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'";
 
-/// What the connected server's catalogs have, from `server_version_num`.
+/// openGauss has no `relispopulated`: a materialized view is printed without its `WITH [NO] DATA`.
+const OPEN_GAUSS_MATERIALIZED_VIEW_SOURCE_SQL: &str = "SELECT format(E'CREATE MATERIALIZED VIEW %I.%I AS\\n%s;',
+         n.nspname, c.relname,
+         rtrim(pg_get_viewdef(c.oid, true), E';\\n '))
+     FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'";
+
+/// What the connected server's catalogs have, from `server_version_num`, and whether it is openGauss (which says 9.2 and has more).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Catalog(u32);
+pub(crate) struct Catalog(u32, bool);
 
 impl Catalog {
     const PG_10: u32 = 100_000;
     const PG_11: u32 = 110_000;
 
+    #[cfg(test)]
     pub(crate) fn new(server_version_num: u32) -> Self {
-        Self(server_version_num)
+        Self(server_version_num, false)
+    }
+
+    fn open_gauss(self) -> bool {
+        self.1
     }
 
     /// The version in the numeric form the host keeps (`server_version` of the connect reply, MySQL's:
@@ -195,12 +237,12 @@ impl Catalog {
         }
     }
 
-    /// `prokind` and procedures (11+).
+    /// `prokind` and procedures (11+; openGauss has them too).
     fn has_prokind(self) -> bool {
-        self.0 >= Self::PG_11
+        self.0 >= Self::PG_11 || self.open_gauss()
     }
 
-    /// `pg_sequence` (10+): the only way to print a sequence's options.
+    /// `pg_sequence` (10+): the only way to print a sequence's options (openGauss keeps them in the sequence itself).
     fn has_sequence_catalog(self) -> bool {
         self.0 >= Self::PG_10
     }
@@ -209,10 +251,11 @@ impl Catalog {
     /// cannot print them) and the page is empty.
     fn listing(self, kind: SchemaObjectKind) -> Option<&'static str> {
         match kind {
+            SchemaObjectKind::Function | SchemaObjectKind::Procedure if self.open_gauss() => Some(OPEN_GAUSS_FUNCTIONS_SQL),
             SchemaObjectKind::Function if self.has_prokind() => Some(FUNCTIONS_SQL),
             SchemaObjectKind::Function => Some(LEGACY_FUNCTIONS_SQL),
             SchemaObjectKind::Procedure => self.has_prokind().then_some(FUNCTIONS_SQL),
-            SchemaObjectKind::Sequence => self.has_sequence_catalog().then_some(SEQUENCES_SQL),
+            SchemaObjectKind::Sequence => (self.has_sequence_catalog() || self.open_gauss()).then_some(SEQUENCES_SQL),
             SchemaObjectKind::Trigger => Some(TRIGGERS_SQL),
             SchemaObjectKind::Type => Some(TYPES_SQL),
             // Table-like (listed with the tables and views) or MySQL's.
@@ -224,21 +267,22 @@ impl Catalog {
     fn function_source(self, kind: SchemaObjectKind) -> Option<&'static str> {
         match kind {
             SchemaObjectKind::Procedure if !self.has_prokind() => None,
+            _ if self.open_gauss() => Some(OPEN_GAUSS_FUNCTION_SOURCE_SQL),
             _ if self.has_prokind() => Some(FUNCTION_SOURCE_SQL),
             _ => Some(LEGACY_FUNCTION_SOURCE_SQL),
         }
     }
 }
 
-/// `server_version_num` of the server behind `client`.
-async fn catalog(client: &tokio_postgres::Client) -> Result<Catalog, String> {
+/// `server_version_num` of the server behind `client`; `open_gauss` is what the connection learned of it when it opened.
+async fn catalog(client: &tokio_postgres::Client, open_gauss: bool) -> Result<Catalog, String> {
     let row = client
         .query_one("SHOW server_version_num", &[])
         .await
         .map_err(|error| v2_error_detail(&error))?;
     let text: String = row.try_get(0).map_err(|error| error.to_string())?;
     text.parse::<u32>()
-        .map(Catalog::new)
+        .map(|version| Catalog(version, open_gauss))
         .map_err(|_| format!("unreadable server_version_num `{text}`"))
 }
 
@@ -246,7 +290,7 @@ async fn catalog(client: &tokio_postgres::Client) -> Result<Catalog, String> {
 /// `None` when it cannot be read: the connection works without it.
 pub(crate) async fn host_server_version(inner: &PostgresConn) -> Option<u32> {
     let client = inner.v2_client("").await.ok()?;
-    catalog(&client).await.ok()?.host_version()
+    catalog(&client, inner.quirks().open_gauss).await.ok()?.host_version()
 }
 
 /// The `prokind` letters a function-like kind lists: ordinary and window functions
@@ -269,7 +313,7 @@ pub(crate) async fn list_page(
     limit: i64,
 ) -> Result<Vec<NavigatorNode>, String> {
     let client = inner.v2_client(database).await?;
-    let server = catalog(&client).await?;
+    let server = catalog(&client, inner.quirks().open_gauss).await?;
     let Some(sql) = server.listing(kind) else {
         return Ok(Vec::new());
     };
@@ -292,8 +336,13 @@ pub(crate) async fn list_page(
             row.try_get::<_, Option<String>>(index)
                 .map_err(|error| format!("unreadable {} row: {error}", kind.as_str()))
         };
-        let (name, arguments, table, identity) =
-            (cell(0)?.unwrap_or_default(), cell(1)?, cell(2)?, cell(3)?);
+        // A function without arguments prints none: an empty text, or NULL where an empty string is NULL (openGauss databases of
+        // Oracle compatibility); it is still a function with a parameter list.
+        let arguments = match cell(1)? {
+            None if matches!(kind, SchemaObjectKind::Function | SchemaObjectKind::Procedure) => Some(String::new()),
+            other => other,
+        };
+        let (name, table, identity) = (cell(0)?.unwrap_or_default(), cell(2)?, cell(3)?);
         nodes.push(node(database, schema, kind, name, arguments, table, identity));
     }
     Ok(nodes)
@@ -344,7 +393,7 @@ pub(crate) async fn source(
     reference: &SchemaObjectRef,
 ) -> Result<Option<String>, String> {
     let client = inner.v2_client(database).await?;
-    let server = catalog(&client).await?;
+    let server = catalog(&client, inner.quirks().open_gauss).await?;
     let name = reference.name.as_str();
     let row = match reference.kind {
         SchemaObjectKind::Function | SchemaObjectKind::Procedure => {
@@ -365,11 +414,13 @@ pub(crate) async fn source(
             let table = reference.table.as_deref().unwrap_or_default();
             client.query_opt(TRIGGER_SOURCE_SQL, &[&schema, &name, &table]).await
         }
+        SchemaObjectKind::Sequence if server.open_gauss() => return open_gauss_sequence_source(&client, schema, name).await,
         SchemaObjectKind::Sequence if !server.has_sequence_catalog() => return Ok(None),
         SchemaObjectKind::Sequence => client.query_opt(SEQUENCE_SOURCE_SQL, &[&schema, &name]).await,
         SchemaObjectKind::Type => client.query_opt(TYPE_SOURCE_SQL, &[&schema, &name]).await,
         SchemaObjectKind::MaterializedView => {
-            client.query_opt(MATERIALIZED_VIEW_SOURCE_SQL, &[&schema, &name]).await
+            let sql = if server.open_gauss() { OPEN_GAUSS_MATERIALIZED_VIEW_SOURCE_SQL } else { MATERIALIZED_VIEW_SOURCE_SQL };
+            client.query_opt(sql, &[&schema, &name]).await
         }
         SchemaObjectKind::Event | SchemaObjectKind::Package => return Ok(None),
     }
@@ -379,6 +430,43 @@ pub(crate) async fn source(
     };
     let text: Option<String> = row.try_get(0).map_err(|error| error.to_string())?;
     Ok(text.map(terminated))
+}
+
+/// The `CREATE SEQUENCE` of an openGauss sequence, `None` when there is none of that name: the options are the columns of the one
+/// row the sequence itself holds, so it is read by its quoted name once the catalog has said it is a sequence.
+async fn open_gauss_sequence_source(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let found = client
+        .query_opt(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'S'",
+            &[&schema, &name],
+        )
+        .await
+        .map_err(|error| v2_error_detail(&error))?;
+    if found.is_none() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT increment_by::text, min_value::text, max_value::text, start_value::text, cache_value::text, is_cycled FROM {}",
+        quote_qualified_table(schema, name)
+    );
+    let row = client.query_one(&sql, &[]).await.map_err(|error| v2_error_detail(&error))?;
+    let text = |index: usize| row.try_get::<_, String>(index).map_err(|error| error.to_string());
+    let cycles: bool = row.try_get(5).map_err(|error| error.to_string())?;
+    Ok(Some(format!(
+        "CREATE SEQUENCE {} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} CACHE {} {}CYCLE;",
+        quote_qualified_table(schema, name),
+        text(0)?,
+        text(1)?,
+        text(2)?,
+        text(3)?,
+        text(4)?,
+        if cycles { "" } else { "NO " },
+    )))
 }
 
 /// `source` as a runnable statement: the server's printers leave the final `;` off.
@@ -473,6 +561,25 @@ mod tests {
         }
         // Range types are listed and printed.
         assert!(TYPES_SQL.contains("'r'") && TYPE_SOURCE_SQL.contains("AS RANGE"));
+    }
+
+    /// openGauss says 9.2 but has procedures and sequences, and prints a function through a row set; the same number from a
+    /// server that is not openGauss gets the 9.x answers.
+    #[test]
+    fn opengauss_has_its_own_function_and_sequence_statements() {
+        use SchemaObjectKind::*;
+        let (og, nine) = (Catalog(90_204, true), Catalog(90_204, false));
+        assert_eq!(og.listing(Function), Some(OPEN_GAUSS_FUNCTIONS_SQL));
+        assert_eq!(og.listing(Procedure), Some(OPEN_GAUSS_FUNCTIONS_SQL));
+        assert_eq!(og.listing(Sequence), Some(SEQUENCES_SQL));
+        assert_eq!(og.function_source(Function), Some(OPEN_GAUSS_FUNCTION_SOURCE_SQL));
+        assert_eq!(og.function_source(Procedure), Some(OPEN_GAUSS_FUNCTION_SOURCE_SQL));
+        assert!(OPEN_GAUSS_FUNCTIONS_SQL.contains("NOT p.proisagg") && OPEN_GAUSS_FUNCTIONS_SQL.matches("::text").count() >= 4);
+        assert!(OPEN_GAUSS_FUNCTION_SOURCE_SQL.contains("FROM pg_get_functiondef(p.oid)") && !OPEN_GAUSS_MATERIALIZED_VIEW_SOURCE_SQL.contains("relispopulated"));
+        assert_eq!(nine.listing(Function), Some(LEGACY_FUNCTIONS_SQL));
+        assert_eq!(nine.listing(Procedure), None);
+        assert_eq!(nine.listing(Sequence), None);
+        assert_eq!(nine.function_source(Function), Some(LEGACY_FUNCTION_SOURCE_SQL));
     }
 
     #[test]

@@ -427,7 +427,9 @@ pub(crate) enum Scope {
 /// differ exactly inside a block. A transaction that already failed rejects the
 /// probe (25P02): that is "inside" as well. A server where they differ outside a
 /// block too (`quirks.transaction_status_variable`) is asked `SHOW transaction_status`
-/// instead: `NoTxn` is outside, anything else (`Open`, `Aborted`) inside.
+/// instead: `NoTxn` is outside, anything else (`Open`, `Aborted`) inside. openGauss has neither that variable nor the
+/// timestamps' rule: its own row of `pg_stat_activity` tells, where a transaction that began before the statement has
+/// `xact_start <> query_start`.
 pub(crate) async fn session_scope(
     client: &Client,
     quirks: crate::db::postgres::ServerQuirks,
@@ -437,6 +439,8 @@ pub(crate) async fn session_scope(
     }
     let (sql, inside_text) = if quirks.transaction_status_variable {
         ("SHOW transaction_status", None)
+    } else if quirks.open_gauss {
+        ("SELECT xact_start <> query_start FROM pg_stat_activity WHERE pid = pg_backend_pid()", Some("t"))
     } else {
         ("SELECT transaction_timestamp() <> statement_timestamp()", Some("t"))
     };

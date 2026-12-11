@@ -942,8 +942,8 @@ pub(crate) mod fake {
         }
     }
 
-    /// Just enough of the extended protocol for `SELECT current_database()::text`:
-    /// every statement answers one text column, `fakedb`; a simple `Query` (the
+    /// Just enough of the extended protocol for `SELECT current_database()::text, version()`:
+    /// every statement answers two text columns, `fakedb` and a version text; a simple `Query` (the
     /// driver's session `SET`s) answers `SET`.
     async fn answer_queries<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
         loop {
@@ -959,25 +959,31 @@ pub(crate) mod fake {
             let reply: Vec<u8> = match head[0] {
                 b'P' => vec![b'1', 0, 0, 0, 4],
                 b'D' => {
-                    // ParameterDescription (no parameters), RowDescription (one text column).
+                    // ParameterDescription (no parameters), RowDescription (two text columns).
                     let mut reply = vec![b't', 0, 0, 0, 6, 0, 0];
-                    let name = b"current_database\0";
+                    let names: [&[u8]; 2] = [b"current_database\0", b"version\0"];
                     reply.push(b'T');
-                    reply.extend_from_slice(&((4 + 2 + name.len() + 18) as u32).to_be_bytes());
-                    reply.extend_from_slice(&1u16.to_be_bytes());
-                    reply.extend_from_slice(name);
-                    reply.extend_from_slice(&0u32.to_be_bytes());
-                    reply.extend_from_slice(&0u16.to_be_bytes());
-                    reply.extend_from_slice(&25u32.to_be_bytes());
-                    reply.extend_from_slice(&(-1i16).to_be_bytes());
-                    reply.extend_from_slice(&(-1i32).to_be_bytes());
-                    reply.extend_from_slice(&0u16.to_be_bytes());
+                    let length: usize = 4 + 2 + names.iter().map(|name| name.len() + 18).sum::<usize>();
+                    reply.extend_from_slice(&(length as u32).to_be_bytes());
+                    reply.extend_from_slice(&2u16.to_be_bytes());
+                    for name in names {
+                        reply.extend_from_slice(name);
+                        reply.extend_from_slice(&0u32.to_be_bytes());
+                        reply.extend_from_slice(&0u16.to_be_bytes());
+                        reply.extend_from_slice(&25u32.to_be_bytes());
+                        reply.extend_from_slice(&(-1i16).to_be_bytes());
+                        reply.extend_from_slice(&(-1i32).to_be_bytes());
+                        reply.extend_from_slice(&0u16.to_be_bytes());
+                    }
                     reply
                 }
                 b'B' => vec![b'2', 0, 0, 0, 4],
                 b'E' => {
-                    let mut reply = vec![b'D', 0, 0, 0, 16, 0, 1, 0, 0, 0, 6];
+                    // `fakedb` and a version text (6 + 15 bytes of value, 2 lengths of 4, the count of 2, the length of 4).
+                    let mut reply = vec![b'D', 0, 0, 0, 4 + 2 + 4 + 6 + 4 + 15, 0, 2, 0, 0, 0, 6];
                     reply.extend_from_slice(b"fakedb");
+                    reply.extend_from_slice(&[0, 0, 0, 15]);
+                    reply.extend_from_slice(b"PostgreSQL fake");
                     reply.extend_from_slice(&[b'C', 0, 0, 0, 13]);
                     reply.extend_from_slice(b"SELECT 1\0");
                     reply

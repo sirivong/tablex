@@ -165,6 +165,17 @@ const POSTGRES_V2_PROPS_COLUMN_COMMENTS_SQL: &str = "SELECT a.attname::text,
 /// field order), `client_encoding = UTF8` is what tokio-postgres starts with.
 pub(crate) const V2_SESSION_SETUP: &str = "SET extra_float_digits = 3; SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres'; SET client_encoding = 'UTF8'";
 
+/// The default database of a session and whether the server is openGauss, in one statement (the connect's one round trip for the
+/// database name, which is also where the server says what it is: its `version()` starts with `(openGauss`).
+async fn database_and_flavor(client: &Client) -> Result<(String, bool), String> {
+    let row = client
+        .query_one("SELECT current_database()::text, version()", &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    let version: String = catalog_cell(&row, 1)?;
+    Ok((catalog_cell(&row, 0)?, version.to_ascii_lowercase().contains("opengauss")))
+}
+
 /// The same statements one by one: they put the settings back after user SQL
 /// changed them (see the query layer), and a script can carry them between its own
 /// statements.
@@ -188,7 +199,7 @@ impl PostgresConn {
         Self::v2_session_setup_on(&client)
             .await
             .map_err(engine_driver_kit::BackendError::new)?;
-        let default_database = current_database_for_client(&client)
+        let (default_database, open_gauss) = database_and_flavor(&client)
             .await
             .map_err(engine_driver_kit::BackendError::new)?;
         // From here on `info()` is this session's handshake, whatever connects later.
@@ -201,7 +212,7 @@ impl PostgresConn {
             database_clients: Mutex::new(HashMap::new()),
             mutation_lock: Mutex::new(()),
             connect_setup: Some(V2_SESSION_SETUP),
-            quirks: ServerQuirks::default(),
+            quirks: ServerQuirks { open_gauss, ..ServerQuirks::default() },
         })
     }
 
@@ -335,10 +346,12 @@ impl PostgresConn {
             .collect::<Result<_, String>>()?;
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&schema, &names];
         let props_columns_sql = self.quirks().adapt(POSTGRES_V2_PROPS_COLUMNS_SQL);
+        let constraints_sql = self.quirks().adapt(POSTGRES_V2_PROPS_CONSTRAINTS_SQL);
+        let foreign_keys_sql = self.quirks().adapt(POSTGRES_V2_PROPS_FOREIGN_KEYS_SQL);
         let (column_rows, constraint_rows, foreign_key_rows, index_rows, comment_rows) = tokio::try_join!(
             client.query(&*props_columns_sql, params),
-            client.query(POSTGRES_V2_PROPS_CONSTRAINTS_SQL, params),
-            client.query(POSTGRES_V2_PROPS_FOREIGN_KEYS_SQL, params),
+            client.query(&*constraints_sql, params),
+            client.query(&*foreign_keys_sql, params),
             client.query(POSTGRES_V2_PROPS_INDEXES_SQL, params),
             client.query(POSTGRES_V2_PROPS_COLUMN_COMMENTS_SQL, params),
         )
@@ -442,7 +455,7 @@ impl PostgresConn {
             .client_for_database(db)
             .await?
             .query(
-                POSTGRES_V2_OBJECTS_PAGE_SQL,
+                &*self.quirks().adapt(POSTGRES_V2_OBJECTS_PAGE_SQL),
                 &[&schema, &pattern, &limit, &offset, &relkind, &exclude_partitions],
             )
             .await
@@ -535,5 +548,33 @@ pub(crate) fn v2_error_detail(error: &tokio_postgres::Error) -> String {
             message
         }
         None => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod open_gauss_tests {
+    use super::*;
+
+    /// The statements of the v2 driver that name what openGauss lacks are written the way it has them; a real PostgreSQL's are
+    /// the very strings it always got (no copy is made).
+    #[test]
+    fn opengauss_gets_the_v2_catalog_statements_it_can_run() {
+        let plain = ServerQuirks::default();
+        let og = ServerQuirks { open_gauss: true, ..plain };
+        for sql in [
+            POSTGRES_V2_OBJECTS_PAGE_SQL,
+            POSTGRES_V2_SCHEMA_COLUMNS_SQL,
+            POSTGRES_V2_PROPS_COLUMNS_SQL,
+            POSTGRES_V2_PROPS_CONSTRAINTS_SQL,
+            POSTGRES_V2_PROPS_FOREIGN_KEYS_SQL,
+        ] {
+            assert!(matches!(plain.adapt(sql), std::borrow::Cow::Borrowed(same) if std::ptr::eq(same, sql)), "PostgreSQL: {sql}");
+            let adapted = og.adapt(sql);
+            for missing in ["relispartition", "attgenerated", "attidentity", "WITH ORDINALITY"] {
+                assert!(!adapted.contains(missing), "{missing} left in {adapted}");
+            }
+        }
+        assert!(og.adapt(POSTGRES_V2_OBJECTS_PAGE_SQL).contains("OR true)"));
+        assert!(og.adapt(POSTGRES_V2_PROPS_COLUMNS_SQL).contains("COALESCE(ad.adgencol = 's', false) AS is_generated"));
     }
 }

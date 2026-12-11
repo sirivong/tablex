@@ -389,7 +389,7 @@ async fn run_transaction(
         begun = true;
         armed.check("mutation")?;
         let key_columns = match key_table {
-            Some((schema, table)) => key_columns(&client, schema, table)
+            Some((schema, table)) => key_columns(&client, connection.inner.quirks().open_gauss, schema, table)
                 .await
                 .map_err(|error| statement_error(&error, cancel_requested))?,
             None => Vec::new(),
@@ -495,21 +495,29 @@ fn target_of(request: &MutationRequest) -> Result<(String, String), BackendError
 /// The primary key columns of `schema.table`, in key order (none for a view or a table without a key). None either
 /// where `RETURNING` could fail an insert that succeeds without it: no SELECT privilege, an INSTEAD rule on INSERT,
 /// or row-level security (a SELECT policy that hides the new row makes `INSERT ... RETURNING` fail).
-async fn key_columns(client: &Client, schema: &str, table: &str) -> Result<Vec<String>, tokio_postgres::Error> {
-    let rows = client
-        .query(
-            "SELECT a.attname::text FROM pg_index i \
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
-             WHERE i.indrelid = $1::text::regclass AND i.indisprimary \
-               AND has_table_privilege(i.indrelid, 'SELECT') \
-               AND NOT EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.ev_class = i.indrelid AND r.ev_type = '3' AND r.is_instead) \
-               AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = i.indrelid AND c.relrowsecurity) \
-             ORDER BY array_position(i.indkey::int2[], a.attnum)",
-            &[&quote_qualified_table(schema, table)],
-        )
-        .await?;
+async fn key_columns(client: &Client, open_gauss: bool, schema: &str, table: &str) -> Result<Vec<String>, tokio_postgres::Error> {
+    let sql = if open_gauss { OPEN_GAUSS_KEY_COLUMNS_SQL } else { KEY_COLUMNS_SQL };
+    let rows = client.query(sql, &[&quote_qualified_table(schema, table)]).await?;
     rows.iter().map(|row| row.try_get(0)).collect()
 }
+
+const KEY_COLUMNS_SQL: &str = "SELECT a.attname::text FROM pg_index i \
+     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
+     WHERE i.indrelid = $1::text::regclass AND i.indisprimary \
+       AND has_table_privilege(i.indrelid, 'SELECT') \
+       AND NOT EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.ev_class = i.indrelid AND r.ev_type = '3' AND r.is_instead) \
+       AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = i.indrelid AND c.relrowsecurity) \
+     ORDER BY array_position(i.indkey::int2[], a.attnum)";
+
+/// openGauss: row-level security policies are the rows of `pg_rlspolicy` (there is no `relrowsecurity`), and there is no
+/// `array_position`: the position of a column in the key is the subscript of `indkey` that holds it.
+const OPEN_GAUSS_KEY_COLUMNS_SQL: &str = "SELECT a.attname::text FROM pg_index i \
+     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
+     WHERE i.indrelid = $1::text::regclass AND i.indisprimary \
+       AND has_table_privilege(i.indrelid, 'SELECT') \
+       AND NOT EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.ev_class = i.indrelid AND r.ev_type = '3' AND r.is_instead) \
+       AND NOT EXISTS (SELECT 1 FROM pg_rlspolicy p WHERE p.polrelid = i.indrelid) \
+     ORDER BY (SELECT k FROM generate_series(0, i.indnatts - 1) AS k WHERE i.indkey[k] = a.attnum)";
 
 async fn apply(
     client: &Client,

@@ -158,9 +158,11 @@ impl DriverBackend for PostgresBackend {
         .map_err(|_| BackendError::new("PostgreSQL connection timed out"))??;
         // What the server lacks, as the app knows it (a connection preset's quirks); an older app
         // sends none.
-        let quirks = crate::db::postgres::ServerQuirks::from_ids(
+        let mut quirks = crate::db::postgres::ServerQuirks::from_ids(
             request.extra.get("quirks").and_then(|ids| ids.as_array()).into_iter().flatten().filter_map(|id| id.as_str()),
         );
+        // What the server said it is when the session opened (`version()`).
+        quirks.open_gauss = inner.quirks().open_gauss;
         Ok(PgConnection::new(inner.with_quirks(quirks)))
     }
 
