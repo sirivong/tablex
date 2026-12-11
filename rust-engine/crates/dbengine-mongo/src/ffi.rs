@@ -42,7 +42,7 @@ pub extern "C" fn dbengine_capabilities() -> *mut c_char {
          "uri_schemes": ["mongodb", "mongodb+srv"],
          "features": [
              "navigator", "query.mongo_find", "query.mongo_script", "query.mongo_aggregate",
-             "query.mongo_aggregate_explain", "mongo.command", "operation.cancel", "export.mongo_aggregate",
+             "query.mongo_aggregate_explain", "mongo.command", "mongo.gridfs", "operation.cancel", "export.mongo_aggregate",
              "mutation.insert", "mutation.update",
              "mutation.delete", "database.create", "bson_rendering", "document_cache", "query.page_lease",
              "admin.collection", "admin.indexes", "admin.database",
@@ -552,6 +552,8 @@ struct ActiveOperation {
     cancel: crate::driver::CancelToken,
     comment: String,
     driver: Arc<MongoDriver>,
+    /// Bytes a GridFS transfer has moved (what `progress` reads).
+    progress: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[cfg(feature = "abi-v2")]
@@ -657,6 +659,7 @@ fn begin_tagged_operation(
     tag_prefix: &str,
 ) -> (OperationGuard, crate::driver::AggControl) {
     let cancel = crate::driver::CancelToken::default();
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let comment = operation_tag(tag_prefix, connection_id, operation_id);
     // One lock order (operations, then the early-cancel list) and the
     // operations lock held across "consume a tombstone, register": a cancel
@@ -675,6 +678,7 @@ fn begin_tagged_operation(
             cancel: cancel.clone(),
             comment: comment.clone(),
             driver: Arc::clone(driver),
+            progress: Arc::clone(&progress),
         },
     );
     drop(active);
@@ -683,6 +687,7 @@ fn begin_tagged_operation(
         crate::driver::AggControl {
             comment: Some(comment),
             cancel: Some(cancel),
+            progress,
         },
     )
 }
@@ -796,6 +801,61 @@ pub unsafe extern "C" fn dbengine_mongo_command(
             Err(error @ (CommandError::Failed(_) | CommandError::Server { .. })) => {
                 error_envelope("query.failed", &crate::admin::redact(&error.to_string()))
             }
+        }
+    })
+}
+
+/// `mongo.gridfs`: one GridFS operation; request and reply shapes are in [`crate::gridfs`]. A transfer (`download`, `upload`) can be
+/// watched with a second call, `progress`, naming the transfer's `operation_id`, and cancelled with `dbengine_cancel_operation`.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub unsafe extern "C" fn dbengine_mongo_gridfs(
+    connection_id: u64,
+    request_json: *const c_char,
+) -> *mut c_char {
+    guarded("query.internal", || {
+        use crate::gridfs::{Action, GridFsError, GridFsRequest};
+        let request_json = match request_string(request_json, "request_json") {
+            Ok(value) => value,
+            Err(error) => return error_envelope("query.bad_request", &error),
+        };
+        let request: GridFsRequest = match serde_json::from_str(&request_json) {
+            Ok(value) => value,
+            Err(error) => return error_envelope("query.bad_request", &error.to_string()),
+        };
+        if let Action::Progress { target } = request.action {
+            let active = operations();
+            let moved = active
+                .get(&(connection_id, target))
+                .map(|op| op.progress.load(std::sync::atomic::Ordering::Relaxed));
+            return success_json(serde_json::json!({
+                "bytes": moved.unwrap_or(0),
+                "running": moved.is_some(),
+            }));
+        }
+        let (driver, _revision) = match driver_snapshot(connection_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error_envelope("query.not_connected", error),
+        };
+        let (guard, control) = begin_tagged_operation(
+            connection_id,
+            request.operation_id,
+            &driver,
+            crate::gridfs::TAG_PREFIX,
+        );
+        let outcome = driver.gridfs(&request, &control);
+        drop(guard);
+        match outcome {
+            Ok(reply) => success_json(reply),
+            Err(GridFsError::BadRequest(message)) => error_envelope("query.bad_request", &message),
+            Err(GridFsError::ReadOnly(message)) => {
+                error_envelope(engine_driver_api::sql::codes::QUERY_READ_ONLY_VIOLATION, &message)
+            }
+            Err(GridFsError::Cancelled) => error_envelope("query.cancelled", "operation cancelled"),
+            Err(GridFsError::Unsupported) => {
+                error_envelope("query.unsupported", "this connection does not support GridFS")
+            }
+            Err(GridFsError::Failed(message)) => error_envelope("query.failed", &message),
         }
     })
 }

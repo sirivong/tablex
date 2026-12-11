@@ -25,6 +25,10 @@ mod ffi;
 #[path = "../../dbengine/src/field_parser.rs"]
 mod field_parser;
 #[cfg_attr(not(feature = "abi-v2"), allow(dead_code))]
+mod gridfs;
+#[cfg(all(test, feature = "abi-v2"))]
+mod gridfs_live;
+#[cfg_attr(not(feature = "abi-v2"), allow(dead_code))]
 mod models;
 #[cfg_attr(not(feature = "abi-v2"), allow(dead_code))]
 mod mongo_command;

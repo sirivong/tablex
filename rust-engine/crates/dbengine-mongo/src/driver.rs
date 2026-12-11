@@ -175,6 +175,14 @@ pub(crate) trait MongoBackend: Send + Sync {
     fn max_wire_version(&self, _control: &AggControl) -> Option<i32> {
         None
     }
+    /// One GridFS operation (see [`crate::gridfs`]). Cancelling `control` ends it.
+    fn gridfs(
+        &self,
+        _request: &crate::gridfs::GridFsRequest,
+        _control: &AggControl,
+    ) -> Result<serde_json::Value, crate::gridfs::GridFsError> {
+        Err(crate::gridfs::GridFsError::Unsupported)
+    }
 }
 
 /// Message of the error a cancelled operation returns.
@@ -634,6 +642,14 @@ impl MongoBackend for MongoClientBackend {
         ))
     }
 
+    fn gridfs(
+        &self,
+        request: &crate::gridfs::GridFsRequest,
+        control: &AggControl,
+    ) -> Result<serde_json::Value, crate::gridfs::GridFsError> {
+        crate::RUNTIME.block_on(crate::gridfs::run(&self.client, request, control))
+    }
+
     fn run_command(
         &self,
         database: &str,
@@ -877,6 +893,8 @@ impl AggregateError {
 pub(crate) struct AggControl {
     pub comment: Option<String>,
     pub cancel: Option<CancelToken>,
+    /// The bytes a GridFS transfer has moved (see `gridfs`); the FFI registry lets another call read it.
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AggControl {
@@ -980,9 +998,23 @@ impl MongoDriver {
             }
             (_, Some(database)) => {
                 let names = self.backend.list_collection_names(database)?;
-                let nodes = names
-                    .into_iter()
-                    .map(|name| NavigatorNode {
+                // A GridFS bucket is a `<name>.files` collection with a `<name>.chunks` beside it. Its row opens the file
+                // browser; the two collections stay listed and open as collections.
+                let buckets = crate::gridfs::buckets_of(&names).into_iter().map(|bucket| NavigatorNode {
+                    id: format!("bucket:{bucket}"),
+                    kind: "bucket".into(),
+                    label: bucket.clone(),
+                    subtitle: Some("GridFS".into()),
+                    icon: None,
+                    has_children: false,
+                    payload: serde_json::json!({
+                        "database": database,
+                        "bucket": bucket,
+                    }),
+                    actions: vec!["open".into()],
+                });
+                let nodes = buckets
+                    .chain(names.into_iter().map(|name| NavigatorNode {
                         id: name.clone(),
                         kind: "collection".into(),
                         label: name.clone(),
@@ -994,7 +1026,7 @@ impl MongoDriver {
                             "collection": name,
                         }),
                         actions: vec!["open".into()],
-                    })
+                    }))
                     .collect();
                 Ok(NavigatorPage {
                     nodes,
@@ -1211,6 +1243,16 @@ impl MongoDriver {
 
     pub(crate) fn kill_operation(&self, comment: &str) {
         self.backend.kill_operation(comment);
+    }
+
+    /// `mongo.gridfs`: one GridFS operation (a `progress` question is the FFI layer's).
+    pub(crate) fn gridfs(
+        &self,
+        request: &crate::gridfs::GridFsRequest,
+        control: &AggControl,
+    ) -> Result<serde_json::Value, crate::gridfs::GridFsError> {
+        request.check()?;
+        self.backend.gridfs(request, control)
     }
 
     /// Export Data: the whole aggregation through one cursor into `destination`.
@@ -2332,7 +2374,7 @@ mod tests {
         // the tagged operation is killed on the server.
         let token = CancelToken::default();
         let comment = format!("tablex:it:{}", std::process::id());
-        let slow_control = AggControl { comment: Some(comment.clone()), cancel: Some(token.clone()) };
+        let slow_control = AggControl { comment: Some(comment.clone()), cancel: Some(token.clone()), ..AggControl::default() };
         let slow = request(json!({
             "pipeline": "[{ $addFields: { s: { $function: { body: 'function() { sleep(2000); return 1 }', args: [], lang: 'js' } } } }]",
             "mode": "preview", "sample_size": 50,
