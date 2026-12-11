@@ -544,6 +544,7 @@ mod tests {
             default: None,
             comment: None,
             array: false,
+            collation: None,
         };
         let column = column_node("employee", "T", &column);
         let payload: SqlColumnNode = serde_json::from_value(column.payload.clone()).unwrap();

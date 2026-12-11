@@ -775,6 +775,7 @@ mod tests {
             default: None,
             comment: None,
             array: false,
+            collation: None,
         }
     }
 

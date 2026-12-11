@@ -94,6 +94,9 @@ pub(crate) struct ColumnInfo {
     pub comment: Option<String>,
     /// An array: not writable through text.
     pub array: bool,
+    /// The collation of a text column when it is not its character set's own (`UNICODE_CI`); for a column of a domain, the one the
+    /// column itself names.
+    pub collation: Option<String>,
 }
 
 impl ColumnInfo {
@@ -224,7 +227,9 @@ pub(crate) fn columns_sql(scope: ColumnScope<'_>) -> String {
            f.RDB$FIELD_NAME, f.RDB$DIMENSIONS, cs.RDB$CHARACTER_SET_NAME, \
            CASE WHEN EXISTS (SELECT 1 FROM RDB$RELATION_CONSTRAINTS rc JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = rc.RDB$INDEX_NAME \
              WHERE rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY' AND rc.RDB$RELATION_NAME = rf.RDB$RELATION_NAME AND s.RDB$FIELD_NAME = rf.RDB$FIELD_NAME) \
-             THEN 1 ELSE 0 END{extra} \
+             THEN 1 ELSE 0 END, \
+           (SELECT c.RDB$COLLATION_NAME FROM RDB$COLLATIONS c WHERE c.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID AND c.RDB$COLLATION_ID = \
+             CASE WHEN f.RDB$FIELD_NAME STARTING WITH 'RDB$' THEN COALESCE(rf.RDB$COLLATION_ID, f.RDB$COLLATION_ID) ELSE rf.RDB$COLLATION_ID END){extra} \
          FROM RDB$RELATION_FIELDS rf \
          JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE \
          JOIN RDB$RELATIONS r ON r.RDB$RELATION_NAME = rf.RDB$RELATION_NAME \
@@ -284,6 +289,8 @@ pub(crate) fn column_info(row: &CatalogRow, dimensions: &HashMap<String, String>
         default: default_of(10).or_else(|| default_of(11)),
         comment: raw_text(row, 12).map(|comment| comment.trim().to_owned()).filter(|comment| !comment.is_empty()),
         array,
+        // The character set's own collation has the character set's name: nothing to say.
+        collation: opt_text(row, 19).filter(|collation| opt_text(row, 17).as_deref() != Some(collation.as_str())),
     }
 }
 
@@ -352,7 +359,7 @@ pub(crate) fn schema_columns(
     Ok(found
         .iter()
         .zip(infos)
-        .map(|(row, info)| (text(row, 19), int(row, 20), info))
+        .map(|(row, info)| (text(row, 20), int(row, 21), info))
         .collect())
 }
 
@@ -442,6 +449,22 @@ mod tests {
         );
         assert!(array.array);
         assert_eq!((array.data_type.as_str(), array.base_type.as_str()), ("INTEGER[1:3]", "ARRAY"));
+    }
+
+    #[test]
+    fn a_text_column_has_its_collation_unless_it_is_the_character_sets_own() {
+        let text = |collation: Option<&str>| {
+            column_info(
+                &row(&[
+                    Some("NAME"), Some("37"), Some("0"), Some("0"), Some("40"), Some("10"), None, Some("4"), None, None, None, None, None, None, None,
+                    Some("RDB$5"), Some("0"), Some("UTF8"), Some("0"), collation,
+                ]),
+                &HashMap::new(),
+            )
+        };
+        assert_eq!(text(Some("UNICODE_CI")).collation.as_deref(), Some("UNICODE_CI"));
+        assert_eq!(text(Some("UTF8")).collation, None, "the character set's own collation has its name");
+        assert_eq!(text(None).collation, None);
     }
 
     #[test]

@@ -396,7 +396,8 @@ fn domain_ddl(conn: &mut SimpleConnection, names: &str) -> Result<Option<String>
         conn,
         Area::Describe,
         &format!(
-            "SELECT f.RDB$FIELD_NAME, f.RDB$DEFAULT_SOURCE, f.RDB$VALIDATION_SOURCE, f.RDB$NULL_FLAG, f.RDB$DESCRIPTION, {TYPE_COLUMNS} \
+            "SELECT f.RDB$FIELD_NAME, f.RDB$DEFAULT_SOURCE, f.RDB$VALIDATION_SOURCE, f.RDB$NULL_FLAG, f.RDB$DESCRIPTION, {TYPE_COLUMNS}, \
+               (SELECT c.RDB$COLLATION_NAME FROM RDB$COLLATIONS c WHERE c.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID AND c.RDB$COLLATION_ID = f.RDB$COLLATION_ID) \
              FROM RDB$FIELDS f LEFT JOIN RDB$CHARACTER_SETS cs ON cs.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID \
              WHERE f.RDB$FIELD_NAME {names} ROWS 1"
         ),
@@ -422,6 +423,10 @@ fn domain_ddl(conn: &mut SimpleConnection, names: &str) -> Result<Option<String>
     }
     if let Some(check) = raw_text(row, 2).map(|source| source.trim().to_owned()).filter(|source| !source.is_empty()) {
         let _ = write!(out, "\n{check}");
+    }
+    // The collation comes last; the character set's own (named as it is) is left out.
+    if let Some(collation) = opt_text(row, 14).filter(|collation| opt_text(row, 12).as_deref() != Some(collation.as_str())) {
+        let _ = write!(out, "\nCOLLATE {}", quote_name(&collation));
     }
     Ok(Some(terminated(&out)))
 }
@@ -786,6 +791,9 @@ fn table_ddl(
             }
             if !column.nullable {
                 line.push_str(" NOT NULL");
+            }
+            if let Some(collation) = &column.collation {
+                let _ = write!(line, " COLLATE {}", quote_name(collation));
             }
         }
         lines.push(line);
