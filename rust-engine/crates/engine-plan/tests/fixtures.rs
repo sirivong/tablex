@@ -44,7 +44,7 @@ fn all_fixtures() -> Vec<(D, M, String)> {
 #[test]
 fn every_fixture_has_a_header_and_parses() {
     let fixtures = all_fixtures();
-    assert_eq!(fixtures.len(), 48);
+    assert_eq!(fixtures.len(), 49);
     for (d, m, path) in fixtures {
         let full = format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(full).unwrap();
@@ -79,6 +79,7 @@ fn node_counts_and_roots() {
         ("postgres/cte_analyze.json", M::Analyze, D::Postgres, 10, "Limit"),
         ("postgres/union_analyze.json", M::Analyze, D::Postgres, 4, "HashAggregate"),
         ("postgres/index_analyze.json", M::Analyze, D::Postgres, 2, "Bitmap Heap Scan"),
+        ("postgres/opengauss_join_analyze.json", M::Analyze, D::Postgres, 4, "Hash Join"),
         ("postgres/nested_analyze.json", M::Analyze, D::Postgres, 4, "Nested Loop"),
         ("mysql/join_estimate.json", M::Estimate, D::MySql, 6, "Query block"),
         ("mysql/cte_estimate.json", M::Estimate, D::MySql, 11, "Query block"),
@@ -465,4 +466,12 @@ fn firebird_values() {
     assert!(legacy.nodes.iter().any(|node| node.operation == "INDEX" && node.object.as_deref() == Some("O")));
     // No Analyze on Firebird.
     assert!(matches!(Plan::parse(D::Firebird, M::Analyze, &PlanRows::default()), Err(engine_plan::ExplainError::AnalyzeUnsupported(D::Firebird))));
+}
+
+/// openGauss (a PostgreSQL 9.2 fork) prints its run time as `Total Runtime`: the plan reads it as the execution time, not as a property.
+#[test]
+fn an_opengauss_plan_reads_its_total_runtime_as_the_execution_time() {
+    let plan = parse_fixture(D::Postgres, M::Analyze, "postgres/opengauss_join_analyze.json");
+    approx(plan.execution_ms, 0.288);
+    assert!(plan.nodes[0].props.iter().all(|(key, _)| key != "Total Runtime"));
 }

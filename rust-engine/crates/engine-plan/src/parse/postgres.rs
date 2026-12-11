@@ -76,7 +76,7 @@ pub(crate) fn parse(raw: &str) -> Result<Parsed, ExplainError> {
     let mut nodes = tree.nodes;
     for (key, value) in top {
         match key.as_str() {
-            "Plan" | "Planning Time" | "Execution Time" => {}
+            "Plan" | "Planning Time" | "Execution Time" | "Total Runtime" => {}
             "Planning" => {
                 if let Some(o) = value.as_object() {
                     nodes[0].props.extend(nonzero_buffers(o).map(|(k, v)| (format!("Planning {k}"), v)));
@@ -93,7 +93,8 @@ pub(crate) fn parse(raw: &str) -> Result<Parsed, ExplainError> {
     Ok(Parsed {
         nodes,
         planning_ms: field_number(top, "Planning Time"),
-        execution_ms: field_number(top, "Execution Time"),
+        // openGauss (PostgreSQL 9.2 underneath) says `Total Runtime` where PostgreSQL 9.4 and later say `Execution Time`.
+        execution_ms: field_number(top, "Execution Time").or_else(|| field_number(top, "Total Runtime")),
         warnings,
         cumulative_cost: true,
     })
