@@ -49,6 +49,8 @@ capabilities! {
     QueryMongoAggregateExplain => "query.mongo_aggregate_explain",
     // MongoDB: `dbengine_mongo_command`, one raw `runCommand` (the shell plugin's port).
     MongoCommand => "mongo.command",
+    // MongoDB: `dbengine_mongo_gridfs`, the GridFS browser's list, download, upload, delete and rename.
+    MongoGridfs => "mongo.gridfs",
     OperationCancel => "operation.cancel",
     ExportMongoAggregate => "export.mongo_aggregate",
     MutationInsert => "mutation.insert",

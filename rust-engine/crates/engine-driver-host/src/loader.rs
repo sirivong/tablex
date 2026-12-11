@@ -144,6 +144,8 @@ struct DriverSymbols {
     describe_object: Option<unsafe extern "C" fn(u64, *const c_char) -> *mut c_char>,
     /// `dbengine_mongo_command`, resolved when `mongo.command` is advertised.
     mongo_command: Option<unsafe extern "C" fn(u64, *const c_char) -> *mut c_char>,
+    /// `dbengine_mongo_gridfs`, resolved when `mongo.gridfs` is advertised.
+    mongo_gridfs: Option<unsafe extern "C" fn(u64, *const c_char) -> *mut c_char>,
     free_string: unsafe extern "C" fn(*mut c_char),
     free_cell_text_batch: unsafe extern "C" fn(*mut CCellTextBatch),
     page_function_table: Option<PageFunctionTableFn>,
@@ -868,6 +870,27 @@ impl DriverHandle {
         self.take_string(response)
     }
 
+    /// `dbengine_mongo_gridfs`: the driver's raw envelope text.
+    fn mongo_gridfs_raw(
+        &self,
+        connection_id: u64,
+        request_json: &str,
+    ) -> Result<String, LoaderError> {
+        self.ensure_open()?;
+        let symbol = self
+            .symbols
+            .mongo_gridfs
+            .ok_or_else(|| LoaderError::UnsupportedFeature {
+                feature: Capability::MongoGridfs.as_str().into(),
+            })?;
+        let request = CString::new(request_json)
+            .map_err(|error| LoaderError::MalformedResponse(error.to_string()))?;
+        // SAFETY: the optional symbol was capability-validated; the request
+        // pointer remains valid for the duration of the call.
+        let response = unsafe { symbol(connection_id, request.as_ptr()) };
+        self.take_string(response)
+    }
+
     fn inspect_row_raw(&self, page_id: u64, row_index: u64) -> Result<RowFields, LoaderError> {
         self.ensure_open()?;
         // SAFETY: inspect_row is required and page_id is a driver-local id.
@@ -1136,6 +1159,15 @@ impl QueryRunner {
     pub fn mongo_command(&self, request_json: &str) -> Result<String, LoaderError> {
         self.handle
             .mongo_command_raw(self.connection_id, request_json)
+    }
+
+    /// `dbengine_mongo_gridfs` (capability `mongo.gridfs`): one GridFS operation. `request_json` is `{operation_id, database,
+    /// bucket?, read_only?, action, ...}` (see the driver's `gridfs` module); returns the driver's response envelope as text,
+    /// unparsed. Without the capability: [`LoaderError::UnsupportedFeature`]. It takes no session lock, so a `progress` question
+    /// can be asked from another thread while a transfer's own call is open.
+    pub fn mongo_gridfs(&self, request_json: &str) -> Result<String, LoaderError> {
+        self.handle
+            .mongo_gridfs_raw(self.connection_id, request_json)
     }
 
     /// Cancels the operation this runner registered (the one its requests
@@ -1631,6 +1663,11 @@ fn resolve_symbols(
             library,
             capabilities.has(Capability::MongoCommand),
             "dbengine_mongo_command",
+        )?,
+        mongo_gridfs: load_optional_symbol(
+            library,
+            capabilities.has(Capability::MongoGridfs),
+            "dbengine_mongo_gridfs",
         )?,
         free_string: bootstrap.free_string,
         free_cell_text_batch: unsafe { load_symbol(library, "dbengine_free_cell_text_batch")? },
