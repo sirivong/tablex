@@ -1085,6 +1085,7 @@ mod tests {
 
     include!("tests/aggregate.rs");
     include!("tests/mongo_builder.rs");
+    include!("tests/mongo_builder_live.rs");
     include!("tests/query_lifecycle.rs");
     include!("tests/presets_live.rs");
     include!("tests/navigator_batch.rs");
