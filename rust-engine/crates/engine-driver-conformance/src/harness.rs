@@ -107,6 +107,16 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     /// Loads a staged copy of `dylib` (the original is never `dlopen`ed twice).
     pub fn load(dylib: &Path, uri: &str, fixture: &'a dyn SqlFixture) -> Result<Self, String> {
+        Self::load_with(dylib, uri, fixture, true)
+    }
+
+    /// Like [`load`](Self::load), without the fixture's admin setup: for a database the tests must not
+    /// change (an example database), or a user that may not create objects.
+    pub fn load_bare(dylib: &Path, uri: &str, fixture: &'a dyn SqlFixture) -> Result<Self, String> {
+        Self::load_with(dylib, uri, fixture, false)
+    }
+
+    fn load_with(dylib: &Path, uri: &str, fixture: &'a dyn SqlFixture, setup: bool) -> Result<Self, String> {
         let staged = TempDir::new().map_err(|error| error.to_string())?;
         let copy = staged.path().join(
             dylib
@@ -118,7 +128,7 @@ impl<'a> Ctx<'a> {
         let handle = DriverLoader
             .load(&copy)
             .map_err(|error| format!("driver does not load: {}", describe(&error)))?;
-        if let Some(admin_uri) = fixture.admin_uri(uri) {
+        if let Some(admin_uri) = fixture.admin_uri(uri).filter(|_| setup) {
             let setup = fixture.admin_setup(uri);
             if !setup.is_empty() {
                 let mut admin = handle
