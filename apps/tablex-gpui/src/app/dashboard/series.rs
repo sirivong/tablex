@@ -19,6 +19,8 @@ pub(super) enum Unit {
     BytesPerSec,
     Seconds,
     Millis,
+    /// A replication lag: milliseconds below a second, else seconds.
+    Lag,
 }
 
 /// How one series of a chart is worked out from the server's counters (named by the engine's own keys).
@@ -159,6 +161,8 @@ pub(super) fn format_value(unit: Unit, value: f64) -> String {
         Unit::Bytes => bytes(value),
         Unit::BytesPerSec => format!("{}/s", bytes(value)),
         Unit::Seconds => seconds(value),
+        Unit::Lag if value < 1.0 => format_value(Unit::Millis, value * 1000.0),
+        Unit::Lag => seconds(value),
         Unit::Millis if value < 1000.0 => format!("{} ms", trim(value, if value < 10.0 { 2 } else { 1 })),
         Unit::Millis => seconds(value / 1000.0),
     }

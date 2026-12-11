@@ -2988,7 +2988,7 @@ fn sweep_mongo_dash_history() -> Vec<crate::app::dashboard::Sample> {
 /// primary with a standby that replays late and a slot that holds a lot of WAL back. The tab's own first reading is the section; the 15
 /// minutes of history behind it, with a lag that grows and falls, are fed in.
 fn sweep_dashboard_replication(c: &mut SweepCapture, mongo: bool) -> Result<(), String> {
-    use crate::app::dashboard::Top;
+    use crate::app::dashboard::{Replication, Status, Top};
     let name = c.name.clone();
     SWEEP_DASH_NOW.store(0, std::sync::atomic::Ordering::Relaxed);
     c.with_app(|this, window, cx| {
@@ -3012,26 +3012,24 @@ fn sweep_dashboard_replication(c: &mut SweepCapture, mongo: bool) -> Result<(), 
     let section = c.cx.update(|app| view.read(app).snapshot().replication);
     let mut history = if mongo { sweep_mongo_dash_history() } else { sweep_dash_history("postgres") };
     let last = history.len() - 1;
+    // The lag is a few hundred milliseconds for the first 100 readings, then climbs to what the section reads now. The card and the header
+    // of the capture are one number: the card is drawn from the very `lag` of each reading's section.
+    let end = section.lag().unwrap_or(0.0);
     for (at, sample) in history.iter_mut().enumerate() {
-        // Mostly a few hundred milliseconds; a stretch where it climbs to a minute (critical), and where it ends: 18 s or 12 s (a warning).
-        let t = at as f64;
-        let lag = match at {
-            0..=99 => 0.3 + (t / 5.0).sin().abs() * 0.4,
-            100..=139 => ((t - 100.0) * 1.6).min(62.0),
-            140..=159 => 62.0 - (t - 139.0) * 2.5,
-            _ => (if mongo { 18.0 } else { 12.4 }) + (t / 4.0).sin(),
-        };
-        sample.raw.values.push((crate::app::dashboard::LAG_KEY, lag));
-        if at == last {
-            sample.repl = section.clone();
-            if !mongo {
-                sample.top = Top::Hidden;
-            }
+        let lag = if at < 100 { 0.3 + (at as f64 / 5.0).sin().abs() * 0.4 } else { 0.3 + (end - 0.3) * (at - 99) as f64 / (last - 99) as f64 };
+        sample.repl = if at == last { section.clone() } else { Replication::Status(Status { lag: Some(lag), ..Status::default() }) };
+        if !mongo && at == last {
+            sample.top = Top::Hidden;
         }
     }
     for sample in history {
         c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.feed(sample, cx))).unwrap();
     }
+    for _ in 0..8 {
+        c.settle();
+    }
+    // The section is below the charts: scroll the cards to their end (the layout has run) so the whole section is in the capture.
+    c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.scroll_to_end_for_capture(cx))).unwrap();
     for _ in 0..8 {
         c.settle();
     }

@@ -664,6 +664,15 @@ fn replication_note(snapshot: &Snapshot) -> &str {
     note
 }
 
+/// The header's lag and the card's current value are one number: the card is the history of the very lag the header shows, so the last
+/// point of the history is the header's lag (and a section with no lag has no card to disagree with).
+fn assert_one_lag(snapshot: &Snapshot) {
+    match &snapshot.replication {
+        Replication::Status(status) if status.lag.is_some() => assert_eq!(snapshot.lag.last().copied().flatten(), status.lag, "header and card: {snapshot:?}"),
+        _ => {}
+    }
+}
+
 fn has(rig: &mut DbRig<'_>, selector: &'static str) -> bool {
     rig.visual.debug_bounds(selector).is_some()
 }
@@ -689,6 +698,7 @@ fn a_standby_gets_a_replication_section_that_is_read_with_every_sample_and_keeps
     assert!(status.summary.contains("tablex-repl-pg1:5432"), "{}", status.summary);
     assert_eq!((status.lag, status.level), (Some(42.5), Level::Warn));
     assert_eq!(first.lag, [Some(42.5)]);
+    assert_one_lag(&first);
     for selector in ["dashboard-replication", "dashboard-replication-summary", "dashboard-replication-lag", "dashboard-replication-table-0", "dashboard-replication-row-0-0", "dashboard-card-repl_lag", "dashboard-plot-repl_lag"] {
         assert!(has(&mut rig, selector), "{selector}");
     }
@@ -700,11 +710,13 @@ fn a_standby_gets_a_replication_section_that_is_read_with_every_sample_and_keeps
     let second = rig.snapshot();
     assert_eq!((replication_status(&second).lag, replication_status(&second).level), (Some(75.0), Level::Crit));
     assert_eq!(second.lag, [Some(42.5), Some(75.0)]);
+    assert_one_lag(&second);
     assert_eq!(asked(&rig), 8);
     assert_eq!((second.interval, second.timer_running), (5, true), "the dashboard's one clock, no timer of its own");
     // It catches up: a lag of nothing is a point, not a gap.
     rig.tick(5, |server| server.repl = pg_standby("0"));
     assert_eq!(rig.snapshot().lag, [Some(42.5), Some(75.0), Some(0.0)]);
+    assert_one_lag(&rig.snapshot());
     assert_eq!(replication_status(&rig.snapshot()).level, Level::Normal);
     // A sample that fails is a gap in the lag history too, and the section keeps what it last read.
     rig.tick(5, |server| server.fail = Some("terminating connection".into()));

@@ -774,7 +774,7 @@ impl Family {
     pub(in crate::app) fn sample(self, session: &mut dyn DashSession, probe: &mut Probe, clock: &Clock) -> Result<Sample, ReadError> {
         // Redis's `INFO` is the counters and, in its Replication section, the replication too: read once.
         let mut redis_info = None;
-        let (mut values, top) = match self {
+        let (values, top) = match self {
             Self::Postgres => {
                 let values = parse_postgres(&session.rows(POSTGRES_SQL)?)?;
                 (values, self.read_top(session, probe, clock))
@@ -806,9 +806,6 @@ impl Family {
         };
         // After the counters, and never a reason for a failed reading: what goes wrong here is a note in the section.
         let repl = replication::read(self, session, &mut probe.repl, redis_info.as_deref());
-        if let Some(lag) = repl.lag() {
-            values.push((replication::LAG_KEY, lag));
-        }
         Ok(Sample { raw: Raw { at: clock(), values }, top, repl })
     }
 

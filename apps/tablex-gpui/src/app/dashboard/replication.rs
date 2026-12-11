@@ -23,13 +23,14 @@ use serde_json::{json, Value};
 
 use super::super::*;
 use super::engine::{ejson_number, Family};
-use super::series::{eval_chart, format_value, ChartDef, ChartHistory, Expr, Raw, SeriesDef, Unit};
+use super::series::{format_value, ChartDef, ChartHistory, Expr, SeriesDef, Unit};
 use super::session::DashSession;
 use crate::sql_account::catalog::{ReadError, TextRows};
 
-/// The key of the worst lag (seconds) in a sample's readings, and the chart that keeps its history.
-pub(in crate::app) const LAG_KEY: &str = "repl_lag";
-pub(super) const LAG_CHART: ChartDef = ChartDef { id: LAG_KEY, unit: Unit::Seconds, series: &[SeriesDef { label: "", expr: Expr::Gauge(LAG_KEY) }] };
+/// The id of the chart that keeps the worst lag's history: the card in the section is drawn from the history of the very `repl.lag()` the
+/// header shows, so the two cannot differ (see `DashboardView::take`).
+pub(super) const LAG_KEY: &str = "repl_lag";
+pub(super) const LAG_CHART: ChartDef = ChartDef { id: LAG_KEY, unit: Unit::Lag, series: &[SeriesDef { label: "", expr: Expr::Gauge(LAG_KEY) }] };
 
 /// The line of an added-up `INFO` of a cluster (see `engine::add_up_redis_info`): how many masters it adds up.
 pub(super) const CLUSTER_MASTERS: &str = "tablex_cluster_masters";
@@ -111,7 +112,7 @@ impl Cell {
 
 /// A lag as text: a few milliseconds are not "0 s".
 pub(in crate::app) fn lag_text(seconds: f64) -> String {
-    if seconds < 1.0 { format_value(Unit::Millis, seconds * 1000.0) } else { format_value(Unit::Seconds, seconds) }
+    format_value(Unit::Lag, seconds)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1021,11 +1022,6 @@ pub(super) fn lag_history() -> ChartHistory {
     ChartHistory::new(1)
 }
 
-/// The lag of `raw` for [`lag_history`].
-pub(super) fn lag_point(raw: &Raw) -> Vec<Option<f64>> {
-    eval_chart(&LAG_CHART, raw, None)
-}
-
 // ---- drawing -----------------------------------------------------------------------------------------------------------------
 
 fn color(level: Level) -> gpui::Rgba {
@@ -1688,10 +1684,10 @@ mod tests {
     }
 
     #[test]
-    fn the_worst_lag_is_a_reading_of_the_sample_and_a_point_of_its_history() {
-        let raw = Raw { at: 10.0, values: vec![(LAG_KEY, 3.5)] };
-        assert_eq!(lag_point(&raw), vec![Some(3.5)]);
-        assert_eq!(lag_point(&Raw { at: 11.0, values: Vec::new() }), vec![None], "a server with no lag is a gap");
+    fn the_lag_card_and_the_header_write_a_lag_alike() {
+        for seconds in [0.0, 0.0004, 0.3, 1.0, 12.4, 90.0, 185.0, 7200.0] {
+            assert_eq!(lag_text(seconds), format_value(LAG_CHART.unit, seconds), "{seconds}");
+        }
         assert_eq!(Replication::Status(Status { lag: Some(2.0), ..Status::default() }).lag(), Some(2.0));
         assert_eq!(Replication::Note("x".into()).lag(), None);
     }

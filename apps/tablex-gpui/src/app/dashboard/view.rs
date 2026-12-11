@@ -145,6 +145,8 @@ pub(in crate::app) struct DashboardView {
     /// The Replication section as the last good sample read it, and the history of its lag (a card of its own, in the section).
     repl: Replication,
     lag: ChartState,
+    /// The scroll of the cards (the sweep scrolls it to the Replication section).
+    scroll: gpui::ScrollHandle,
     /// The reading before the last good one: counters need two.
     prev: Option<Raw>,
     /// The dashboard's clock at its first point, and the local time it was.
@@ -203,6 +205,7 @@ impl DashboardView {
             top: None,
             repl: Replication::default(),
             lag,
+            scroll: gpui::ScrollHandle::new(),
             prev: None,
             wall: None,
             interval_select,
@@ -310,7 +313,7 @@ impl DashboardView {
     fn take(&mut self, sample: Sample, cx: &mut Context<Self>) {
         let Sample { raw, top, repl } = sample;
         self.wall_at(raw.at);
-        Rc::make_mut(&mut self.lag.history).push(raw.at, &replication::lag_point(&raw));
+        Rc::make_mut(&mut self.lag.history).push(raw.at, &[repl.lag()]);
         self.repl = repl;
         for chart in &mut self.charts {
             let values = eval_chart(chart.def, &raw, self.prev.as_ref());
@@ -397,6 +400,13 @@ impl DashboardView {
     #[cfg(all(test, feature = "bench"))]
     pub(in crate::app) fn feed(&mut self, sample: Sample, cx: &mut Context<Self>) {
         self.take(sample, cx);
+    }
+
+    /// Test seam: scrolls the cards to their end, where the Replication section is (the layout must have run once so the end is known).
+    #[cfg(all(test, feature = "bench"))]
+    pub(in crate::app) fn scroll_to_end_for_capture(&self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(gpui::point(px(0.0), -self.scroll.max_offset().y));
+        cx.notify();
     }
 
     /// Test seam: stops the clock (the sweep moves fake time a long way; a tick must not read over the history it feeds).
@@ -664,6 +674,7 @@ impl Render for DashboardView {
             .child(
                 div()
                     .id(("dashboard-scroll", tab_id))
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

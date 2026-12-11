@@ -32,8 +32,6 @@ pub(in crate::app) use plot::TOOLTIP;
 #[cfg(test)]
 pub(in crate::app) use replication::{Level, Replication, Status, Table};
 #[cfg(all(test, feature = "bench"))]
-pub(in crate::app) use replication::LAG_KEY;
-#[cfg(all(test, feature = "bench"))]
 pub(in crate::app) use series::Raw;
 pub(in crate::app) use session::{cancel_off_thread, Cancel};
 use session::SessionSource;
