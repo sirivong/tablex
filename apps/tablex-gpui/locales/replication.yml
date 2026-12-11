@@ -1,0 +1,515 @@
+_version: 2
+replication:
+  title:
+    en: "Replication"
+    vi: "Sao chép"
+    zh-CN: 复制
+  lag:
+    en: "Lag"
+    vi: "Độ trễ"
+    zh-CN: 延迟
+  lag_chart:
+    en: "Replication lag"
+    vi: "Độ trễ sao chép"
+    zh-CN: 复制延迟
+  read_failed:
+    en: "Replication could not be read: %{error}"
+    vi: "Không đọc được thông tin sao chép: %{error}"
+    zh-CN: 无法读取复制信息：%{error}
+  answer_yes:
+    en: "Yes"
+    vi: "Có"
+    zh-CN: 是
+  answer_no:
+    en: "No"
+    vi: "Không"
+    zh-CN: 否
+  health_up:
+    en: "Healthy"
+    vi: "Tốt"
+    zh-CN: 正常
+  health_down:
+    en: "Down"
+    vi: "Ngừng"
+    zh-CN: 已停止
+  link_up:
+    en: "Up"
+    vi: "Hoạt động"
+    zh-CN: 已连接
+  session_expired:
+    en: "Session expired"
+    vi: "Phiên hết hạn"
+    zh-CN: 会话已过期
+  readonly:
+    en: "Read-only"
+    vi: "Chỉ đọc"
+    zh-CN: 只读
+  # ---- PostgreSQL
+  pg_denied:
+    en: "This account cannot read the replication views: grant it the pg_monitor role."
+    vi: "Tài khoản này không đọc được các view sao chép: hãy cấp vai trò pg_monitor."
+    zh-CN: 此账户无法读取复制视图：请授予 pg_monitor 角色。
+  pg_too_old:
+    en: "Replication is read from PostgreSQL 10 and later."
+    vi: "Thông tin sao chép được đọc từ PostgreSQL 10 trở lên."
+    zh-CN: 复制信息需要 PostgreSQL 10 或更高版本。
+  pg_view_failed:
+    en: "%{what} could not be read: %{error}"
+    vi: "Không đọc được %{what}: %{error}"
+    zh-CN: 无法读取 %{what}：%{error}
+  pg_standby_of:
+    en: "Standby of %{source} (%{state})"
+    vi: "Standby của %{source} (%{state})"
+    zh-CN: 备用服务器，主库为 %{source}（%{state}）
+  pg_standby:
+    en: "Standby"
+    vi: "Standby"
+    zh-CN: 备用服务器
+  pg_no_receiver:
+    en: "No WAL receiver is running (a standby that restores from an archive), or this account may not see it (pg_monitor)."
+    vi: "Không có WAL receiver nào đang chạy (standby khôi phục từ archive), hoặc tài khoản này không được xem (pg_monitor)."
+    zh-CN: 没有正在运行的 WAL receiver（从归档恢复的备用服务器），或此账户无权查看（pg_monitor）。
+  pg_primary:
+    en: "Primary, %{count} connected"
+    vi: "Primary, %{count} đang kết nối"
+    zh-CN: 主库，已连接 %{count} 个备用服务器
+  pg_limited:
+    en: "This account sees the standbys without their details: grant it the pg_monitor role."
+    vi: "Tài khoản này thấy các standby nhưng không thấy chi tiết: hãy cấp vai trò pg_monitor."
+    zh-CN: 此账户只能看到备用服务器，看不到详情：请授予 pg_monitor 角色。
+  pg_none:
+    en: "A primary with no standby connected and no replication slot."
+    vi: "Primary không có standby nào kết nối và không có replication slot."
+    zh-CN: 主库没有已连接的备用服务器，也没有复制槽。
+  # ---- MySQL, MariaDB
+  mysql_denied:
+    en: "This account cannot read the replication status: grant it REPLICATION CLIENT (or REPLICA MONITOR on MariaDB 10.5.9 and later)."
+    vi: "Tài khoản này không đọc được trạng thái sao chép: hãy cấp REPLICATION CLIENT (hoặc REPLICA MONITOR trên MariaDB 10.5.9 trở lên)."
+    zh-CN: 此账户无法读取复制状态：请授予 REPLICATION CLIENT（MariaDB 10.5.9 及更高版本为 REPLICA MONITOR）。
+  mysql_replica:
+    en: "Replica, %{count} connection(s)"
+    vi: "Replica, %{count} kết nối"
+    zh-CN: 副本，%{count} 个连接
+  mysql_source:
+    en: "Source of %{count} replica(s)"
+    vi: "Nguồn của %{count} replica"
+    zh-CN: 源服务器，有 %{count} 个副本
+  mysql_group:
+    en: "Group Replication, %{count} member(s)"
+    vi: "Group Replication, %{count} thành viên"
+    zh-CN: 组复制，%{count} 个成员
+  mysql_none:
+    en: "Not replicating: no replication connection and no replica connected (a replica shows in a source only with report_host set)."
+    vi: "Không sao chép: không có kết nối sao chép và không có replica nào kết nối (replica chỉ hiện ở nguồn khi đã đặt report_host)."
+    zh-CN: 未在复制：没有复制连接，也没有已连接的副本（只有设置了 report_host 的副本才会显示在源服务器上）。
+  gtid_position:
+    en: "GTID position: %{gtid}"
+    vi: "Vị trí GTID: %{gtid}"
+    zh-CN: GTID 位置：%{gtid}
+  # ---- Redis, Valkey
+  redis_cluster:
+    en: "A cluster: replication is per node. Connect to one node to see its replicas (%{count} masters here)."
+    vi: "Cluster: sao chép theo từng node. Hãy kết nối tới một node để xem các replica của nó (ở đây có %{count} master)."
+    zh-CN: 集群：复制按节点进行。请连接到某个节点查看它的副本（此处有 %{count} 个主节点）。
+  redis_no_replicas:
+    en: "A master with no replica connected."
+    vi: "Master không có replica nào kết nối."
+    zh-CN: 主节点没有已连接的副本。
+  redis_master:
+    en: "Master, %{count} replica(s)"
+    vi: "Master, %{count} replica"
+    zh-CN: 主节点，%{count} 个副本
+  redis_replica:
+    en: "Replica of %{source}"
+    vi: "Replica của %{source}"
+    zh-CN: 副本，主节点为 %{source}
+  redis_syncing:
+    en: "A full synchronization with the master is in progress."
+    vi: "Đang đồng bộ toàn bộ với master."
+    zh-CN: 正在与主节点进行全量同步。
+  # ---- MongoDB
+  mongo_standalone:
+    en: "Not a replica set: this server runs on its own."
+    vi: "Không phải replica set: máy chủ này chạy độc lập."
+    zh-CN: 不是副本集：此服务器独立运行。
+  mongo_mongos:
+    en: "A mongos: replication is per shard. Connect to a member of a shard to see its replica set."
+    vi: "Đây là mongos: sao chép theo từng shard. Hãy kết nối tới một thành viên của shard để xem replica set của nó."
+    zh-CN: 这是 mongos：复制按分片进行。请连接到某个分片的成员查看它的副本集。
+  mongo_denied:
+    en: "This account cannot read the replica set status: grant it the clusterMonitor role."
+    vi: "Tài khoản này không đọc được trạng thái replica set: hãy cấp vai trò clusterMonitor."
+    zh-CN: 此账户无法读取副本集状态：请授予 clusterMonitor 角色。
+  mongo_set:
+    en: "Replica set %{set}, %{count} member(s), primary %{primary}"
+    vi: "Replica set %{set}, %{count} thành viên, primary %{primary}"
+    zh-CN: 副本集 %{set}，%{count} 个成员，主节点 %{primary}
+  mongo_set_no_primary:
+    en: "Replica set %{set}, %{count} member(s), no primary"
+    vi: "Replica set %{set}, %{count} thành viên, không có primary"
+    zh-CN: 副本集 %{set}，%{count} 个成员，没有主节点
+  # ---- SQL Server
+  mssql_denied:
+    en: "This login cannot read the availability groups: grant it VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later)."
+    vi: "Tài khoản này không đọc được các availability group: hãy cấp VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE trên SQL Server 2022 trở lên)."
+    zh-CN: 此登录无法读取可用性组：请授予 VIEW SERVER STATE（SQL Server 2022 及更高版本为 VIEW SERVER PERFORMANCE STATE）。
+  mssql_not_configured:
+    en: "Always On availability groups are not configured on this instance."
+    vi: "Instance này chưa cấu hình Always On availability group."
+    zh-CN: 此实例未配置 Always On 可用性组。
+  mssql_no_databases:
+    en: "Always On is enabled, but no database belongs to an availability group."
+    vi: "Always On đã bật nhưng chưa có cơ sở dữ liệu nào thuộc availability group."
+    zh-CN: 已启用 Always On，但没有数据库属于可用性组。
+  mssql_groups:
+    en: "Always On, %{count} availability group(s)"
+    vi: "Always On, %{count} availability group"
+    zh-CN: Always On，%{count} 个可用性组
+  # ---- Oracle
+  oracle_denied:
+    en: "This account cannot read V$DATAGUARD_STATS: grant it SELECT_CATALOG_ROLE."
+    vi: "Tài khoản này không đọc được V$DATAGUARD_STATS: hãy cấp SELECT_CATALOG_ROLE."
+    zh-CN: 此账户无法读取 V$DATAGUARD_STATS：请授予 SELECT_CATALOG_ROLE。
+  oracle_none:
+    en: "Data Guard is not configured: this database is not a standby."
+    vi: "Data Guard chưa được cấu hình: cơ sở dữ liệu này không phải standby."
+    zh-CN: 未配置 Data Guard：此数据库不是备用库。
+  oracle_summary:
+    en: "Data Guard standby"
+    vi: "Data Guard standby"
+    zh-CN: Data Guard 备用库
+  # ---- ClickHouse
+  clickhouse_denied:
+    en: "This user cannot read system.replicas: grant it SELECT on it."
+    vi: "Người dùng này không đọc được system.replicas: hãy cấp SELECT trên nó."
+    zh-CN: 此用户无法读取 system.replicas：请授予对它的 SELECT 权限。
+  clickhouse_none:
+    en: "No replicated table on this server."
+    vi: "Máy chủ này không có bảng sao chép nào."
+    zh-CN: 此服务器上没有复制表。
+  clickhouse_summary:
+    en: "%{count} replicated table(s)"
+    vi: "%{count} bảng sao chép"
+    zh-CN: "%{count} 个复制表"
+  # ---- tables
+  receiver:
+    en: "WAL receiver"
+    vi: "WAL receiver"
+    zh-CN: WAL receiver
+  standbys:
+    en: "Connected standbys"
+    vi: "Standby đang kết nối"
+    zh-CN: 已连接的备用服务器
+  slots:
+    en: "Replication slots"
+    vi: "Replication slot"
+    zh-CN: 复制槽
+  replicas:
+    en: "Connected replicas"
+    vi: "Replica đang kết nối"
+    zh-CN: 已连接的副本
+  channels:
+    en: "Replication connections"
+    vi: "Kết nối sao chép"
+    zh-CN: 复制连接
+  group:
+    en: "Group Replication members"
+    vi: "Thành viên Group Replication"
+    zh-CN: 组复制成员
+  members:
+    en: "Members"
+    vi: "Thành viên"
+    zh-CN: 成员
+  oplog:
+    en: "Oplog"
+    vi: "Oplog"
+    zh-CN: Oplog
+  databases:
+    en: "Availability group databases"
+    vi: "Cơ sở dữ liệu của availability group"
+    zh-CN: 可用性组数据库
+  master:
+    en: "Master"
+    vi: "Master"
+    zh-CN: 主节点
+  tables:
+    en: "Replicated tables"
+    vi: "Bảng sao chép"
+    zh-CN: 复制表
+  data_guard:
+    en: "Data Guard"
+    vi: "Data Guard"
+    zh-CN: Data Guard
+  # ---- columns
+  col_source:
+    en: "Source"
+    vi: "Nguồn"
+    zh-CN: 源
+  col_state:
+    en: "State"
+    vi: "Trạng thái"
+    zh-CN: 状态
+  col_slot:
+    en: "Slot"
+    vi: "Slot"
+    zh-CN: 复制槽
+  col_last_message:
+    en: "Last message"
+    vi: "Tin nhắn cuối"
+    zh-CN: 最后消息
+  col_received:
+    en: "Received LSN"
+    vi: "LSN đã nhận"
+    zh-CN: 已接收 LSN
+  col_replayed:
+    en: "Replayed LSN"
+    vi: "LSN đã replay"
+    zh-CN: 已重放 LSN
+  col_backlog:
+    en: "Not yet replayed"
+    vi: "Chưa replay"
+    zh-CN: 待重放
+  col_replay_delay:
+    en: "Replay delay"
+    vi: "Độ trễ replay"
+    zh-CN: 重放延迟
+  col_client:
+    en: "Client"
+    vi: "Máy khách"
+    zh-CN: 客户端
+  col_application:
+    en: "Application"
+    vi: "Ứng dụng"
+    zh-CN: 应用
+  col_sync:
+    en: "Sync"
+    vi: "Đồng bộ"
+    zh-CN: 同步
+  col_sent:
+    en: "Sent LSN"
+    vi: "LSN đã gửi"
+    zh-CN: 已发送 LSN
+  col_write:
+    en: "Write LSN"
+    vi: "LSN đã ghi"
+    zh-CN: 已写入 LSN
+  col_flush:
+    en: "Flush LSN"
+    vi: "LSN đã flush"
+    zh-CN: 已刷盘 LSN
+  col_replay:
+    en: "Replay LSN"
+    vi: "LSN đã replay"
+    zh-CN: 已重放 LSN
+  col_write_lag:
+    en: "Write lag"
+    vi: "Trễ ghi"
+    zh-CN: 写入延迟
+  col_flush_lag:
+    en: "Flush lag"
+    vi: "Trễ flush"
+    zh-CN: 刷盘延迟
+  col_replay_lag:
+    en: "Replay lag"
+    vi: "Trễ replay"
+    zh-CN: 重放延迟
+  col_behind:
+    en: "Behind"
+    vi: "Chậm"
+    zh-CN: 落后
+  col_type:
+    en: "Type"
+    vi: "Loại"
+    zh-CN: 类型
+  col_database:
+    en: "Database"
+    vi: "Cơ sở dữ liệu"
+    zh-CN: 数据库
+  col_active:
+    en: "Active"
+    vi: "Đang dùng"
+    zh-CN: 活动
+  col_wal_status:
+    en: "WAL status"
+    vi: "Trạng thái WAL"
+    zh-CN: WAL 状态
+  col_retained:
+    en: "WAL retained"
+    vi: "WAL giữ lại"
+    zh-CN: 保留的 WAL
+  col_channel:
+    en: "Channel"
+    vi: "Kênh"
+    zh-CN: 通道
+  col_io:
+    en: "I/O thread"
+    vi: "Luồng I/O"
+    zh-CN: I/O 线程
+  col_sql:
+    en: "SQL thread"
+    vi: "Luồng SQL"
+    zh-CN: SQL 线程
+  col_behind_seconds:
+    en: "Seconds behind"
+    vi: "Số giây chậm"
+    zh-CN: 落后秒数
+  col_gtid:
+    en: "GTID"
+    vi: "GTID"
+    zh-CN: GTID
+  col_error:
+    en: "Last error"
+    vi: "Lỗi gần nhất"
+    zh-CN: 最近错误
+  col_server_id:
+    en: "Server ID"
+    vi: "Server ID"
+    zh-CN: 服务器 ID
+  col_host:
+    en: "Host"
+    vi: "Máy chủ"
+    zh-CN: 主机
+  col_port:
+    en: "Port"
+    vi: "Cổng"
+    zh-CN: 端口
+  col_uuid:
+    en: "UUID"
+    vi: "UUID"
+    zh-CN: UUID
+  col_role:
+    en: "Role"
+    vi: "Vai trò"
+    zh-CN: 角色
+  col_version:
+    en: "Version"
+    vi: "Phiên bản"
+    zh-CN: 版本
+  col_address:
+    en: "Address"
+    vi: "Địa chỉ"
+    zh-CN: 地址
+  col_offset:
+    en: "Offset"
+    vi: "Offset"
+    zh-CN: 偏移量
+  col_lag:
+    en: "Lag"
+    vi: "Độ trễ"
+    zh-CN: 延迟
+  col_link:
+    en: "Link"
+    vi: "Liên kết"
+    zh-CN: 链路
+  col_last_io:
+    en: "Last I/O"
+    vi: "I/O gần nhất"
+    zh-CN: 最近 I/O
+  col_down_for:
+    en: "Down for"
+    vi: "Đã ngừng"
+    zh-CN: 已中断
+  col_member:
+    en: "Member"
+    vi: "Thành viên"
+    zh-CN: 成员
+  col_health:
+    en: "Health"
+    vi: "Sức khoẻ"
+    zh-CN: 健康状态
+  col_uptime:
+    en: "Uptime"
+    vi: "Thời gian chạy"
+    zh-CN: 运行时间
+  col_optime:
+    en: "Optime"
+    vi: "Optime"
+    zh-CN: Optime
+  col_sync_source:
+    en: "Sync source"
+    vi: "Nguồn đồng bộ"
+    zh-CN: 同步源
+  col_heartbeat:
+    en: "Heartbeat"
+    vi: "Heartbeat"
+    zh-CN: 心跳
+  col_message:
+    en: "Message"
+    vi: "Thông báo"
+    zh-CN: 消息
+  col_window:
+    en: "Window"
+    vi: "Khoảng thời gian"
+    zh-CN: 时间窗口
+  col_first_entry:
+    en: "First entry"
+    vi: "Mục đầu"
+    zh-CN: 首条记录
+  col_last_entry:
+    en: "Last entry"
+    vi: "Mục cuối"
+    zh-CN: 末条记录
+  col_size:
+    en: "Used"
+    vi: "Đã dùng"
+    zh-CN: 已用
+  col_max_size:
+    en: "Maximum"
+    vi: "Tối đa"
+    zh-CN: 最大
+  col_group:
+    en: "Group"
+    vi: "Nhóm"
+    zh-CN: 组
+  col_replica:
+    en: "Replica"
+    vi: "Replica"
+    zh-CN: 副本
+  col_send_queue:
+    en: "Send queue"
+    vi: "Hàng đợi gửi"
+    zh-CN: 发送队列
+  col_redo_queue:
+    en: "Redo queue"
+    vi: "Hàng đợi redo"
+    zh-CN: 重做队列
+  col_name:
+    en: "Name"
+    vi: "Tên"
+    zh-CN: 名称
+  col_value:
+    en: "Value"
+    vi: "Giá trị"
+    zh-CN: 值
+  col_as_of:
+    en: "As of"
+    vi: "Tại thời điểm"
+    zh-CN: 截至
+  col_table:
+    en: "Table"
+    vi: "Bảng"
+    zh-CN: 表
+  col_readonly:
+    en: "Read-only"
+    vi: "Chỉ đọc"
+    zh-CN: 只读
+  col_delay:
+    en: "Delay"
+    vi: "Độ trễ"
+    zh-CN: 延迟
+  col_queue:
+    en: "Queue"
+    vi: "Hàng đợi"
+    zh-CN: 队列
+  col_inserts:
+    en: "Inserts queued"
+    vi: "Insert trong hàng đợi"
+    zh-CN: 排队的插入
+  col_merges:
+    en: "Merges queued"
+    vi: "Merge trong hàng đợi"
+    zh-CN: 排队的合并
+  col_replicas:
+    en: "Replicas"
+    vi: "Replica"
+    zh-CN: 副本

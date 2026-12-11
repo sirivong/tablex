@@ -19,6 +19,7 @@ use gpui_component::{ActiveTheme, IndexPath};
 
 use super::engine::{Family, Sample, Top, TopQuery};
 use super::plot::{axis_top, SeriesPlot, WallClock};
+use super::replication::{self, Replication};
 use super::series::{eval_chart, format_value, ChartDef, ChartHistory, Raw, Unit};
 use super::engine::Clock;
 use super::session::{real_clock, release, with_session, Cancel, SessionSource, Slot};
@@ -80,6 +81,7 @@ fn chart_title(id: &str) -> std::borrow::Cow<'static, str> {
         "sort_overflows" => t!("dashboard.chart_sort_overflows"),
         "log_used" => t!("dashboard.chart_log_used"),
         "tx_gap" => t!("dashboard.chart_tx_gap"),
+        "repl_lag" => t!("replication.lag_chart"),
         other => other.to_owned().into(),
     }
 }
@@ -140,6 +142,9 @@ pub(in crate::app) struct DashboardView {
     charts: Vec<ChartState>,
     /// Top queries (PostgreSQL with `pg_stat_statements`); `None`: the card is hidden.
     top: Option<Vec<TopQuery>>,
+    /// The Replication section as the last good sample read it, and the history of its lag (a card of its own, in the section).
+    repl: Replication,
+    lag: ChartState,
     /// The reading before the last good one: counters need two.
     prev: Option<Raw>,
     /// The dashboard's clock at its first point, and the local time it was.
@@ -177,6 +182,8 @@ impl DashboardView {
                 history: Rc::new(ChartHistory::new(def.series.len())),
             })
             .collect();
+        let lag_title: SharedString = chart_title(replication::LAG_KEY).into_owned().into();
+        let lag = ChartState { def: &replication::LAG_CHART, labels: vec![lag_title.clone()], title: lag_title, history: Rc::new(replication::lag_history()) };
         let labels: Vec<SharedString> = INTERVALS.iter().map(|seconds| SharedString::from(format!("{seconds} s"))).collect();
         let at = INTERVALS.iter().position(|seconds| *seconds == DEFAULT_INTERVAL).unwrap_or(0);
         let interval_select = cx.new(|cx| SelectState::new(labels, Some(IndexPath::default().row(at)), window, cx));
@@ -194,6 +201,8 @@ impl DashboardView {
             family,
             charts,
             top: None,
+            repl: Replication::default(),
+            lag,
             prev: None,
             wall: None,
             interval_select,
@@ -299,8 +308,10 @@ impl DashboardView {
     }
 
     fn take(&mut self, sample: Sample, cx: &mut Context<Self>) {
-        let Sample { raw, top } = sample;
+        let Sample { raw, top, repl } = sample;
         self.wall_at(raw.at);
+        Rc::make_mut(&mut self.lag.history).push(raw.at, &replication::lag_point(&raw));
+        self.repl = repl;
         for chart in &mut self.charts {
             let values = eval_chart(chart.def, &raw, self.prev.as_ref());
             Rc::make_mut(&mut chart.history).push(raw.at, &values);
@@ -322,6 +333,7 @@ impl DashboardView {
         for chart in &mut self.charts {
             Rc::make_mut(&mut chart.history).push(at, &[]);
         }
+        Rc::make_mut(&mut self.lag.history).push(at, &[]);
         self.error = Some(message);
         self.samples += 1;
         cx.notify();
@@ -426,14 +438,15 @@ impl DashboardView {
             error: self.error.clone(),
             samples: self.samples,
             top: self.top.clone(),
+            replication: self.repl.clone(),
+            lag: self.lag.history.series[0].iter().copied().collect(),
             disconnected: self.disconnected,
         }
     }
 
     // ---- drawing ---------------------------------------------------------------------------------------------
 
-    fn card(&self, index: usize, cx: &gpui::App) -> gpui::Div {
-        let chart = &self.charts[index];
+    fn card(&self, chart: &ChartState, index: usize, cx: &gpui::App) -> gpui::Div {
         let (def, history) = (chart.def, &chart.history);
         let id = def.id;
         let theme = cx.theme();
@@ -558,6 +571,9 @@ pub(in crate::app) struct Snapshot {
     /// Good samples and failed ones.
     pub(in crate::app) samples: usize,
     pub(in crate::app) top: Option<Vec<TopQuery>>,
+    pub(in crate::app) replication: Replication,
+    /// The history of the worst lag, every point of it (`None`: a gap).
+    pub(in crate::app) lag: Vec<Option<f64>>,
     pub(in crate::app) disconnected: bool,
 }
 
@@ -588,7 +604,9 @@ impl Render for DashboardView {
             _ if paused => t!("dashboard.paused").into_owned(),
             _ => t!("dashboard.window", seconds = self.interval).into_owned(),
         };
-        let cards: Vec<_> = (0..self.charts.len()).map(|index| self.card(index, cx)).collect();
+        let cards: Vec<_> = self.charts.iter().enumerate().map(|(index, chart)| self.card(chart, index, cx)).collect();
+        let lag_card = self.repl.lag().map(|_| self.card(&self.lag, self.charts.len(), cx));
+        let replication = replication::section(&self.repl, lag_card);
         div()
             .id(("dashboard-view", tab_id))
             .debug_selector(|| "dashboard-view".into())
@@ -650,7 +668,7 @@ impl Render for DashboardView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p(px(12.0))
-                    .child(div().flex().flex_wrap().gap(px(12.0)).children(cards).children(self.top.as_ref().map(|rows| self.top_card(rows)))),
+                    .child(div().flex().flex_wrap().gap(px(12.0)).children(cards).children(replication).children(self.top.as_ref().map(|rows| self.top_card(rows)))),
             )
     }
 }

@@ -26,6 +26,16 @@ pub(in crate::app) trait DashSession: Send {
     fn redis_info(&mut self) -> Result<String, ReadError>;
     /// `serverStatus` (MongoDB): the server's reply document, as the driver gives it (canonical Extended JSON).
     fn server_status(&mut self) -> Result<serde_json::Value, ReadError>;
+    /// A read with the names of its columns (SQL servers): a `SHOW` statement answers by name, and the order differs between versions.
+    /// Only the Replication section asks; a session that cannot says so.
+    fn named_rows(&mut self, _sql: &str) -> Result<(Vec<String>, TextRows), ReadError> {
+        Err(ReadError::Malformed("this session cannot name columns".into()))
+    }
+    /// One read command of MongoDB on `database` (the Replication section's `replSetGetStatus`, and the oplog on `local`): the reply
+    /// document, as the driver gives it. A refusal of the server (`ok: 0`) is a reply.
+    fn mongo_command(&mut self, _database: &str, _command: serde_json::Value) -> Result<serde_json::Value, ReadError> {
+        Err(ReadError::Malformed("this is not a MongoDB session".into()))
+    }
 }
 
 /// Where the cancel of the statement in flight is kept: the tab calls it when the sample has taken too long.
@@ -75,6 +85,27 @@ impl DashSession for Driver {
         let rows = catalog.rows_with(sql, Some(&started));
         self.cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         rows
+    }
+
+    fn named_rows(&mut self, sql: &str) -> Result<(Vec<String>, TextRows), ReadError> {
+        let DriverDash::Sql(catalog) = &mut self.inner else { return Err(ReadError::Malformed("this is not a SQL session".into())) };
+        let cancel = Arc::clone(&self.cancel);
+        let started = move |operation: CancelOperation| -> Result<(), ReadError> {
+            *cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(operation);
+            Ok(())
+        };
+        let rows = catalog.named_rows_with(sql, Some(&started));
+        self.cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        rows
+    }
+
+    fn mongo_command(&mut self, database: &str, command: serde_json::Value) -> Result<serde_json::Value, ReadError> {
+        let DriverDash::Mongo(catalog) = &mut self.inner else { return Err(ReadError::Malformed("this is not a MongoDB session".into())) };
+        let cancel = Arc::clone(&self.cancel);
+        let started = move |operation: CancelOperation| *cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(operation);
+        let reply = catalog.mongo_command_on(database, command, true, Some(&started));
+        self.cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        reply
     }
 
     fn redis_info(&mut self) -> Result<String, ReadError> {

@@ -4,6 +4,7 @@
 //! * `series`: the arithmetic (rates, deltas, percentages, counter resets) and the bounded history of a chart, with no window;
 //! * `engine`: per kind of server, as data: the charts, the statement that reads the counters, how its answer is parsed;
 //! * `session`: the one read-only session of the tab's own it samples through, off the UI thread, with a timeout;
+//! * `replication`: the Replication section (what the server says of its replication, read with every sample, read-only);
 //! * `plot`: the line chart of a card (several series, gaps, a tooltip with the values at a time);
 //! * `view`: the tab: one timer, the interval and pause controls, the cards.
 //!
@@ -11,6 +12,7 @@
 
 mod engine;
 mod plot;
+mod replication;
 mod series;
 mod session;
 mod view;
@@ -27,6 +29,10 @@ pub(in crate::app) use engine::TopQuery;
 pub(in crate::app) use engine::{Sample, Top};
 #[cfg(test)]
 pub(in crate::app) use plot::TOOLTIP;
+#[cfg(test)]
+pub(in crate::app) use replication::{Level, Replication, Status, Table};
+#[cfg(all(test, feature = "bench"))]
+pub(in crate::app) use replication::LAG_KEY;
 #[cfg(all(test, feature = "bench"))]
 pub(in crate::app) use series::Raw;
 pub(in crate::app) use session::{cancel_off_thread, Cancel};

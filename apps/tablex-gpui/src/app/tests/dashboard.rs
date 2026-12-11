@@ -26,6 +26,11 @@ struct DbServer {
     /// `pg_stat_statements` is created, and what it holds.
     extension: bool,
     top: TextRows,
+    /// The Replication section: what a statement that has the word answers (first match; it is looked at before the counters'), what a
+    /// `SHOW` answers with its column names, and what a MongoDB command (by its name) answers. A reply of `Err` is the server's refusal.
+    repl: Vec<(&'static str, Result<TextRows, ReadError>)>,
+    repl_named: Vec<(&'static str, (Vec<String>, TextRows))>,
+    repl_mongo: Vec<(&'static str, serde_json::Value)>,
     /// Every statement fails with this message.
     fail: Option<String>,
     /// A statement waits (a server that does not answer) until the test lets it go.
@@ -50,6 +55,9 @@ impl DbSession {
                         return Err(ReadError::from_server(message.clone()));
                     }
                     let row = |cells: Vec<String>| -> Vec<Option<String>> { cells.into_iter().map(Some).collect() };
+                    if let Some((_, answer)) = state.repl.iter().find(|(needle, _)| sql.contains(needle)) {
+                        return answer.clone();
+                    }
                     return Ok(if sql.contains("SELECT a.active") {
                         vec![row(state.pg.iter().map(|value| value.to_string()).collect())]
                     } else if sql.starts_with("SELECT a.att_active") {
@@ -86,6 +94,22 @@ impl DashSession for DbSession {
             Some(message) => Err(ReadError::from_server(message.clone())),
             None => Ok(state.info.clone()),
         }
+    }
+
+    fn named_rows(&mut self, sql: &str) -> Result<(Vec<String>, TextRows), ReadError> {
+        // Only what it answers is a statement the tests count: a server that is not scripted for the section has none of it.
+        let mut state = self.0.lock().unwrap();
+        let Some((_, answer)) = state.repl_named.iter().find(|(needle, _)| sql.contains(needle)).cloned() else { return Err(ReadError::Failed(format!("no answer for {sql}"))) };
+        state.statements.push(sql.to_owned());
+        Ok(answer)
+    }
+
+    fn mongo_command(&mut self, database: &str, command: serde_json::Value) -> Result<serde_json::Value, ReadError> {
+        let mut state = self.0.lock().unwrap();
+        let name = command.as_object().and_then(|object| object.keys().next().cloned()).unwrap_or_default();
+        let Some((_, reply)) = state.repl_mongo.iter().find(|(wanted, _)| *wanted == name).cloned() else { return Err(ReadError::Failed(format!("no answer for {name}"))) };
+        state.statements.push(format!("{database}.{name}"));
+        Ok(reply)
     }
 
     fn server_status(&mut self) -> Result<serde_json::Value, ReadError> {
@@ -249,8 +273,10 @@ impl DbRig<'_> {
         assert_eq!(self.snapshot().samples, before + 1, "one deadline, one sample");
     }
 
+    /// The statements of the counters. The Replication section rides on every sample with statements of its own (PostgreSQL: three
+    /// more), which its own tests count.
     fn statements(&self) -> usize {
-        self.server.lock().unwrap().statements.len()
+        self.server.lock().unwrap().statements.iter().filter(|sql| !["pg_is_in_recovery", "pg_stat_replication", "pg_replication_slots", "pg_stat_wal_receiver"].iter().any(|word| sql.contains(word))).count()
     }
 }
 
@@ -618,6 +644,237 @@ fn mongodb_reads_server_status_and_a_server_that_refuses_it_is_one_line(cx: &mut
     assert_eq!(refused.error.as_deref(), Some("not authorized on admin to execute command { serverStatus: 1 }"));
     assert!(rig.visual.debug_bounds("dashboard-error").is_some());
     assert!(refused.charts.iter().all(|chart| chart.values.iter().all(|series| series.len() == 5)));
+}
+
+// ---- replication -----------------------------------------------------------------------------------------------------------
+
+use crate::app::dashboard::{Level, Replication};
+
+fn text_rows(rows: &[&[&str]]) -> TextRows {
+    rows.iter().map(|row| row.iter().map(|cell| Some((*cell).to_owned())).collect()).collect()
+}
+
+fn replication_status(snapshot: &Snapshot) -> &crate::app::dashboard::Status {
+    let Replication::Status(status) = &snapshot.replication else { panic!("a replication status, not {:?}", snapshot.replication) };
+    status
+}
+
+fn replication_note(snapshot: &Snapshot) -> &str {
+    let Replication::Note(note) = &snapshot.replication else { panic!("a replication note, not {:?}", snapshot.replication) };
+    note
+}
+
+fn has(rig: &mut DbRig<'_>, selector: &'static str) -> bool {
+    rig.visual.debug_bounds(selector).is_some()
+}
+
+/// The statements of a PostgreSQL standby: its state, its WAL receiver (`delay` seconds behind), no standbys of its own, no slots.
+fn pg_standby(delay: &str) -> Vec<(&'static str, Result<TextRows, ReadError>)> {
+    vec![
+        ("pg_is_in_recovery()::text", Ok(text_rows(&[&["160004", "true"]]))),
+        ("FROM (SELECT 1) one LEFT JOIN pg_stat_wal_receiver", Ok(text_rows(&[&["0/5000148", "0/5000100", delay, "72", "streaming", "tablex-repl-pg1", "5432", "standby1", "0.4"]]))),
+        ("FROM pg_stat_replication", Ok(Vec::new())),
+        ("FROM pg_replication_slots", Ok(Vec::new())),
+    ]
+}
+
+#[gpui::test]
+fn a_standby_gets_a_replication_section_that_is_read_with_every_sample_and_keeps_the_lag_history(cx: &mut TestAppContext) {
+    let mut rig = pg_rig(cx);
+    rig.server.lock().unwrap().repl = pg_standby("42.5");
+    rig.open_pg_from_the_menu();
+    let first = rig.snapshot();
+    assert_eq!(first.error, None);
+    let status = replication_status(&first);
+    assert!(status.summary.contains("tablex-repl-pg1:5432"), "{}", status.summary);
+    assert_eq!((status.lag, status.level), (Some(42.5), Level::Warn));
+    assert_eq!(first.lag, [Some(42.5)]);
+    for selector in ["dashboard-replication", "dashboard-replication-summary", "dashboard-replication-lag", "dashboard-replication-table-0", "dashboard-replication-row-0-0", "dashboard-card-repl_lag", "dashboard-plot-repl_lag"] {
+        assert!(has(&mut rig, selector), "{selector}");
+    }
+    // The section is read with the dashboard's own sample: the four statements of a standby (its state, the receiver, its own standbys, its
+    // slots) per sample, on the same clock; the lag chart takes the next point, and goes critical from a minute.
+    let asked = |rig: &DbRig<'_>| rig.server.lock().unwrap().statements.iter().filter(|sql| sql.contains("pg_is_in_recovery()") || sql.contains("pg_stat_wal_receiver") || sql.contains("FROM pg_stat_replication") || sql.contains("FROM pg_replication_slots")).count();
+    assert_eq!(asked(&rig), 4);
+    rig.tick(5, |server| server.repl = pg_standby("75"));
+    let second = rig.snapshot();
+    assert_eq!((replication_status(&second).lag, replication_status(&second).level), (Some(75.0), Level::Crit));
+    assert_eq!(second.lag, [Some(42.5), Some(75.0)]);
+    assert_eq!(asked(&rig), 8);
+    assert_eq!((second.interval, second.timer_running), (5, true), "the dashboard's one clock, no timer of its own");
+    // It catches up: a lag of nothing is a point, not a gap.
+    rig.tick(5, |server| server.repl = pg_standby("0"));
+    assert_eq!(rig.snapshot().lag, [Some(42.5), Some(75.0), Some(0.0)]);
+    assert_eq!(replication_status(&rig.snapshot()).level, Level::Normal);
+    // A sample that fails is a gap in the lag history too, and the section keeps what it last read.
+    rig.tick(5, |server| server.fail = Some("terminating connection".into()));
+    let failed = rig.snapshot();
+    assert_eq!((failed.lag.len(), failed.lag[3]), (4, None));
+    assert!(failed.error.is_some() && has(&mut rig, "dashboard-replication"));
+}
+
+#[gpui::test]
+fn a_primary_with_no_standby_says_so_in_a_line_and_has_no_lag_card(cx: &mut TestAppContext) {
+    let mut rig = pg_rig(cx);
+    rig.open_pg_from_the_menu();
+    let snapshot = rig.snapshot();
+    assert!(replication_note(&snapshot).contains("no standby"), "{:?}", snapshot.replication);
+    assert!(has(&mut rig, "dashboard-replication") && has(&mut rig, "dashboard-replication-note"));
+    assert!(!has(&mut rig, "dashboard-replication-lag") && !has(&mut rig, "dashboard-card-repl_lag"));
+}
+
+#[gpui::test]
+fn a_missing_privilege_is_a_note_in_the_section_and_the_dashboard_keeps_working(cx: &mut TestAppContext) {
+    let mut rig = pg_rig(cx);
+    rig.server.lock().unwrap().repl = vec![("pg_is_in_recovery()::text", Err(ReadError::from_server("permission denied for function pg_is_in_recovery".into())))];
+    rig.open_pg_from_the_menu();
+    let snapshot = rig.snapshot();
+    assert!(replication_note(&snapshot).contains("pg_monitor"), "{:?}", snapshot.replication);
+    // No error line, and the counters are charted as ever.
+    assert_eq!((snapshot.error.clone(), snapshot.samples), (None, 1));
+    assert!(!has(&mut rig, "dashboard-error") && has(&mut rig, "dashboard-replication-note"));
+    assert_eq!(chart(&snapshot, "sessions").current, [Some(2.0), Some(5.0), Some(1.0)]);
+    // One of the views refused, the others read: the standby's slots show, and the section says which view it could not read.
+    rig.tick(5, |server| {
+        server.repl = vec![
+            ("pg_is_in_recovery()::text", Ok(text_rows(&[&["160004", "false"]]))),
+            ("FROM pg_stat_replication", Err(ReadError::from_server("permission denied for view pg_stat_replication".into()))),
+            ("FROM pg_replication_slots", Ok(text_rows(&[&["standby1", "physical", "", "false", "reserved", "12884901888"]]))),
+        ]
+    });
+    let partial = rig.snapshot();
+    let status = replication_status(&partial);
+    assert!(status.notes.iter().any(|note| note.contains("pg_stat_replication could not be read")), "{:?}", status.notes);
+    assert_eq!((status.tables[0].rows[0][5].text.as_str(), status.level), ("12 GB", Level::Crit), "a slot that holds 12 GB back");
+    assert_eq!(partial.error, None);
+}
+
+#[gpui::test]
+fn engines_with_no_replication_tablex_reads_have_no_section(cx: &mut TestAppContext) {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(DbServer { status: vec![("1".into(), "2".into())], ..DbServer::default() }));
+    let (mut rig, id) = other_rig(cx, ConnectionKind::Db2, server);
+    rig.open(&id);
+    let snapshot = rig.snapshot();
+    assert_eq!((snapshot.error.clone(), snapshot.replication.clone()), (None, Replication::Hidden));
+    assert!(!has(&mut rig, "dashboard-replication") && has(&mut rig, "dashboard-view"));
+    assert!(rig.server.lock().unwrap().statements.iter().all(|sql| !sql.contains("HADR") && !sql.contains("replica")), "nothing is asked for it");
+}
+
+fn named(names: &[&str], rows: &[&[&str]]) -> (Vec<String>, TextRows) {
+    (names.iter().map(|name| (*name).to_owned()).collect(), text_rows(rows))
+}
+
+const REPLICA_COLUMNS: [&str; 12] = [
+    "Replica_IO_State", "Source_Host", "Source_Port", "Replica_IO_Running", "Replica_SQL_Running", "Last_IO_Errno", "Last_IO_Error", "Last_SQL_Error", "Seconds_Behind_Source", "Replica_SQL_Running_State",
+    "Executed_Gtid_Set", "Channel_Name",
+];
+
+#[gpui::test]
+fn mysql_shows_its_replica_status_and_a_stopped_thread_is_critical(cx: &mut TestAppContext) {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(DbServer {
+        status: mysql_status(10_000, 100_000, 1_000, 5),
+        repl: vec![
+            ("SELECT VERSION()", Ok(text_rows(&[&["8.4.13"]]))),
+            ("gtid_executed", Ok(text_rows(&[&["23db238a-f581-11f1-a5d3-36c94d6d32b7:1-10"]]))),
+            ("replication_group_members", Err(ReadError::Failed("Table 'performance_schema.replication_group_members' doesn't exist".into()))),
+        ],
+        repl_named: vec![
+            ("SHOW REPLICA STATUS", named(&REPLICA_COLUMNS, &[&["Waiting for source to send event", "tablex-repl-mysql1", "3306", "Yes", "Yes", "0", "", "", "4", "Replica has read all relay log", "23db238a:1-10", ""]])),
+            ("SHOW REPLICAS", named(&["Server_Id", "Host", "Port", "Source_Id", "Replica_UUID"], &[])),
+        ],
+        ..DbServer::default()
+    }));
+    let (mut rig, id) = other_rig(cx, ConnectionKind::Mysql, server);
+    rig.open(&id);
+    let first = rig.snapshot();
+    let status = replication_status(&first);
+    assert_eq!((status.lag, status.level, first.lag.clone()), (Some(4.0), Level::Normal, vec![Some(4.0)]));
+    assert!(status.summary.contains("Replica, 1 connection"), "{}", status.summary);
+    assert!(rig.server.lock().unwrap().statements.iter().any(|sql| sql == "SHOW REPLICA STATUS"));
+    assert!(has(&mut rig, "dashboard-replication-lag") && has(&mut rig, "dashboard-replication-table-0"));
+    // The SQL thread dies: critical, with no number of seconds (the server says NULL).
+    rig.tick(5, |server| {
+        server.repl_named[0].1 = named(&REPLICA_COLUMNS, &[&["Waiting for source", "tablex-repl-mysql1", "3306", "Yes", "No", "1062", "", "Could not execute Write_rows event on table shop.t; Duplicate entry '1' for key 't.PRIMARY'", "", "", "", ""]]);
+        server.repl_named[0].1 .1[0][8] = None;
+    });
+    let broken = rig.snapshot();
+    let status = replication_status(&broken);
+    assert_eq!((status.level, status.lag), (Level::Crit, None));
+    assert!(status.tables[0].rows[0][7].text.contains("Duplicate entry"), "{:?}", status.tables[0].rows[0]);
+    assert_eq!(broken.lag, [Some(4.0), None], "no number is a gap, not a zero");
+    // Without REPLICATION CLIENT the server refuses the SHOW: a line, no failed sample.
+    rig.server.lock().unwrap().repl_named.clear();
+    rig.tick(5, |_| {});
+    let refused = rig.snapshot();
+    assert!(matches!(refused.replication, Replication::Note(_)) && refused.error.is_none(), "{:?}", refused.replication);
+}
+
+#[gpui::test]
+fn redis_reads_replication_from_the_info_it_already_has(cx: &mut TestAppContext) {
+    let mut rig = redis_rig(cx);
+    let info = |lag: u32| format!("{}# Replication\r\nrole:master\r\nconnected_slaves:1\r\nslave0:ip=172.18.0.13,port=6379,state=online,offset=42,lag={lag}\r\nmaster_repl_offset:100\r\n", redis_info(1000, 900, 100));
+    rig.server.lock().unwrap().info = info(2);
+    oa_menu_on(&rig.app, rig.visual, &NavigatorNodeId::Connection { connection: crate::ui_fixture::REDIS_ID.into() }, "connection-menu-dashboard");
+    rig.wait_samples(1);
+    assert_eq!(rig.server.lock().unwrap().statements, ["INFO"], "the same INFO: no second command");
+    let first = rig.snapshot();
+    assert_eq!((replication_status(&first).lag, first.lag.clone()), (Some(2.0), vec![Some(2.0)]));
+    rig.tick(5, |server| server.info = info(15));
+    assert_eq!((replication_status(&rig.snapshot()).level, rig.server.lock().unwrap().statements.len()), (Level::Warn, 2));
+}
+
+fn replica_set(secondary_ms: i64) -> serde_json::Value {
+    let date = |ms: i64| serde_json::json!({ "$date": { "$numberLong": ms.to_string() } });
+    let member = |id: i32, name: &str, state: i32, state_str: &str, health: i32, applied: i64| {
+        serde_json::json!({
+            "_id": id, "name": name, "health": health, "state": state, "stateStr": state_str, "uptime": 62, "optimeDate": date(applied / 1000 * 1000),
+            "lastAppliedWallTime": date(applied), "lastHeartbeatRecv": date(1_797_007_106_000_i64), "lastHeartbeatMessage": "", "infoMessage": "",
+            "syncSourceHost": if state == 2 { "mongo1:27017" } else { "" },
+        })
+    };
+    serde_json::json!({
+        "set": "rs0", "date": date(1_797_007_108_000_i64), "myState": 1, "ok": 1.0,
+        "members": [member(0, "mongo1:27017", 1, "PRIMARY", 1, 1_797_007_091_000), member(1, "mongo2:27017", 2, "SECONDARY", 1, secondary_ms), member(2, "mongo3:27017", 8, "(not reachable/healthy)", 0, 1_797_007_040_000)],
+    })
+}
+
+#[gpui::test]
+fn mongodb_shows_its_replica_set_with_a_lagging_and_a_down_member_and_the_oplog(cx: &mut TestAppContext) {
+    let mut rig = pg_rig(cx);
+    {
+        let mut server = rig.server.lock().unwrap();
+        server.mongo = mongo_status(1000, 100, 1_000_000);
+        let oplog = |t: i64| serde_json::json!({ "cursor": { "firstBatch": [{ "ts": { "$timestamp": { "t": t, "i": 1 } } }], "id": 0, "ns": "local.oplog.rs" }, "ok": 1 });
+        server.repl_mongo = vec![("replSetGetStatus", replica_set(1_797_007_091_000 - 20_000)), ("find", oplog(1_797_000_000)), ("collStats", serde_json::json!({ "size": 5197, "maxSize": 1_191_597_312_i64, "ok": 1 }))];
+    }
+    oa_menu_on(&rig.app, rig.visual, &NavigatorNodeId::Connection { connection: crate::ui_fixture::MONGO_ID.into() }, "connection-menu-dashboard");
+    rig.wait_samples(1);
+    let first = rig.snapshot();
+    let status = replication_status(&first);
+    assert!(status.summary.contains("rs0") && status.summary.contains("mongo1:27017"), "{}", status.summary);
+    // 20 s behind: a warning; the member that is down is 51 s behind and critical; the worst lag is the chart's.
+    assert_eq!((status.lag, status.level), (Some(51.0), Level::Crit));
+    let members = &status.tables[0];
+    assert_eq!((members.rows[1][5].text.as_str(), members.rows[1][5].level, members.rows[2][2].level), ("20 s", Level::Warn, Level::Crit));
+    assert_eq!(status.tables[1].title, "Oplog");
+    assert!(has(&mut rig, "dashboard-replication-row-0-2") && has(&mut rig, "dashboard-replication-table-1"));
+    assert_eq!(first.error, None);
+    // It is no replica set after all (a standalone): one line, and the lag card goes.
+    rig.tick(5, |server| server.repl_mongo = vec![("replSetGetStatus", serde_json::json!({ "ok": 0, "errmsg": "not running with --replSet", "code": 76, "codeName": "NoReplicationEnabled" }))]);
+    let after = rig.snapshot();
+    assert!(replication_note(&after).starts_with("Not a replica set"), "{:?}", after.replication);
+    assert!(!has(&mut rig, "dashboard-card-repl_lag") && has(&mut rig, "dashboard-replication-note"));
+}
+
+#[gpui::test]
+fn a_mongodb_driver_that_does_not_run_the_command_is_a_note_not_a_failed_dashboard(cx: &mut TestAppContext) {
+    let mut rig = pg_rig(cx);
+    rig.server.lock().unwrap().mongo = mongo_status(1000, 100, 1_000_000);
+    oa_menu_on(&rig.app, rig.visual, &NavigatorNodeId::Connection { connection: crate::ui_fixture::MONGO_ID.into() }, "connection-menu-dashboard");
+    rig.wait_samples(1);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.error, None);
+    assert!(replication_note(&snapshot).starts_with("Replication could not be read"), "{:?}", snapshot.replication);
 }
 
 // ---- top queries -----------------------------------------------------------------------------------------------------------
@@ -1262,4 +1519,138 @@ fn live_sql_server_a_login_without_view_server_state_gets_one_line(cx: &mut Test
 #[ignore = "needs TABLEX_TEST_ORACLE_LIMITED_URI (an Oracle account with CREATE SESSION only)"]
 fn live_oracle_an_account_without_the_v_views_gets_one_line(cx: &mut TestAppContext) {
     live_denied(cx, ConnectionKind::Oracle, ("dbengine-oracle", ""), "TABLEX_TEST_ORACLE_LIMITED_URI", "SELECT_CATALOG_ROLE");
+}
+
+// ---- live replication (ignored: they need a replicated setup of containers, see `TABLEX_TEST_REPL_*`) -----------------------------
+//
+// One test per side of each setup: the real dashboard on the server's own second session, its Replication section read by the real
+// statements and commands, and what it says checked. The section is printed (never the URI) so a run is its own record.
+
+fn live_replication(cx: &mut TestAppContext, kind: ConnectionKind, driver: (&'static str, &'static str), env: &str, expect: &str, check: impl Fn(&crate::app::dashboard::Status) -> bool) {
+    let Ok(uri) = std::env::var(env) else {
+        eprintln!("skipped: set {env} to one side of a replicated setup of containers");
+        return;
+    };
+    let rig = nav_rig(cx, kind, driver, &uri);
+    let SqlRig { app, visual, key, .. } = rig;
+    let mut rig = DbRig { app, visual, server: Default::default() };
+    rig.open(&key);
+    rig.click("dashboard-interval");
+    rig.visual.simulate_keystrokes("up up enter");
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().interval, 1);
+    let shown = live_wait_for(&mut rig, expect, |snapshot| matches!(&snapshot.replication, Replication::Status(status) if check(status)));
+    eprintln!("{env}: {:#?}", shown.replication);
+    assert!(has(&mut rig, "dashboard-replication") && has(&mut rig, "dashboard-replication-table-0"));
+    assert_eq!(shown.error, None);
+}
+
+fn live_table<'a>(status: &'a crate::app::dashboard::Status, title: &str) -> Option<&'a crate::app::dashboard::Table> {
+    status.tables.iter().find(|table| table.title == title)
+}
+
+fn live_cell<'a>(table: &'a crate::app::dashboard::Table, row: usize, head: &str) -> Option<&'a str> {
+    let column = table.head.iter().position(|name| name == head)?;
+    table.rows.get(row)?.get(column).map(|cell| cell.text.as_str())
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_PG_PRIMARY_URI (the primary of a PostgreSQL streaming setup with a slot)"]
+fn live_replication_postgres_primary(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_REPL_PG_PRIMARY_URI", "a streaming standby and its slot", |status| {
+        let (Some(standbys), Some(slots)) = (live_table(status, "Connected standbys"), live_table(status, "Replication slots")) else { return false };
+        status.summary.starts_with("Primary") && live_cell(standbys, 0, "State") == Some("streaming") && live_cell(slots, 0, "Active") == Some("Yes") && live_cell(slots, 0, "Slot").is_some()
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_PG_STANDBY_URI (the hot standby of a PostgreSQL streaming setup)"]
+fn live_replication_postgres_standby(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_REPL_PG_STANDBY_URI", "the WAL receiver of a standby", |status| {
+        let Some(receiver) = live_table(status, "WAL receiver") else { return false };
+        status.summary.starts_with("Standby of") && live_cell(receiver, 0, "State") == Some("streaming") && status.lag.is_some()
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_MYSQL_SOURCE_URI (the source of a MySQL GTID setup, report_host set on the replica)"]
+fn live_replication_mysql_source(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Mysql, ("dbengine-mysql", "abi-v2"), "TABLEX_TEST_REPL_MYSQL_SOURCE_URI", "a connected replica and the GTID position", |status| {
+        live_table(status, "Connected replicas").is_some_and(|replicas| !replicas.rows.is_empty()) && status.notes.iter().any(|note| note.starts_with("GTID position:"))
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_MYSQL_REPLICA_URI (the replica of a MySQL GTID setup)"]
+fn live_replication_mysql_replica(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Mysql, ("dbengine-mysql", "abi-v2"), "TABLEX_TEST_REPL_MYSQL_REPLICA_URI", "both threads running and no lag", |status| {
+        let Some(channels) = live_table(status, "Replication connections") else { return false };
+        live_cell(channels, 0, "I/O thread") == Some("Yes") && live_cell(channels, 0, "SQL thread") == Some("Yes") && status.lag.is_some() && live_cell(channels, 0, "GTID").is_some_and(|gtid| gtid.contains(':'))
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_MARIADB_SOURCE_URI (the primary of a MariaDB replication setup)"]
+fn live_replication_mariadb_source(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Mariadb, ("dbengine-mariadb", "abi-v2"), "TABLEX_TEST_REPL_MARIADB_SOURCE_URI", "a connected replica and the GTID position", |status| {
+        live_table(status, "Connected replicas").is_some_and(|replicas| !replicas.rows.is_empty()) && status.notes.iter().any(|note| note.starts_with("GTID position:"))
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_MARIADB_REPLICA_URI (the replica of a MariaDB replication setup)"]
+fn live_replication_mariadb_replica(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Mariadb, ("dbengine-mariadb", "abi-v2"), "TABLEX_TEST_REPL_MARIADB_REPLICA_URI", "both threads running and no lag", |status| {
+        let Some(channels) = live_table(status, "Replication connections") else { return false };
+        live_cell(channels, 0, "I/O thread") == Some("Yes") && live_cell(channels, 0, "SQL thread") == Some("Yes") && status.lag.is_some() && live_cell(channels, 0, "GTID").is_some()
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_REDIS_MASTER_URI (the master of a Redis or Valkey pair)"]
+fn live_replication_redis_master(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Redis, ("dbengine-redis", "abi-v2"), "TABLEX_TEST_REPL_REDIS_MASTER_URI", "an online replica", |status| {
+        live_table(status, "Connected replicas").is_some_and(|replicas| live_cell(replicas, 0, "State") == Some("online")) && status.lag.is_some()
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_REDIS_REPLICA_URI (the replica of a Redis or Valkey pair)"]
+fn live_replication_redis_replica(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Redis, ("dbengine-redis", "abi-v2"), "TABLEX_TEST_REPL_REDIS_REPLICA_URI", "the link to its master up", |status| {
+        live_table(status, "Master").is_some_and(|master| live_cell(master, 0, "Link") == Some("Up"))
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_VALKEY_MASTER_URI (the master of a Valkey pair)"]
+fn live_replication_valkey_master(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Redis, ("dbengine-redis", "abi-v2"), "TABLEX_TEST_REPL_VALKEY_MASTER_URI", "an online replica", |status| {
+        live_table(status, "Connected replicas").is_some_and(|replicas| live_cell(replicas, 0, "State") == Some("online")) && status.lag.is_some()
+    });
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_VALKEY_REPLICA_URI (the replica of a Valkey pair)"]
+fn live_replication_valkey_replica(cx: &mut TestAppContext) {
+    live_replication(cx, ConnectionKind::Redis, ("dbengine-redis", "abi-v2"), "TABLEX_TEST_REPL_VALKEY_REPLICA_URI", "the link to its master up", |status| {
+        live_table(status, "Master").is_some_and(|master| live_cell(master, 0, "Link") == Some("Up"))
+    });
+}
+
+/// The replica set of three members (`directConnection` to the primary). With `TABLEX_TEST_REPL_EXPECT_DOWN` set, one member has been
+/// stopped: it must show as down and critical, with a lag that is a number.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_REPL_MONGO_URI (a MongoDB replica set of three members, directConnection to one)"]
+fn live_replication_mongodb_replica_set(cx: &mut TestAppContext) {
+    let down = std::env::var("TABLEX_TEST_REPL_EXPECT_DOWN").is_ok();
+    live_replication(cx, ConnectionKind::Mongodb, ("dbengine-mongo", "abi-v2"), "TABLEX_TEST_REPL_MONGO_URI", "three members and the oplog", move |status| {
+        let (Some(members), Some(oplog)) = (live_table(status, "Members"), live_table(status, "Oplog")) else { return false };
+        let states: Vec<_> = (0..members.rows.len()).filter_map(|row| live_cell(members, row, "State")).collect();
+        let healthy = members.rows.iter().filter(|row| row[2].level == Level::Normal).count();
+        members.rows.len() == 3
+            && states.iter().filter(|state| **state == "PRIMARY").count() == 1
+            && live_cell(oplog, 0, "Maximum").is_some_and(|max| max.ends_with("GB") || max.ends_with("MB"))
+            && if down { healthy == 2 && status.level == Level::Crit && status.lag.is_some_and(|lag| lag > 0.0) } else { healthy == 3 && states.iter().filter(|state| **state == "SECONDARY").count() == 2 }
+    });
 }

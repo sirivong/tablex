@@ -75,6 +75,8 @@ One word for one idea, in every file. A new key follows this table; add a row wh
 | compare / sync | so sánh / đồng bộ | 对比 / 同步 |
 | diagram | sơ đồ | 关系图 |
 | dashboard | dashboard | 仪表盘 |
+| replication / replica / standby | sao chép / replica / standby | 复制 / 副本 / 备用服务器 |
+| replication lag | độ trễ | 延迟 |
 | process list | danh sách tiến trình | 进程列表 |
 | execution plan (Explain) | kế hoạch thực thi | 执行计划 |
 | pipeline / stage (MongoDB) | pipeline / stage | 管道 / 阶段 |

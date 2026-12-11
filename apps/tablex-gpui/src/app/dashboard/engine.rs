@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use super::replication::{self, ReplProbe, Replication};
 use super::series::{ChartDef, Expr, Raw, SeriesDef, Unit};
 use super::session::DashSession;
 use crate::connections::{ConnectionKind, SavedConnection};
@@ -499,7 +500,7 @@ const FIREBIRD_CHARTS: &[ChartDef] = &[
 // ---- parsing -----------------------------------------------------------------------------------------------------------------
 
 /// A finite number out of a cell; `None` for NULL and for what is not a number.
-fn number(cell: Option<&String>) -> Option<f64> {
+pub(super) fn number(cell: Option<&String>) -> Option<f64> {
     cell?.trim().parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
@@ -568,7 +569,9 @@ pub(super) fn parse_clickhouse(rows: &TextRows) -> Vec<(&'static str, f64)> {
 /// them as `db0`.
 pub(super) fn add_up_redis_info<'a>(infos: impl IntoIterator<Item = &'a str>) -> String {
     let mut totals: Vec<(&'static str, f64)> = Vec::new();
+    let mut masters = 0;
     for info in infos {
+        masters += 1;
         for (key, value) in parse_redis_info(info) {
             match totals.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, total)) => *total += value,
@@ -584,6 +587,8 @@ pub(super) fn add_up_redis_info<'a>(infos: impl IntoIterator<Item = &'a str>) ->
             text.push_str(&format!("{key}:{total}\r\n"));
         }
     }
+    // What the Replication section reads of a cluster: replication is per node, and these are the numbers of `masters` of them.
+    text.push_str(&format!("{}:{masters}\r\n", replication::CLUSTER_MASTERS));
     text
 }
 
@@ -680,7 +685,7 @@ fn view_access_error(error: ReadError, denied_words: &[&str], message: String) -
 }
 
 /// A finite number of a reply in canonical Extended JSON: plain, or `{"$numberInt" | "$numberLong" | "$numberDouble": "text"}`.
-fn ejson_number(value: &serde_json::Value) -> Option<f64> {
+pub(super) fn ejson_number(value: &serde_json::Value) -> Option<f64> {
     let number = match value {
         serde_json::Value::Number(number) => number.as_f64()?,
         serde_json::Value::Object(object) => object.iter().find(|(key, _)| matches!(key.as_str(), "$numberInt" | "$numberLong" | "$numberDouble"))?.1.as_str()?.parse::<f64>().ok()?,
@@ -738,6 +743,8 @@ pub(in crate::app) enum Top {
 pub(in crate::app) struct Sample {
     pub(in crate::app) raw: Raw,
     pub(in crate::app) top: Top,
+    /// The Replication section: what the server says of its replication (see `replication`).
+    pub(in crate::app) repl: Replication,
 }
 
 /// What a session has learned about its server, kept with the session (a new session learns it again).
@@ -745,6 +752,8 @@ pub(in crate::app) struct Sample {
 pub(in crate::app) struct Probe {
     top: TopState,
     top_read_at: Option<f64>,
+    /// What the Replication section has learned (the flavor of a MySQL server, a MongoDB that is no replica set, the oplog's window).
+    pub(super) repl: ReplProbe,
     /// Firebird: whether `MON$RECORD_STATS` has the record waits.
     firebird_waits: Option<bool>,
 }
@@ -763,7 +772,9 @@ pub(in crate::app) type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 impl Family {
     /// Reads the server once: the counters and, on PostgreSQL with the extension, Top queries. `clock` stamps the reading.
     pub(in crate::app) fn sample(self, session: &mut dyn DashSession, probe: &mut Probe, clock: &Clock) -> Result<Sample, ReadError> {
-        let (values, top) = match self {
+        // Redis's `INFO` is the counters and, in its Replication section, the replication too: read once.
+        let mut redis_info = None;
+        let (mut values, top) = match self {
             Self::Postgres => {
                 let values = parse_postgres(&session.rows(POSTGRES_SQL)?)?;
                 (values, self.read_top(session, probe, clock))
@@ -771,7 +782,12 @@ impl Family {
             Self::OpenGauss => (parse_postgres(&session.rows(OPEN_GAUSS_SQL)?)?, Top::Hidden),
             Self::Mysql => (parse_mysql(&session.rows(MYSQL_SQL)?), Top::Hidden),
             Self::Clickhouse => (parse_clickhouse(&session.rows(CLICKHOUSE_SQL)?), Top::Hidden),
-            Self::Redis => (parse_redis_info(&session.redis_info()?), Top::Hidden),
+            Self::Redis => {
+                let info = session.redis_info()?;
+                let values = parse_redis_info(&info);
+                redis_info = Some(info);
+                (values, Top::Hidden)
+            }
             Self::Mongo => (parse_mongo_server_status(&session.server_status()?)?, Top::Hidden),
             Self::SqlServer => {
                 let denied = ["VIEW SERVER STATE", "VIEW SERVER PERFORMANCE STATE", "VIEW DATABASE STATE", "does not have permission"];
@@ -788,7 +804,12 @@ impl Family {
             }
             Self::Firebird => (self.read_firebird(session, probe)?, Top::Hidden),
         };
-        Ok(Sample { raw: Raw { at: clock(), values }, top })
+        // After the counters, and never a reason for a failed reading: what goes wrong here is a note in the section.
+        let repl = replication::read(self, session, &mut probe.repl, redis_info.as_deref());
+        if let Some(lag) = repl.lag() {
+            values.push((replication::LAG_KEY, lag));
+        }
+        Ok(Sample { raw: Raw { at: clock(), values }, top, repl })
     }
 
     /// The counters of a Firebird database. The record waits are an extra (a release without the column has none, and what goes
@@ -1106,6 +1127,10 @@ mod tests {
 
     impl DashSession for Script {
         fn rows(&mut self, sql: &str) -> Result<TextRows, ReadError> {
+            // The Replication section reads after the counters: these scripts are not about it (a note, never a failed sample).
+            if ["dataguard", "IsHadrEnabled", "pg_stat_replication", "pg_is_in_recovery", "system.replicas"].iter().any(|word| sql.contains(word)) {
+                return Err(ReadError::Failed("not scripted".into()));
+            }
             self.statements.push(sql.to_owned());
             let at = self.answers.iter().position(|(needle, _)| sql.contains(needle)).unwrap_or_else(|| panic!("an unexpected statement: {sql}"));
             self.answers[at].1.clone()

@@ -164,9 +164,20 @@ impl DriverCatalog {
         read_only: bool,
         started: Option<&dyn Fn(CancelOperation)>,
     ) -> Result<serde_json::Value, ReadError> {
+        self.mongo_command_on("admin", command, read_only, started)
+    }
+
+    /// [`Self::mongo_admin_command`] on another database (`local` holds the oplog).
+    pub(in crate::app) fn mongo_command_on(
+        &mut self,
+        database: &str,
+        command: serde_json::Value,
+        read_only: bool,
+        started: Option<&dyn Fn(CancelOperation)>,
+    ) -> Result<serde_json::Value, ReadError> {
         let refused = |error: &dyn std::fmt::Display| ReadError::from_server(crate::sessions::redact_secrets(&error.to_string()));
         let runner = self.session.query_runner().map_err(|error| refused(&error))?;
-        let request = serde_json::json!({ "operation_id": runner.operation_id().0, "database": "admin", "command": command, "read_only": read_only });
+        let request = serde_json::json!({ "operation_id": runner.operation_id().0, "database": database, "command": command, "read_only": read_only });
         if let Some(started) = started {
             let canceller = runner.clone();
             started(std::sync::Arc::new(move || {
@@ -241,7 +252,18 @@ impl CatalogSession for DriverCatalog {
 impl DriverCatalog {
     /// [`CatalogSession::rows`] that tells `started` how to cancel the statement (see `send_with`).
     pub(in crate::app) fn rows_with(&mut self, sql: &str, started: Option<&dyn Fn(CancelOperation) -> Result<(), ReadError>>) -> Result<TextRows, ReadError> {
+        self.named_rows_with(sql, started).map(|(_, rows)| rows)
+    }
+
+    /// [`Self::rows_with`] with the names of the columns too (a `SHOW` statement answers its columns by name, and their order differs
+    /// between versions).
+    pub(in crate::app) fn named_rows_with(
+        &mut self,
+        sql: &str,
+        started: Option<&dyn Fn(CancelOperation) -> Result<(), ReadError>>,
+    ) -> Result<(Vec<String>, TextRows), ReadError> {
         let page = self.send_with(sql, started)?;
+        let names: Vec<String> = page.columns.iter().map(|column| column.name.clone()).collect();
         let read = (|| {
             if page.flags.truncated {
                 return Err(ReadError::Failed(t!("accounts.the_server_has_more_than_rows_here", ROW_LIMIT = ROW_LIMIT).into_owned()));
@@ -257,10 +279,10 @@ impl DriverCatalog {
             let mut buffer = String::new();
             Ok((0..batch.num_rows())
                 .map(|row| readers.iter().map(|reader| (!reader.is_null(row)).then(|| reader.text(row, &mut buffer).to_owned())).collect())
-                .collect())
+                .collect::<TextRows>())
         })();
         let _ = self.session.release_page(page.page_id);
-        read
+        read.map(|rows| (names, rows))
     }
 }
 
