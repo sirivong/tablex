@@ -980,7 +980,8 @@ impl UserDashboardView {
                 Some(scene) => {
                     let element = gpui::ElementId::from(SharedString::from(format!("udash-plot-{}", widget.id)));
                     let selector = format!("udash-chart-{}", widget.id);
-                    div().debug_selector(move || selector.clone()).size_full().child(chart_body(scene, element, cx)).into_any_element()
+                    // A column: the chart's own box is `flex_1`, which has no height to take in a plain parent.
+                    div().debug_selector(move || selector.clone()).size_full().flex().flex_col().child(chart_body(scene, element, cx)).into_any_element()
                 }
                 None => div().into_any_element(),
             },
@@ -1004,14 +1005,16 @@ impl UserDashboardView {
                 range
                     .map(|row| {
                         div()
+                            .w_full()
                             .h(px(22.0))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(11.5))
-                            .children(readers.iter().map(|reader| {
+                            .children(readers.iter().enumerate().map(|(column, reader)| {
                                 let text = if reader.is_null(row) { String::new() } else { reader.text(row, &mut buffer).to_owned() };
-                                div().flex_1().min_w_0().truncate().child(text)
+                                let selector = format!("udash-td-{widget_id}-{row}-{column}");
+                                div().debug_selector(move || selector.clone()).flex_1().min_w_0().truncate().child(text)
                             }))
                     })
                     .collect()
@@ -1024,7 +1027,10 @@ impl UserDashboardView {
             .size_full()
             .flex()
             .flex_col()
-            .child(div().h(px(22.0)).flex_shrink_0().flex().items_center().gap(px(8.0)).text_size(px(11.0)).text_color(theme::text_muted()).border_b_1().border_color(theme::border()).children(names.into_iter().map(|name| div().flex_1().min_w_0().truncate().child(name))))
+            .child(div().h(px(22.0)).flex_shrink_0().flex().items_center().gap(px(8.0)).text_size(px(11.0)).text_color(theme::text_muted()).border_b_1().border_color(theme::border()).children(names.into_iter().enumerate().map(|(column, name)| {
+                let selector = format!("udash-th-{id}-{column}");
+                div().debug_selector(move || selector.clone()).flex_1().min_w_0().truncate().child(name)
+            })))
             .child(div().flex_1().min_h_0().child(list))
             .when(data.truncated, |this| this.child(div().text_size(px(10.0)).text_color(theme::text_faint()).child(t!("user_dashboard.truncated", rows = rows))))
             .into_any_element()

@@ -608,3 +608,64 @@ fn twelve_widgets_of_ten_thousand_rows_measurement(cx: &mut TestAppContext) {
     println!("{}", summary("UI thread, render of the view while refreshing (element tree)", renders));
     println!("{}", summary("worker thread, prepare of one widget (chart_data::prepare)", prepare_ms.lock().unwrap().clone()));
 }
+
+// ---- the drawn boxes ----------------------------------------------------------------------------------------------------
+
+/// A dashboard of one chart widget, 4 rows tall: the plot the chart draws must fill the tile body, not be a strip at its top.
+fn plot_fills_the_tile(cx: &mut TestAppContext, view: &str) {
+    let (app, visual, _) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Plot box");
+    let mut chart = widget("Chart", "SELECT day, orders FROM sales", view, 0, 0);
+    chart.layout.w = 6;
+    chart.layout.h = 4;
+    dashboard.widgets.push(chart);
+    let (view_entity, _, _) = open_dashboard(&app, visual, &dashboard);
+    let id = view_entity.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    let tile = visual.debug_bounds(selector("udash-widget", &id)).expect("the tile is drawn");
+    let plot = visual.debug_bounds("chart-plot").expect("the chart's plot box is drawn");
+    let (tile_h, plot_h) = (f32::from(tile.size.height), f32::from(plot.size.height));
+    let (tile_w, plot_w) = (f32::from(tile.size.width), f32::from(plot.size.width));
+    // The tile is 4 rows (288 px) with its title bar and padding around the body; the legend takes a line of it.
+    assert!(plot_h >= tile_h * 0.55, "{view}: the plot is {plot_h} px tall in a tile of {tile_h} px");
+    assert!(plot_w >= tile_w * 0.7, "{view}: the plot is {plot_w} px wide in a tile of {tile_w} px");
+    assert!(plot.top() >= tile.top() && plot.bottom() <= tile.bottom(), "{view}: the plot stays inside its tile");
+}
+
+#[gpui::test]
+fn a_line_plot_fills_its_tile(cx: &mut TestAppContext) {
+    plot_fills_the_tile(cx, "line");
+}
+
+#[gpui::test]
+fn a_bar_plot_fills_its_tile(cx: &mut TestAppContext) {
+    plot_fills_the_tile(cx, "bar");
+}
+
+#[gpui::test]
+fn a_pie_plot_fills_its_tile(cx: &mut TestAppContext) {
+    plot_fills_the_tile(cx, "pie");
+}
+
+#[gpui::test]
+fn the_table_rows_sit_under_their_headers_and_the_editor_controls_are_one_height(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    let mut dashboard = Dashboard::new("Aligned");
+    dashboard.widgets.push(widget("Rows", "SELECT day, orders FROM sales", "table", 0, 0));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let id = view.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    // The cells of a row start where their header does (the columns share the width), not packed to the left.
+    for column in 0..2 {
+        let head = visual.debug_bounds(Box::leak(format!("udash-th-{id}-{column}").into_boxed_str())).expect("a header cell");
+        let cell = visual.debug_bounds(Box::leak(format!("udash-td-{id}-0-{column}").into_boxed_str())).expect("a cell of the first row");
+        assert!((f32::from(head.left()) - f32::from(cell.left())).abs() < 1.0, "column {column}: header at {:?}, cell at {:?}", head.left(), cell.left());
+        assert!((f32::from(head.size.width) - f32::from(cell.size.width)).abs() < 1.0, "column {column} has one width");
+    }
+    // The editor: Selects and inputs of one row have one height.
+    oa_click(visual, "udash-edit-mode");
+    oa_click(visual, selector("udash-edit", &id));
+    let height = |visual: &mut gpui::VisualTestContext, name: &'static str| f32::from(visual.debug_bounds(name).unwrap_or_else(|| panic!("{name}")).size.height);
+    let (title, connection, database) = (height(visual, "udash-field-title"), height(visual, "udash-field-connection"), height(visual, "udash-field-database"));
+    assert!((title - connection).abs() < 1.0 && (database - connection).abs() < 1.0, "title {title}, connection {connection}, database {database}");
+    let (view_select, refresh, limit) = (height(visual, "udash-field-view"), height(visual, "udash-field-refresh"), height(visual, "udash-field-limit"));
+    assert!((refresh - limit).abs() < 1.0 && (view_select - limit).abs() < 1.0, "view {view_select}, refresh {refresh}, limit {limit}");
+}

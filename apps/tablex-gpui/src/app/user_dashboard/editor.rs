@@ -367,9 +367,9 @@ impl Render for WidgetEditor {
                 div()
                     .flex()
                     .gap(px(10.0))
-                    .child(field(t!("user_dashboard.field_title").into_owned(), Input::new(&self.title).into_any_element(), "udash-field-title"))
+                    .child(field(t!("user_dashboard.field_title").into_owned(), Input::new(&self.title).small().into_any_element(), "udash-field-title"))
                     .child(field(t!("user_dashboard.field_connection").into_owned(), Select::new(&self.connection).small().w_full().menu_width(px(260.0)).into_any_element(), "udash-field-connection"))
-                    .child(field(t!("user_dashboard.field_database").into_owned(), Input::new(&self.database).into_any_element(), "udash-field-database")),
+                    .child(field(t!("user_dashboard.field_database").into_owned(), Input::new(&self.database).small().into_any_element(), "udash-field-database")),
             )
             .child(field(t!("user_dashboard.field_query").into_owned(), div().h(px(150.0)).border_1().border_color(theme::border()).rounded(px(4.0)).child(gpui_component::input::Editor::new(&self.query).h_full().appearance(false)).into_any_element(), "udash-field-query"))
             .child(
@@ -378,18 +378,18 @@ impl Render for WidgetEditor {
                     .gap(px(10.0))
                     .child(field(t!("user_dashboard.field_view").into_owned(), Select::new(&self.view_kind).small().w_full().into_any_element(), "udash-field-view"))
                     .when(matches!(view, View::Line | View::Bar | View::Area | View::Pie), |row| {
-                        row.child(field(t!("chart.field_x").into_owned(), Input::new(&self.x).into_any_element(), "udash-field-x"))
-                            .child(field(t!("chart.field_values").into_owned(), Input::new(&self.y).into_any_element(), "udash-field-y"))
-                            .child(field(t!("chart.field_series_by").into_owned(), Input::new(&self.group).into_any_element(), "udash-field-group"))
+                        row.child(field(t!("chart.field_x").into_owned(), Input::new(&self.x).small().into_any_element(), "udash-field-x"))
+                            .child(field(t!("chart.field_values").into_owned(), Input::new(&self.y).small().into_any_element(), "udash-field-y"))
+                            .child(field(t!("chart.field_series_by").into_owned(), Input::new(&self.group).small().into_any_element(), "udash-field-group"))
                             .child(field(t!("chart.field_aggregate").into_owned(), Select::new(&self.aggregate).small().w_full().into_any_element(), "udash-field-aggregate"))
                     })
-                    .when(view == View::Number, |row| row.child(field(t!("user_dashboard.field_value").into_owned(), Input::new(&self.value).into_any_element(), "udash-field-value"))),
+                    .when(view == View::Number, |row| row.child(field(t!("user_dashboard.field_value").into_owned(), Input::new(&self.value).small().into_any_element(), "udash-field-value"))),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(10.0))
-                    .child(field(t!("user_dashboard.field_limit").into_owned(), Input::new(&self.limit).into_any_element(), "udash-field-limit"))
+                    .child(field(t!("user_dashboard.field_limit").into_owned(), Input::new(&self.limit).small().into_any_element(), "udash-field-limit"))
                     .child(field(t!("user_dashboard.field_refresh").into_owned(), Select::new(&self.refresh).small().w_full().into_any_element(), "udash-field-refresh"))
                     .child(div().flex().items_end().child(Button::new("udash-preview").label(t!("user_dashboard.preview")).compact().debug_selector(|| "udash-preview".into()).on_click(cx.listener(|this, _, _, cx| this.run_preview(cx))))),
             )
