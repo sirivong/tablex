@@ -727,6 +727,24 @@ fn keys_primary(name: &str, system: &bool) -> bool {
     *system && name.starts_with("RDB$PRIMARY")
 }
 
+/// The name the server gives a constraint that was made without one: `INTEG_<n>`.
+fn generated_name(name: &str) -> bool {
+    name.strip_prefix("INTEG_").is_some_and(|number| !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// How a constraint line of `CREATE TABLE` starts: with its name, unless the server made the name up. A made-up name is left out
+/// because the DDL is run again in another database, where `INTEG_27` is most likely a constraint already (the server refuses
+/// a second one of that name); the server makes up a new name as it did for this one.
+fn constraint_start(name: &str) -> String {
+    let mut line = String::from("  ");
+    if !generated_name(name) {
+        line.push_str("CONSTRAINT ");
+        push_ident(&mut line, name);
+        line.push(' ');
+    }
+    line
+}
+
 /// `CREATE TABLE` rebuilt from the catalog, then the indexes and comments.
 fn table_ddl(
     table: &Object,
@@ -774,26 +792,24 @@ fn table_ddl(
     }
     let list = |names: &[String]| names.iter().map(|column| quoted(column)).collect::<Vec<_>>().join(", ");
     for key in keys {
-        let mut line = String::from("  CONSTRAINT ");
-        push_ident(&mut line, &key.name);
+        let mut line = constraint_start(&key.name);
         match key.kind {
             ConstraintKind::PrimaryKey => {
-                let _ = write!(line, " PRIMARY KEY ({})", list(&key.columns));
+                let _ = write!(line, "PRIMARY KEY ({})", list(&key.columns));
             }
             ConstraintKind::Unique => {
-                let _ = write!(line, " UNIQUE ({})", list(&key.columns));
+                let _ = write!(line, "UNIQUE ({})", list(&key.columns));
             }
             _ => {
-                let _ = write!(line, " {}", key.definition.as_deref().unwrap_or("CHECK (/* unreadable */)"));
+                let _ = write!(line, "{}", key.definition.as_deref().unwrap_or("CHECK (/* unreadable */)"));
             }
         }
         lines.push(line);
     }
     for fk in foreign {
         let key = &fk.key;
-        let mut line = String::from("  CONSTRAINT ");
-        push_ident(&mut line, &key.name);
-        let _ = write!(line, " FOREIGN KEY ({}) REFERENCES ", list(&key.columns));
+        let mut line = constraint_start(&key.name);
+        let _ = write!(line, "FOREIGN KEY ({}) REFERENCES ", list(&key.columns));
         push_ident(&mut line, &fk.parent_table);
         let _ = write!(line, " ({})", list(&key.referenced_columns));
         if let Some(rule) = &key.on_delete {
@@ -865,6 +881,15 @@ mod tests {
         assert_eq!(without_leading_as("BEGIN\nEND"), "BEGIN\nEND");
         assert_eq!(without_leading_as("ASSERT_LATER = 1"), "ASSERT_LATER = 1");
         assert_eq!(without_leading_as("AS"), "AS");
+    }
+
+    #[test]
+    fn a_constraint_the_server_named_is_written_without_its_name() {
+        assert!(generated_name("INTEG_27") && generated_name("INTEG_1"));
+        assert!(!generated_name("INTEG_") && !generated_name("INTEG_2X") && !generated_name("U_A") && !generated_name("integ_3") && !generated_name("MY_INTEG_3"));
+        assert_eq!(constraint_start("INTEG_27"), "  ");
+        assert_eq!(constraint_start("U_A"), "  CONSTRAINT \"U_A\" ");
+        assert_eq!(constraint_start("a b"), "  CONSTRAINT \"a b\" ");
     }
 
     #[test]

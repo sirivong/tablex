@@ -174,7 +174,7 @@ fn the_ddl_of_every_object_of_the_example_is_there_and_looks_right() {
     let (mut conn, database) = connect(&ctx);
     for node in list(&mut conn, &database, None, 0) {
         let (ddl, described) = describe_relation(&mut conn, &database, &node.label);
-        assert!(!ddl.trim().is_empty(), "{}", node.label);
+        assert!(!ddl.trim().is_empty() && !ddl.contains("INTEG_"), "{}: {ddl}", node.label);
         let head = if node.kind == "view" { "CREATE VIEW " } else { "CREATE TABLE " };
         assert!(ddl.starts_with(&format!("{head}\"{}\"", node.label)), "{}: {ddl}", node.label);
         assert!(ddl.trim_end().ends_with(';') || ddl.contains(";\n"), "{}", node.label);
@@ -194,7 +194,8 @@ fn the_ddl_of_every_object_of_the_example_is_there_and_looks_right() {
         "\"FIRST_NAME\" FIRSTNAME NOT NULL",
         "\"SALARY\" SALARY",
         "\"FULL_NAME\" COMPUTED BY (last_name || ', ' || first_name)",
-        "CONSTRAINT \"INTEG_27\" PRIMARY KEY (\"EMP_NO\")",
+        // The server's own names of constraints are left out (they would collide in another database).
+        ",\n  PRIMARY KEY (\"EMP_NO\")",
         "FOREIGN KEY (\"JOB_CODE\", \"JOB_GRADE\", \"JOB_COUNTRY\") REFERENCES \"JOB\" (\"JOB_CODE\", \"JOB_GRADE\", \"JOB_COUNTRY\")",
         "CREATE INDEX \"NAMEX\" ON \"EMPLOYEE\" (\"LAST_NAME\", \"FIRST_NAME\");",
     ] {
@@ -283,7 +284,7 @@ fn without_foreign_keys(ddl: &str) -> (String, Vec<String>) {
     let table = ddl.lines().next().and_then(|line| line.strip_prefix("CREATE TABLE ")).and_then(|rest| rest.split(' ').next()).unwrap_or_default();
     let (mut kept, mut keys): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());
     for line in ddl.lines() {
-        if line.starts_with("  CONSTRAINT ") && line.contains(" FOREIGN KEY (") {
+        if line.starts_with("  FOREIGN KEY (") || (line.starts_with("  CONSTRAINT ") && line.contains(" FOREIGN KEY (")) {
             keys.push(format!("ALTER TABLE {table} ADD {};", line.trim().trim_end_matches(',')));
         } else {
             kept.push(line);
@@ -334,9 +335,7 @@ fn the_ddl_of_the_example_runs_again_and_builds_the_same_tables() {
     };
     let (mut tables, mut keys, mut views) = (Vec::new(), Vec::new(), Vec::new());
     for node in list(&mut conn, &database, None, 0) {
-        // The server names a constraint `INTEG_<n>`: the other database has tables of its own with such names.
         let (ddl, _) = describe_relation(&mut conn, &database, &node.label);
-        let ddl = ddl.replace("\"INTEG_", "\"REPLAY_");
         if node.kind == "view" {
             views.push(ddl);
         } else {
