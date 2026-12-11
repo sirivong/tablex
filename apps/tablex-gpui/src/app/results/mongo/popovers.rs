@@ -8,43 +8,52 @@ use gpui_component::combobox::Combobox;
 /// What a choice of [`AppRoot::mongo_choice_button`] does.
 type ChoiceAction = Box<dyn Fn(&mut AppRoot, &mut Context<AppRoot>) + 'static>;
 
-/// The field picker of one row of the builder (a rule, a sort key or a projection field), and the fields it lists.
+/// The field picker of one row of the builder (a rule, a sort key or a projection field), and what its list was made from: the
+/// list is made again only when that changes (not on every frame).
 pub(in crate::app) struct FieldPick {
     pub(in crate::app) pick: ColumnPick,
-    choices: Vec<(String, Option<String>)>,
+    source: PickSource,
+}
+
+/// What a field list is made of: the sample's fields (which sample, inside which array), or the columns the results have shown, and
+/// the row's own field when it is none of them (a typed path).
+#[derive(PartialEq)]
+struct PickSource {
+    catalog: usize,
+    scope: String,
+    columns: usize,
+    typed: Option<String>,
 }
 
 impl AppRoot {
-    /// The field picker of row `id`: the fields of `choices` and the row's own (a typed path is no sampled field). Built on first
-    /// use; its list is renewed only when the fields changed.
-    #[allow(clippy::too_many_arguments)] // each parameter is one input of the operation; a parameter struct would only rename the list
+    /// The field picker of row `id`: the fields of the sample (or of the results) inside `scope` and the row's own (a typed path
+    /// is no sampled field). Built on first use; its list is renewed only when its source changed.
     fn mongo_filter_field_pick(
         &mut self,
         tab_id: u64,
         id: u64,
         field: &str,
-        mut choices: Vec<(String, Option<String>)>,
+        scope: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ColumnPick {
-        if !field.is_empty() && !choices.iter().any(|(name, _)| name == field) {
-            choices.push((field.to_owned(), None));
-        }
-        let two_lines = choices.iter().any(|(_, comment)| comment.is_some());
-        let items = |choices: &[(String, Option<String>)]| {
-            choices.iter().map(|(name, comment)| ColumnChoice::new(name, comment.as_deref(), two_lines)).collect::<Vec<_>>()
-        };
-        if let Some(entry) = self.mongo_ui.filter_field_picks.get_mut(&(tab_id, id)) {
-            if entry.choices != choices {
-                set_column_pick(&entry.pick, items(&choices), field, window, cx);
-                entry.choices = choices;
+        let source = self.mongo_pick_source(tab_id, scope, field);
+        let renew = self.mongo_ui.filter_field_picks.get(&(tab_id, id)).map(|entry| entry.source != source);
+        if let Some(renew) = renew {
+            let items = renew.then(|| self.mongo_pick_items(tab_id, scope, field));
+            let Some(entry) = self.mongo_ui.filter_field_picks.get_mut(&(tab_id, id)) else {
+                unreachable!("the entry was there a moment ago");
+            };
+            if let Some(items) = items {
+                set_column_pick(&entry.pick, items, field, window, cx);
+                entry.source = source;
             } else if entry.pick.read(cx).selected_value().as_deref().unwrap_or_default() != field {
                 let field = field.to_owned();
                 entry.pick.update(cx, |state, cx| state.set_selected_values(&[field], window, cx));
             }
             return entry.pick.clone();
         }
-        let pick = new_column_pick(items(&choices), field, window, cx);
+        let pick = new_column_pick(self.mongo_pick_items(tab_id, scope, field), field, window, cx);
         cx.subscribe_in(&pick, window, move |this: &mut Self, _, event: &ColumnPickEvent, window, cx| {
             if let ColumnPickEvent::Change(picked) = event {
                 if let Some(name) = picked.first().cloned() {
@@ -53,8 +62,40 @@ impl AppRoot {
             }
         })
         .detach();
-        self.mongo_ui.filter_field_picks.insert((tab_id, id), FieldPick { pick: pick.clone(), choices });
+        self.mongo_ui.filter_field_picks.insert((tab_id, id), FieldPick { pick: pick.clone(), source });
         pick
+    }
+
+    fn mongo_pick_source(&self, tab_id: u64, scope: &str, field: &str) -> PickSource {
+        let catalog = self.mongo_field_catalog(tab_id);
+        // (How many columns the results have shown, and whether the field is one), without making a list of them.
+        let (columns, listed) = match &catalog {
+            Some(catalog) => (0, !catalog.types_of(&scoped_path(scope, field)).is_empty()),
+            None => match self.workspace.runtime(tab_id).filter(|runtime| !runtime.mongo.known_columns.is_empty()) {
+                Some(runtime) => (runtime.mongo.known_columns.len(), runtime.mongo.known_columns.iter().any(|name| name == field)),
+                None => {
+                    let grid = self.grid(tab_id);
+                    let count = grid.column_count();
+                    (count, (0..count).any(|column| grid.column_name(column) == Some(field)))
+                }
+            },
+        };
+        PickSource {
+            catalog: catalog.as_ref().map_or(0, |catalog| std::sync::Arc::as_ptr(catalog) as usize),
+            scope: scope.to_owned(),
+            columns,
+            typed: (!field.is_empty() && !listed).then(|| field.to_owned()),
+        }
+    }
+
+    /// The list of a field picker: the fields with their types and how many documents have them, and the row's own field.
+    fn mongo_pick_items(&self, tab_id: u64, scope: &str, field: &str) -> Vec<ColumnChoice> {
+        let mut choices = self.mongo_field_choices(tab_id, scope);
+        if !field.is_empty() && !choices.iter().any(|(name, _)| name == field) {
+            choices.push((field.to_owned(), None));
+        }
+        let two_lines = choices.iter().any(|(_, comment)| comment.is_some());
+        choices.iter().map(|(name, comment)| ColumnChoice::new(name, comment.as_deref(), two_lines)).collect()
     }
 
     /// The searchable field list of row `id`, as tall as the controls beside it.
@@ -445,8 +486,7 @@ impl AppRoot {
         let rule_id = rule.id;
         let mode = rule.mode;
         let modes = self.mongo_modes_for(tab_id, scope, &rule.field, mode);
-        let choices = self.mongo_field_choices(tab_id, scope);
-        let field_pick = self.mongo_filter_field_pick(tab_id, rule_id, &rule.field, choices, window, cx);
+        let field_pick = self.mongo_filter_field_pick(tab_id, rule_id, &rule.field, scope, window, cx);
         let value_editor = mode.needs_value().then(|| self.mongo_filter_rule_editor(tab_id, rule_id, rule.value.clone(), false, window, cx));
         let mode_button = mongo_filter_dropdown_button(
             mongo_filter_element_id("mongo-filter-mode", tab_id, rule_id),
@@ -616,8 +656,7 @@ impl AppRoot {
         let mut rows = Vec::with_capacity(projection.fields.len());
         for entry in &projection.fields {
             let id = entry.id;
-            let choices = self.mongo_field_choices(tab_id, "");
-            let pick = self.mongo_filter_field_pick(tab_id, id, &entry.field, choices, window, cx);
+            let pick = self.mongo_filter_field_pick(tab_id, id, &entry.field, "", window, cx);
             rows.push(
                 div()
                     .debug_selector(move || format!("mongo-projection-row-{id}"))
@@ -671,8 +710,7 @@ impl AppRoot {
         let mut rows = Vec::with_capacity(keys.len());
         for key in &keys {
             let id = key.id;
-            let choices = self.mongo_field_choices(tab_id, "");
-            let pick = self.mongo_filter_field_pick(tab_id, id, &key.field, choices, window, cx);
+            let pick = self.mongo_filter_field_pick(tab_id, id, &key.field, "", window, cx);
             let direction = self.mongo_choice_button(
                 ("mongo-sort-direction", id).into(),
                 usize::from(key.descending),
