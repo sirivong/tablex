@@ -1904,6 +1904,20 @@ fn live_timescaledb_a_blocked_update_shows_its_blocker_and_kill_blocker_frees_it
     pl_live_blocking(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_TIMESCALE_URI", false);
 }
 
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn live_opengauss_process_list(cx: &mut TestAppContext) {
+    use_preset("opengauss");
+    pl_live(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_OPENGAUSS_URI", "SELECT pg_sleep(30) /* TAG */", true, true);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn live_opengauss_a_blocked_update_shows_its_blocker_and_kill_blocker_frees_it(cx: &mut TestAppContext) {
+    use_preset("opengauss");
+    pl_live_blocking(cx, ConnectionKind::Postgres, ("dbengine-postgres", "abi-v2"), "TABLEX_TEST_OPENGAUSS_URI", false);
+}
+
 // MongoDB and Redis, live: an operation (a `$where` that sleeps) found by the tag in its command and cancelled with `killOp`; a second
 // client found by its `CLIENT ID` and ended with `CLIENT KILL ID`, while the client the list is read through is marked and kept.
 

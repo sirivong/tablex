@@ -317,6 +317,7 @@ impl ProcessEngine {
         }
         match saved.preset.map(|preset| preset.id) {
             Some("tidb") => Some(&TIDB),
+            Some("opengauss") => Some(&OPEN_GAUSS),
             // FerretDB has no `$currentOp`.
             Some("ferretdb") => None,
             // A cluster's clients are told apart by their node: a column of its own.
@@ -595,6 +596,35 @@ fn postgres_kill(target: &Target) -> Option<String> {
 static POSTGRES: ProcessEngine = ProcessEngine {
     label: "PostgreSQL",
     list: POSTGRES_LIST,
+    columns: &POSTGRES_COLUMNS,
+    parse: postgres_row,
+    cancel: Some(Action { label: "Cancel Query", question: "Cancel this query?", statement: postgres_cancel }),
+    kill: Some(Action { label: "Kill Session", question: "Kill this session?", statement: postgres_kill }),
+    blocked_column: Some(5),
+    waits: &[],
+    locks: Some(Locks { version: Some("SHOW server_version_num"), statement: postgres_locks, partial: |_| false }),
+};
+
+/// [`POSTGRES_LIST`] for openGauss, in the same fifteen columns. Its `pg_stat_activity` has no `backend_type` (its own threads are the rows
+/// with no client port; a client over a Unix socket has -1), no wait event (a session `waiting` for a lock says `Lock`) and there is no
+/// `pg_blocking_pids`: the blockers of a waiting session are the other sessions that hold a granted lock on what it waits for.
+const OPEN_GAUSS_LIST: &str = "SELECT a.pid::text, COALESCE(a.usename::text, ''), COALESCE(a.datname::text, ''), COALESCE(a.application_name, ''), \
+     COALESCE(a.client_addr::text, ''), COALESCE(a.state, ''), CASE WHEN a.waiting THEN 'Lock' ELSE '' END, '', \
+     COALESCE(to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS'), ''), COALESCE(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS'), ''), \
+     COALESCE(to_char(a.query_start, 'YYYY-MM-DD HH24:MI:SS'), ''), \
+     COALESCE(round(EXTRACT(EPOCH FROM (clock_timestamp() - a.query_start))::numeric, 3)::text, ''), \
+     (a.pid = pg_backend_pid())::text, COALESCE(a.query, ''), \
+     CASE WHEN a.waiting THEN COALESCE((SELECT array_to_string(array_agg(DISTINCT h.pid), ',') \
+     FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h ON h.locktype = w.locktype AND h.pid <> w.pid AND h.granted \
+     AND h.database IS NOT DISTINCT FROM w.database AND h.relation IS NOT DISTINCT FROM w.relation AND h.page IS NOT DISTINCT FROM w.page \
+     AND h.tuple IS NOT DISTINCT FROM w.tuple AND h.transactionid IS NOT DISTINCT FROM w.transactionid \
+     AND h.classid IS NOT DISTINCT FROM w.classid AND h.objid IS NOT DISTINCT FROM w.objid AND h.objsubid IS NOT DISTINCT FROM w.objsubid \
+     AND h.virtualxid IS NOT DISTINCT FROM w.virtualxid WHERE w.pid = a.pid AND NOT w.granted), '') ELSE '' END \
+     FROM pg_catalog.pg_stat_activity a WHERE a.client_port IS NOT NULL ORDER BY a.pid";
+
+static OPEN_GAUSS: ProcessEngine = ProcessEngine {
+    label: "openGauss",
+    list: OPEN_GAUSS_LIST,
     columns: &POSTGRES_COLUMNS,
     parse: postgres_row,
     cancel: Some(Action { label: "Cancel Query", question: "Cancel this query?", statement: postgres_cancel }),
@@ -1475,6 +1505,8 @@ mod tests {
                 assert_eq!(engine, None, "{}", preset.id);
             } else if preset.id == "ferretdb" {
                 assert_eq!(engine, None, "FerretDB has no $currentOp");
+            } else if preset.id == "opengauss" {
+                assert_eq!(engine, Some("openGauss"), "openGauss reads its own pg_stat_activity");
             } else if preset.id != "tidb" {
                 assert_eq!(engine, ProcessEngine::of(preset.kind).map(|engine| engine.label), "{}", preset.id);
             }

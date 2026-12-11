@@ -2335,7 +2335,7 @@ mod tests {
     /// the URL spells the `@` and `#` out, and the fields read them back.
     #[test]
     fn a_preset_whose_server_has_no_tls_by_default_connects_to_a_remote_host_without_it() {
-        for id in ["oceanbase", "databend", "pglite", "polardbmysql", "polardbpostgres"] {
+        for id in ["oceanbase", "databend", "pglite", "polardbmysql", "polardbpostgres", "opengauss"] {
             let preset = engine_connect::preset::by_id(id).unwrap();
             let mut form = remote(preset.kind, "db.example.com");
             form.preset = Some(preset);

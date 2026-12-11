@@ -392,6 +392,10 @@ build, so the new ids are in it; the v0.1.21 set holds one of each (`PRESETS_V0_
 The PolarDB presets (`polardbmysql` on the MySQL driver, `polardbpostgres` on the PostgreSQL one) are saved the same way; their one quirk
 (no TLS by default) is the app's and goes to no driver. The loop above covers them; the set holds none.
 
+The openGauss preset (`opengauss`, on the PostgreSQL driver) is saved the same way. Its quirks are all the app's (Partitions, Backup,
+Users & Privileges, Dependencies, TLS by default) and go to no driver: the driver tells an openGauss server by its `version()` when a session
+opens, so a plain PostgreSQL connection to one reads its catalog too. The loop above covers it; the set holds none.
+
 ### 0.1.16 adds the optional master password
 
 Turning it on adds one file, `master.vault`, to the app data directory (format and version in `engine_connect::vault`), moves the

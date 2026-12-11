@@ -1000,7 +1000,7 @@ fn a_preset_no_dump_tool_reads_is_offered_no_backup_and_the_gate_names_it(cx: &m
         })
     };
     assert_eq!(offered(&app, visual), (true, true), "a plain PostgreSQL connection has it");
-    for (id, label) in [("pglite", "PGlite")] {
+    for (id, label) in [("pglite", "PGlite"), ("opengauss", "openGauss")] {
         app.update(visual, |this, _| {
             this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).unwrap().preset = engine_connect::preset::by_id(id);
         });

@@ -179,7 +179,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 45] = [
+const CATALOG: [PickerEntry; 46] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -256,6 +256,13 @@ const CATALOG: [PickerEntry; 45] = [
         category: PickerCategory::Relational,
         kind: Some(ConnectionKind::Postgres),
         monogram: "PD",
+    },
+    PickerEntry {
+        id: "opengauss",
+        label: "openGauss",
+        category: PickerCategory::Relational,
+        kind: Some(ConnectionKind::Postgres),
+        monogram: "OG",
     },
     PickerEntry {
         id: "yugabytedb",
@@ -586,7 +593,7 @@ mod tests {
         let labels = entries(PickerCategory::Relational)
             .map(|entry| entry.label)
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 26);
+        assert_eq!(labels.len(), 27);
         assert_eq!(
             labels,
             vec![
@@ -601,6 +608,7 @@ mod tests {
                 "OceanBase",
                 "PolarDB for MySQL",
                 "PolarDB for PostgreSQL",
+                "openGauss",
                 "YugabyteDB",
                 "IBM Db2",
                 "Informix",
@@ -641,6 +649,7 @@ mod tests {
             ("oceanbase", PickerCategory::Relational),
             ("polardbmysql", PickerCategory::Relational),
             ("polardbpostgres", PickerCategory::Relational),
+            ("opengauss", PickerCategory::Relational),
             ("pglite", PickerCategory::Lightweight),
             ("materialize", PickerCategory::Analytics),
             ("questdb", PickerCategory::TimeSeries),

@@ -977,6 +977,27 @@ fn live_postgres_the_rates_move_under_load(cx: &mut TestAppContext) {
     );
 }
 
+/// openGauss reads its counters with a statement of its own (no aggregate `FILTER`, no `backend_type`).
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn live_opengauss_the_rates_move_under_load(cx: &mut TestAppContext) {
+    use_preset("opengauss");
+    live_sql(
+        cx,
+        ConnectionKind::Postgres,
+        ("dbengine-postgres", "abi-v2"),
+        "TABLEX_TEST_OPENGAUSS_URI",
+        &[
+            "CREATE TABLE IF NOT EXISTS tablex_dash_load (id serial PRIMARY KEY, v int)",
+            "INSERT INTO tablex_dash_load (v) SELECT g FROM generate_series(1, 200) g",
+            "UPDATE tablex_dash_load SET v = v + 1 WHERE id % 3 = 0",
+            "SELECT count(*) FROM tablex_dash_load",
+            "DELETE FROM tablex_dash_load WHERE id % 5 = 0",
+        ],
+        &[("tps", 0), ("rows_written", 0), ("rows_read", 0)],
+    );
+}
+
 #[gpui::test]
 #[ignore = "needs TABLEX_TEST_MYSQL_URI (a MySQL container)"]
 fn live_mysql_the_rates_move_under_load(cx: &mut TestAppContext) {

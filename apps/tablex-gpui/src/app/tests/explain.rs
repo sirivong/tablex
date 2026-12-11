@@ -1512,6 +1512,25 @@ fn live_explain_postgresql(cx: &mut TestAppContext) {
     );
 }
 
+/// openGauss prints the PostgreSQL plan (JSON, with and without ANALYZE and BUFFERS): the same reader shows it.
+#[gpui::test]
+#[ignore = "live: needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn live_explain_opengauss(cx: &mut TestAppContext) {
+    let Ok(uri) = std::env::var("TABLEX_TEST_OPENGAUSS_URI") else {
+        eprintln!("skipped: set TABLEX_TEST_OPENGAUSS_URI to a dedicated openGauss URI");
+        return;
+    };
+    live_explain(
+        cx,
+        ConnectionKind::Postgres,
+        ("dbengine-postgres", "abi-v2"),
+        uri,
+        ExplainDialect::Postgres,
+        "SELECT c.relname, count(a.attnum) AS cols FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid \
+         WHERE c.relkind = 'r' GROUP BY c.relname ORDER BY cols DESC LIMIT 10",
+    );
+}
+
 #[gpui::test]
 #[ignore = "live: needs the tablex-test-mysql container (127.0.0.1:53306)"]
 fn live_explain_mysql(cx: &mut TestAppContext) {

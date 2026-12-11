@@ -70,13 +70,18 @@ pub(in crate::app) type AccountsViews = HashMap<u64, Entity<AccountsView>>;
 impl AppRoot {
     /// Whether the connection has users and privileges to edit (PostgreSQL, MySQL, MariaDB).
     pub(in crate::app) fn accounts_supported(&self, connection: &str) -> bool {
-        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| AccountEngine::of(saved.kind).is_some())
+        self.saved_connections
+            .iter()
+            .find(|saved| saved.matches_id(connection))
+            .is_some_and(|saved| AccountEngine::of(saved.kind).is_some() && !saved.has_quirk(engine_connect::preset::Quirk::NoAccounts))
     }
 
     /// Why the connection's users and privileges cannot be opened, or what opening it needs.
     fn accounts_gate(&self, connection: &str) -> Result<(ConnectionKind, AccountEngine), AccountsError> {
         let saved = self.saved_connections.iter().find(|saved| saved.matches_id(connection)).ok_or(AccountsError::ConnectionGone)?;
-        let engine = AccountEngine::of(saved.kind).ok_or(AccountsError::Unsupported(saved.kind))?;
+        let engine = AccountEngine::of(saved.kind)
+            .filter(|_| !saved.has_quirk(engine_connect::preset::Quirk::NoAccounts))
+            .ok_or(AccountsError::Unsupported(saved.kind))?;
         if self.scenario_ui.service.is_none() && !self.driver_runtime.sessions.contains_key(connection) {
             return Err(AccountsError::NotOpen);
         }

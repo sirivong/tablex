@@ -1,5 +1,5 @@
 // Connection presets (TiDB, YugabyteDB, CockroachDB, TimescaleDB, Dolt, Valkey, Dragonfly, KeyDB, FerretDB, Materialize, QuestDB,
-// StarRocks, Apache Doris, OceanBase, Databend, PGlite) against a live server of
+// StarRocks, Apache Doris, OceanBase, Databend, PGlite, openGauss) against a live server of
 // each. They reuse the generic live helpers of the driver they ride on (navigator, edit and
 // Properties, Process List, the Redis and MongoDB tabs), with the connection marked as the preset
 // so its quirks apply. Every test is `#[ignore]`d and needs its own URI:
@@ -20,6 +20,7 @@
 //   TABLEX_TEST_OCEANBASE_URI    mysql://root%40test@127.0.0.1:2881/tablex
 //   TABLEX_TEST_DATABEND_URI     mysql://<user>:<password>@127.0.0.1:3307/tablex
 //   TABLEX_TEST_PGLITE_URI       postgresql://postgres@127.0.0.1:5432/postgres?sslmode=disable
+//   TABLEX_TEST_OPENGAUSS_URI    postgresql://gaussdb:<password>@127.0.0.1:5432/tablex?sslmode=disable
 //
 // The databases (`tablex` on the SQL ones, `tablex_seed` with one collection on FerretDB) must exist. Run them with `--run-ignored only` and the
 // exact test names; a container per preset is all they need.
@@ -538,6 +539,24 @@ fn live_pglite_sidebar_query_edit_properties_and_ddl(cx: &mut TestAppContext) {
         id: "pglite",
         target: PG_TARGET,
         env: "TABLEX_TEST_PGLITE_URI",
+        schema: Some("public"),
+        create: "CREATE TABLE tablex_preset_live (id integer PRIMARY KEY, name text)",
+        insert: "INSERT INTO tablex_preset_live VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        editable: true,
+    });
+}
+
+// openGauss: the database `tablex` must exist (`CREATE DATABASE tablex DBCOMPATIBILITY 'PG'`); its tables are in `public`. Only the database
+// `postgres` has the schema `gaussdb` that the user gets, and the tests that need `tablex` cannot run there.
+sql_preset_tests!("opengauss", "TABLEX_TEST_OPENGAUSS_URI", "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)", PG_TARGET, Some("public"), live_opengauss_navigator_and_create_database, live_opengauss_query_edit_and_properties, live_opengauss_table_views_and_ddl);
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_OPENGAUSS_URI (an openGauss server)"]
+fn live_opengauss_sidebar_query_edit_properties_and_ddl(cx: &mut TestAppContext) {
+    live_server_smoke(cx, LiveServer {
+        id: "opengauss",
+        target: PG_TARGET,
+        env: "TABLEX_TEST_OPENGAUSS_URI",
         schema: Some("public"),
         create: "CREATE TABLE tablex_preset_live (id integer PRIMARY KEY, name text)",
         insert: "INSERT INTO tablex_preset_live VALUES (1, 'a'), (2, 'b'), (3, 'c')",

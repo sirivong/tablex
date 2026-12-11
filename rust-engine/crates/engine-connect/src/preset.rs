@@ -58,16 +58,28 @@ pub enum Quirk {
     /// No native dump tool reads the server (PGlite: `pg_dump` needs a connection of its own, and the server takes one at a time; Databend:
     /// `mysqldump` needs catalog tables it lacks): Backup and Restore are not offered.
     NoBackup,
-    /// The server has TLS only when its operator set it up (self-hosted OceanBase and Databend, a PolarDB cluster with SSL turned on), or not at all (PGlite): a new connection
+    /// The server has TLS only when its operator set it up (self-hosted OceanBase, Databend and openGauss, a PolarDB cluster with SSL turned on), or not at all (PGlite): a new connection
     /// to a remote host starts with the TLS tab on Default, not on Require.
     NoDefaultTls,
+    /// The server's role catalog is not the kind's (openGauss has no `rolbypassrls` and its own grant model): Users & Privileges is not offered.
+    NoAccounts,
+    /// The server's dependency catalogs are not the kind's (openGauss has no `to_regclass` and prints a function as a row set): the
+    /// Dependencies dialog is not offered.
+    NoDependencies,
 }
 
 impl Quirk {
     /// The id the driver is told in the connect request (`quirks`), for a quirk a driver works around.
     pub const fn driver_id(self) -> Option<&'static str> {
         match self {
-            Self::NoProcessList | Self::NoTtlIndexes | Self::NoPartitions | Self::NoExplain | Self::NoBackup | Self::NoDefaultTls => None,
+            Self::NoProcessList
+            | Self::NoTtlIndexes
+            | Self::NoPartitions
+            | Self::NoExplain
+            | Self::NoBackup
+            | Self::NoDefaultTls
+            | Self::NoAccounts
+            | Self::NoDependencies => None,
             Self::UniqueKeyIsPrimary => Some("unique-key-is-primary"),
             Self::NoPreparedStatements => Some("no-prepared-statements"),
             Self::NoDmlLimit => Some("no-dml-limit"),
@@ -379,6 +391,16 @@ pub const PRESETS: &[Preset] = &[
         tls: false,
         quirks: &[Quirk::NoDefaultTls],
     },
+    Preset {
+        id: "opengauss",
+        label: "openGauss",
+        kind: ConnectionKind::Postgres,
+        port: 5432,
+        user: "gaussdb",
+        database: "postgres",
+        tls: false,
+        quirks: &[Quirk::NoPartitions, Quirk::NoBackup, Quirk::NoAccounts, Quirk::NoDependencies, Quirk::NoDefaultTls],
+    },
 ];
 
 /// The connect request a driver gets: the URI, and the preset's quirks the driver works around (`quirks`). A
@@ -475,6 +497,7 @@ mod tests {
             ("pglite", Postgres, 5432, "postgres", "postgres", false),
             ("polardbmysql", Mysql, 3306, "", "", false),
             ("polardbpostgres", Postgres, 5432, "", "", false),
+            ("opengauss", Postgres, 5432, "gaussdb", "postgres", false),
             ("planetscale", Mysql, 3306, "", "", true),
             ("azuresql", Mssql, 1433, "", "", true),
             ("elasticache", Redis, 6379, "", "", true),
@@ -493,7 +516,9 @@ mod tests {
     /// plan. Databend also has no `PROCESSLIST` table or status counters, takes no prepared statement and no `LIMIT` on a change, and
     /// `mysqldump` stops on it; PGlite is a single backend that has no sessions to list and no statistics, and `pg_dump` needs a
     /// connection of its own and a server version it knows. PolarDB is the vendor's MySQL and PostgreSQL service: nothing is off but
-    /// TLS by default, which the cluster has only once its SSL is turned on.
+    /// TLS by default, which the cluster has only once its SSL is turned on. openGauss is a PostgreSQL 9.2 fork the driver tells by its
+    /// `version()` and reads the catalog of in its own way; what is off is what the app reads or runs in the kind's way: the partitions
+    /// (no `pg_inherits` tables), `pg_dump`, the role catalog and the dependency catalogs.
     #[test]
     fn the_service_presets_turn_off_what_their_server_lacks() {
         use Quirk::*;
@@ -509,6 +534,7 @@ mod tests {
             ("pglite", &[NoProcessList, NoBackup, NoDefaultTls]),
             ("polardbmysql", &[NoDefaultTls]),
             ("polardbpostgres", &[NoDefaultTls]),
+            ("opengauss", &[NoPartitions, NoBackup, NoAccounts, NoDependencies, NoDefaultTls]),
             ("neon", &[]),
             ("supabase", &[]),
             ("singlestore", &[]),
@@ -526,7 +552,11 @@ mod tests {
         assert_eq!(told("doris"), ["unique-key-is-primary", "no-prepared-statements", "no-dml-limit", "no-read-only-scope"]);
         // OceanBase and PGlite are told nothing: the MySQL and the PostgreSQL driver read them as the plain kind. Databend's catalog reads
         // and keyed changes go as text; the rest of what is off is the app's (Explain, Backup, TLS, Process List).
-        assert_eq!(told("oceanbase").len() + told("pglite").len() + told("polardbmysql").len() + told("polardbpostgres").len(), 0);
+        // openGauss too: the driver tells it by `version()`, which is how a plain PostgreSQL connection to it works as well.
+        assert_eq!(
+            [told("oceanbase"), told("pglite"), told("polardbmysql"), told("polardbpostgres"), told("opengauss")].iter().map(Vec::len).sum::<usize>(),
+            0
+        );
         assert_eq!(told("databend"), ["no-prepared-statements", "no-dml-limit", "no-read-only-scope"]);
         // The drivers that take a quirk are the PostgreSQL and the MySQL one; the others are told nothing.
         for preset in PRESETS.iter().filter(|preset| !matches!(preset.kind, ConnectionKind::Postgres | ConnectionKind::Mysql)) {

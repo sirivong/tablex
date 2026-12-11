@@ -22,6 +22,8 @@ use engine_connect::preset::Quirk;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Family {
     Postgres,
+    /// openGauss: the PostgreSQL counters, read by a statement of its own (no `FILTER`, no `backend_type`) and without Top queries.
+    OpenGauss,
     /// MySQL and MariaDB.
     Mysql,
     Clickhouse,
@@ -39,6 +41,9 @@ impl Family {
     pub(in crate::app) fn of(saved: &SavedConnection) -> Option<Self> {
         if saved.has_quirk(Quirk::NoProcessList) || saved.preset.is_some_and(|preset| matches!(preset.id, "tidb" | "ferretdb" | "oceanbase")) {
             return None;
+        }
+        if saved.preset.is_some_and(|preset| preset.id == "opengauss") {
+            return Some(Self::OpenGauss);
         }
         Self::of_kind(saved.kind)
     }
@@ -61,7 +66,7 @@ impl Family {
 
     pub(super) fn charts(self) -> &'static [ChartDef] {
         match self {
-            Self::Postgres => POSTGRES_CHARTS,
+            Self::Postgres | Self::OpenGauss => POSTGRES_CHARTS,
             Self::Mysql => MYSQL_CHARTS,
             Self::Clickhouse => CLICKHOUSE_CHARTS,
             Self::Redis => REDIS_CHARTS,
@@ -124,6 +129,19 @@ FROM (SELECT count(*) FILTER (WHERE state = 'active')::float8 AS active, count(*
 count(*) FILTER (WHERE state LIKE 'idle in transaction%')::float8 AS idle_tx, \
 COALESCE(max(EXTRACT(EPOCH FROM clock_timestamp() - query_start)) FILTER (WHERE state = 'active'), 0)::float8 AS longest \
 FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()) a, \
+(SELECT COALESCE(sum(xact_commit), 0)::float8 AS commits, COALESCE(sum(xact_rollback), 0)::float8 AS rollbacks, COALESCE(sum(tup_returned), 0)::float8 AS returned, \
+COALESCE(sum(tup_fetched), 0)::float8 AS fetched, COALESCE(sum(tup_inserted), 0)::float8 AS inserted, COALESCE(sum(tup_updated), 0)::float8 AS updated, \
+COALESCE(sum(tup_deleted), 0)::float8 AS deleted, COALESCE(sum(blks_hit), 0)::float8 AS hit, COALESCE(sum(blks_read), 0)::float8 AS read FROM pg_stat_database) d, \
+(SELECT pg_database_size(current_database())::float8 AS size) s, \
+(SELECT count(*)::float8 AS waiting FROM pg_locks WHERE NOT granted) l";
+
+/// [`POSTGRES_SQL`] for openGauss, which has no aggregate `FILTER` and no `backend_type`: its own threads are the rows with no client
+/// port, a client over a Unix socket has -1. The columns are the same.
+const OPEN_GAUSS_SQL: &str = "/* tablex dashboard */ SELECT a.active, a.idle, a.idle_tx, a.longest, d.commits, d.rollbacks, d.returned, d.fetched, d.inserted, d.updated, d.deleted, d.hit, d.read, s.size, l.waiting \
+FROM (SELECT COALESCE(sum(CASE WHEN state = 'active' THEN 1 ELSE 0 END), 0)::float8 AS active, COALESCE(sum(CASE WHEN state = 'idle' THEN 1 ELSE 0 END), 0)::float8 AS idle, \
+COALESCE(sum(CASE WHEN state LIKE 'idle in transaction%' THEN 1 ELSE 0 END), 0)::float8 AS idle_tx, \
+COALESCE(max(CASE WHEN state = 'active' THEN EXTRACT(EPOCH FROM clock_timestamp() - query_start) END), 0)::float8 AS longest \
+FROM pg_stat_activity WHERE client_port IS NOT NULL AND pid <> pg_backend_pid()) a, \
 (SELECT COALESCE(sum(xact_commit), 0)::float8 AS commits, COALESCE(sum(xact_rollback), 0)::float8 AS rollbacks, COALESCE(sum(tup_returned), 0)::float8 AS returned, \
 COALESCE(sum(tup_fetched), 0)::float8 AS fetched, COALESCE(sum(tup_inserted), 0)::float8 AS inserted, COALESCE(sum(tup_updated), 0)::float8 AS updated, \
 COALESCE(sum(tup_deleted), 0)::float8 AS deleted, COALESCE(sum(blks_hit), 0)::float8 AS hit, COALESCE(sum(blks_read), 0)::float8 AS read FROM pg_stat_database) d, \
@@ -750,6 +768,7 @@ impl Family {
                 let values = parse_postgres(&session.rows(POSTGRES_SQL)?)?;
                 (values, self.read_top(session, probe, clock))
             }
+            Self::OpenGauss => (parse_postgres(&session.rows(OPEN_GAUSS_SQL)?)?, Top::Hidden),
             Self::Mysql => (parse_mysql(&session.rows(MYSQL_SQL)?), Top::Hidden),
             Self::Clickhouse => (parse_clickhouse(&session.rows(CLICKHOUSE_SQL)?), Top::Hidden),
             Self::Redis => (parse_redis_info(&session.redis_info()?), Top::Hidden),
@@ -862,6 +881,7 @@ mod tests {
         };
         assert_eq!(Family::of(&saved(ConnectionKind::Postgres, "neon")), Some(Family::Postgres));
         assert_eq!(Family::of(&saved(ConnectionKind::Postgres, "supabase")), Some(Family::Postgres));
+        assert_eq!(Family::of(&saved(ConnectionKind::Postgres, "opengauss")), Some(Family::OpenGauss), "its counters are read by a statement of its own");
         assert_eq!(Family::of(&saved(ConnectionKind::Redis, "elasticache")), Some(Family::Redis));
         assert_eq!(Family::of(&saved(ConnectionKind::Redis, "memorydb")), Some(Family::Redis));
         assert_eq!(Family::of(&saved(ConnectionKind::Mysql, "singlestore")), Some(Family::Mysql));
@@ -879,8 +899,9 @@ mod tests {
 
     #[test]
     fn every_chart_reads_keys_its_engine_provides() {
-        let provided: [(Family, Vec<&str>); 9] = [
+        let provided: [(Family, Vec<&str>); 10] = [
             (Family::Postgres, POSTGRES_KEYS.to_vec()),
+            (Family::OpenGauss, POSTGRES_KEYS.to_vec()),
             (Family::Mysql, MYSQL_STATUS.iter().copied().chain(["bp_hit"]).collect()),
             (Family::Clickhouse, CLICKHOUSE_KEYS.to_vec()),
             (Family::Redis, REDIS_KEYS.iter().copied().chain(["keys"]).collect()),
@@ -914,6 +935,15 @@ mod tests {
         assert_eq!(list.split(',').count(), POSTGRES_KEYS.len(), "{list}");
         assert!(POSTGRES_SQL.contains("pid <> pg_backend_pid()"), "the dashboard's own session is not counted");
         assert!(POSTGRES_SQL.starts_with("/* tablex dashboard */") && postgres_top_sql(150_000).contains("NOT LIKE '%tablex dashboard%'"));
+    }
+
+    /// openGauss answers the same fifteen columns without the syntax it lacks (`FILTER`, `backend_type`).
+    #[test]
+    fn the_opengauss_statement_has_the_postgres_columns_without_what_it_lacks() {
+        let list = OPEN_GAUSS_SQL.split(" FROM ").next().unwrap();
+        assert_eq!(list, POSTGRES_SQL.split(" FROM ").next().unwrap());
+        assert!(!OPEN_GAUSS_SQL.contains("FILTER") && !OPEN_GAUSS_SQL.contains("backend_type"));
+        assert!(OPEN_GAUSS_SQL.contains("pid <> pg_backend_pid()") && OPEN_GAUSS_SQL.starts_with("/* tablex dashboard */"));
     }
 
     #[test]

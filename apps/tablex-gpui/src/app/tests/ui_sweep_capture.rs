@@ -1321,6 +1321,7 @@ fn sweep_connection_presets(c: &mut SweepCapture) -> Result<(), String> {
         ("pglite", "pglite"),
         ("polardbmysql", "polardbmysql"),
         ("polardbpostgres", "polardbpostgres"),
+        ("opengauss", "opengauss"),
     ] {
         c.with_app(|_, window, cx| {
             inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Picker, window, cx);

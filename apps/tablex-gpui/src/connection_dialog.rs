@@ -3882,6 +3882,7 @@ fn preset_note(preset: &Preset) -> Option<String> {
         "databend" => t!("connection_dialog.preset_note_databend").into_owned(),
         "pglite" => t!("connection_dialog.preset_note_pglite").into_owned(),
         "polardbmysql" | "polardbpostgres" => t!("connection_dialog.preset_note_polardb").into_owned(),
+        "opengauss" => t!("connection_dialog.preset_note_opengauss").into_owned(),
         _ => return None,
     })
 }
@@ -4290,6 +4291,7 @@ mod tests {
             ("pglite", "5432", "postgres", "postgres"),
             ("polardbmysql", "3306", "", ""),
             ("polardbpostgres", "5432", "", ""),
+            ("opengauss", "5432", "gaussdb", "postgres"),
             ("singlestore", "3306", "root", ""),
             ("planetscale", "3306", "", ""),
             ("azuresql", "1433", "", ""),

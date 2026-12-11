@@ -391,6 +391,18 @@ fn the_connection_menu_and_the_palette_offer_users_and_privileges_on_the_servers
     assert!(rig.app.read_with(rig.visual, |this, _| this.accounts_supported(OA_PG)));
 }
 
+/// openGauss has a role catalog of its own (no `rolbypassrls`): its connection has no Users & Privileges, and asking for one opens no tab.
+#[gpui::test]
+fn a_preset_whose_role_catalog_is_not_the_kinds_is_offered_no_users_and_privileges(cx: &mut TestAppContext) {
+    let rig = ac_pg(cx);
+    assert!(rig.app.read_with(rig.visual, |this, _| this.accounts_supported(OA_PG)));
+    rig.app.update(rig.visual, |this, _| this.saved_connections.iter_mut().find(|saved| saved.matches_id(OA_PG)).unwrap().preset = engine_connect::preset::by_id("opengauss"));
+    assert!(!rig.app.read_with(rig.visual, |this, _| this.accounts_supported(OA_PG)));
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_accounts(OA_PG, window, cx)));
+    settle(rig.visual);
+    assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().iter().filter(|tab| tab.kind == TabKind::Accounts).count()), 0);
+}
+
 #[gpui::test]
 fn the_palette_command_opens_the_tab_of_the_connection_selected_in_the_navigator(cx: &mut TestAppContext) {
     let mut rig = ac_pg(cx);
