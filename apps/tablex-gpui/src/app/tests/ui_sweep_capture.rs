@@ -338,6 +338,8 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("dashboard-redis", "redis", "sample", |c| sweep_dashboard(c, "redis")),
     ("v019-dashboard-mssql", "connection-tree", "sample", |c| sweep_dashboard(c, "mssql")),
     ("v019-dashboard-oracle", "connection-tree", "sample", |c| sweep_dashboard(c, "oracle")),
+    ("v022-dashboard-replication-mongo", "connection-tree", "sample", |c| sweep_dashboard_replication(c, true)),
+    ("v022-dashboard-replication-postgres", "connection-tree", "sample", |c| sweep_dashboard_replication(c, false)),
     ("v019-processes-mongo", "connection-tree", "sample", |c| sweep_processes(c, false)),
     ("v019-processes-redis", "redis", "sample", |c| sweep_processes(c, true)),
     ("v019-redis-mode-select", "redis", "sample", |c| sweep_v019_redis_mode(c, 0)),
@@ -2564,6 +2566,13 @@ impl crate::app::dashboard::DashSession for SweepDash {
         if sql.contains("server_version_num") {
             return Ok(vec![row(&["170002", "0"])]);
         }
+        // The Replication section: these servers replicate nothing (no standby, no slot, no Always On, no Data Guard).
+        if sql.contains("FROM pg_stat_replication") || sql.contains("FROM pg_replication_slots") || sql.contains("v$dataguard_stats") {
+            return Ok(Vec::new());
+        }
+        if sql.contains("IsHadrEnabled") {
+            return Ok(vec![row(&["0"])]);
+        }
         if sql.contains("sys.dm_os_performance_counters") {
             return Ok(vec![
                 row(&["SQLServer:SQL Statistics", "Batch Requests/sec", "9000000"]),
@@ -2614,7 +2623,7 @@ impl crate::app::dashboard::DashSession for SweepDash {
 
 /// The fed history: 180 readings five seconds apart (15 minutes), with waves so every card has a line to look at.
 fn sweep_dash_history(mode: &str) -> Vec<crate::app::dashboard::Sample> {
-    use crate::app::dashboard::{Raw, Sample, Top};
+    use crate::app::dashboard::{Raw, Replication, Sample, Top};
     let (redis, gaps) = (mode == "redis", mode == "gaps");
     let (mut batches, mut transactions, mut lock_waits, mut deadlocks) = (9.0e6, 4.0e6, 2.0e4, 12.0);
     let (mut commits_o, mut rollbacks_o, mut executions, mut logical, mut physical_reads, mut physical_writes, mut redo, mut parses, mut hard) =
@@ -2711,14 +2720,14 @@ fn sweep_dash_history(mode: &str) -> Vec<crate::app::dashboard::Sample> {
                 ("locks_waiting", (0.5 + wave(15.0, 1.5)).round().max(0.0)),
             ]
         };
-        samples.push(Sample { raw: Raw { at, values }, top: Top::Keep });
+        samples.push(Sample { raw: Raw { at, values }, top: Top::Keep, repl: Replication::Hidden });
     }
     samples
 }
 
 /// The fed history of a Db2 database: 180 readings five seconds apart, with waves so every card has a line to look at.
 fn sweep_db2_dash_history() -> Vec<crate::app::dashboard::Sample> {
-    use crate::app::dashboard::{Raw, Sample, Top};
+    use crate::app::dashboard::{Raw, Replication, Sample, Top};
     let (mut commits, mut rollbacks, mut read, mut returned, mut inserted, mut updated, mut deleted) = (1.0e6, 5.0e3, 1.0e8, 9.0e6, 1.0e6, 4.0e5, 1.0e5);
     let (mut waits, mut deadlocks, mut timeouts, mut overflows, mut logical, mut physical) = (300.0, 2.0, 5.0, 40.0, 5.0e9, 5.0e7);
     let mut samples = Vec::new();
@@ -2758,7 +2767,7 @@ fn sweep_db2_dash_history() -> Vec<crate::app::dashboard::Sample> {
             ("log_used", 2.0e9 + t * 4.0e6 + wave(17.0, 1.0e8)),
             ("log_available", 6.0e9 - t * 4.0e6),
         ];
-        samples.push(Sample { raw: Raw { at, values }, top: Top::Hidden });
+        samples.push(Sample { raw: Raw { at, values }, top: Top::Hidden, repl: Replication::Hidden });
     }
     samples
 }
@@ -2864,6 +2873,163 @@ fn sweep_db2_dashboard(c: &mut SweepCapture) -> Result<(), String> {
         c.settle();
     }
     for sample in sweep_db2_dash_history() {
+        c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.feed(sample, cx))).unwrap();
+    }
+    for _ in 0..8 {
+        c.settle();
+    }
+    c.shot(&name, c.handle)
+}
+
+/// What a replicated server answers a Server Dashboard in the sweep: a MongoDB replica set whose secondary is 18 s behind (and a third
+/// member that is down), or a PostgreSQL primary with a standby that replays 12 s late and a slot nobody reads that holds 3 GB of WAL.
+struct SweepRepl;
+
+impl crate::app::dashboard::DashSession for SweepRepl {
+    fn rows(&mut self, sql: &str) -> Result<crate::sql_account::catalog::TextRows, crate::sql_account::catalog::ReadError> {
+        let row = |cells: &[&str]| -> Vec<Option<String>> { cells.iter().map(|cell| Some((*cell).to_owned())).collect() };
+        if sql.contains("pg_is_in_recovery()::text") {
+            return Ok(vec![row(&["170002", "false"])]);
+        }
+        if sql.contains("FROM pg_stat_replication") {
+            return Ok(vec![
+                row(&["10.0.4.21", "walreceiver", "streaming", "sync", "3/9A000148", "3/9A000148", "3/9A000148", "3/9A000148", "0.0004", "0.0011", "0.0019", "0"]),
+                row(&["10.0.4.22", "standby-eu", "streaming", "async", "3/9A000148", "3/99F00000", "3/99E00000", "3/99D00000", "1.2", "6.8", "12.4", "23068672"]),
+            ]);
+        }
+        if sql.contains("FROM pg_replication_slots") {
+            return Ok(vec![row(&["standby_eu", "physical", "", "true", "reserved", "23068672"]), row(&["old_analytics", "logical", "warehouse", "false", "extended", "3435973836"])]);
+        }
+        crate::app::dashboard::DashSession::rows(&mut SweepDash, sql)
+    }
+
+    fn redis_info(&mut self) -> Result<String, crate::sql_account::catalog::ReadError> {
+        crate::app::dashboard::DashSession::redis_info(&mut SweepDash)
+    }
+
+    fn server_status(&mut self) -> Result<serde_json::Value, crate::sql_account::catalog::ReadError> {
+        let long = |n: f64| serde_json::json!({ "$numberLong": format!("{n:.0}") });
+        Ok(serde_json::json!({
+            "connections": { "current": 38, "available": 800, "active": 5 }, "mem": { "resident": 2400 },
+            "network": { "bytesIn": long(5.0e8), "bytesOut": long(9.0e8) },
+            "opcounters": { "insert": long(2.0e5), "query": long(1.0e6), "update": long(4.0e4), "delete": long(1.0e3), "getmore": long(3.0e3), "command": long(2.0e6) },
+            "globalLock": { "activeClients": { "readers": 2, "writers": 1 } }, "ok": 1.0
+        }))
+    }
+
+    fn mongo_command(&mut self, _: &str, command: serde_json::Value) -> Result<serde_json::Value, crate::sql_account::catalog::ReadError> {
+        let date = |ms: i64| serde_json::json!({ "$date": { "$numberLong": ms.to_string() } });
+        let member = |id: i32, name: &str, state: i32, state_str: &str, health: i32, applied: i64| {
+            serde_json::json!({
+                "_id": id, "name": name, "health": health, "state": state, "stateStr": state_str, "uptime": if health == 1 { 604_800 } else { 0 },
+                "optimeDate": date(applied / 1000 * 1000), "lastAppliedWallTime": date(applied), "lastHeartbeatRecv": date(1_797_007_106_000_i64),
+                "lastHeartbeatMessage": if health == 1 { "" } else { "Error connecting to rs-c.example.net:27017 :: caused by :: Connection refused" },
+                "infoMessage": "", "syncSourceHost": if state == 2 { "rs-a.example.net:27017" } else { "" },
+            })
+        };
+        let name = command.as_object().and_then(|object| object.keys().next().cloned()).unwrap_or_default();
+        Ok(match name.as_str() {
+            "replSetGetStatus" => serde_json::json!({
+                "set": "orders-rs", "date": date(1_797_007_108_000_i64), "myState": 1, "ok": 1.0,
+                "members": [
+                    member(0, "rs-a.example.net:27017", 1, "PRIMARY", 1, 1_797_007_107_000),
+                    member(1, "rs-b.example.net:27017", 2, "SECONDARY", 1, 1_797_007_089_000),
+                    member(2, "rs-c.example.net:27017", 8, "(not reachable/healthy)", 0, 1_797_006_820_000),
+                ],
+            }),
+            "find" => serde_json::json!({ "cursor": { "firstBatch": [{ "ts": { "$timestamp": { "t": 1_796_920_000, "i": 1 } } }], "id": 0, "ns": "local.oplog.rs" }, "ok": 1 }),
+            "collStats" => serde_json::json!({ "size": 9_800_000_000_i64, "maxSize": 21_474_836_480_i64, "ok": 1 }),
+            _ => serde_json::json!({ "ok": 1 }),
+        })
+    }
+}
+
+/// The fed history of a replica set: 180 readings five seconds apart, MongoDB's counters in waves.
+fn sweep_mongo_dash_history() -> Vec<crate::app::dashboard::Sample> {
+    use crate::app::dashboard::{Raw, Replication, Sample, Top};
+    let (mut query, mut insert, mut update, mut command, mut bytes_in, mut bytes_out) = (1.0e6, 2.0e5, 4.0e4, 2.0e6, 5.0e8, 9.0e8);
+    (1..=180u32)
+        .map(|k| {
+            let (t, at) = (f64::from(k), f64::from(k) * 5.0);
+            let wave = |period: f64, amp: f64| (t / period).sin() * amp;
+            query += (400.0 + wave(8.0, 150.0)) * 5.0;
+            insert += (60.0 + wave(6.0, 25.0)) * 5.0;
+            update += (30.0 + wave(9.0, 12.0)) * 5.0;
+            command += (900.0 + wave(7.0, 300.0)) * 5.0;
+            bytes_in += (4.0e5 + wave(10.0, 1.5e5)) * 5.0;
+            bytes_out += (8.0e5 + wave(11.0, 3.0e5)) * 5.0;
+            let values = vec![
+                ("conn_current", (38.0 + wave(13.0, 6.0)).round()),
+                ("conn_active", (5.0 + wave(7.0, 3.0)).round()),
+                ("op_query", query),
+                ("op_getmore", t * 40.0),
+                ("op_insert", insert),
+                ("op_update", update),
+                ("op_delete", t * 3.0),
+                ("op_command", command),
+                ("net_in", bytes_in),
+                ("net_out", bytes_out),
+                ("mem_resident", 2.4e9 + wave(17.0, 3.0e7)),
+                ("wt_cache_used", 3.1e9 + t * 2.0e6),
+                ("wt_cache_max", 4.0e9),
+                ("clients_readers", (2.0 + wave(9.0, 1.0)).round()),
+                ("clients_writers", (1.0 + wave(5.0, 1.0)).round().max(0.0)),
+                ("doc_returned", query * 3.0),
+                ("doc_inserted", insert),
+                ("doc_updated", update),
+                ("doc_deleted", t * 3.0),
+            ];
+            Sample { raw: Raw { at, values }, top: Top::Hidden, repl: Replication::Hidden }
+        })
+        .collect()
+}
+
+/// The Replication section of the Server Dashboard on a replica set with a member behind and one down (`mongo`), and on a PostgreSQL
+/// primary with a standby that replays late and a slot that holds a lot of WAL back. The tab's own first reading is the section; the 15
+/// minutes of history behind it, with a lag that grows and falls, are fed in.
+fn sweep_dashboard_replication(c: &mut SweepCapture, mongo: bool) -> Result<(), String> {
+    use crate::app::dashboard::Top;
+    let name = c.name.clone();
+    SWEEP_DASH_NOW.store(0, std::sync::atomic::Ordering::Relaxed);
+    c.with_app(|this, window, cx| {
+        this.dashboard_injected = Some(Arc::new(crate::app::dashboard::Injected {
+            make: Box::new(|| Box::new(SweepRepl) as Box<dyn crate::app::dashboard::DashSession>),
+            clock: Arc::new(|| f64::from(SWEEP_DASH_NOW.fetch_add(5, std::sync::atomic::Ordering::Relaxed))),
+        }));
+        this.open_dashboard(if mongo { crate::ui_fixture::MONGO_ID } else { crate::ui_fixture::POSTGRES_ID }, window, cx);
+        let view = this.dashboards.values().next().cloned().expect("a Server Dashboard tab");
+        view.update(cx, |view, _| view.stop_clock());
+    });
+    let view = c.with_app(|this, _, _| this.dashboards.values().next().cloned().expect("a Server Dashboard tab"));
+    for _ in 0..500 {
+        if c.cx.update(|app| view.read(app).snapshot().samples) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        c.settle();
+    }
+    // What the server said of its replication, as the real reading parsed it: the last point of the history carries it.
+    let section = c.cx.update(|app| view.read(app).snapshot().replication);
+    let mut history = if mongo { sweep_mongo_dash_history() } else { sweep_dash_history("postgres") };
+    let last = history.len() - 1;
+    for (at, sample) in history.iter_mut().enumerate() {
+        // Mostly a few hundred milliseconds; a stretch where it climbs to a minute (critical), and where it ends: 18 s or 12 s (a warning).
+        let t = at as f64;
+        let lag = match at {
+            0..=99 => 0.3 + (t / 5.0).sin().abs() * 0.4,
+            100..=139 => ((t - 100.0) * 1.6).min(62.0),
+            140..=159 => 62.0 - (t - 139.0) * 2.5,
+            _ => (if mongo { 18.0 } else { 12.4 }) + (t / 4.0).sin(),
+        };
+        sample.raw.values.push((crate::app::dashboard::LAG_KEY, lag));
+        if at == last {
+            sample.repl = section.clone();
+            if !mongo {
+                sample.top = Top::Hidden;
+            }
+        }
+    }
+    for sample in history {
         c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.feed(sample, cx))).unwrap();
     }
     for _ in 0..8 {
@@ -4960,7 +5126,7 @@ fn sweep_v021_firebird_processes(c: &mut SweepCapture) -> Result<(), String> {
 
 /// The fed history of a Firebird database: 180 readings five seconds apart, with waves so every card has a line to look at.
 fn sweep_firebird_dash_history() -> Vec<crate::app::dashboard::Sample> {
-    use crate::app::dashboard::{Raw, Sample, Top};
+    use crate::app::dashboard::{Raw, Replication, Sample, Top};
     let (mut next_tx, mut reads, mut writes, mut fetches, mut sequential, mut indexed) = (5.0e6, 9.0e5, 4.0e4, 9.0e7, 3.0e8, 4.0e7);
     let (mut inserted, mut updated, mut deleted, mut waits) = (1.0e5, 6.0e4, 8.0e3, 120.0);
     let mut samples = Vec::new();
@@ -4998,7 +5164,7 @@ fn sweep_firebird_dash_history() -> Vec<crate::app::dashboard::Sample> {
             ("mem_used", 6.0e7 + wave(17.0, 4.0e6)),
             ("mem_max", 8.0e7 + t * 1.0e5),
         ];
-        samples.push(Sample { raw: Raw { at, values }, top: Top::Hidden });
+        samples.push(Sample { raw: Raw { at, values }, top: Top::Hidden, repl: Replication::Hidden });
     }
     samples
 }
