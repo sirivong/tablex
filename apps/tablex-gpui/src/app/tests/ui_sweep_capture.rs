@@ -295,6 +295,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("navigator-schema-rename", "connection-tree", "sample", |c| sweep_schema_dialog(c, false)),
     ("navigator-schema-drop", "connection-tree", "sample", |c| sweep_schema_dialog(c, true)),
     ("mongo-view-switch", "mongo-grid", "sample", sweep_mongo_view_switch),
+    ("mongo-query-builder", "mongo-grid", "populated", sweep_mongo_query_builder),
     ("grid-hscroll-mongo", "mongo-grid", "populated", sweep_grid_hscroll),
     ("grid-hscroll-sql", "result-grid", "populated", sweep_grid_hscroll),
     ("grid-pinned-hscroll-resize", "result-grid", "populated", sweep_grid_pinned_resize),
@@ -3524,6 +3525,56 @@ fn sweep_mongo_view_switch(c: &mut SweepCapture) -> Result<(), String> {
     });
     c.settle();
     c.shot(&format!("{name}-tree"), c.handle)
+}
+
+/// The MongoDB query builder open on a find tab: an "all of" with a list rule and an "any of" group (a range, a nested path, an
+/// array match with a rule of its own), the fields to show, two sort keys, a limit and the find they make. The fields and
+/// their types are what a sample of the collection would have said.
+fn sweep_mongo_query_builder(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::mongo_query::{MongoFieldCatalog, MongoSchemaState};
+    use crate::mongo_result::{MongoFilterMode, MongoFilterRule, MongoFilterValueType};
+    c.settle();
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        let mut sampler = crate::mongo_sample::Sampler::new();
+        sampler.add(&bson::doc! {
+            "_id": bson::oid::ObjectId::new(), "status": "paid", "total": 120.5, "created": bson::DateTime::now(),
+            "customer": { "name": "Ada", "country": "VN" }, "tags": ["new", "gift"],
+            "items": [ { "sku": "A-1", "qty": 2 }, { "sku": "B-7", "qty": 1 } ],
+        });
+        let Some(runtime) = this.workspace.runtime_mut(tab) else { return };
+        let mongo = &mut runtime.mongo;
+        mongo.schema = MongoSchemaState::Ready(std::sync::Arc::new(MongoFieldCatalog::from_sample(&sampler.finish())));
+        mongo.filter_rules.clear();
+        let status = mongo.add_filter_rule("status");
+        let any = mongo.add_filter_group_in(0, true).expect("a group");
+        let total = mongo.add_filter_rule_in(any, "total").expect("a rule");
+        let country = mongo.add_filter_rule_in(any, "customer.country").expect("a rule");
+        let items = mongo.add_filter_rule_in(any, "items").expect("a rule");
+        let sku = mongo.add_filter_rule_in(items, "sku").expect("a rule");
+        let patch = |mongo: &mut crate::mongo_result::MongoResultState, id: u64, mode: MongoFilterMode, value_type: MongoFilterValueType, value: &str| {
+            let rule: &mut MongoFilterRule = mongo.filter_rule_mut(id).expect("the rule");
+            (rule.mode, rule.value_type, rule.value) = (mode, value_type, value.to_owned());
+        };
+        patch(mongo, status, MongoFilterMode::In, MongoFilterValueType::Auto, "paid, shipped");
+        patch(mongo, total, MongoFilterMode::GreaterThanOrEqual, MongoFilterValueType::Number, "100");
+        patch(mongo, country, MongoFilterMode::Equals, MongoFilterValueType::Auto, "VN");
+        patch(mongo, items, MongoFilterMode::ElemMatch, MongoFilterValueType::Auto, "");
+        patch(mongo, sku, MongoFilterMode::StartsWith, MongoFilterValueType::Auto, "A-");
+        let key = mongo.add_sort_key("total");
+        mongo.sort_keys.iter_mut().find(|sort| sort.id == key).expect("the key").descending = true;
+        mongo.add_sort_key("customer.name");
+        mongo.add_projection_field("status");
+        mongo.add_projection_field("total");
+        mongo.add_projection_field("customer.name");
+        mongo.skip_text = "20".into();
+        mongo.limit_text = "100".into();
+        mongo.filter_open = true;
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot_all(&name)
 }
 
 /// Sets environment variables for one capture and puts them back after it, panic or not.

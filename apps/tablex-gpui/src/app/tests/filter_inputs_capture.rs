@@ -131,7 +131,7 @@ fn capture_filter_input_screens() {
                 // MongoDB: the builder's field picker with a nested path typed.
                 click(&mut cx, 382.0, 127.0);
                 shoot(&mut cx, "mongo-filter-builder");
-                click(&mut cx, 436.0, 245.0);
+                click(&mut cx, 449.0, 277.0);
                 let picks = cx.update(|app_cx| {
                     app.read(app_cx).mongo_ui.filter_field_picks.values().map(|entry| entry.pick.clone()).collect::<Vec<_>>()
                 });
