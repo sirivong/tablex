@@ -620,3 +620,76 @@ fn db2_ends_sessions_we_opened_ourselves() {
         session.disconnect();
     }
 }
+
+// ---- replication numbers of `server_stats` --------------------------------------------------------------------------------------
+//
+// One side of a replicated setup of containers per test (`TABLEX_TEST_REPL_*`, the URIs the app's dashboard tests use): the snapshot must
+// carry the `replication_*` numbers the side has, and nothing in it may need approval (every statement is a read).
+
+fn replication_case(kind: ConnectionKind, package: &'static str, features: &'static str, env: &str, expect: &[(&str, f64)]) {
+    let Some(uri) = uri(env) else { return };
+    let live = Live::new(kind, package, features, &uri, ApprovalDecision::Approve);
+    let stats = live.ok("server_stats", json!({"connection_id": ID}));
+    let items = stats["stats"].as_array().unwrap();
+    let get = |name: &str| items.iter().find(|item| item["name"] == name).and_then(|item| item["value"].as_f64());
+    let shown: Vec<(&str, Option<f64>)> = items.iter().filter(|item| item["name"].as_str().is_some_and(|name| name.starts_with("replication_"))).map(|item| (item["name"].as_str().unwrap(), item["value"].as_f64())).collect();
+    eprintln!("{env}: {shown:?} note: {:?}", stats["note"]);
+    for (name, value) in expect {
+        assert_eq!(get(name), Some(*value), "{name} in {shown:?}");
+    }
+    assert!(!stats["note"].as_str().is_some_and(|note| note.contains("replication:")), "nothing could not be read: {}", stats["note"]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_PG_PRIMARY_URI"]
+fn replication_postgres_primary() {
+    replication_case(ConnectionKind::PostgreSql, "dbengine-postgres", "abi-v2", "TABLEX_TEST_REPL_PG_PRIMARY_URI", &[("replication_is_standby", 0.0), ("replication_standbys_connected", 1.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_PG_STANDBY_URI"]
+fn replication_postgres_standby() {
+    replication_case(ConnectionKind::PostgreSql, "dbengine-postgres", "abi-v2", "TABLEX_TEST_REPL_PG_STANDBY_URI", &[("replication_is_standby", 1.0), ("replication_replay_delay_seconds", 0.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_MYSQL_REPLICA_URI"]
+fn replication_mysql_replica() {
+    replication_case(ConnectionKind::MySql, "dbengine-mysql", "abi-v2", "TABLEX_TEST_REPL_MYSQL_REPLICA_URI", &[("replication_channels", 1.0), ("replication_threads_stopped", 0.0), ("replication_lag_seconds", 0.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_MYSQL_SOURCE_URI"]
+fn replication_mysql_source() {
+    replication_case(ConnectionKind::MySql, "dbengine-mysql", "abi-v2", "TABLEX_TEST_REPL_MYSQL_SOURCE_URI", &[("replication_channels", 0.0), ("replication_replicas_connected", 1.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_MARIADB_REPLICA_URI"]
+fn replication_mariadb_replica() {
+    replication_case(ConnectionKind::MariaDb, "dbengine-mariadb", "abi-v2", "TABLEX_TEST_REPL_MARIADB_REPLICA_URI", &[("replication_channels", 1.0), ("replication_threads_stopped", 0.0), ("replication_lag_seconds", 0.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_MARIADB_SOURCE_URI"]
+fn replication_mariadb_source() {
+    replication_case(ConnectionKind::MariaDb, "dbengine-mariadb", "abi-v2", "TABLEX_TEST_REPL_MARIADB_SOURCE_URI", &[("replication_channels", 0.0), ("replication_replicas_connected", 1.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_REDIS_MASTER_URI"]
+fn replication_redis_master() {
+    replication_case(ConnectionKind::Redis, "dbengine-redis", "abi-v2", "TABLEX_TEST_REPL_REDIS_MASTER_URI", &[("replication_is_replica", 0.0), ("replication_replicas_connected", 1.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_REDIS_REPLICA_URI"]
+fn replication_redis_replica() {
+    replication_case(ConnectionKind::Redis, "dbengine-redis", "abi-v2", "TABLEX_TEST_REPL_REDIS_REPLICA_URI", &[("replication_is_replica", 1.0), ("replication_link_up", 1.0)]);
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_REPL_MONGO_URI"]
+fn replication_mongodb_replica_set() {
+    replication_case(ConnectionKind::MongoDb, "dbengine-mongo", "abi-v2", "TABLEX_TEST_REPL_MONGO_URI", &[("replication_members", 3.0), ("replication_members_down", 0.0), ("replication_has_primary", 1.0)]);
+}
