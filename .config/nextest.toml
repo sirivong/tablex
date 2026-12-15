@@ -9,8 +9,8 @@ status-level = "fail"
 final-status-level = "flaky"
 failure-output = "immediate-final"
 
-# Builds the release MongoDB driver inside the test (no pre-build step makes it), which takes
-# longer than 5 minutes on a cold macOS runner.
+# Build a release driver inside the test into a target dir of their own (no pre-build step makes
+# it), which takes longer than 5 minutes on a cold macOS runner: MongoDB, and SQLite with Arrow.
 [[profile.ci.overrides]]
-filter = 'test(loads_real_mongo_driver_and_validates_capabilities)'
+filter = 'test(loads_real_mongo_driver_and_validates_capabilities) | test(sqlite_driver_exports_and_imports_arrow_without_value_copy)'
 slow-timeout = { period = "60s", terminate-after = 20 }
