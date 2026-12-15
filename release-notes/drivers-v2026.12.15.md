@@ -1,0 +1,11 @@
+    Changes since drivers-v2026.12.11:
+    - AI Assistant / MCP (tablex-mcp 0.1.17):
+        - Added the list_dashboards and get_dashboard tools (definitions only, nothing is run)
+        - Added the mongo_gridfs_list tool, which lists the GridFS buckets of a database and the files of one
+        - Added the replication numbers (replicas connected, lag, stopped threads, members down) to server_stats
+    - Databases:
+        - Firebird 0.1.1: Fixed a table's DDL leaving out collations, identity options and key index names, and naming constraints the server made up
+        - Firebird 0.1.1: Fixed the error of a write to a computed column on Firebird 3 naming no column
+        - MongoDB 0.2.10: Added GridFS list, download, upload, delete and rename
+        - PostgreSQL 0.1.10: Added running on openGauss
+        - Other drivers: Unchanged; install and update them in Driver Manager
