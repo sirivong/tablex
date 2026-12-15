@@ -11,8 +11,8 @@
 
 [package]
 edition = "2024"
-name = "gpui-pre-macros"
-version = "0.3.16"
+name = "gpui-macros"
+version = "0.3.0"
 build = false
 publish = true
 autolib = false
@@ -20,16 +20,11 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Macros used by gpui (gpui-pre snapshot of zed@344bcda)"
+description = "Macros used by gpui"
 readme = false
 license = "Apache-2.0"
-repository = "https://github.com/zed-industries/zed"
+repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
-
-[package.metadata.gpui-pre]
-zed-crate = "gpui_macros"
-zed-version = "0.1.0"
-zed-rev = "344bcda06a42124147911e689684d48a8853ef6b"
 
 [features]
 inspector = []
@@ -43,9 +38,6 @@ proc-macro = true
 
 [dependencies.heck]
 version = "0.5"
-
-[dependencies.proc-macro-crate]
-version = "3"
 
 [dependencies.proc-macro2]
 version = "1.0.93"

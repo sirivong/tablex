@@ -379,7 +379,7 @@ mod bootstrap_tests {
         );
     }
 
-    /// macOS renders zero glyphs unless `gpui-pre-platform` is built with its
+    /// macOS renders zero glyphs unless `gpui_platform` is built with its
     /// `font-kit` feature (`MacPlatform::new` falls back to `NoopTextSystem`
     /// and logs "compiled without the `font-kit` feature, so no text will be
     /// rendered"). The `#[gpui::test]` harness always uses `NoopTextSystem`,
@@ -390,11 +390,11 @@ mod bootstrap_tests {
         let manifest = include_str!("../Cargo.toml");
         let line = manifest
             .lines()
-            .find(|line| line.contains("gpui-pre-platform"))
-            .expect("tablex-gpui must depend on gpui-pre-platform");
+            .find(|line| line.starts_with("gpui_platform = "))
+            .expect("tablex-gpui must depend on gpui_platform");
         assert!(
             line.contains("font-kit"),
-            "gpui-pre-platform must enable its `font-kit` feature or macOS renders no text: {line}"
+            "gpui_platform must enable its `font-kit` feature or macOS renders no text: {line}"
         );
     }
 }

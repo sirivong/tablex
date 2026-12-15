@@ -1,5 +1,5 @@
 // Frame-paced scroll benchmark for the results grid, hosted on GPUI's
-// `BenchAppContext` (gpui-pre `bench-support`). It opens the real
+// `BenchAppContext` (gpui `bench-support`). It opens the real
 // `Root` + `AppRoot` window (not a stand-in view), loads a 60 x 100 Arrow
 // fixture (`wide_grid_batch`, shared with `grid_render_allocations`) and drives
 // `N_FRAMES` frames of vertical scrolling and then `N_FRAMES` frames of
@@ -135,7 +135,7 @@ fn open_wide_grid_window(
                 },
             )
     });
-    // open_window is async since gpui-pre 0.3.16: run the app until the window exists.
+    // open_window is async since gpui 0.3: run the app until the window exists.
     let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
     let sink = opened.clone();
     cx.foreground_executor().spawn(async move { *sink.borrow_mut() = Some(task.await) }).detach();

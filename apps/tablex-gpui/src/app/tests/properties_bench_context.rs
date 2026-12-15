@@ -266,7 +266,7 @@ fn open_properties_window(cx: &mut gpui::BenchAppContext<'_, '_>, case: &PropCas
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             })
     });
-    // open_window is async since gpui-pre 0.3.16: run the app until the window exists.
+    // open_window is async since gpui 0.3: run the app until the window exists.
     let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
     let sink = opened.clone();
     cx.foreground_executor().spawn(async move { *sink.borrow_mut() = Some(task.await) }).detach();

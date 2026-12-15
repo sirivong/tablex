@@ -73,13 +73,13 @@ percent-encoding = "2"
 uuid = { version = "0.8", features = ["v4"] }
 
 dirs = "5"
-gpui = { package = "gpui-pre", version = "=0.3.16", optional = true }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true, features = ["font-kit"] }
-gpui-component = { version = "=0.13.0", optional = true }
+gpui = { version = "=0.3.0", optional = true }
+gpui_platform = { version = "=0.3.0", optional = true, features = ["font-kit"] }
+gpui-component = { version = "=1.0.0", optional = true }
 # SelectableText: plain text the window-level text selection can select (not re-exported by gpui-component).
-gpui-base = { version = "=0.13.0", optional = true }
+gpui-base = { version = "=1.0.0", optional = true }
 # The shared Lucide icon names, and `icon_assets!` to embed only the icons the app picks (not re-exported by gpui-component).
-gpui-kit-assets = { version = "=0.13.0", optional = true }
+gpui-kit-assets = { version = "=1.0.0", optional = true }
 # The app's own translations (`locales/`), by the crate gpui-component uses for its strings (shared locale and
 # an `extend!` of its keys). `sys-locale` reads the macOS preferred language (already in the tree through gpui).
 rust-i18n = { version = "4.2.2", optional = true }
@@ -118,10 +118,10 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory"] }
 
-# Linux windowing backends: the platform crate pulls `gpui_linux` without default
+# Linux windowing backends: the platform crate pulls `gpui_platform_linux` without default
 # features, so Wayland and X11 have to be requested here.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true, features = ["wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", optional = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
 # The line diff the compare used before `imara-diff`: the reference the compare tests and the benchmark check it against.
@@ -131,7 +131,7 @@ arrow-schema = "60"
 # Read back the Parquet and XML files an export wrote (both already in the lock file through `engine-export`).
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 quick-xml = "0.41"
-gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # Reads back the XLSX workbooks an export wrote (a zip; already in the lock file through `rust_xlsxwriter`).
 zip = { version = "9", default-features = false, features = ["deflate"] }

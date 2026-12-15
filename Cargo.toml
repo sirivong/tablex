@@ -24,6 +24,6 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# gpui-pre-macros with a fixed `#[gpui::test]` teardown. See vendor/gpui-pre-macros/PATCHES.md.
+# gpui-macros with a fixed `#[gpui::test]` teardown. See vendor/gpui-macros/PATCHES.md.
 [patch.crates-io]
-gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui-macros = { path = "vendor/gpui-macros" }

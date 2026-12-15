@@ -29,7 +29,7 @@ with the client library of its database, which keeps its own licence:
 | `tiberius` 0.13.0 | `rust-engine/vendor/tiberius` | MIT OR Apache-2.0 | see its `PATCHES.md` |
 | `oracledb` 26.0.0-beta.6 | `rust-engine/vendor/oracledb` | UPL-1.0 OR Apache-2.0 | see its `PATCHES.md` |
 | `rsfbclient` 0.30.0, `rsfbclient-core` 0.30.0, `rsfbclient-rust` 0.30.0 | `rust-engine/vendor/rsfbclient`, `rust-engine/vendor/rsfbclient-core`, `rust-engine/vendor/rsfbclient-rust` | MIT | see `rust-engine/vendor/rsfbclient/PATCHES.md` |
-| `gpui-pre-macros` 0.3.15 | `vendor/gpui-pre-macros` | Apache-2.0 | proc macros (build time only); test teardown changed, see its `PATCHES.md` |
+| `gpui-macros` 0.3.0 | `vendor/gpui-macros` | Apache-2.0 | proc macros (build time only); test teardown changed, see its `PATCHES.md` |
 
 ## Parts of the Firebird client under the InterBase Public License
 
