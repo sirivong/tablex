@@ -684,7 +684,8 @@ impl AppRoot {
                 let can_transfer = self.transfer_available(tab_id);
                 // A script that returned several result sets can leave as one workbook.
                 let result_sets = self.workspace.runtime(tab_id).and_then(|runtime| runtime.script.as_ref()).map_or(0, |view| view.results.len());
-                move |menu, _, _| {
+                move |menu, window, _| {
+                    let menu = crate::ui::fit_menu_to_window(menu, window);
                     let transfer_root = root.clone();
                     let sets_root = root.clone();
                     super::export::ContextExportFormat::ALL

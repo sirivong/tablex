@@ -824,7 +824,8 @@ impl AppRoot {
             .compact()
             .ghost()
             .disabled(rows == 0)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, _| {
+                let menu = crate::ui::fit_menu_to_window(menu, window);
                 results::export::ContextExportFormat::ALL
                     .iter()
                     .filter(|(format, _)| *format != results::export::ContextExportFormat::Sql)

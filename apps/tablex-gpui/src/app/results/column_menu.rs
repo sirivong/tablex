@@ -630,9 +630,9 @@ impl ColumnMenu {
             false,
             move |this, _, cx| this.copy_columns_snapshot_image(tab_id, &columns, cx),
         ));
-        menu.submenu_with_icon(Some(cell_menu_icon("icons/download.svg")), t!("grid.export"), window, cx, move |submenu, _, _| {
+        menu.submenu_with_icon(Some(cell_menu_icon("icons/download.svg")), t!("grid.export"), window, cx, move |submenu, window, _| {
             use super::export::ContextExportFormat;
-            let submenu = submenu.label(t!("grid.selected_columns"));
+            let submenu = crate::ui::fit_menu_to_window(submenu, window).label(t!("grid.selected_columns"));
             ContextExportFormat::ALL.iter().fold(submenu, |submenu, (format, label)| {
                 let (root, format) = (root.clone(), *format);
                 submenu.item(

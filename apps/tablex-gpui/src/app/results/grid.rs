@@ -1000,6 +1000,7 @@ impl AppRoot {
             }))
             .child(rows)
             .context_menu(move |menu, window, cx| {
+                let menu = crate::ui::fit_menu_to_window(menu, window);
                 // Only a right-click on a cell is a menu target.
                 if !gate_root
                     .read_with(&*cx, |this, _| this.view(tab_id).grid_ui.context_cell.is_some())
@@ -1342,8 +1343,8 @@ impl AppRoot {
                     {
                         let export_root = export_root.clone();
                         let sql_available = can_sql_database_sort;
-                        move |submenu, _, _| {
-                            let submenu = submenu.label(t!("grid.selected_cells"));
+                        move |submenu, window, _| {
+                            let submenu = crate::ui::fit_menu_to_window(submenu, window).label(t!("grid.selected_cells"));
                             let submenu = crate::app::results::export::ContextExportFormat::ALL.iter().fold(
                                 submenu,
                                 |submenu, (format, label)| {
