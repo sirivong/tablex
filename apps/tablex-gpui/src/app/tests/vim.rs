@@ -413,6 +413,35 @@ fn a_change_command_undoes_in_two_steps(cx: &mut TestAppContext) {
     assert_eq!(editor_text(&app, visual, tab), "hello world", "then the cut");
 }
 
+/// A change made behind Vim's back (a format, a file reload) is a step of its own, and `u` never
+/// brings back text from before it.
+#[gpui::test]
+fn a_change_behind_vims_back_is_a_step_and_never_comes_back_stale(cx: &mut TestAppContext) {
+    let (app, visual) = layout_app(cx);
+    let tab = vim_sql_tab(&app, visual, "one two");
+    vim_toggle(visual);
+    vim_cursor(&app, visual, tab, 0);
+    vim_press(visual, "x");
+    assert_eq!(editor_text(&app, visual, tab), "ne two");
+    let editor = app.read_with(visual, |this, _| this.query_editors.by_tab[&tab].clone());
+    editor.update_in(visual, |state, window, cx| {
+        let end = state.text().len();
+        state.set_selected_range(0..end, cx);
+        state.replace("SELECT 1", window, cx);
+    });
+    settle(visual);
+    assert_eq!(editor_text(&app, visual, tab), "SELECT 1");
+    vim_cursor(&app, visual, tab, 0);
+    vim_press(visual, "x");
+    assert_eq!(editor_text(&app, visual, tab), "ELECT 1");
+    vim_press(visual, "u");
+    assert_eq!(editor_text(&app, visual, tab), "SELECT 1");
+    vim_press(visual, "u");
+    assert_eq!(editor_text(&app, visual, tab), "ne two", "the change behind Vim's back is undone as a step");
+    vim_chord(visual, "ctrl-r");
+    assert_eq!(editor_text(&app, visual, tab), "SELECT 1");
+}
+
 /// Text an input method hands the editor (a composition, a dead key, an Option chord) reaches its input
 /// handler without a key press, so the wrapper cannot stop it: outside Insert mode the editor refuses it.
 #[gpui::test]

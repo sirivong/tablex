@@ -383,8 +383,8 @@ impl AppRoot {
         let status_language = editor_status::EditorLanguage::of(self.workspace.tab(tab_id).and_then(|tab| tab.query_mode.as_ref()));
         // Outside Insert mode a Vim editor refuses text that does not come as key presses (IME, dead keys).
         let read_only = self.vim_readonly(tab_id);
-        if has_editor {
-            self.vim_rendered(tab_id);
+        if let Some(editor) = &editor {
+            self.vim_rendered(tab_id, editor, cx);
         }
         let editor_area = editor.map(|editor| {
             div()

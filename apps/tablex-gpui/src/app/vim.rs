@@ -33,18 +33,25 @@
 //! cannot be stopped by those listeners. So outside Insert mode the editor is read-only
 //! (`Editor::readonly`, set on every render and at once when the mode changes): the input handler
 //! refuses the text, whatever its source. Vim's own edits (`EditorState::replace`) and the document
-//! APIs are not limited by it. Undo and Redo are: a read-only editor does not even register them
-//! (and the editor offers no direct call), so `u`, Ctrl-R and Cmd-Z wait until a frame has been drawn
-//! editable and dispatch the action behind that frame (the platform runs the next-frame callbacks
-//! before it draws, so the first callback only finds the previous, read-only, frame).
+//! APIs are not limited by it, but a read-only editor does not record them for its undo history (and
+//! clears the history when it turns read-only), so Vim keeps its own: see `VimTab::undo`.
+//!
+//! Undo and redo: while Vim is on, `u`, Ctrl-R and Cmd-Z / Cmd-Shift-Z outside Insert mode walk a stack
+//! of snapshots (the text, a `Rope` that shares its nodes with the editor's, and the selection). A
+//! Normal or Visual command that edits the text is one step, whatever its count; an Insert session
+//! (from entering Insert to leaving it) is one step; a change made behind Vim's back (a format, a
+//! file reload) is a step of its own, found by comparing the text with the one Vim saw last. Inside
+//! Insert mode the editor is editable and Cmd-Z is its own.
 use super::*;
 use crate::settings::VimClipboard;
 use crate::vim::{Effect, Env, History, Key, Mode, Register, Scroll, Vim};
+use gpui_base::input::Rope;
 use gpui_component::input::{
     Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
     DeleteToPreviousWordStart, Enter as InputEnter, Escape as InputEscape, IndentInline, MoveDown,
     MoveLeft, MoveRight, MoveUp, Outdent, OutdentInline, Paste, Redo, SelectAll, Undo,
 };
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// One tab's Vim state, made when the tab first has Vim on or a switch.
@@ -55,12 +62,12 @@ pub(super) struct VimTab {
     /// Whether Vim was on when the tab last rendered: a change starts over in Normal mode.
     running: bool,
     vim: Vim,
-    /// `u` / Ctrl-R waiting for the frame that draws the editor editable (see the module doc).
-    history: Vec<History>,
-    /// Whether the tab was rendered (editable) since `history` got its first entry.
-    history_drawn: bool,
-    /// The waiting history is being dispatched: the Undo / Redo it sends is the editor's.
-    replaying: bool,
+    /// The steps `u` goes back through (the last is the latest), and the ones it came from for Ctrl-R.
+    undo: VecDeque<Snapshot>,
+    redo: VecDeque<Snapshot>,
+    /// The document as Vim last saw it: after its own change, or at the start of the Insert session
+    /// that is running. A text that differs from it was changed by something else.
+    known: Option<Snapshot>,
     /// The first key of the escape sequence, typed but held back (not in the editor yet), and the
     /// timeout that types it when the second key does not come.
     esc_held: Option<char>,
@@ -76,9 +83,44 @@ impl VimTab {
     }
 }
 
-/// Next-frame rounds a waiting Undo / Redo gets for its frame to be drawn (a tab that is not on
-/// screen is never drawn: the keys are dropped).
-const HISTORY_FRAMES: u8 = 4;
+/// The most steps `u` keeps per tab.
+const UNDO_STEPS: usize = 1000;
+
+/// The text of an editor and where its selection was. A `Rope` clone shares its nodes: a snapshot of
+/// a large script costs a few allocations, not a copy.
+#[derive(Clone)]
+struct Snapshot {
+    text: Rope,
+    selection: Range<usize>,
+    reversed: bool,
+}
+
+impl Snapshot {
+    fn of(state: &EditorState) -> Self {
+        Self { text: state.text().clone(), selection: state.selected_range(), reversed: state.is_selection_reversed() }
+    }
+}
+
+fn push_step(steps: &mut VecDeque<Snapshot>, step: Snapshot) {
+    if steps.len() == UNDO_STEPS {
+        steps.pop_front();
+    }
+    steps.push_back(step);
+}
+
+/// What differs between two texts: the range of `old` and the range of `new` between their common
+/// start and common end.
+fn changed_span(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let start: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(ch, _)| ch.len_utf8()).sum();
+    let end: usize = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    (start..old.len() - end, start..new.len() - end)
+}
 
 /// Vim of all editors: the register is shared by every tab.
 #[derive(Default)]
@@ -156,15 +198,14 @@ impl AppRoot {
 
     /// Whether the tab's editor refuses text: Vim is on and the mode is not Insert.
     pub(super) fn vim_readonly(&self, tab_id: u64) -> bool {
-        self.vim_on(tab_id)
-            && self.vim_mode(tab_id) != Mode::Insert
-            && self.query_editors.vim.tabs.get(&tab_id).is_none_or(|tab| tab.history.is_empty())
+        self.vim_on(tab_id) && self.vim_mode(tab_id) != Mode::Insert
     }
 
-    /// Called when the tab's editor is rendered: an Undo / Redo that waits for an editable frame has it.
-    pub(super) fn vim_rendered(&mut self, tab_id: u64) {
-        if let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) {
-            tab.history_drawn = !tab.history.is_empty();
+    /// Called when the tab's editor is rendered: a tab that starts in Insert mode has no key that
+    /// began its session, so the text it starts from is taken here.
+    pub(super) fn vim_rendered(&mut self, tab_id: u64, editor: &gpui::Entity<EditorState>, cx: &gpui::App) {
+        if let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id).filter(|tab| tab.known.is_none()) {
+            tab.known = Some(Snapshot::of(editor.read(cx)));
         }
     }
 
@@ -665,84 +706,78 @@ impl AppRoot {
 
     /// The editor's own Undo / Redo (Cmd-Z, Cmd-Shift-Z) outside Insert mode.
     fn vim_history_action(&mut self, tab_id: u64, history: History, window: &mut Window, cx: &mut Context<Self>) {
-        let replaying = self.query_editors.vim.tabs.get(&tab_id).is_some_and(|tab| tab.replaying);
-        if !replaying && self.vim_editor(tab_id, window, cx).is_some() && self.vim_mode(tab_id) != Mode::Insert {
-            self.vim_queue_history(tab_id, history, window, cx);
+        if let Some(editor) = self.vim_editor(tab_id, window, cx).filter(|_| self.vim_mode(tab_id) != Mode::Insert) {
+            self.vim_step(tab_id, &editor, history, window, cx);
             cx.stop_propagation();
         }
     }
 
-    /// Queues an Undo / Redo: the editor is editable at once and the action goes after the first frame
-    /// that is drawn like that.
-    fn vim_queue_history(&mut self, tab_id: u64, history: History, window: &mut Window, cx: &mut Context<Self>) {
+    /// Notes what the editor holds now as the document Vim knows. When it is not what Vim saw last, a
+    /// change was made behind its back (a format, a file reload) or in the Insert session that ends
+    /// here: the text Vim saw last is a step, and the steps ahead of it are gone.
+    fn vim_checkpoint(&mut self, tab_id: u64, state: &EditorState) {
         let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) else {
             return;
         };
-        let first = tab.history.is_empty();
-        tab.history.push(history);
-        if first {
-            tab.history_drawn = false;
-            window.on_next_frame(Self::vim_history_callback(cx.weak_entity(), tab_id, HISTORY_FRAMES));
+        let now = Snapshot::of(state);
+        if let Some(known) = tab.known.take().filter(|known| known.text != now.text) {
+            push_step(&mut tab.undo, known);
+            tab.redo.clear();
         }
-        self.vim_apply_readonly(tab_id, cx);
-        self.notify_pane_views(cx);
+        tab.known = Some(now);
     }
 
-    fn vim_history_callback(
-        root: gpui::WeakEntity<Self>,
-        tab_id: u64,
-        frames: u8,
-    ) -> impl FnOnce(&mut Window, &mut gpui::App) + 'static {
-        move |window, cx| {
-            // The Undo / Redo is dispatched outside the update: its capture listener updates the app.
-            let Ok(Some((focus, waiting))) = root.update(cx, |this, cx| this.vim_take_history(&root, tab_id, frames, window, cx))
-            else {
-                return;
-            };
-            for history in waiting {
-                match history {
-                    History::Undo => focus.dispatch_action(&Undo, window, cx),
-                    History::Redo => focus.dispatch_action(&Redo, window, cx),
-                }
-            }
-            let _ = root.update(cx, |this, cx| {
-                if let Some(tab) = this.query_editors.vim.tabs.get_mut(&tab_id) {
-                    tab.replaying = false;
-                }
-                this.vim_apply_readonly(tab_id, cx);
-                this.notify_pane_views(cx);
-            });
+    /// Before a command edits the text: what it will change is the step to come back to.
+    fn vim_record(&mut self, tab_id: u64, state: &EditorState) {
+        self.vim_checkpoint(tab_id, state);
+        if let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) {
+            push_step(&mut tab.undo, Snapshot::of(state));
+            tab.redo.clear();
         }
     }
 
-    /// In a next-frame callback: once a frame has been drawn editable, the waiting Undo / Redo to
-    /// dispatch (then read-only again); until then (the callbacks run before the frame is drawn) another
-    /// round; after the last one, read-only again and the keys dropped.
-    fn vim_take_history(
-        &mut self,
-        root: &gpui::WeakEntity<Self>,
-        tab_id: u64,
-        frames: u8,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(gpui::FocusHandle, Vec<History>)> {
-        let tab = self.query_editors.vim.tabs.get_mut(&tab_id)?;
-        if !tab.history_drawn && frames > 1 {
-            window.on_next_frame(Self::vim_history_callback(root.clone(), tab_id, frames - 1));
-            return None;
+    /// After a command edited the text. An edit that changed nothing is not a step.
+    fn vim_recorded(&mut self, tab_id: u64, state: &EditorState) {
+        let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) else {
+            return;
+        };
+        let now = Snapshot::of(state);
+        if tab.undo.back().is_some_and(|last| last.text == now.text) {
+            tab.undo.pop_back();
         }
-        let drawn = std::mem::take(&mut tab.history_drawn);
-        let waiting = std::mem::take(&mut tab.history);
-        let editor = self.query_editors.by_tab.get(&tab_id).cloned().filter(|_| drawn);
-        if let Some(editor) = editor {
-            if let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) {
-                tab.replaying = true;
+        tab.known = Some(now);
+    }
+
+    /// `u` / Ctrl-R: the text and the selection of the step before (or after), the editor's own
+    /// history left alone (the editor is read-only here and records nothing).
+    fn vim_step(&mut self, tab_id: u64, editor: &gpui::Entity<EditorState>, history: History, window: &mut Window, cx: &mut Context<Self>) {
+        self.vim_checkpoint(tab_id, editor.read(cx));
+        let Some(tab) = self.query_editors.vim.tabs.get_mut(&tab_id) else {
+            return;
+        };
+        let (from, to) = match history {
+            History::Undo => (&mut tab.undo, &mut tab.redo),
+            History::Redo => (&mut tab.redo, &mut tab.undo),
+        };
+        let Some(step) = from.pop_back() else {
+            return;
+        };
+        push_step(to, Snapshot::of(editor.read(cx)));
+        tab.known = Some(step.clone());
+        editor.update(cx, |state, cx| {
+            // Only what differs is replaced: the scroll position and the highlighting stay.
+            let (old, new) = (state.text().to_string(), step.text.to_string());
+            let (old_span, new_span) = changed_span(&old, &new);
+            if !old_span.is_empty() || !new_span.is_empty() {
+                state.set_selected_range(old_span, cx);
+                state.replace(new[new_span].to_string(), window, cx);
             }
-            return Some((editor.focus_handle(cx), waiting));
-        }
-        self.vim_apply_readonly(tab_id, cx);
+            let end = state.text().len();
+            let selection = step.selection.start.min(end)..step.selection.end.min(end);
+            state.set_selected_range_with_direction(selection, step.reversed, cx);
+        });
+        self.vim_clamp_caret(tab_id, cx);
         self.notify_pane_views(cx);
-        None
     }
 
     /// Runs `key` through the tab's machine and applies the effect to the editor.
@@ -799,9 +834,16 @@ impl AppRoot {
                 let _ = this.update(cx, |this, cx| this.vim_end_yank_highlight(tab_id, cx));
             }));
         }
+        // An Insert session is one step; so is a command that edits the text (the one that ends a
+        // session may edit too: `3ix<Esc>` types the other two).
+        let (inserting, leaving) = (before == Mode::Insert, before == Mode::Insert && after != Mode::Insert);
+        let editing = edit.is_some() && !inserting;
+        if editing {
+            self.vim_record(tab_id, editor.read(cx));
+        }
         if edit.is_some() || select.is_some() || scroll.is_some() {
             editor.update(cx, |state, cx| {
-                // One atomic edit: an undo step of its own.
+                // One atomic edit.
                 if let Some((range, text)) = edit {
                     state.set_selected_range(range, cx);
                     state.replace(text, window, cx);
@@ -814,8 +856,15 @@ impl AppRoot {
                 }
             });
         }
+        if editing {
+            self.vim_recorded(tab_id, editor.read(cx));
+        }
+        if leaving || (after == Mode::Insert && !inserting) {
+            // The session ends with its step, or starts from the text as it is now.
+            self.vim_checkpoint(tab_id, editor.read(cx));
+        }
         if let Some(history) = history {
-            self.vim_queue_history(tab_id, history, window, cx);
+            self.vim_step(tab_id, editor, history, window, cx);
         }
         if after == Mode::Normal && before != after {
             self.vim_clamp_caret(tab_id, cx);
