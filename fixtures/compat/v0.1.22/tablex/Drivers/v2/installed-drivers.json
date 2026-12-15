@@ -1,0 +1,182 @@
+[
+  {
+    "id": "db2",
+    "version": "0.1.0",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/db2/0.1.0/libdbengine_db2.dylib",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-07T09:00:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "db2"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "source": "catalog"
+  },
+  {
+    "id": "duckdb",
+    "version": "0.1.3",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/duckdb/0.1.3/libdbengine_duckdb.dylib",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-07T08:10:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "duckdb"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "previousVersion": "0.1.0",
+    "previousPath": "/Users/example/Library/Application Support/tablex/Drivers/v2/duckdb/0.1.0/libdbengine_duckdb.dylib",
+    "previousSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "source": "catalog",
+    "previousSource": "developer"
+  },
+  {
+    "id": "mariadb",
+    "version": "0.1.6",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/mariadb/0.1.6/libdbengine_mariadb.dylib",
+    "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-05T09:10:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "mariadb"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "source": "catalog"
+  },
+  {
+    "id": "mongodb",
+    "version": "0.2.8",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/mongodb/0.2.8/libdbengine_mongodb.dylib",
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-07T08:20:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "mongodb",
+      "mongodb+srv"
+    ],
+    "license": "Apache-2.0",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "previousVersion": "0.2.0",
+    "previousPath": "/Users/example/Library/Application Support/tablex/Drivers/v2/mongodb/0.2.0/libdbengine_mongodb.dylib",
+    "previousSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "source": "catalog",
+    "previousSource": "catalog"
+  },
+  {
+    "id": "mssql",
+    "version": "0.1.2",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/mssql/0.1.2/libdbengine_mssql.dylib",
+    "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-02T09:00:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "sqlserver",
+      "mssql"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "source": "catalog"
+  },
+  {
+    "id": "mysql",
+    "version": "0.1.6",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/mysql/0.1.6/libdbengine_mysql.dylib",
+    "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-05T09:05:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "mysql"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "source": "catalog"
+  },
+  {
+    "id": "oracle",
+    "version": "0.1.0",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/oracle/0.1.0/libdbengine_oracle.dylib",
+    "sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-04T09:00:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "oracle"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "source": "catalog"
+  },
+  {
+    "id": "postgres",
+    "version": "0.1.9",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/postgres/0.1.9/libdbengine_postgres.dylib",
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-07T08:00:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "postgres",
+      "postgresql"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "previousVersion": "0.1.8",
+    "previousPath": "/Users/example/Library/Application Support/tablex/Drivers/v2/postgres/0.1.8/libdbengine_postgres.dylib",
+    "previousSha256": "7777777777777777777777777777777777777777777777777777777777777777",
+    "source": "catalog",
+    "previousSource": "catalog"
+  },
+  {
+    "id": "redis",
+    "version": "0.1.5",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/redis/0.1.5/libdbengine_redis.dylib",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-12-08T09:00:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "redis",
+      "rediss"
+    ],
+    "license": "Apache-2.0",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": false,
+    "previousVersion": "0.1.3",
+    "previousPath": "/Users/example/Library/Application Support/tablex/Drivers/v2/redis/0.1.3/libdbengine_redis.dylib",
+    "previousSha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "source": "catalog",
+    "previousSource": "catalog"
+  },
+  {
+    "id": "sqlite",
+    "version": "0.3.0",
+    "path": "/Users/example/Library/Application Support/tablex/Drivers/v2/sqlite/0.3.0/libdbengine_sqlite.dylib",
+    "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "teamId": "EXAMPLE001",
+    "installedAt": "2026-11-02T08:30:00Z",
+    "appAbiVersion": 2,
+    "uriSchemes": [
+      "sqlite"
+    ],
+    "license": "MIT",
+    "sourceRepo": "https://example.com/tablex/drivers",
+    "disabled": true,
+    "source": "catalog"
+  }
+]

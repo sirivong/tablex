@@ -114,6 +114,10 @@ From v0.1.21 on: a Firebird connection and its password, one connection of each 
 and `Drivers/v2/last-update-check-app` saying `0.1.21`. The schema did not change (still 11, `min_reader_version` 5): the set is the v0.1.20
 one with more rows.
 
+From v0.1.22 on: a MongoDB find tab of the session with its filter, sort, fields and query builder rules (`tabs[].mongo_query`),
+a dashboard of the data folder (`Projects/General/Dashboards/sales-overview.toml`, the full one of the project fixtures saved by the app's
+own store, unknown keys included), and `Drivers/v2/last-update-check-app` saying `0.1.22`. The schema did not change.
+
 The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
 changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
 find tab with a filter, sort, projection and the query builder's rules (`tabs[].mongo_query`, left out of the file while the tab is what a new
@@ -304,6 +308,12 @@ changed: `tablex-mcp` stays 0.1.13), the two markers moved on and `last-update-c
 `the_drivers_and_the_mcp_tool_of_v0_1_20_are_the_v0_1_19_ones_and_the_marker_names_0_1_20` (`engine-driver-host`), and in `tablex-gpui` the
 marker test, which reads the `0.1.20` marker as the time of the check while the app is 0.1.20 (`the_update_check_of_a_release_is_due_again_...`);
 everything else runs over the new set through `VERSIONS` and treats it like the v0.1.19 one.
+
+### v0.1.22 was generated from the 0.1.22 tree, before its tag
+
+The two generators ran on the Linux box on the tree that became 0.1.22. By hand: `Drivers/v2/` and `tools/tablex-mcp/` are the v0.1.21
+ones and `last-update-check-app` says `0.1.22`. The dashboard file was written by the app generator's `Store::general` save. What the set
+checks: `the_general_dashboards_of_every_release_read_and_keep_unknown_keys` (`tablex-gpui`); everything else runs over it through `VERSIONS`.
 
 ### v0.1.21 was generated from the 0.1.21 tree, before its tag
 

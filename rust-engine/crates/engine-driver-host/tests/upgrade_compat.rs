@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
 
 /// The releases whose records say how the install was accepted (`source`, `previousSource`).
-const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"];
+const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
 
 /// The MongoDB record of a set: `(version, previous version, previous source)`. The v0.1.18 to v0.1.21 sets hold 0.2.8, a catalog install over
 /// 0.2.0 (a catalog install too); the sets before hold 0.2.0 over a developer-installed 0.1.0.
 fn mongodb_of(version: &str) -> (&'static str, &'static str, InstallSource) {
-    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21") {
+    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22") {
         ("0.2.8", "0.2.0", InstallSource::Catalog)
     } else {
         ("0.2.0", "0.1.0", InstallSource::Developer)

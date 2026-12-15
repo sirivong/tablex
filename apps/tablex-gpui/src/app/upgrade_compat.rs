@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
 
 /// `(version, json path)` of values a later migration rewrites on purpose (a settings migration, say):
 /// the survival checks skip them. Settings migration 7 moves `schema_version` of every release that wrote
@@ -530,6 +530,9 @@ fn generate_fixture_set() {
     let root = tablex.join("Projects").join("General");
     crate::saved_sql::save_sql(&root, SHOP, "shop", "monthly revenue", "SELECT 1 AS revenue;", 1_700_000_000.0).unwrap();
     crate::saved_sql::save_script(&root, ORDERS, "orders", "open carts", "db.carts.find({ open: true })", 1_700_000_100.0).unwrap();
+    // Since v0.1.22: a dashboard of the data folder, the full one of the project fixtures saved by this build's store.
+    let sales = engine_connect::dashboard::Dashboard::parse(&std::fs::read_to_string(project_dashboard_fixture()).unwrap()).unwrap();
+    engine_connect::dashboard::Store::general(&tablex).save("sales-overview", &sales).unwrap();
 
     let log = LogStore::new(tablex.join("logs"));
     log.append(&log_entries().iter().map(StoredEntry::to_line).collect::<String>()).unwrap();
@@ -993,7 +996,7 @@ fn named_diagrams_are_added_to_the_database_of_every_release_without_touching_it
         let tablex = dir.path().join("tablex");
         let store = LayoutStore::new(tablex.clone());
         let before = store.list_named().unwrap();
-        assert_eq!(before.is_empty(), !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"].contains(version), "{version}: only a release from 0.1.16 on wrote a named diagram");
+        assert_eq!(before.is_empty(), !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"].contains(version), "{version}: only a release from 0.1.16 on wrote a named diagram");
         let layouts = super::results::diagram::store::stored_diagrams(&tablex);
         assert!(layouts > 0, "{version}");
         let mut diagram = NamedDiagram::new(SHOP, "Orders and customers", Some(Home { database: "shop".into(), schema: Some("public".into()) }));
@@ -1860,7 +1863,7 @@ fn the_column_time_documents_of_v0_1_16_read_back_and_an_earlier_set_gains_one_w
         let dir = copy_of(version);
         let tablex = dir.path().join("tablex");
         let db = tablex.join(engine_storage::app_db::FILE_NAME);
-        let has = ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"].contains(version);
+        let has = ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"].contains(version);
         assert_eq!(documents::count(&db, COLUMN_TIME).unwrap(), if has { 2 } else { 0 }, "{version}");
         let layouts = super::results::diagram::store::stored_diagrams(&tablex);
         if has {
@@ -1909,7 +1912,7 @@ fn the_task_of_v0_1_16_reads_with_its_schedule_and_body_and_keeps_the_keys_it_do
         let dir = copy_of(version);
         let db = dir.path().join("tablex").join(engine_storage::app_db::FILE_NAME);
         let tasks = engine_storage::tasks::list(&db).unwrap();
-        if !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21"].contains(version) {
+        if !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"].contains(version) {
             assert!(tasks.is_empty(), "{version}");
             continue;
         }
@@ -2205,6 +2208,36 @@ fn the_dashboards_of_a_project_read_keep_unknown_keys_and_are_never_written_over
     assert!(matches!(store.save("broken", &sales), Err(DashboardError::Unreadable(_))));
     assert_eq!(std::fs::read_to_string(root.join("dashboards/from-the-future.toml")).unwrap(), before_future);
     assert_eq!(std::fs::read_to_string(root.join("dashboards/broken.toml")).unwrap(), before_broken);
+}
+
+fn project_dashboard_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/compat/projects/format-1/project/dashboards/sales-overview.toml")
+}
+
+/// Dashboards of the data folder (`Projects/General/Dashboards`, since v0.1.22): the set of a release that wrote one reads it with
+/// every value, and a save by this build keeps the keys it does not know; an older set has no such folder and lists none.
+#[test]
+fn the_general_dashboards_of_every_release_read_and_keep_unknown_keys() {
+    use engine_connect::dashboard::{Dashboard, Entry, Store};
+    let expected = Dashboard::parse(&std::fs::read_to_string(project_dashboard_fixture()).unwrap()).unwrap();
+    for version in VERSIONS {
+        let dir = copy_of(version);
+        let store = Store::general(&dir.path().join("tablex"));
+        let slugs = store.list().iter().map(Entry::slug).map(str::to_owned).collect::<Vec<_>>();
+        if !since(version, "v0.1.22") {
+            assert!(slugs.is_empty(), "{version}: {slugs:?}");
+            continue;
+        }
+        assert_eq!(slugs, ["sales-overview"], "{version}");
+        let sales = store.load("sales-overview").unwrap();
+        assert_eq!(sales, expected, "{version}");
+        store.save("sales-overview", &sales).unwrap();
+        let written = std::fs::read_to_string(store.dir().join("sales-overview.toml")).unwrap();
+        for kept in ["team_note", "owner = \"analytics\"", "pinned_by = \"ops\""] {
+            assert!(written.contains(kept), "{version}: {kept} lost:\n{written}");
+        }
+        assert_eq!(store.load("sales-overview").unwrap(), sales, "{version}");
+    }
 }
 
 #[test]
