@@ -5343,6 +5343,8 @@ fn sweep_user_dashboard_file() -> engine_connect::dashboard::Dashboard {
 fn sweep_dashboards(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
     let name = c.name.clone();
     c.with_app(|this, window, cx| {
+        // The debug fps counter is not part of a shot shown to people.
+        Arc::make_mut(&mut this.settings).appearance.show_fps = false;
         this.user_dashboards.runner = Some(Arc::new(sweep_dashboard_runner));
         let data = crate::platform::app_data_dir().expect("a data dir");
         let store = engine_connect::dashboard::Store::general(&data);
