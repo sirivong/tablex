@@ -147,3 +147,7 @@ python3 -m unittest discover scripts/tests
 ## 反馈
 
 请通过 GitHub issues 提交缺陷报告、功能请求，以及参与开发讨论。
+
+## 支持
+
+tablex 免费且开源。如果它为你节省了时间，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/huydangg) 支持开发。每月赞助 100 美元的公司会在这里展示标志。
