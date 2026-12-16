@@ -317,6 +317,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("data-compare-queries", "connection-tree", "sample", sweep_data_compare_queries),
     ("connection-url", "new-connection", "sample", sweep_connection_url),
     ("connection-presets", "new-connection", "sample", sweep_connection_presets),
+    ("connection-driver-missing", "driver-manager", "sample", sweep_connection_driver_missing),
     ("process-list-blocking-tree", "connection-tree", "sample", |c| sweep_process_list(c, "tree")),
     ("process-list-locks", "connection-tree", "sample", |c| sweep_process_list(c, "locks")),
     ("dashboards-view", "connection-tree", "sample", |c| sweep_dashboards(c, "view")),
@@ -1307,6 +1308,48 @@ fn sweep_connection_url(c: &mut SweepCapture) -> Result<(), String> {
 
 /// The type picker with the presets in it (Relational, Docs/Cache/Search, Analytics and Time series, each with a preset chosen),
 /// then the form of a preset.
+/// The picker and the form when a driver is only in the catalog (the Driver Manager fixture's
+/// MySQL, made not installed): its tile and the presets over it carry the not-installed mark, and
+/// the form says when the driver is installed.
+fn sweep_connection_driver_missing(c: &mut SweepCapture) -> Result<(), String> {
+    use super::super::driver_manager::RowStatus;
+    use crate::connection_dialog::ConnectionDialogStep;
+    use engine_driver_host::DriverCatalogState;
+    c.with_app(|this, window, cx| {
+        let ui = &mut this.driver_ui;
+        if let Some(item) = ui.catalog.iter_mut().find(|item| item.id == "mysql") {
+            item.state = DriverCatalogState::Available;
+        }
+        ui.records.remove("mysql");
+        ui.model.rebuild(&ui.catalog, &ui.records, &crate::drivers::current_target());
+        // Read as a real catalog and store would be, so the picker knows which drivers exist.
+        ui.installed = ui
+            .model
+            .rows()
+            .iter()
+            .filter(|row| matches!(row.status, RowStatus::Installed | RowStatus::UpdateAvailable))
+            .map(|row| row.id.clone())
+            .collect();
+        ui.snapshot_applied = true;
+        ui.catalog_fresh = true;
+        this.open_connection_dialog(None, window, cx);
+    });
+    c.settle();
+    let inputs = c
+        .with_app(|this, _, _| this.connection_ui.last_inputs.clone())
+        .ok_or("the connection dialog is not open")?;
+    let name = c.name.clone();
+    c.with_app(|_, window, cx| {
+        inputs.pick_tile("tidb", window, cx);
+        inputs.set_step(ConnectionDialogStep::Picker, window, cx);
+    });
+    c.settle();
+    c.shot_all(&format!("{name}-picker"))?;
+    c.with_app(|_, window, cx| inputs.set_step(ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.shot_all(&format!("{name}-form"))
+}
+
 fn sweep_connection_presets(c: &mut SweepCapture) -> Result<(), String> {
     let inputs = c
         .with_app(|this, _, _| this.connection_ui.last_inputs.clone())

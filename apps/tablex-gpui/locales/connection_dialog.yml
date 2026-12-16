@@ -488,26 +488,14 @@ connection_dialog:
     en: List view
     vi: Dạng danh sách
     zh-CN: 列表视图
-  the_driver_is_not_installed_yet:
-    en: The driver is not installed yet
-    vi: Driver chưa được cài đặt
-    zh-CN: 尚未安装驱动
-  download_the_driver:
-    en: The driver is not installed yet. Click to download it
-    vi: Driver chưa được cài đặt. Bấm để tải về
-    zh-CN: 尚未安装驱动。点击下载
-  downloading_the_driver:
-    en: "Downloading the driver… %{percent}%"
-    vi: "Đang tải driver… %{percent}%"
-    zh-CN: 正在下载驱动… %{percent}%
-  driver_download_failed:
-    en: "Download failed: %{message}. Click to retry"
-    vi: "Tải về thất bại: %{message}. Bấm để thử lại"
-    zh-CN: 下载失败：%{message}。点击重试
-  driver_not_in_catalog:
-    en: No driver for this platform in the catalog yet
-    vi: Danh sách driver chưa có driver cho nền tảng này
-    zh-CN: 目录中暂时没有适用于此平台的驱动
+  driver_not_installed_yet:
+    en: "Uses the %{driver} driver, which is not installed yet. Choose it to install."
+    vi: "Dùng driver %{driver}, chưa được cài đặt. Chọn để cài."
+    zh-CN: "使用 %{driver} 驱动，尚未安装。选择后即可安装。"
+  driver_not_installed_form_note:
+    en: "Uses the %{driver} driver, not installed yet. It is installed when you test or save."
+    vi: "Dùng driver %{driver}, chưa được cài đặt. Driver sẽ được cài khi bạn kiểm tra hoặc lưu."
+    zh-CN: "使用 %{driver} 驱动，尚未安装。测试或保存时会自动安装。"
   not_supported_yet:
     en: Not supported yet
     vi: Chưa được hỗ trợ

@@ -12,6 +12,10 @@ driver_prompt:
     en: "%{name} connections open through a driver that is installed on demand. tablex downloads it from %{source} (%{size}, %{signer}), then continues."
     vi: "Kết nối %{name} dùng một driver được cài khi cần. Tải về ngay? tablex tải driver từ %{source} (%{size}, %{signer}) rồi tiếp tục."
     zh-CN: "%{name} 连接通过按需安装的驱动打开。tablex 会从 %{source}（%{size}，%{signer}）下载驱动，然后继续。"
+  via_preset:
+    en: "%{preset} connects with the %{driver} driver."
+    vi: "%{preset} kết nối bằng driver %{driver}."
+    zh-CN: "%{preset} 使用 %{driver} 驱动连接。"
   loading_catalog:
     en: Loading the driver catalog…
     vi: Đang tải danh sách driver…

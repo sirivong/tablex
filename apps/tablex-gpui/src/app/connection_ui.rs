@@ -14,10 +14,11 @@ type SaveStep = dyn Fn(&mut Window, &mut gpui::App) -> bool;
 fn wait_for_driver(
     root: &gpui::WeakEntity<AppRoot>,
     kind: ConnectionKind,
+    preset: Option<&'static str>,
     run: driver_manager::DialogStep,
     cx: &mut gpui::App,
 ) -> bool {
-    root.update(cx, |this, cx| this.prompt_driver_for_action(kind, run, cx)).unwrap_or(false)
+    root.update(cx, |this, cx| this.prompt_driver_for_action(kind, preset, run, cx)).unwrap_or(false)
 }
 
 pub(super) struct ConnectionUiState {
@@ -2057,13 +2058,6 @@ impl AppRoot {
         let another_user_asked = another_user.is_some();
         let root = cx.entity().downgrade();
         {
-            // The download badge of a tile.
-            let root = root.clone();
-            inputs.set_download_handler(move |driver, _, cx| {
-                let _ = root.update(cx, |this, cx| this.install_driver_from_picker(driver, cx));
-            });
-        }
-        {
             // The tab's "Test tunnel" button.
             // Weakly: the handler lives in the dialog's own inputs, and a strong copy would keep
             // them (the password they hold) alive after the dialog closed.
@@ -2313,7 +2307,7 @@ impl AppRoot {
             })
         };
         window.open_dialog(cx, move |dialog, _window, _cx| {
-            // The tiles follow the downloads (progress, done, failed) of the Driver Manager's queue.
+            // The tiles follow the Driver Manager: a driver installed meanwhile drops its mark.
             if let Some(root) = root.upgrade() {
                 inputs.set_driver_availability(root.read(_cx).driver_availability());
                 inputs.set_redis_topology_support(root.read(_cx).redis_topology_support());
@@ -2392,7 +2386,7 @@ impl AppRoot {
                                     let go: driver_manager::DialogStep = std::rc::Rc::new(move |window, cx| {
                                         inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx)
                                     });
-                                    if !wait_for_driver(&root_for_next, kind, go.clone(), cx) {
+                                    if !wait_for_driver(&root_for_next, kind, inputs_for_next.preset_label(), go.clone(), cx) {
                                         go(window, cx);
                                     }
                                 });
@@ -2467,7 +2461,7 @@ impl AppRoot {
                                                 );
                                             });
                                         });
-                                        if !wait_for_driver(&root_for_test, kind, test.clone(), cx) {
+                                        if !wait_for_driver(&root_for_test, kind, inputs_for_test.preset_label(), test.clone(), cx) {
                                             test(window, cx);
                                         }
                                     }
@@ -2573,7 +2567,7 @@ impl AppRoot {
                             let go: driver_manager::DialogStep = std::rc::Rc::new(move |window, cx| {
                                 next.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx)
                             });
-                            if !wait_for_driver(&root_for_ok, input_state.selected_kind(), go.clone(), cx) {
+                            if !wait_for_driver(&root_for_ok, input_state.selected_kind(), input_state.preset_label(), go.clone(), cx) {
                                 go(window, cx);
                             }
                             return false;
@@ -2586,7 +2580,7 @@ impl AppRoot {
                                     window.close_dialog(cx);
                                 }
                             });
-                            if wait_for_driver(&root_for_ok, input_state.selected_kind(), then, cx) {
+                            if wait_for_driver(&root_for_ok, input_state.selected_kind(), input_state.preset_label(), then, cx) {
                                 return false;
                             }
                         }

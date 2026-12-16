@@ -47,6 +47,9 @@ pub(in crate::app) struct MissingDriverPrompt {
     /// `None` until the catalog is loaded.
     entry: Option<DriverManifestEntry>,
     resume: PromptResume,
+    /// The label of the preset the dialog has chosen (Neon over PostgreSQL), when it is not the
+    /// driver's own name: the text says which driver the preset connects with.
+    via_preset: Option<&'static str>,
     /// A catalog fetch was started (or found running) for this prompt: a catalog that is still
     /// unusable after it is a failure, not a reason to fetch again.
     catalog_requested: bool,
@@ -74,6 +77,7 @@ impl MissingDriverPrompt {
             driver_name,
             entry: Some(entry),
             resume: PromptResume::Connect { saved, uri_override, attempt },
+            via_preset: None,
             catalog_requested: true,
             phase,
         }
@@ -86,6 +90,7 @@ impl MissingDriverPrompt {
             driver_name: crate::connection_dialog::kind_label(kind).to_string(),
             entry: None,
             resume,
+            via_preset: None,
             catalog_requested: false,
             phase: PromptPhase::LoadingCatalog,
         }
@@ -174,24 +179,27 @@ impl AppRoot {
             uri_override: uri_override.clone(),
             attempt,
         };
-        self.open_missing_driver_prompt(saved.kind, resume, cx)
+        self.open_missing_driver_prompt(saved.kind, None, resume, cx)
     }
 
     /// The same dialog for a step of the New Connection dialog: when `kind`'s driver is not
-    /// installed it opens, and `run` runs once the driver is installed. `false`: nothing is
-    /// missing (or nothing can be done about it), run `run` now.
+    /// installed it opens, and `run` runs once the driver is installed. `preset`: the label of the
+    /// preset chosen over the kind, if any. `false`: nothing is missing (or nothing can be done
+    /// about it), run `run` now.
     pub(in crate::app) fn prompt_driver_for_action(
         &mut self,
         kind: ConnectionKind,
+        preset: Option<&'static str>,
         run: DialogStep,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.open_missing_driver_prompt(kind, PromptResume::Action(run), cx)
+        self.open_missing_driver_prompt(kind, preset, PromptResume::Action(run), cx)
     }
 
     fn open_missing_driver_prompt(
         &mut self,
         kind: ConnectionKind,
+        preset: Option<&'static str>,
         resume: PromptResume,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -203,7 +211,7 @@ impl AppRoot {
         {
             return false;
         }
-        let prompt = match self.driver_offer(id) {
+        let mut prompt = match self.driver_offer(id) {
             DriverOffer::NotOffered => return false,
             DriverOffer::Unknown => MissingDriverPrompt::without_entry(kind, resume),
             DriverOffer::Offered(name, entry) => {
@@ -215,6 +223,7 @@ impl AppRoot {
                 prompt
             }
         };
+        prompt.via_preset = preset;
         let loading = prompt.phase == PromptPhase::LoadingCatalog;
         self.driver_ui.prompt = Some(prompt);
         self.open_missing_driver_dialog(cx);
@@ -248,7 +257,6 @@ impl AppRoot {
 
     /// The catalog was (re)read, or a read of it failed: a prompt that waits for it moves on.
     pub(in crate::app) fn on_driver_catalog_settled(&mut self, cx: &mut Context<Self>) {
-        self.settle_picker_fetches(cx);
         let Some(prompt) = self
             .driver_ui
             .prompt
@@ -406,6 +414,12 @@ impl AppRoot {
         });
     }
 
+    /// Tests: the title and the text of the open prompt.
+    #[cfg(test)]
+    pub(in crate::app) fn prompt_text(&self) -> Option<(String, String)> {
+        self.prompt_view().map(|view| (view.title, view.body))
+    }
+
     fn prompt_view(&self) -> Option<PromptView> {
         let prompt = self.driver_ui.prompt.as_ref()?;
         let job = self.driver_ui.queue.job(&prompt.driver_id).map(|job| &job.state);
@@ -432,7 +446,7 @@ impl AppRoot {
                     .as_ref()
                     .and_then(|entry| entry.artifact_for_target(&crate::drivers::current_target()))
                     .map_or_else(|| t!("driver_prompt.source_host").into_owned(), |artifact| source_label(&artifact.url));
-                match resume {
+                let text = match resume {
                     PromptResume::Connect { saved, .. } => t!(
                         "driver_prompt.body_connect",
                         name = name,
@@ -450,6 +464,12 @@ impl AppRoot {
                         signer = signer
                     )
                     .into_owned(),
+                };
+                match prompt.via_preset.filter(|preset| *preset != name) {
+                    Some(preset) => {
+                        format!("{text}\n{}", t!("driver_prompt.via_preset", preset = preset, driver = name))
+                    }
+                    None => text,
                 }
             }
         };

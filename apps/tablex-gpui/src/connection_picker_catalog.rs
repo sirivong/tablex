@@ -1,6 +1,6 @@
 use crate::connections::ConnectionKind;
 use engine_connect::preset::{self, Preset};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PickerCategory {
@@ -73,10 +73,10 @@ impl PickerCategory {
 pub(crate) enum DriverPresence {
     /// Usable now (the driver is installed).
     Ready,
-    /// Not installed but in the driver catalog: shown with a "download" badge.
+    /// Not installed but in the driver catalog: the tile hints that it downloads first.
     Download,
     /// Not installed and not in the driver catalog, which was not fetched during this run and may
-    /// predate the driver: shown like `Download`; the badge refreshes the catalog first.
+    /// predate the driver: shown like `Download`.
     Unlisted,
     /// No driver at all: hidden.
     Missing,
@@ -91,17 +91,6 @@ pub(crate) struct DriverAvailability {
     /// Ids the catalog lists, when it was not fetched during this run: a driver in neither it nor
     /// the installed set may be newer than it.
     stale_listed: Option<HashSet<String>>,
-    /// Downloads of downloadable drivers that are running or failed, by driver id.
-    downloads: HashMap<String, DriverDownload>,
-}
-
-/// A download that the badge of a tile shows.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DriverDownload {
-    /// Queued or running, `0.0..=1.0`.
-    Running(f32),
-    /// The last attempt failed (the badge retries).
-    Failed(String),
 }
 
 impl DriverAvailability {
@@ -111,7 +100,6 @@ impl DriverAvailability {
         Self {
             known: Some((installed, downloadable)),
             stale_listed: None,
-            downloads: HashMap::new(),
         }
     }
 
@@ -129,16 +117,6 @@ impl DriverAvailability {
             .any(|entry| entry.kind.is_some_and(|kind| entry.is_supported() && self.presence(kind) == DriverPresence::Unlisted))
     }
 
-    pub(crate) fn with_downloads(mut self, downloads: HashMap<String, DriverDownload>) -> Self {
-        self.downloads = downloads;
-        self
-    }
-
-    /// The download of `kind`'s driver, if one is running or failed.
-    pub(crate) fn download(&self, kind: ConnectionKind) -> Option<&DriverDownload> {
-        self.downloads.get(kind.driver_id())
-    }
-
     fn presence(&self, kind: ConnectionKind) -> DriverPresence {
         let Some((installed, downloadable)) = &self.known else {
             return DriverPresence::Ready;
@@ -148,10 +126,7 @@ impl DriverAvailability {
             DriverPresence::Ready
         } else if downloadable.contains(id) {
             DriverPresence::Download
-        } else if self.stale_listed.as_ref().is_some_and(|listed| !listed.contains(id))
-            // A click on its badge is being answered (the tile shows how it went).
-            || self.downloads.contains_key(id)
-        {
+        } else if self.stale_listed.as_ref().is_some_and(|listed| !listed.contains(id)) {
             DriverPresence::Unlisted
         } else {
             DriverPresence::Missing
@@ -738,18 +713,18 @@ mod tests {
         let entry = |kind| entry_for_kind(kind).expect("catalogued");
         let (mysql, postgres) = (entry(ConnectionKind::Mysql), entry(ConnectionKind::Postgres));
 
-        // Nothing known yet: every supported kind is listed, none badged.
+        // Nothing known yet: every supported kind is listed, none hinting a download.
         let unknown = DriverAvailability::default();
         assert!(mysql.is_available(&unknown) && !mysql.needs_download(&unknown));
 
-        // Known, MySQL only downloadable: listed with the download badge.
+        // Known, MySQL only downloadable: listed, hinting the download.
         let catalog = DriverAvailability::known(ids(&[]), ids(&["mysql"]));
         assert!(mysql.is_available(&catalog) && mysql.needs_download(&catalog));
         // PostgreSQL needs its driver like every kind: not offered while it is
         // neither installed nor in the catalog.
         assert!(!postgres.is_available(&catalog));
 
-        // Installed: listed, no badge.
+        // Installed: listed, no hint.
         let installed = DriverAvailability::known(ids(&["mysql"]), ids(&[]));
         assert!(mysql.is_available(&installed) && !mysql.needs_download(&installed));
 
@@ -767,7 +742,7 @@ mod tests {
     fn a_driver_missing_from_a_stale_catalog_is_offered_until_a_fresh_one_lacks_it() {
         let entry = |kind| entry_for_kind(kind).expect("catalogued");
         let (db2, mysql) = (entry(ConnectionKind::Db2), entry(ConnectionKind::Mysql));
-        // The catalog of an earlier run lists mysql only: Db2 is shown with the download badge.
+        // The catalog of an earlier run lists mysql only: Db2 is shown, hinting the download.
         let stale = DriverAvailability::known(ids(&[]), ids(&["mysql"])).with_stale_catalog(ids(&["mysql"]));
         assert!(db2.is_available(&stale) && db2.needs_download(&stale));
         assert!(mysql.is_available(&stale) && mysql.needs_download(&stale));
@@ -782,13 +757,10 @@ mod tests {
         // A fresh catalog without it: hidden, nothing to look for.
         let fresh = DriverAvailability::known(ids(&[]), ids(&["mysql"]));
         assert!(!db2.is_available(&fresh) && !fresh.has_unlisted());
-        // A badge click on it keeps the tile while the click is answered, fresh catalog or not.
-        let clicked = fresh.with_downloads(HashMap::from([("db2".to_string(), DriverDownload::Failed("no".into()))]));
-        assert!(db2.is_available(&clicked) && db2.needs_download(&clicked));
         // Presets over an installed driver (Neon on PostgreSQL) do not depend on the catalog.
         let postgres = DriverAvailability::known(ids(&[ConnectionKind::Postgres.driver_id()]), ids(&[])).with_stale_catalog(ids(&[]));
         assert!(available_entries(PickerCategory::Relational, &postgres).any(|e| e.id == "neon" && !e.needs_download(&postgres)));
-        // No catalog and nothing installed: every kind, none badged.
+        // No catalog and nothing installed: every kind, none hinting a download.
         let unknown = DriverAvailability::default();
         assert!(db2.is_available(&unknown) && !db2.needs_download(&unknown) && !unknown.has_unlisted());
     }

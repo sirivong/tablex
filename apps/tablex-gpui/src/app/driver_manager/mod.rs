@@ -9,7 +9,6 @@ mod tools_view;
 mod view;
 
 use super::*;
-use crate::connection_dialog::DriverDownload;
 use engine_driver_host::{
     DriverCatalogItem, DriverInstaller, DriverLoader, DriverManifestEntry, DriverOwners,
     DriverVerifier, InstallError as HostInstallError, InstallProgress, InstalledDriverRecord,
@@ -196,9 +195,6 @@ pub(super) struct DriverManagerUi {
     /// The catalog was fetched over the network during this run (not only read from the cache):
     /// a driver it does not list is not published for this system.
     pub(super) catalog_fresh: bool,
-    /// Badge clicks in the picker on drivers the catalog did not list, by driver id: the catalog
-    /// is being refreshed (`Running`) or has no driver / could not be read (`Failed`).
-    pub(super) picker_fetches: HashMap<String, DriverDownload>,
     pub(super) store: Arc<InstalledDriverStore>,
     /// The effective policy: Developer when the user turned Developer mode on
     /// (or, in debug builds, `TABLEX_DRIVER_DEV=1`).
@@ -260,7 +256,6 @@ impl DriverManagerUi {
             installed_loaded: false,
             snapshot_applied: false,
             catalog_fresh: false,
-            picker_fetches: HashMap::new(),
             store,
             policy: crate::drivers::effective_trust_policy(developer_mode),
             #[cfg(test)]
@@ -346,25 +341,7 @@ impl DriverManagerUi {
             .filter(|row| self.is_downloadable(&row.id))
             .map(|row| row.id.clone())
             .collect();
-        // What the tiles of a driver that is on its way (or failed to be) show.
-        let mut downloads: HashMap<String, DriverDownload> = self
-            .model
-            .rows()
-            .iter()
-            .filter(|row| self.is_downloadable(&row.id))
-            .filter_map(|row| {
-                let job = self.queue.job(&row.id)?;
-                let download = match &job.state {
-                    state if state.is_active() => DriverDownload::Running(state.fraction()),
-                    InstallState::Failed(failure) => DriverDownload::Failed(failure.message.clone()),
-                    _ => return None,
-                };
-                Some((row.id.clone(), download))
-            })
-            .collect();
-        downloads.extend(self.picker_fetches.clone());
-        let availability = crate::connection_dialog::DriverAvailability::known(installed, downloadable)
-            .with_downloads(downloads);
+        let availability = crate::connection_dialog::DriverAvailability::known(installed, downloadable);
         if self.catalog_fresh {
             return availability;
         }
@@ -1155,81 +1132,14 @@ impl AppRoot {
         enqueued
     }
 
-    /// The download badge of a tile in the New Connection picker: installs `id` from the
-    /// catalog through the queue (a failed one is queued again). The tile follows the job.
-    pub(in crate::app) fn install_driver_from_picker(&mut self, id: &str, cx: &mut Context<Self>) {
-        let entry = self
-            .driver_ui
-            .model
-            .row(id)
-            .filter(|row| row.status == RowStatus::Available)
-            .and_then(|row| row.entry.clone());
-        let Some(entry) = entry else {
-            return self.fetch_unlisted_driver(id, cx);
-        };
-        self.driver_ui.picker_fetches.remove(id);
-        if self.enqueue_driver_install(entry, JobKind::Install, cx) == Enqueued::Stale {
-            let message = t!("driver_prompt.error_stale").into_owned();
-            self.with_driver_window(cx, move |window, cx| window.push_notification(message, cx));
-        }
-    }
-
-    /// The badge of a tile whose driver the catalog does not list: the catalog is read anew (a
-    /// refresh that already runs is joined) and [`Self::settle_picker_fetches`] installs the driver
-    /// or says why not.
-    fn fetch_unlisted_driver(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.scenario_ui.service.is_some() {
-            return;
-        }
-        self.driver_ui.picker_fetches.insert(id.to_owned(), DriverDownload::Running(0.0));
-        if self.driver_ui.catalog_task.is_none() {
-            self.refresh_driver_catalog(cx);
-        }
-        cx.notify();
-    }
-
     /// New Connection opened: refreshes the catalog in the background when a supported kind's
-    /// driver is absent from one that was not fetched during this run (no refresh runs already),
-    /// and forgets the failed badge clicks of earlier dialogs.
+    /// driver is absent from one that was not fetched during this run (no refresh runs already).
     pub(in crate::app) fn refresh_catalog_for_picker(&mut self, cx: &mut Context<Self>) {
-        self.driver_ui
-            .picker_fetches
-            .retain(|_, download| matches!(download, DriverDownload::Running(_)));
         if self.scenario_ui.service.is_none()
             && self.driver_ui.catalog_task.is_none()
             && self.driver_ui.availability().has_unlisted()
         {
             self.refresh_driver_catalog(cx);
-        }
-    }
-
-    /// The catalog was read: each badge click on an unlisted driver gets its answer, the install
-    /// when the catalog has the driver, else a failed badge saying why.
-    fn settle_picker_fetches(&mut self, cx: &mut Context<Self>) {
-        if self.driver_ui.catalog_task.is_some() {
-            return;
-        }
-        let waiting: Vec<String> = self
-            .driver_ui
-            .picker_fetches
-            .iter()
-            .filter(|(_, download)| matches!(download, DriverDownload::Running(_)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in waiting {
-            if self.driver_ui.is_downloadable(&id) {
-                self.install_driver_from_picker(&id, cx);
-                continue;
-            }
-            // What ended was a read of the cache (an install reloads it), not the fetch asked for.
-            if !self.driver_ui.catalog_fresh && self.driver_ui.catalog_error.is_none() {
-                return self.refresh_driver_catalog(cx);
-            }
-            let message = match self.driver_ui.catalog_error.clone() {
-                Some(error) => error,
-                None => t!("connection_dialog.driver_not_in_catalog").into_owned(),
-            };
-            self.driver_ui.picker_fetches.insert(id, DriverDownload::Failed(message));
         }
     }
 
