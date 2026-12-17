@@ -46,7 +46,7 @@ the same reason; its geometry is the unmodified Simple Icons path. The
 Simple Icons files are CC0; the DuckDB name and logo remain the trademark of
 their owner (the DuckDB Foundation), shown only to name the database.
 
-The Simple Icons mark of Trino is filled with Trino's color from Simple Icons' own data (`#DD00A1`); geometry is unmodified. The marks of Apache Cassandra and ScyllaDB are filled the same way (`#1287B1`, `#6CD5E7`); geometry is unmodified. The Simple Icons marks of TiDB, SingleStore, Neon, Supabase and TimescaleDB are filled with
+The Simple Icons mark of Trino is filled with Trino's color from Simple Icons' own data (`#DD00A1`); geometry is unmodified. The mark of Apache Cassandra is filled the same way (`#1287B1`); ScyllaDB's `#6CD5E7` does not read on the light surface, so its mark is darkened to `#2BA7C2`; geometry is unmodified. The Simple Icons marks of TiDB, SingleStore, Neon, Supabase and TimescaleDB are filled with
 each vendor's brand color from Simple Icons' own data (`#DC150B`, `#AA00FF`, `#34D59A`,
 `#3FCF8E`, `#FDB515`). PlanetScale's (`#000000`) and FerretDB's (`#042133`) colors do not
 read on the dark surface, so both are a neutral grey `#8B8B8B`; Apache Doris' `#444FD9` is

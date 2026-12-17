@@ -460,6 +460,13 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v023-trino-grid", "result-grid", "populated", sweep_v023_trino_grid),
     ("v023-trino-explain", "result-grid", "sample", sweep_v023_trino_explain),
     ("v023-trino-processes", "connection-tree", "sample", sweep_v023_trino_processes),
+    ("v024-cassandra-picker", "new-connection", "sample", |c| sweep_v024_cassandra_dialog(c, "cassandra", false)),
+    ("v024-scylladb-picker", "new-connection", "sample", |c| sweep_v024_cassandra_dialog(c, "scylladb", false)),
+    ("v024-cassandra-form", "new-connection", "sample", |c| sweep_v024_cassandra_dialog(c, "cassandra", true)),
+    ("v024-scylladb-form", "new-connection", "sample", |c| sweep_v024_cassandra_dialog(c, "scylladb", true)),
+    ("v024-cassandra-sidebar", "connection-tree", "sample", sweep_v024_cassandra_sidebar),
+    ("v024-cassandra-grid", "result-grid", "populated", sweep_v024_cassandra_grid),
+    ("v024-cassandra-editing", "result-grid", "pending-edits", sweep_v024_cassandra_editing),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -5650,5 +5657,165 @@ fn sweep_dashboards(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
     for _ in 0..10 {
         c.settle();
     }
+    c.shot(&name, c.handle)
+}
+
+// ---- 0.1.24: Cassandra and ScyllaDB ----
+
+/// The New Connection picker with the Cassandra or the ScyllaDB tile chosen (Docs/Cache/Search), or the form of one with a URL pasted (the
+/// contact points in the host box, the datacenter, the consistency level, TLS with how far the certificate is checked, the request timeout).
+fn sweep_v024_cassandra_dialog(c: &mut SweepCapture, tile: &str, form: bool) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile(tile, window, cx));
+    c.settle();
+    let name = c.name.clone();
+    if !form {
+        return c.shot_all(&name);
+    }
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    c.type_text("cassandra://app:s3cret@cass1.example.com:9042,cass2.example.com:9042/shop?datacenter=dc1&consistency=quorum&request_timeout=20&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fssl%2Fcass-ca.pem");
+    c.shot_all(&name)
+}
+
+/// A Cassandra cluster in the sidebar: the keyspaces under the connection (the server's own are there too), the groups of a keyspace
+/// (tables, materialized views, types, functions) and the columns and the indexes of a table.
+fn sweep_v024_cassandra_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{database_child, object_child, object_group_id, schema_child, KindOfObject, LoadedChild, NavigatorState};
+    c.settle();
+    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "shop");
+    c.with_app(|this, _, cx| {
+        let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
+        this.saved_connections.insert(
+            0,
+            SavedConnection { id, name: "Cassandra shop".into(), uri: "cassandra://app@cass1.example.com:9042,cass2.example.com:9042/shop?datacenter=dc1".into(), kind: ConnectionKind::Cassandra, save_password: false, is_pinned: false, disabled: false, ssh_tunnel: false, preset: None },
+        );
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.sync_sidebar_connections(cx);
+        let load = |navigator: &mut NavigatorState, id: &NavigatorNodeId, children: Vec<LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: connection.clone() };
+        load(&mut this.navigator, &root, ["analytics", "shop", "system", "system_auth", "system_schema"].iter().map(|name| database_child(&connection, name)).collect());
+        let database_id = NavigatorNodeId::Database { connection: connection.clone(), database: database.into() };
+        load(&mut this.navigator, &database_id, vec![schema_child(&connection, database, database)]);
+        let schema = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: database.into() };
+        this.navigator.toggle_expansion(&schema);
+        let objects = |names: &[&str], kind| names.iter().map(|name| object_child(&connection, database, database, name, kind)).collect::<Vec<_>>();
+        for (group, children) in [
+            (ObjectGroup::Tables, objects(&["customers", "order_items", "orders"], KindOfObject::Table)),
+            (ObjectGroup::MaterializedViews, objects(&["orders_by_customer"], KindOfObject::MaterializedView)),
+        ] {
+            load(&mut this.navigator, &object_group_id(&connection, database, database, group), children);
+        }
+        let orders = NavigatorNodeId::Object { connection: connection.clone(), database: database.into(), schema: database.into(), object: "orders".into() };
+        this.navigator.toggle_expansion(&orders);
+        this.navigator.select_visible(&orders, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The fixture's PostgreSQL connection made a Cassandra one (the kind decides what the grid, the editing and the menus do).
+fn sweep_make_cassandra(c: &mut SweepCapture) {
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Cassandra;
+        saved.name = "Cassandra shop".into();
+        saved.uri = "cassandra://app@cass1.example.com:9042/shop".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    c.settle();
+}
+
+/// The result of a table of a keyspace as the Cassandra driver delivers it: the partition key and the clustering column first, a
+/// collection and a user-defined type as JSON text labelled `(read-only)`, a timestamp as the UTC wall time labelled `(utc)`.
+fn sweep_v024_cassandra_batch() -> arrow_array::RecordBatch {
+    use arrow_array::{ArrayRef, Date32Array, Int32Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    let native = |text: &str| std::collections::HashMap::from([(crate::grid_arrow::NATIVE_TYPE_METADATA_KEY.to_owned(), text.to_owned())]);
+    let field = |name: &str, data_type: DataType, label: &str| Field::new(name, data_type, true).with_metadata(native(label));
+    let schema = Schema::new(vec![
+        field("tenant", DataType::Int32, "int"),
+        field("id", DataType::Int32, "int"),
+        field("customer", DataType::Utf8, "text"),
+        field("total", DataType::Utf8, "decimal"),
+        field("tags", DataType::Utf8, "set<text> (read-only)"),
+        field("home", DataType::Utf8, "address (read-only)"),
+        field("seen", DataType::Timestamp(TimeUnit::Millisecond, None), "timestamp (utc)"),
+        field("placed", DataType::Date32, "date"),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from(vec![1, 1, 1, 1, 1, 1])),
+        Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+        Arc::new(StringArray::from(vec!["Ann", "Bob", "Zoë Ünï", "Ann", "Dee", "Bob"])),
+        Arc::new(StringArray::from(vec!["1234.50", "0.05", "99.99", "12.00", "7.25", "310.10"])),
+        Arc::new(StringArray::from(vec![Some("[\"gift\",\"new\"]"), Some("[]"), None, Some("[\"new\"]"), None, Some("[\"gift\"]")])),
+        Arc::new(StringArray::from(vec![Some("{\"street\":\"Main\",\"zip\":94000}"), None, None, Some("{\"street\":\"Oak\",\"zip\":10001}"), None, None])),
+        Arc::new(TimestampMillisecondArray::from(vec![1_704_103_200_123, 1_704_189_600_000, 1_704_276_000_500, 1_704_362_400_000, 1_704_448_800_000, 1_704_535_200_000])),
+        Arc::new(Date32Array::from(vec![19_723, 19_724, 19_730, 19_731, 19_740, 19_741])),
+    ];
+    RecordBatch::try_new(Arc::new(schema), columns).expect("a valid batch")
+}
+
+/// The rows of a table of a Cassandra keyspace in a grid: the key columns are marked, a collection and a user-defined type are read-only
+/// text, a timestamp is the UTC time.
+fn sweep_v024_cassandra_grid(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_cassandra(c);
+    c.with_app(|this, _, cx| {
+        let key = |name: &str, data_type: &str, primary_key: bool| engine_driver_api::sql::TableColumn { name: name.into(), data_type: data_type.into(), nullable: !primary_key, primary_key, ..Default::default() };
+        let columns = vec![
+            key("tenant", "int", true),
+            key("id", "int", true),
+            key("customer", "text", false),
+            key("total", "decimal", false),
+            key("tags", "set<text> (read-only)", false),
+            key("home", "address (read-only)", false),
+            key("seen", "timestamp (utc)", false),
+            key("placed", "date", false),
+        ];
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "shop".into();
+            target.schema = Some("shop".into());
+            target.collection = "orders".into();
+            target.title = "orders".into();
+            target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
+            target.sql = "SELECT * FROM \"shop\".\"orders\"".into();
+        }
+        if let Some(runtime) = this.workspace.runtime_mut(tab) {
+            runtime.structure_columns = columns;
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_cassandra_batch())]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The grid of a Cassandra table with a staged change, and the Apply dialog: it says the changes are written one statement at a time and not
+/// undone as one.
+fn sweep_v024_cassandra_editing(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_cassandra(c);
+    c.settle();
+    c.with_app(|this, window, cx| {
+        let tab = this.active_id();
+        this.confirm_apply_sql_changes(tab, window, cx);
+    });
+    c.settle();
+    let name = c.name.clone();
     c.shot(&name, c.handle)
 }

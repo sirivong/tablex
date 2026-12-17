@@ -789,9 +789,9 @@ connection_dialog:
     vi: "Tuỳ chọn: keyspace mà câu lệnh chạy trong đó"
     zh-CN: 可选：语句运行所在的 keyspace
   cassandra_hosts_hint:
-    en: "Contact points: one or more hosts separated by commas (host1, host2:9043). The port below is for the ones that name none. The rest of the cluster is found from them; a single local address (this computer, Docker, an SSH tunnel) is used alone."
-    vi: "Điểm liên hệ: một hoặc nhiều máy chủ ngăn cách bằng dấu phẩy (host1, host2:9043). Cổng bên dưới dành cho những máy chủ không ghi cổng. Phần còn lại của cụm được tìm từ các điểm này; một địa chỉ cục bộ duy nhất (máy này, Docker, đường hầm SSH) được dùng riêng."
-    zh-CN: "联系节点：一个或多个以逗号分隔的主机（host1, host2:9043）。下方端口用于未写端口的主机。集群的其余节点由它们发现；单个本地地址（本机、Docker、SSH 隧道）将被单独使用。"
+    en: "Contact points: one or more hosts separated by commas (host1, host2:9043). The port beside it is for the ones that name none. The rest of the cluster is found from them; a single local address (this computer, Docker, an SSH tunnel) is used alone."
+    vi: "Điểm liên hệ: một hoặc nhiều máy chủ ngăn cách bằng dấu phẩy (host1, host2:9043). Cổng bên cạnh dành cho những máy chủ không ghi cổng. Phần còn lại của cụm được tìm từ các điểm này; một địa chỉ cục bộ duy nhất (máy này, Docker, đường hầm SSH) được dùng riêng."
+    zh-CN: "联系节点：一个或多个以逗号分隔的主机（host1, host2:9043）。旁边的端口用于未写端口的主机。集群的其余节点由它们发现；单个本地地址（本机、Docker、SSH 隧道）将被单独使用。"
   cassandra_datacenter:
     en: Datacenter
     vi: Trung tâm dữ liệu
