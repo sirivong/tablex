@@ -88,6 +88,12 @@ pub trait SqlFixture: Sync {
     fn supports_foreign_keys(&self) -> bool {
         true
     }
+    /// Whether the database reports primary keys, so the navigator's column nodes and
+    /// `describe_object` of `items` must carry the composite one. `false` (Trino has no key
+    /// constraints on most connectors) skips only those checks.
+    fn supports_primary_keys(&self) -> bool {
+        true
+    }
     /// A statement that removes every row of `table`, used for scenario setup and
     /// for the check that a *confirmed* unconditional delete runs. ClickHouse has
     /// no `DELETE FROM t` without `WHERE` (it uses `TRUNCATE TABLE`).

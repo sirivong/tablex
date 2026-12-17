@@ -1,4 +1,4 @@
-//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2 and Firebird.
+//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird and Trino.
 
 use crate::fixture::{MutationTarget, Scratch, SqlFixture};
 use engine_driver_api::sql::SqlObjectRef;
@@ -1520,6 +1520,144 @@ impl SqlFixture for FirebirdFixture {
             database: None,
             object: table.to_uppercase(),
             identity: Value::Null,
+        }
+    }
+    fn drop_database(&self, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Trino: the scratch is a schema in the connection's catalog, which must be one whose connector
+/// can create tables and change rows (Iceberg: the `memory` connector takes inserts only). Trino has
+/// no key constraints (`supports_primary_keys`, `supports_foreign_keys`) and no transaction the
+/// scenarios can count on, no `RETURNING`, no way to read the id of the running query from SQL (the
+/// external-interrupt scenario is skipped), no `CREATE DATABASE` (a catalog is configuration), and
+/// takes minutes to create the 5 000 objects the cap scenario needs. A slow query is a cross join of
+/// sequences, bounded by a session property in the test URI (`query_max_run_time`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TrinoFixture;
+
+impl TrinoFixture {
+    fn quoted(&self, name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+impl SqlFixture for TrinoFixture {
+    fn label(&self) -> &str {
+        "trino"
+    }
+    fn driver_id(&self) -> &str {
+        "trino"
+    }
+    fn identifier_quote(&self) -> &str {
+        "\""
+    }
+    fn supports_schemas(&self) -> bool {
+        true
+    }
+    fn supports_create_database(&self) -> bool {
+        false
+    }
+    fn supports_external_interrupt(&self) -> bool {
+        false
+    }
+    fn supports_transactions(&self) -> bool {
+        false
+    }
+    fn supports_foreign_keys(&self) -> bool {
+        false
+    }
+    fn supports_primary_keys(&self) -> bool {
+        false
+    }
+    fn current_database_query(&self) -> String {
+        "SELECT current_catalog".into()
+    }
+    fn create_scratch(&self, scratch: &Scratch) -> Vec<String> {
+        vec![format!("CREATE SCHEMA {}.{}", self.quoted(&scratch.database), self.quoted(&scratch.name))]
+    }
+    fn drop_scratch(&self, scratch: &Scratch) -> Vec<String> {
+        vec![format!(
+            "DROP SCHEMA IF EXISTS {}.{} CASCADE",
+            self.quoted(&scratch.database),
+            self.quoted(&scratch.name)
+        )]
+    }
+    fn create_tables(&self, scratch: &Scratch) -> Vec<String> {
+        let table = |name: &str| self.table(scratch, name);
+        vec![
+            format!("CREATE TABLE {} (tenant integer NOT NULL, id integer NOT NULL, name varchar(100), qty integer)", table("items")),
+            format!("CREATE TABLE {} (id integer NOT NULL, tenant integer NOT NULL, item_id integer NOT NULL)", table("refs")),
+            format!("CREATE TABLE {} (owner varchar(20), body varchar(50))", table("notes")),
+            format!("CREATE TABLE {} (k integer, v integer)", table("dups")),
+        ]
+    }
+    fn table(&self, scratch: &Scratch, table: &str) -> String {
+        format!("{}.{}.{}", self.quoted(&scratch.database), self.quoted(&scratch.name), self.quoted(table))
+    }
+    fn numbers(&self, n: u64) -> String {
+        // `sequence` makes at most 10 000 entries: two of them cross to a million.
+        format!(
+            "SELECT x.i * 1000 + y.j + 1 AS n FROM UNNEST(sequence(0, {})) AS x(i) CROSS JOIN UNNEST(sequence(0, 999)) AS y(j) \
+             WHERE x.i * 1000 + y.j + 1 <= {n} ORDER BY n",
+            n / 1000
+        )
+    }
+    fn slow_query(&self, seconds: u32) -> String {
+        // Far more than `seconds` of CPU for a small cluster; the test URI's `query_max_run_time` ends it
+        // if nothing else does.
+        let _ = seconds;
+        "SELECT count(*) AS r FROM UNNEST(sequence(1, 10000)) AS a(x) CROSS JOIN UNNEST(sequence(1, 10000)) AS b(y) \
+         CROSS JOIN UNNEST(sequence(1, 10000)) AS c(z) WHERE (x * y + z) % 7919 = 1"
+            .into()
+    }
+    fn backend_id_query(&self) -> String {
+        "SELECT 1".into()
+    }
+    fn interrupt_backend_statement(&self, _id: &str) -> String {
+        "SELECT 1".into()
+    }
+    fn write_statements(&self, scratch: &Scratch) -> Vec<String> {
+        let t = self.table(scratch, "items");
+        (1..=3)
+            .map(|id| format!("INSERT INTO {t} (tenant, id, name, qty) VALUES (9, {id}, 'w{id}', {id})"))
+            .collect()
+    }
+    fn write_returning_statements(&self, _scratch: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn grant_statement(&self, scratch: &Scratch) -> String {
+        format!("GRANT SELECT ON {} TO USER nobody", self.table(scratch, "items"))
+    }
+    fn returning_write(&self, scratch: &Scratch, tenant: u32) -> Option<String> {
+        let t = self.table(scratch, "items");
+        Some(format!(
+            "INSERT INTO {t} (tenant, id, name, qty) VALUES ({tenant}, 1, 'n1', 1), ({tenant}, 2, 'n2', 2), ({tenant}, 3, 'n3', 3); \
+             SELECT tenant, id FROM {t} WHERE tenant = {tenant} ORDER BY id"
+        ))
+    }
+    fn navigator_tables_request(&self, scratch: &Scratch) -> Value {
+        json!({
+            "parent": null,
+            "database": scratch.database,
+            "payload": {"database": scratch.database, "schema": scratch.name},
+            "cursor": null,
+            "limit": 0
+        })
+    }
+    fn object_ref(&self, scratch: &Scratch, table: &str) -> SqlObjectRef {
+        SqlObjectRef {
+            database: Some(scratch.database.clone()),
+            schema: Some(scratch.name.clone()),
+            object: table.to_owned(),
+        }
+    }
+    fn mutation_target(&self, scratch: &Scratch, table: &str) -> MutationTarget {
+        MutationTarget {
+            database: Some(scratch.database.clone()),
+            object: table.to_owned(),
+            identity: json!({"schema": scratch.name}),
         }
     }
     fn drop_database(&self, _name: &str) -> Vec<String> {

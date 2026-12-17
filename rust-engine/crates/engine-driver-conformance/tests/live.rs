@@ -9,6 +9,7 @@
 //! TABLEX_TEST_ORACLE_URI='oracle://system:<password>@127.0.0.1:1521/FREEPDB1' \
 //! TABLEX_TEST_DB2_URI='db2://db2inst1:<password>@127.0.0.1:50000/TESTDB' \
 //! TABLEX_TEST_FIREBIRD_URI='firebird://SYSDBA:<password>@127.0.0.1:3050//var/lib/firebird/data/test.fdb' \
+//! TABLEX_TEST_TRINO_URI='trino://tablex@127.0.0.1:8080/iceberg?query_max_run_time=120s' \
 //!   cargo test -p engine-driver-conformance --test live -- --ignored --nocapture --test-threads=1
 //! ```
 //!
@@ -18,7 +19,7 @@
 
 use engine_driver_conformance::fixtures::{
     ClickHouseFixture, Db2Fixture, FirebirdFixture, MssqlFixture, MysqlFixture, OracleFixture, PostgresFixture,
-    SqliteFixture,
+    SqliteFixture, TrinoFixture,
 };
 use engine_driver_conformance::{build_release_dylib, run_sql_conformance_report, SqlFixture};
 use std::path::Path;
@@ -148,5 +149,17 @@ fn firebird() {
         "dbengine_firebird",
         &[],
         &FirebirdFixture,
+    );
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_TRINO_URI (a dedicated Trino server with a catalog whose connector changes rows, e.g. Iceberg)"]
+fn trino() {
+    run(
+        "TABLEX_TEST_TRINO_URI",
+        "dbengine-trino",
+        "dbengine_trino",
+        &[],
+        &TrinoFixture,
     );
 }

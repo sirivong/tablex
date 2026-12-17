@@ -587,7 +587,7 @@ fn navigator_payloads(ctx: &Ctx) -> Check {
             column.column
         );
         let column_name = spelled(ctx, &column.column);
-        let key = matches!(column_name.as_str(), "tenant" | "id");
+        let key = matches!(column_name.as_str(), "tenant" | "id") && ctx.fixture.supports_primary_keys();
         ensure!(
             column.details.primary_key == key,
             "{}: primary_key {} (expected {key})",
@@ -1187,7 +1187,7 @@ fn describe_object(ctx: &Ctx) -> Check {
     for column in &properties.columns {
         let name = spelled(ctx, &column.name);
         ensure!(
-            column.primary_key == matches!(name.as_str(), "tenant" | "id"),
+            column.primary_key == (matches!(name.as_str(), "tenant" | "id") && ctx.fixture.supports_primary_keys()),
             "{}: primary_key {}",
             column.name,
             column.primary_key
@@ -1199,12 +1199,14 @@ fn describe_object(ctx: &Ctx) -> Check {
             column.nullable
         );
     }
-    let keys = properties.keys.as_ref().ok_or("keys is absent")?;
-    ensure!(
-        keys.iter()
-            .any(|key| key.kind == ConstraintKind::PrimaryKey && spelled_all(ctx, key.columns.iter().map(String::as_str)) == ["tenant", "id"]),
-        "no composite primary key in {keys:?}"
-    );
+    if ctx.fixture.supports_primary_keys() {
+        let keys = properties.keys.as_ref().ok_or("keys is absent")?;
+        ensure!(
+            keys.iter()
+                .any(|key| key.kind == ConstraintKind::PrimaryKey && spelled_all(ctx, key.columns.iter().map(String::as_str)) == ["tenant", "id"]),
+            "no composite primary key in {keys:?}"
+        );
+    }
     if ctx.fixture.supports_foreign_keys() {
         let refs: TableProperties =
             serde_json::from_value(conn.describe(&object("refs")?).map_err(|e| {
