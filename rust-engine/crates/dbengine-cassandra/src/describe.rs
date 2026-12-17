@@ -21,7 +21,7 @@
 use crate::cql::{display_ident, string_literal};
 use crate::errors::Area;
 use crate::navigator::details_of;
-use crate::schema::{self, Column, Definition, Kind, Object, Rows};
+use crate::schema::{self, CatalogError, Column, Definition, Kind, Object, Rows};
 use crate::CassConnection;
 use engine_driver_kit::api::sql::{
     ConstraintKind, SchemaObjectKind, SchemaObjectRef, SchemaObjectSource, SqlObjectRef, TableConstraint, TableIndex,
@@ -45,8 +45,8 @@ fn not_found(keyspace: &str, object: &str) -> BackendError {
     )
 }
 
-fn failed(error: String) -> BackendError {
-    BackendError::with_code("describe.failed", error)
+fn failed(error: CatalogError) -> BackendError {
+    error.into_backend(Area::Describe)
 }
 
 pub(crate) fn describe_object(connection: &CassConnection, request: &Value) -> Result<Value, BackendError> {
@@ -213,7 +213,7 @@ fn load(connection: &CassConnection, keyspace: &str, object: &str) -> Result<Tab
                 unique: false,
                 primary: false,
                 method: index_rows.text(row, "kind").map(|kind| kind.to_lowercase()),
-                definition: Some(index_ddl(keyspace, object, &index_rows, row)),
+                definition: Some(index_ddl(keyspace, object, &columns, &index_rows, row)),
                 name,
             })
         })
@@ -308,9 +308,10 @@ fn option_value(value: &CqlValue) -> Option<String> {
 
 /// What the catalog row says besides names and keys, as `WITH` options.
 fn options(definition: &Definition) -> Vec<String> {
-    const NOT_OPTIONS: [&str; 12] = [
+    // The two `*read_repair_chance` columns are still in the catalog of 5.0 and refused as options.
+    const NOT_OPTIONS: [&str; 13] = [
         "keyspace_name", "table_name", "view_name", "base_table_id", "base_table_name", "id", "flags", "extensions",
-        "where_clause", "include_all_columns", "cdc", "dclocal_read_repair_chance",
+        "where_clause", "include_all_columns", "cdc", "dclocal_read_repair_chance", "read_repair_chance",
     ];
     definition
         .rows
@@ -359,7 +360,7 @@ pub(crate) fn table_ddl(keyspace: &str, table: &str, definition: &Definition, co
     );
     for row in &indexes.rows {
         ddl.push_str("\n\n");
-        ddl.push_str(&index_ddl(keyspace, table, indexes, row));
+        ddl.push_str(&index_ddl(keyspace, table, columns, indexes, row));
     }
     ddl
 }
@@ -384,7 +385,7 @@ pub(crate) fn view_ddl(keyspace: &str, view: &str, definition: &Definition, colu
     )
 }
 
-pub(crate) fn index_ddl(keyspace: &str, table: &str, rows: &Rows, row: &scylla::value::Row) -> String {
+pub(crate) fn index_ddl(keyspace: &str, table: &str, columns: &[Column], rows: &Rows, row: &scylla::value::Row) -> String {
     let name = rows.text(row, "index_name").unwrap_or_default();
     let options = rows.map(row, "options");
     let target = options
@@ -393,9 +394,17 @@ pub(crate) fn index_ddl(keyspace: &str, table: &str, rows: &Rows, row: &scylla::
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
     // The target is `col` or `values(col)`; a column name that needs quotes is written back in them.
+    // ScyllaDB stores the index of a set's elements as `keys(col)`, which only a map takes back: for
+    // a set it is the plain column.
     let target = match (target.find('('), target.rfind(')')) {
         (Some(open), Some(close)) if open < close => {
-            format!("{}({})", &target[..open], display_ident(target[open + 1..close].trim_matches('"')))
+            let (function, name) = (&target[..open], target[open + 1..close].trim_matches('"'));
+            let is_set = columns.iter().any(|column| column.name == name && column.cql_type.contains("set<"));
+            if function == "keys" && is_set {
+                display_ident(name)
+            } else {
+                format!("{function}({})", display_ident(name))
+            }
         }
         _ => display_ident(target.trim_matches('"')),
     };
@@ -603,13 +612,24 @@ mod tests {
             ],
         );
         assert_eq!(
-            index_ddl("shop", "orders", &indexes, &indexes.rows[0]),
+            index_ddl("shop", "orders", &orders(), &indexes, &indexes.rows[0]),
             "CREATE INDEX orders_note ON shop.orders (values(\"Note\"));"
         );
         assert_eq!(
-            index_ddl("shop", "orders", &indexes, &indexes.rows[1]),
+            index_ddl("shop", "orders", &orders(), &indexes, &indexes.rows[1]),
             "CREATE CUSTOM INDEX orders_sai ON shop.orders (total) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'};"
         );
+        // A set's elements, as ScyllaDB names the target.
+        let tags = [column("tags", "set<text>", Kind::Regular, true), column("m", "map<text, int>", Kind::Regular, true)];
+        let scylla_index = Rows::of(
+            vec!["index_name".into(), "kind".into(), "options".into()],
+            vec![
+                Row { columns: vec![Some(CqlValue::Text("i".into())), Some(CqlValue::Text("COMPOSITES".into())), map(&[("target", "keys(tags)")])] },
+                Row { columns: vec![Some(CqlValue::Text("j".into())), Some(CqlValue::Text("COMPOSITES".into())), map(&[("target", "keys(m)")])] },
+            ],
+        );
+        assert_eq!(index_ddl("shop", "t", &tags, &scylla_index, &scylla_index.rows[0]), "CREATE INDEX i ON shop.t (tags);");
+        assert_eq!(index_ddl("shop", "t", &tags, &scylla_index, &scylla_index.rows[1]), "CREATE INDEX j ON shop.t (keys(m));");
         assert_eq!(target_column("values(\"Note\")"), "Note");
         assert_eq!(target_column("keys(m)"), "m");
         assert_eq!(target_column("plain"), "plain");
@@ -657,5 +677,100 @@ mod tests {
             aggregate_ddl("shop", &aggregates, &aggregates.rows[0]),
             "CREATE OR REPLACE AGGREGATE shop.total (int)\n    SFUNC plus\n    STYPE int\n    INITCOND 0;"
         );
+    }
+
+    /// The statements rebuilt from `system_schema` are accepted by the server and make the same
+    /// objects (the server's own `DESCRIBE` is never asked: the flag says it has none).
+    #[test]
+    #[ignore = "needs TABLEX_CASSANDRA_URL"]
+    fn the_rebuilt_statements_are_accepted_by_the_server_and_make_the_same_objects() {
+        use crate::{config::Config, CassConnection, RUNTIME};
+        let url = std::env::var("TABLEX_CASSANDRA_URL").expect("set TABLEX_CASSANDRA_URL");
+        let connection = CassConnection::connect(Config::parse(&url).unwrap()).unwrap();
+        connection.server_describe.store(2, Ordering::Relaxed);
+        let run = |cql: &str| {
+            RUNTIME
+                .block_on(connection.session.query_unpaged(cql, &[]))
+                .unwrap_or_else(|error| panic!("`{cql}`: {error}"));
+        };
+        let suffix = std::process::id();
+        let (from, to) = (format!("tx_rebuild_a_{suffix}"), format!("tx_rebuild_b_{suffix}"));
+        let replication = "{'class': 'NetworkTopologyStrategy', 'replication_factor': 1}";
+        for keyspace in [&from, &to] {
+            run(&format!("CREATE KEYSPACE {keyspace} WITH replication = {replication}"));
+        }
+        run(&format!("CREATE TYPE {from}.address (street text, zip int)"));
+        run(&format!(
+            "CREATE TABLE {from}.orders (tenant int, region text, placed timestamp, id uuid, \"Note\" text, \"order\" int, home frozen<address>, \
+             tags set<text>, m map<text, frozen<list<int>>>, total decimal static, PRIMARY KEY ((tenant, region), placed, id)) \
+             WITH CLUSTERING ORDER BY (placed DESC, id ASC) AND comment = 'it''s' AND default_time_to_live = 100 \
+             AND compaction = {{'class': 'LeveledCompactionStrategy', 'sstable_size_in_mb': '80'}} AND gc_grace_seconds = 1234"
+        ));
+        run(&format!("CREATE INDEX orders_note ON {from}.orders (\"Note\")"));
+        run(&format!("CREATE INDEX orders_tags ON {from}.orders (values(tags))"));
+        let rebuilt = |source: &str| source.replace(&format!("{from}."), &format!("{to}."));
+        // The type first, then the table with its indexes: the statements as `describe` gives them.
+        let ty = routine_source(
+            &connection,
+            &from,
+            &SchemaObjectRef {
+                database: Some(from.clone()),
+                schema: None,
+                kind: SchemaObjectKind::Type,
+                name: "address".into(),
+                arguments: None,
+                table: None,
+                identity: None,
+            },
+        )
+        .unwrap();
+        assert!(ty.contains("CREATE TYPE"), "{ty}");
+        run(&rebuilt(&ty));
+        let properties = load(&connection, &from, "orders").unwrap();
+        let ddl = properties.ddl.expect("ddl");
+        eprintln!("{ddl}");
+        for statement in rebuilt(&ddl).split(";\n\n") {
+            run(statement.trim_end_matches(';'));
+        }
+        let same = |table: &str| {
+            let columns = |keyspace: &str| {
+                RUNTIME
+                    .block_on(schema::columns(&connection.session, keyspace, table))
+                    .unwrap_or_else(|_| panic!("columns of {keyspace}.{table}"))
+            };
+            assert_eq!(columns(&from), columns(&to), "{table}");
+        };
+        same("orders");
+        let copy = load(&connection, &to, "orders").unwrap();
+        assert_eq!(copy.keys, properties.keys);
+        assert_eq!(copy.indexes.as_ref().map(Vec::len), Some(2));
+        // The options come back as they were set.
+        for keyspace in [&from, &to] {
+            let rows = RUNTIME
+                .block_on(schema::fetch(
+                    &connection.session,
+                    &format!("SELECT comment, default_time_to_live, gc_grace_seconds, compaction FROM system_schema.tables WHERE keyspace_name = '{keyspace}' AND table_name = 'orders'"),
+                ))
+                .unwrap_or_else(|_| panic!("options"));
+            let row = &rows.rows[0];
+            assert_eq!(rows.text(row, "comment").as_deref(), Some("it's"), "{keyspace}");
+            assert_eq!(rows.int(row, "default_time_to_live"), Some(100));
+            assert_eq!(rows.int(row, "gc_grace_seconds"), Some(1234));
+            assert!(rows.map(row, "compaction").contains(&("sstable_size_in_mb".to_owned(), "80".to_owned())));
+        }
+        // A materialized view, where the server has them.
+        let view_cql = format!(
+            "CREATE MATERIALIZED VIEW {from}.by_region AS SELECT * FROM {from}.orders WHERE region IS NOT NULL AND tenant IS NOT NULL \
+             AND placed IS NOT NULL AND id IS NOT NULL PRIMARY KEY ((region), tenant, placed, id) WITH CLUSTERING ORDER BY (tenant ASC, placed DESC, id ASC)"
+        );
+        if RUNTIME.block_on(connection.session.query_unpaged(view_cql.as_str(), &[])).is_ok() {
+            let view = load(&connection, &from, "by_region").unwrap().ddl.expect("view ddl");
+            assert!(view.contains("CREATE MATERIALIZED VIEW"), "{view}");
+            run(&rebuilt(&view));
+            same("by_region");
+        }
+        for keyspace in [&from, &to] {
+            run(&format!("DROP KEYSPACE {keyspace}"));
+        }
     }
 }

@@ -139,14 +139,14 @@ mod tests {
             ca_cert: Some(PathBuf::from(path)),
             verify: Verify::Ca,
         };
-        let error = client_config(&tls("/nonexistent/ca.pem")).err().expect("refused");
+        let Err(error) = client_config(&tls("/nonexistent/ca.pem")) else { panic!("accepted") };
         assert_eq!(error.code.as_deref(), Some("connect.tls_config"));
         assert!(error.message.contains("/nonexistent/ca.pem"), "{}", error.message);
         let directory = std::env::temp_dir().join(format!("tablex-cassandra-tls-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let empty = directory.join("empty.pem");
         std::fs::write(&empty, "no certificate in here\n").unwrap();
-        let error = client_config(&tls(empty.to_str().unwrap())).err().expect("refused");
+        let Err(error) = client_config(&tls(empty.to_str().unwrap())) else { panic!("accepted") };
         assert!(error.message.contains("no certificate"), "{}", error.message);
         std::fs::remove_dir_all(&directory).ok();
     }

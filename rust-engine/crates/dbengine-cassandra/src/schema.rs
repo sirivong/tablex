@@ -7,6 +7,8 @@
 //! of thousands of tables is not one huge reply.
 
 use crate::cql::string_literal;
+use crate::errors::Area;
+use engine_driver_kit::BackendError;
 use crate::types::Ty;
 use futures_util::StreamExt;
 use scylla::client::session::Session;
@@ -126,17 +128,47 @@ impl Rows {
     }
 }
 
+/// A catalog query that failed: its text, and the kind of failure the app may act on.
+#[derive(Debug)]
+pub(crate) struct CatalogError {
+    message: String,
+    /// `timeout` or `not_connected` (both worth a retry), or nothing more to say.
+    code: Option<&'static str>,
+}
+
+impl CatalogError {
+    pub(crate) fn of(error: &dyn std::fmt::Display) -> Self {
+        let message = error.to_string();
+        let lower = message.to_lowercase();
+        let code = if lower.contains("client timeout") || lower.contains("timed out") {
+            Some("timeout")
+        } else if lower.contains("no connections") || lower.contains("broken connection") || lower.contains("connection pool") {
+            Some("not_connected")
+        } else {
+            None
+        };
+        Self { message, code }
+    }
+
+    pub(crate) fn into_backend(self, area: Area) -> BackendError {
+        match self.code {
+            Some(code) => BackendError::with_code(area.code(code), self.message).retryable(),
+            None => BackendError::with_code(area.code("failed"), self.message),
+        }
+    }
+}
+
 /// Runs a catalog query and reads it to its end.
-pub(crate) async fn fetch(session: &Session, cql: &str) -> Result<Rows, String> {
+pub(crate) async fn fetch(session: &Session, cql: &str) -> Result<Rows, CatalogError> {
     let pager = session
         .query_iter(Statement::new(cql).with_page_size(PAGE), &[])
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| CatalogError::of(&error))?;
     let names: Vec<String> = pager.column_specs().iter().map(|spec| spec.name().to_owned()).collect();
-    let mut stream = pager.rows_stream::<Row>().map_err(|error| error.to_string())?;
+    let mut stream = pager.rows_stream::<Row>().map_err(|error| CatalogError::of(&error))?;
     let mut rows = Vec::new();
     while let Some(row) = stream.next().await {
-        rows.push(row.map_err(|error| error.to_string())?);
+        rows.push(row.map_err(|error| CatalogError::of(&error))?);
     }
     Ok(Rows { names, rows })
 }
@@ -188,12 +220,13 @@ impl Column {
     }
 }
 
+/// Where a column goes: the key, then every other column by name (a static one among them, as
+/// `SELECT *` lists them).
 fn rank(kind: Kind) -> u8 {
     match kind {
         Kind::Partition => 0,
         Kind::Clustering => 1,
-        Kind::Static => 2,
-        Kind::Regular => 3,
+        Kind::Static | Kind::Regular => 2,
     }
 }
 
@@ -215,7 +248,8 @@ fn ordered(rows: &Rows) -> Vec<(String, Column)> {
                     ty: Ty::parse(&cql_type),
                     cql_type,
                     kind,
-                    ascending: rows.text(row, "clustering_order").as_deref() != Some("desc"),
+                    // `desc` on Cassandra, `DESC` on ScyllaDB.
+                    ascending: !rows.text(row, "clustering_order").is_some_and(|order| order.eq_ignore_ascii_case("desc")),
                 },
             ))
         })
@@ -233,7 +267,7 @@ fn ordered(rows: &Rows) -> Vec<(String, Column)> {
 }
 
 /// The columns of a table or view.
-pub(crate) async fn columns(session: &Session, keyspace: &str, table: &str) -> Result<Vec<Column>, String> {
+pub(crate) async fn columns(session: &Session, keyspace: &str, table: &str) -> Result<Vec<Column>, CatalogError> {
     let rows = fetch(
         session,
         &format!(
@@ -248,7 +282,7 @@ pub(crate) async fn columns(session: &Session, keyspace: &str, table: &str) -> R
 }
 
 /// The columns of every table and view of a keyspace, by table name.
-pub(crate) async fn all_columns(session: &Session, keyspace: &str) -> Result<Vec<(String, Column)>, String> {
+pub(crate) async fn all_columns(session: &Session, keyspace: &str) -> Result<Vec<(String, Column)>, CatalogError> {
     let rows = fetch(
         session,
         &format!(
@@ -258,7 +292,8 @@ pub(crate) async fn all_columns(session: &Session, keyspace: &str) -> Result<Vec
         ),
     )
     .await?;
-    Ok(ordered(&rows))
+    let hidden = if is_virtual(keyspace) { Vec::new() } else { index_views(session, keyspace).await? };
+    Ok(ordered(&rows).into_iter().filter(|(table, _)| !hidden.contains(table)).collect())
 }
 
 /// What a name is in a keyspace.
@@ -268,8 +303,32 @@ pub(crate) enum Object {
     View,
 }
 
+/// The views a server builds for its secondary indexes. ScyllaDB implements an index as a view
+/// named `<index>_index` of the indexed table: the index is shown with its table, and these views
+/// (and their columns) are not objects of the keyspace.
+async fn index_views(session: &Session, keyspace: &str) -> Result<Vec<String>, CatalogError> {
+    let ks = string_literal(keyspace);
+    let indexes = fetch(session, &format!("SELECT index_name, table_name FROM system_schema.indexes WHERE keyspace_name = {ks}")).await?;
+    let indexed: Vec<(String, String)> = indexes
+        .rows
+        .iter()
+        .filter_map(|row| Some((format!("{}_index", indexes.text(row, "index_name")?), indexes.text(row, "table_name")?)))
+        .collect();
+    if indexed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let views = fetch(session, &format!("SELECT view_name, base_table_name FROM system_schema.views WHERE keyspace_name = {ks}")).await?;
+    Ok(views
+        .rows
+        .iter()
+        .filter_map(|row| Some((views.text(row, "view_name")?, views.text(row, "base_table_name")?)))
+        .filter(|view| indexed.contains(view))
+        .map(|(name, _)| name)
+        .collect())
+}
+
 /// The tables and the materialized views of a keyspace, by name.
-pub(crate) async fn objects(session: &Session, keyspace: &str) -> Result<Vec<(String, Object)>, String> {
+pub(crate) async fn objects(session: &Session, keyspace: &str) -> Result<Vec<(String, Object)>, CatalogError> {
     let catalog = catalog(keyspace);
     let ks = string_literal(keyspace);
     let tables = fetch(session, &format!("SELECT table_name FROM {catalog}.tables WHERE keyspace_name = {ks}")).await?;
@@ -280,12 +339,15 @@ pub(crate) async fn objects(session: &Session, keyspace: &str) -> Result<Vec<(St
         .collect();
     // Virtual keyspaces have no views, and a server without them (the catalog has no table) says so.
     if !is_virtual(keyspace) {
+        let hidden = index_views(session, keyspace).await?;
         let views = fetch(session, &format!("SELECT view_name FROM {catalog}.views WHERE keyspace_name = {ks}")).await?;
         objects.extend(
             views
                 .rows
                 .iter()
-                .filter_map(|row| Some((views.text(row, "view_name")?, Object::View))),
+                .filter_map(|row| views.text(row, "view_name"))
+                .filter(|name| !hidden.contains(name))
+                .map(|name| (name, Object::View)),
         );
     }
     objects.sort_by(|left, right| left.0.cmp(&right.0));
@@ -293,7 +355,7 @@ pub(crate) async fn objects(session: &Session, keyspace: &str) -> Result<Vec<(St
 }
 
 /// The names of every keyspace the server has, virtual ones included.
-pub(crate) async fn keyspaces(session: &Session) -> Result<Vec<String>, String> {
+pub(crate) async fn keyspaces(session: &Session) -> Result<Vec<String>, CatalogError> {
     let rows = fetch(session, "SELECT keyspace_name FROM system_schema.keyspaces").await?;
     let mut names: Vec<String> = rows
         .rows
@@ -327,7 +389,7 @@ pub(crate) async fn definition(
     keyspace: &str,
     name: &str,
     object: Object,
-) -> Result<Option<Definition>, String> {
+) -> Result<Option<Definition>, CatalogError> {
     let (table, column) = match object {
         Object::Table => ("tables", "table_name"),
         Object::View => ("views", "view_name"),
@@ -346,7 +408,7 @@ pub(crate) async fn definition(
 }
 
 /// Which of the two an existing name is (a table first), `None` when there is no such object.
-pub(crate) async fn kind_of(session: &Session, keyspace: &str, name: &str) -> Result<Option<Object>, String> {
+pub(crate) async fn kind_of(session: &Session, keyspace: &str, name: &str) -> Result<Option<Object>, CatalogError> {
     if definition(session, keyspace, name, Object::Table).await?.is_some() {
         return Ok(Some(Object::Table));
     }
@@ -357,7 +419,7 @@ pub(crate) async fn kind_of(session: &Session, keyspace: &str, name: &str) -> Re
 }
 
 /// The secondary indexes of a table.
-pub(crate) async fn indexes(session: &Session, keyspace: &str, table: &str) -> Result<Rows, String> {
+pub(crate) async fn indexes(session: &Session, keyspace: &str, table: &str) -> Result<Rows, CatalogError> {
     if is_virtual(keyspace) {
         return Ok(Rows::empty());
     }
@@ -374,7 +436,7 @@ pub(crate) async fn indexes(session: &Session, keyspace: &str, table: &str) -> R
 
 /// The user-defined types, functions or aggregates of a keyspace: `kind` is the catalog table
 /// (`types`, `functions`, `aggregates`).
-pub(crate) async fn routines(session: &Session, keyspace: &str, catalog_table: &str) -> Result<Rows, String> {
+pub(crate) async fn routines(session: &Session, keyspace: &str, catalog_table: &str) -> Result<Rows, CatalogError> {
     if is_virtual(keyspace) {
         return Ok(Rows::empty());
     }

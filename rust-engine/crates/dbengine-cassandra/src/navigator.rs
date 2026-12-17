@@ -27,7 +27,7 @@
 //! subtitle says `partition key`, `clustering key ASC|DESC` or `static` next to the type.
 
 use crate::errors::Area;
-use crate::schema::{self, Column, Object};
+use crate::schema::{self, CatalogError, Column, Object};
 use crate::CassConnection;
 use engine_driver_kit::api::sql::{
     parse_schema_columns_cursor, schema_columns_cursor, SchemaObjectKind, SchemaObjectRef, SqlColumnNode, SqlObjectRef,
@@ -73,8 +73,8 @@ fn bad_request(message: impl Into<String>) -> BackendError {
     BackendError::with_code("navigator.bad_request", message)
 }
 
-fn failed(error: String) -> BackendError {
-    BackendError::with_code("navigator.failed", error)
+fn failed(error: CatalogError) -> BackendError {
+    error.into_backend(Area::Navigator)
 }
 
 fn level(request: &NavigatorRequest) -> Result<Level<'_>, BackendError> {

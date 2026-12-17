@@ -181,7 +181,9 @@ async fn run(
         if watch.cancelled() {
             return Err(Area::Query.cancelled());
         }
-        let text = sql[statement.range.clone()].trim();
+        // A `--` or `//` comment at the end needs its line break: CQL's comment token has none without.
+        let text = format!("{}\n", sql[statement.range.clone()].trim());
+        let text = text.as_str();
         let mode = if run_to_end {
             Mode::ToEnd
         } else if script.pageable() {
@@ -283,7 +285,7 @@ async fn danger(
             let Some(keyspace) = keyspace else { continue };
             let columns = match watch.wait(schema::columns(&connection.session, &keyspace, &scope.table)).await {
                 Waited::Done(Ok(columns)) => columns,
-                Waited::Done(Err(message)) => return Err(BackendError::with_code("query.failed", message)),
+                Waited::Done(Err(error)) => return Err(error.into_backend(Area::Query)),
                 Waited::Cancelled => return Err(Area::Query.cancelled()),
                 Waited::TimedOut => return Err(timed_out()),
             };

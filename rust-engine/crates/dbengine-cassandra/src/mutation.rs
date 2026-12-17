@@ -243,7 +243,7 @@ pub(crate) fn build_stages(changes: &[SqlRowChange], table: &Table) -> Result<Ve
                 }
                 SqlRowOp::Update | SqlRowOp::Delete => predicate(table, &change.key)?,
             };
-            let mut check = format!("SELECT ");
+            let mut check = String::from("SELECT ");
             push_ident(&mut check, &first_key);
             let _ = write!(check, " FROM {target} WHERE {key_sql} LIMIT 1");
             let sql = match change.op {
@@ -410,7 +410,7 @@ async fn load_table(connection: &CassConnection, watch: &Watch<'_>, plan: &Plan)
     }
     let kind = match watch.wait(schema::kind_of(session, &plan.keyspace, &plan.table)).await {
         Waited::Done(Ok(kind)) => kind,
-        Waited::Done(Err(message)) => return Err(BackendError::with_code(codes::MUTATION_FAILED, message)),
+        Waited::Done(Err(error)) => return Err(error.into_backend(Area::Mutation)),
         Waited::Cancelled => return Err(Area::Mutation.cancelled()),
         Waited::TimedOut => return Err(timeout_before_write()),
     };
@@ -431,7 +431,7 @@ async fn load_table(connection: &CassConnection, watch: &Watch<'_>, plan: &Plan)
     }
     let columns = match watch.wait(schema::columns(session, &plan.keyspace, &plan.table)).await {
         Waited::Done(Ok(columns)) => columns,
-        Waited::Done(Err(message)) => return Err(BackendError::with_code(codes::MUTATION_FAILED, message)),
+        Waited::Done(Err(error)) => return Err(error.into_backend(Area::Mutation)),
         Waited::Cancelled => return Err(Area::Mutation.cancelled()),
         Waited::TimedOut => return Err(timeout_before_write()),
     };
@@ -545,9 +545,16 @@ async fn run(connection: &CassConnection, watch: &Watch<'_>, plan: &Plan) -> Res
     if watch.cancelled() {
         return Err(Area::Mutation.cancelled());
     }
-    let table = load_table(connection, watch, plan).await?;
+    // What stops before the first write has written nothing, and says so when the cause is the node.
+    let before_writes = |mut error: BackendError| {
+        if error.retryable {
+            error.message.push_str("; nothing was written");
+        }
+        error
+    };
+    let table = load_table(connection, watch, plan).await.map_err(before_writes)?;
     let stages = build_stages(&plan.changes, &table)?;
-    validate(connection, watch, &stages, plan.batch).await?;
+    validate(connection, watch, &stages, plan.batch).await.map_err(before_writes)?;
     let mut applied: Vec<usize> = Vec::new();
     for (position, stage) in stages.iter().enumerate() {
         if let Err(stop) = write(connection, watch, stage).await {
