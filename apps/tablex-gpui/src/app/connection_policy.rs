@@ -368,7 +368,8 @@ impl AppRoot {
                         .map_or_else(|| t!("app_text.an_empty_command").into_owned(), str::to_ascii_uppercase)
                 })
             } else {
-                crate::sql_write::first_write_keyword(sql, &self.sql_lex(tab_id))
+                let lex = self.sql_lex(tab_id);
+                crate::sql_write::first_write_keyword(sql, &lex).or_else(|| self.blocked_function_without_read_only_run(tab_id, sql, &lex))
             };
             if let Some(keyword) = write {
                 let message =
@@ -378,6 +379,17 @@ impl AppRoot {
             }
         }
         self.ask_execute_confirmation(tab_id, &connection, &effective, sql, then, cx)
+    }
+
+    /// A driver with no read-only run (Trino) cannot stop a read that hands a text to a data source (`TABLE(catalog.system.query(...))`
+    /// runs a `DELETE` there), so the agent's blocked-function check applies to what a read-only connection runs: the function's name.
+    fn blocked_function_without_read_only_run(&self, tab_id: u64, sql: &str, lex: &engine_driver_kit::sql::SqlLexOptions) -> Option<String> {
+        let saved = self.workspace.tab(tab_id).and_then(|tab| self.saved_connections.iter().find(|saved| saved.matches_id(&tab.connection_id)))?;
+        if saved.kind != ConnectionKind::Trino && !self.explain_driver_lacks_read_only(tab_id) {
+            return None;
+        }
+        let kind = engine_agent::ConnectionKind::from_driver_id(saved.kind.driver_id())?;
+        engine_agent::functions::blocked_function(sql, kind, lex).map(|function| format!("{function}()"))
     }
 
     /// A MongoDB shell script about to run: asked about first on a connection that confirms

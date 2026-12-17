@@ -208,6 +208,32 @@ fn a_read_only_connection_has_the_driver_refuse_a_write_the_app_check_let_throug
 }
 
 #[gpui::test]
+fn a_read_only_trino_connection_refuses_a_table_function_that_hands_a_text_to_a_source(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    publish_types(&rig.app.clone(), rig.visual, false);
+    let query = "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM t'))";
+    for (kind, refused) in [(ConnectionKind::Trino, true), (ConnectionKind::Postgres, false)] {
+        let tab = rig.tab(kind, query);
+        let key = rig.key_of(tab);
+        give_profile(&rig.app.clone(), rig.visual, &key, typed("replica"));
+        assert_eq!(rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, query, cx)), refused, "{kind:?}");
+        if refused {
+            let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{:?}", rig.status(tab)) };
+            assert!(message.contains("query()") && message.contains("read-only") && message.contains("Replica"), "{message}");
+        }
+    }
+    // A plain read and the read-only built-ins still run; a connection that may write is not judged here.
+    let tab = rig.tab(ConnectionKind::Trino, "SELECT 1");
+    let key = rig.key_of(tab);
+    give_profile(&rig.app.clone(), rig.visual, &key, typed("replica"));
+    for sql in ["SELECT * FROM tpch.tiny.nation", "SELECT * FROM TABLE(sequence(start => 1, stop => 3))"] {
+        assert!(!rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, sql, cx)), "{sql}");
+    }
+    give_profile(&rig.app.clone(), rig.visual, &key, typed(DEVELOPMENT));
+    assert!(!rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, query, cx)));
+}
+
+#[gpui::test]
 fn the_read_only_guard_and_run_current_statement_read_a_line_comment_as_the_server_does(cx: &mut TestAppContext) {
     let mut rig = ExplainRig::new(cx);
     publish_types(&rig.app.clone(), rig.visual, false);
