@@ -3480,7 +3480,7 @@ fn not_installed_driver(entry: PickerEntry, drivers: &DriverAvailability) -> Opt
     entry.kind.filter(|_| entry.needs_download(drivers)).map(kind_label)
 }
 
-/// The mark of a tile whose driver is not installed yet: a muted download arrow. It is
+/// The mark of a tile whose driver is not installed yet: a warning sign. It is
 /// only a hint, not a button (installing is asked for by Next, Test and Save), so a click on it
 /// chooses the tile like a click anywhere else on it. In a tile it sits in the corner of the
 /// tile's box.
@@ -3498,7 +3498,7 @@ fn not_installed_mark(entry: PickerEntry, corner: bool, driver: &'static str) ->
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(gpui::SharedString::from(not_installed_tooltip(driver))).build(window, cx)
         })
-        .child(Icon::empty().path("icons/download.svg").size(px(12.0)).text_color(theme::text_muted()))
+        .child(Icon::empty().path("icons/triangle-alert.svg").size(px(12.0)).text_color(theme::warning()))
 }
 
 fn not_installed_tooltip(driver: &str) -> String {
