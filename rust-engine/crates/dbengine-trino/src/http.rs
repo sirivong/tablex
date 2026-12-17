@@ -855,6 +855,14 @@ impl Client {
         }
     }
 
+    /// The path (and query) of `uri` on the origin the client connected to: where the server we talk to answers for a `nextUri`
+    /// that named another origin (a proxy's view of it). `None` for text that is no address.
+    fn on_own_origin(&self, uri: &str) -> Option<String> {
+        let url = url::Url::parse(uri).ok()?;
+        let query = url.query().map_or(String::new(), |query| format!("?{query}"));
+        Some(format!("{}{}{query}", self.base.trim_end_matches('/'), url.path()))
+    }
+
     /// Cancels the query `uri` belongs to. A query the server no longer has is as good as
     /// cancelled.
     pub(crate) fn delete(&self, uri: &str) -> Result<(), HttpError> {
@@ -1127,7 +1135,11 @@ impl<'a> Cursor<'a> {
         self.accepted |= next.is_some();
         if let (Some(uri), None) = (&next, &error) {
             if let Err(refused) = self.client.check_origin(uri) {
-                // The uri before this one is on our origin (it was checked): stop the query there.
+                // The uri before this one is on our origin (it was checked): stop the query there. The first reply has none, so
+                // the refused address's path is taken to our own origin: the server has the query, and nothing else would stop it.
+                if self.next.is_none() {
+                    self.next = self.client.on_own_origin(uri);
+                }
                 self.cancel();
                 return Err(refused);
             }
@@ -1571,14 +1583,22 @@ mod tests {
     fn a_statement_whose_next_uri_leaves_the_origin_stops_and_sends_nothing_there() {
         // The first reply names another origin: the one request is the POST, and the failure
         // says the server may have the statement.
-        let (base, server) = serve(vec![r#"{"id":"q","nextUri":"http://127.0.0.1:1/v1/statement/executing/q/x/1"}"#.into()]);
+        // The query is then stopped on our own origin (its path, our address), with the credentials sent there only.
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"http://127.0.0.1:1/v1/statement/executing/q/slug/1?a=b"}"#.into(),
+            "STATUS:204:".into(),
+        ]);
         let mut client = client_at(&base);
         client.authorization = Some("Basic YWxpY2U6cHc=".into());
         let error = cursor(&client, "INSERT INTO t VALUES (1)").err().expect("refused");
         assert!(matches!(error, HttpError::Protocol(_)), "{error:?}");
         assert!(error.to_string().contains("process-forwarded"), "{error}");
         assert!(error.outcome_unknown());
-        assert_eq!(server.join().unwrap().len(), 1);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].starts_with("POST /v1/statement"), "{}", requests[0]);
+        assert!(requests[1].starts_with("DELETE /v1/statement/executing/q/slug/1?a=b"), "{}", requests[1]);
+        assert!(requests[1].contains("Basic YWxpY2U6cHc="), "{}", requests[1]);
         // A later reply that names another origin: the previous uri (ours) is deleted, the new one
         // is not touched.
         let (base, server) = serve(vec![
