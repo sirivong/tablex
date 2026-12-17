@@ -168,9 +168,10 @@ until it is mapped (or listed with the reason it is not).
 | `explain_query` | yes | yes | yes | yes | yes | no (plans need `SET SHOWPLAN`) | yes, needs `read_write` and approval (the plan goes to `PLAN_TABLE`) | no (explain tables) | no (the plan is a driver call no tool makes yet) | yes | no | no |
 | `lock_timeout_secs` | yes | yes | no | no | no | no | no | no | no | no | no | no |
 
-On Trino a read is only as safe as the classifier and the denylist: the table functions that hand a text to a data source
-(`TABLE(catalog.system.query(...))`, `raw_query`, the `execute` procedure) are refused at every access level, a `CALL`, `GRANT`,
-`REVOKE`, `CREATE ROLE`, `CREATE CATALOG` and `EXECUTE IMMEDIATE` are dangerous changes, and `USE`, `SET SESSION`, `PREPARE` and `EXECUTE` are session
+On Trino a read is only as safe as the classifier and the allowlist: a table function other than the read-only built-ins
+(`exclude_columns`, `sequence`, `table_changes`) is refused at every access level (`TABLE(catalog.system.query(...))`, `raw_query`,
+`procedure`, `unload`... hand a text or a job to the source behind a catalog), every `CALL`, `GRANT`, `REVOKE`, `CREATE ROLE` and
+`CREATE CATALOG` is a dangerous change, and `USE`, `SET SESSION`, `PREPARE`, `EXECUTE` and `EXECUTE IMMEDIATE` are session
 statements the tools refuse. Give the connection a Trino user whose access control allows only reads.
 
 On SQL Server, Oracle, Db2 and Firebird what reaches beyond the tables is refused at every access level

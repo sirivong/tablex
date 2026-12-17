@@ -330,13 +330,12 @@ fn procedure_danger(kind: ConnectionKind, sql: &str, statement: &[SqlToken], wor
                 )
             })
         }
+        // Every procedure of a catalog is the connector's own code (it changes the table's history, files, the source behind the
+        // catalog), and `system.runtime.kill_query` ends another user's query: none of it is a plain change.
         (ConnectionKind::Trino, "CALL") => {
             let (parts, _) = call_target(sql, statement, 1);
-            let name = parts.last().map(String::as_str)?;
-            // `system.runtime.kill_query` ends another user's query; `execute` runs a text on the source behind the catalog.
-            (parts.iter().any(|part| part == "runtime") || matches!(name, "kill_query" | "execute")).then(|| {
-                format!("`{}` stops queries of the server or runs a text on the data source behind a catalog", parts.join("."))
-            })
+            let name = if parts.is_empty() { "a procedure".to_owned() } else { format!("`{}`", parts.join(".")) };
+            Some(format!("{name} is a procedure of a catalog (it can change data and files the statement does not show, or stop queries of the server)"))
         }
         _ => None,
     }
@@ -471,10 +470,13 @@ mod tests {
             "CALL system.runtime.kill_query(query_id => 'x')",
             "CALL mysql.system.execute(query => 'DROP TABLE t')",
             "call EXECUTE(query => 'x')",
+            "CALL iceberg.system.rollback_to_snapshot('s', 't', 1)",
+            "CALL system.sync_partition_metadata('s', 't', 'FULL')",
+            "call \"hive\".\"system\".\"drop_stats\"('s', 't')",
         ] {
             assert!(danger_of(ConnectionKind::Trino, sql).is_some(), "{sql}");
         }
-        for sql in ["SELECT 1", "CALL iceberg.system.rollback_to_snapshot('s', 't', 1)", "CREATE TABLE roles (a int)", "SELECT current_user"] {
+        for sql in ["SELECT 1", "CREATE TABLE roles (a int)", "SELECT current_user"] {
             assert_eq!(danger_of(ConnectionKind::Trino, sql), None, "{sql}");
         }
     }

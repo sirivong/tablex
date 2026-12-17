@@ -184,11 +184,11 @@ const DB2: &[Pattern] = &["admin_cmd"];
 /// transaction refuses a write); what administers the server is in [`crate::server_sql`].
 const FIREBIRD: &[Pattern] = &["gen_id", "rdb$set_context"];
 
-/// Trino: the table functions that hand a text to the data source behind a catalog (`TABLE(catalog.system.query(query => '...'))`
-/// on the JDBC connectors, BigQuery and Pinot, `raw_query` on Elasticsearch). That text runs on the source as it is, outside
-/// anything the classifier read, and Trino's own read-only transaction is not enforced by every connector, so the driver offers no
-/// read-only run: they are refused. `execute` is the procedure that does the same for a write (`CALL`, a change anyway).
-const TRINO: &[Pattern] = &["query", "raw_query", "execute"];
+/// Trino: a table function (`TABLE(catalog.system.query(query => '...'))`, `procedure`, `unload`, `raw_query`...) is the connectors'
+/// way to hand a text or a job to the source behind a catalog, and runs there outside anything the classifier read, while Trino's own
+/// read-only transaction is not enforced by every connector, so the driver offers no read-only run. An agent may call only the
+/// built-ins that read, whatever the catalog and the case: any other `TABLE(name(` is refused (see [`trino_table_function`]).
+const TRINO_READ_FUNCTIONS: &[&str] = &["exclude_columns", "sequence", "table_changes"];
 
 /// Oracle and Db2 packages (modules) that read or write files, call out to the network, run text or
 /// schedule jobs: any `NAME.` of these, wherever it appears, is refused. `DBMS_*` is refused except
@@ -223,7 +223,8 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         ConnectionKind::Oracle => ORACLE,
         ConnectionKind::Db2 => DB2,
         ConnectionKind::Firebird => FIREBIRD,
-        ConnectionKind::Trino => TRINO,
+        // Judged by `trino_table_function`, an allowlist.
+        ConnectionKind::Trino => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,
@@ -564,6 +565,9 @@ pub fn blocked_function(
             return Some(found);
         }
     }
+    if kind == ConnectionKind::Trino {
+        return trino_table_function(&tokens(sql, options));
+    }
     let patterns = table(kind);
     if patterns.is_empty() {
         return None;
@@ -634,6 +638,34 @@ pub fn blocked_function(
                 name,
                 crate::sanitize::MAX_NAME_CHARS,
             ));
+        }
+    }
+    None
+}
+
+/// Trino: the first `TABLE(<name>(` whose last name part is not one of [`TRINO_READ_FUNCTIONS`] (fails closed: a table function of a
+/// connector that is not known to read is refused). The name may be qualified, quoted or in any case; comments and white space
+/// between the tokens are gone in the token stream. `TABLE(t)` (a table argument) has no `(` after the name and passes.
+fn trino_table_function(tokens: &[Token]) -> Option<String> {
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(token, Token::Word(word) if word.eq_ignore_ascii_case("table")) || tokens.get(index + 1) != Some(&Token::Open) {
+            continue;
+        }
+        let mut at = index + 2;
+        let mut last = None;
+        while let Some(Token::Word(name) | Token::Ident { text: name, .. }) = tokens.get(at) {
+            last = Some(name);
+            at += 1;
+            if tokens.get(at) == Some(&Token::Dot) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        if let (Some(name), Some(Token::Open)) = (last, tokens.get(at)) {
+            if !TRINO_READ_FUNCTIONS.iter().any(|allowed| name.eq_ignore_ascii_case(allowed)) {
+                return Some(crate::sanitize::clean_name(name, crate::sanitize::MAX_NAME_CHARS));
+            }
         }
     }
     None
@@ -1982,6 +2014,42 @@ CREATE TRIGGER items_set_updated_at BEFORE UPDATE ON items FOR EACH ROW EXECUTE 
             ),
             None
         );
+    }
+
+    #[test]
+    fn trino_refuses_every_table_function_but_the_read_only_built_ins() {
+        for sql in [
+            "SELECT * FROM TABLE(sqlserver.system.procedure(query => 'EXECUTE dbo.purge'))",
+            "SELECT * FROM TABLE(hive.system.unload(input => TABLE(t), location => 's3://b/p', format => 'ORC'))",
+            "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM t'))",
+            "SELECT * FROM TABLE(es.system.raw_query(schema => 's', index => 'i', query => '{}'))",
+            "SELECT * FROM TABLE(sqlserver.system.\"PROCEDURE\"(query => 'x'))",
+            "SELECT * FROM TABLE(\"sqlserver\".\"system\".\"Procedure\"(query => 'x'))",
+            "select * from table(PG.SYSTEM.QUERY(query => 'x'))",
+            "SELECT * FROM TABLE /* a */ ( /* b */ pg /* c */ . -- d\n system . /* e */ query /* f */ (query => 'x'))",
+            "SELECT * FROM TABLE(hive . system . unload (input => TABLE(t)))",
+            "SELECT * FROM TABLE(some_future_function(a => 1))",
+            "SELECT * FROM TABLE(query(query => 'x'))",
+            "SELECT * FROM (SELECT 1) JOIN TABLE(pg.system.query(query => 'x')) ON true",
+            "SELECT * FROM TABLE(sequence(start => 1, stop => 3)), TABLE(pg.system.query(query => 'x'))",
+            "SELECT * FROM TABLE(exclude_columns(TABLE(t), descriptor(a))) UNION ALL SELECT * FROM TABLE(pg.system.query(query => 'x'))",
+        ] {
+            assert!(hit(Trino, sql).is_some(), "{sql}");
+        }
+        assert_eq!(hit(Trino, "SELECT * FROM TABLE(pg.system.\"Query\"(query => 'x'))").as_deref(), Some("Query"));
+        for sql in [
+            "SELECT * FROM TABLE(exclude_columns(input => TABLE(t), columns => DESCRIPTOR(a)))",
+            "SELECT * FROM TABLE(system.builtin.EXCLUDE_COLUMNS(TABLE(t), DESCRIPTOR(a)))",
+            "SELECT * FROM TABLE(sequence(start => 1, stop => 5))",
+            "SELECT * FROM TABLE(iceberg.system.table_changes(schema_name => 's', table_name => 't'))",
+            "SELECT * FROM TABLE(\"iceberg\".\"system\".\"table_changes\"(schema_name => 's', table_name => 't'))",
+            "SELECT * FROM TABLE(t)",
+            "SELECT * FROM TABLE(iceberg.s.t)",
+            "SELECT 'TABLE(pg.system.query(x))' /* TABLE(pg.system.query(x)) */, query(1) FROM t",
+            "SELECT query FROM t WHERE execute(1) > 0",
+        ] {
+            assert_eq!(hit(Trino, sql), None, "{sql}");
+        }
     }
 
     #[test]

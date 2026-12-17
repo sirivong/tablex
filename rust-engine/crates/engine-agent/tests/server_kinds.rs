@@ -220,7 +220,10 @@ fn trino_reads_unenforced_asks_for_a_change_and_refuses_what_hands_text_to_a_sou
     for (sql, wanted) in [
         ("SELECT * FROM TABLE(mysql.system.query(query => 'DELETE FROM t'))", "agent.blocked_function"),
         ("CALL system.runtime.kill_query(query_id => 'x', message => 'y')", "agent.dangerous_refused"),
-        ("CALL mysql.system.execute(query => 'DROP TABLE t')", "agent.blocked_function"),
+        ("CALL mysql.system.execute(query => 'DROP TABLE t')", "agent.dangerous_refused"),
+        ("CALL iceberg.system.rollback_to_snapshot('s', 't', 1)", "agent.dangerous_refused"),
+        ("SELECT * FROM TABLE(sqlserver.system.procedure(query => 'EXECUTE dbo.purge'))", "agent.blocked_function"),
+        ("SELECT * FROM TABLE(hive.system.unload(input => TABLE(t), location => 's3://b/p', format => 'ORC'))", "agent.blocked_function"),
         ("GRANT SELECT ON t TO USER bob", "agent.dangerous_refused"),
         ("CREATE CATALOG c USING postgresql WITH (\"connection-url\" = 'x')", "agent.dangerous_refused"),
         ("EXECUTE IMMEDIATE 'DROP TABLE t'", "agent.unsupported"),
@@ -231,6 +234,9 @@ fn trino_reads_unenforced_asks_for_a_change_and_refuses_what_hands_text_to_a_sou
         assert!(outcome.is_error(), "{sql}");
         assert_eq!(code(&outcome), wanted, "{sql}: {}", message(&outcome));
     }
+    // `explain_query` puts EXPLAIN in front: `ANALYZE DELETE` runs the delete, so it is the dangerous change it is.
+    let explain = layer.call("explain_query", query("tr", "ANALYZE DELETE FROM memory.default.t"));
+    assert_eq!(code(&explain), "agent.dangerous_refused", "{}", message(&explain));
     assert_eq!(main.run_count(), 2, "only the read and the approved change reached a server");
     let transaction = layer.call("begin_transaction", json!({"connection_id": "tr"}));
     assert_eq!(code(&transaction), "agent.unsupported", "{}", message(&transaction));
