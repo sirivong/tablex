@@ -9,7 +9,7 @@
 //!
 //! The lists are the ones the app's Process List reads (PostgreSQL `pg_stat_activity`, MySQL and
 //! MariaDB `information_schema.PROCESSLIST`, ClickHouse `system.processes`, SQL Server's session
-//! views, Oracle `v$session`), plus Db2 `MON_GET_CONNECTION` and Firebird `MON$ATTACHMENTS`.
+//! views, Oracle `v$session`), plus Db2 `MON_GET_CONNECTION`, Firebird `MON$ATTACHMENTS` and Trino `system.runtime.queries`.
 
 use crate::error::AgentError;
 use crate::ports::ConnectionKind;
@@ -86,6 +86,8 @@ pub(crate) fn modes(kind: ConnectionKind) -> &'static [KillMode] {
         MongoDb => &[Cancel],
         // `DELETE FROM MON$STATEMENTS` stops the statement of an attachment, `DELETE FROM MON$ATTACHMENTS` ends it.
         Firebird => &[Cancel, Terminate],
+        // `system.runtime.kill_query` stops a query: Trino has no session to end (the client keeps its own).
+        Trino => &[Cancel],
         Sqlite | DuckDb => &[],
     }
 }
@@ -108,6 +110,9 @@ pub(crate) fn literal(name: &str) -> Result<String, AgentError> {
     }
     Ok(format!("'{name}'"))
 }
+
+/// The comment a Trino list starts with, so that its own row is told from the others.
+pub(crate) const TRINO_MARKER: &str = "/*tablex:process-list*/";
 
 /// The statement that lists the sessions of `kind` (at most [`MAX_PROCESSES`] rows are read by the
 /// caller), optionally only those of `database`. `None` for a kind that has no SQL list.
@@ -194,6 +199,19 @@ pub(crate) fn list_sql(kind: ConnectionKind, database: Option<&str>) -> Result<O
                  ON q.MON$ATTACHMENT_ID = a.MON$ATTACHMENT_ID AND q.RN = 1 WHERE a.MON$SYSTEM_FLAG = 0 ORDER BY a.MON$ATTACHMENT_ID"
             )
         }
+        ConnectionKind::Trino => {
+            if database.is_some() {
+                return Err(rejects());
+            }
+            // The queries of the cluster that are not over: a Trino session lives in the client, so a query is what there is to list.
+            // The marker in front of the text tells the statement's own row (a query has no session id to compare).
+            format!(
+                "{TRINO_MARKER} SELECT query_id, COALESCE(\"user\", ''), '', COALESCE(source, ''), state, \
+                 CAST(round(greatest(date_diff('millisecond', created, now()), 0) / 1000.0, 3) AS varchar), '', substr(query, 1, {QUERY_CHARS}), \
+                 CASE WHEN query LIKE '{TRINO_MARKER}%' THEN '1' ELSE '0' END \
+                 FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') ORDER BY created"
+            )
+        }
         ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis => return Ok(None),
     }))
 }
@@ -272,6 +290,14 @@ pub(crate) fn action_sql(kind: ConnectionKind, id: &str, mode: KillMode) -> Resu
                 Err(_) => return Err(AgentError::invalid("`id` is the operation id list_processes shows")),
             };
             serde_json::json!({ "killOp": 1, "op": op }).to_string()
+        }
+        (ConnectionKind::Trino, Cancel) => {
+            // `20261217_071938_02028_psdmq`: letters, digits and `_`.
+            let plain = !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !plain {
+                return Err(AgentError::invalid("`id` is the query id list_processes shows (letters, digits and _)"));
+            }
+            format!("CALL system.runtime.kill_query(query_id => '{id}', message => 'stopped by an agent through tablex')")
         }
         (ConnectionKind::ClickHouse, Cancel) => {
             let plain = !id.is_empty()
@@ -573,6 +599,7 @@ mod tests {
         assert!(list_sql(ConnectionKind::Oracle, Some("x")).is_err());
         assert!(list_sql(ConnectionKind::Db2, Some("x")).is_err());
         assert!(list_sql(ConnectionKind::Firebird, Some("x")).is_err());
+        assert!(list_sql(ConnectionKind::Trino, Some("x")).is_err());
         assert!(list_sql(ConnectionKind::Mssql, Some("x")).unwrap().unwrap().contains("DB_NAME(s.database_id) = 'x'"));
     }
 
@@ -591,6 +618,7 @@ mod tests {
             (Oracle, "12,345", Terminate, "ALTER SYSTEM KILL SESSION '12,345' IMMEDIATE"),
             (ClickHouse, "a1b2-c3.d4:e5_f6", Cancel, "KILL QUERY WHERE query_id = 'a1b2-c3.d4:e5_f6' SYNC"),
             (Firebird, "31", Terminate, "DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = 31 AND MON$ATTACHMENT_ID <> CURRENT_CONNECTION"),
+            (Trino, "20261217_071938_02028_psdmq", Cancel, "CALL system.runtime.kill_query(query_id => '20261217_071938_02028_psdmq', message =>"),
             (Firebird, "31", Cancel, "DELETE FROM MON$STATEMENTS WHERE MON$ATTACHMENT_ID = 31 AND MON$STATE = 1 AND MON$ATTACHMENT_ID <> CURRENT_CONNECTION"),
         ] {
             let sql = action_sql(kind, id, mode).unwrap();
@@ -606,6 +634,8 @@ mod tests {
             (Oracle, "12,3' OR '1'='1"),
             (ClickHouse, "x' OR 1=1 --"),
             (ClickHouse, ""),
+            (Trino, "q' OR 1=1 --"),
+            (Trino, ""),
             (Firebird, "31 OR 1=1"),
             (Firebird, "-1"),
         ] {
@@ -615,6 +645,7 @@ mod tests {
         assert!(action_sql(Mssql, "1", Cancel).is_err());
         assert!(action_sql(ClickHouse, "x", Terminate).is_err());
         assert!(action_sql(Db2, "1", Cancel).is_err());
+        assert!(action_sql(Trino, "q1", Terminate).is_err());
         assert!(modes(Sqlite).is_empty() && modes(DuckDb).is_empty());
     }
 

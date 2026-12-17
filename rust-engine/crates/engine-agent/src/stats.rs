@@ -1,7 +1,7 @@
 //! `server_stats`: one snapshot of the numbers a server shows on its load, per engine, as
 //! `name -> value` with a unit. The sources are the ones the app's Server Dashboard reads
 //! (PostgreSQL `pg_stat_*`, MySQL and MariaDB `SHOW GLOBAL STATUS`, ClickHouse `system.metrics` and
-//! `system.events`, SQL Server `sys.dm_os_performance_counters`, Oracle `v$sysstat`, Db2 `MON_GET_DATABASE`, Firebird the `MON$` tables,
+//! `system.events`, SQL Server `sys.dm_os_performance_counters`, Oracle `v$sysstat`, Db2 `MON_GET_DATABASE`, Firebird the `MON$` tables, Trino `system.runtime`,
 //! Redis `INFO`, MongoDB `serverStatus`). Pure text and parsing; nothing here talks to a server.
 //!
 //! Names say what they are: `*_total` is a counter that only grows since the server started (a
@@ -202,6 +202,19 @@ pub(crate) fn sql(kind: ConnectionKind) -> Option<(&'static str, &'static [(&'st
              UNION ALL SELECT 'rows_deleted_total', CAST(COALESCE(SUM(MON$RECORD_DELETES), 0) AS VARCHAR(40)) FROM MON$RECORD_STATS WHERE MON$STAT_GROUP = 0 \
              UNION ALL SELECT 'memory_bytes', CAST(COALESCE(SUM(MON$MEMORY_USED), 0) AS VARCHAR(40)) FROM MON$MEMORY_USAGE WHERE MON$STAT_GROUP = 0 \
              UNION ALL SELECT 'memory_peak_bytes', CAST(COALESCE(SUM(MON$MAX_MEMORY_USED), 0) AS VARCHAR(40)) FROM MON$MEMORY_USAGE WHERE MON$STAT_GROUP = 0",
+            &[],
+        ),
+        // `system.runtime`: the queries of the cluster by state (a Trino session lives in the client, so queries are what runs) and
+        // its workers. `queries_total` counts those the coordinator still remembers (its history is bounded).
+        ConnectionKind::Trino => (
+            "SELECT 'queries_running', CAST(count(*) AS varchar) FROM system.runtime.queries WHERE state IN ('PLANNING', 'STARTING', 'RUNNING', 'FINISHING') \
+             UNION ALL SELECT 'queries_queued', CAST(count(*) AS varchar) FROM system.runtime.queries WHERE state IN ('QUEUED', 'WAITING_FOR_RESOURCES', 'DISPATCHING') \
+             UNION ALL SELECT 'queries_failed_total', CAST(count(*) AS varchar) FROM system.runtime.queries WHERE state = 'FAILED' \
+             UNION ALL SELECT 'queries_total', CAST(count(*) AS varchar) FROM system.runtime.queries \
+             UNION ALL SELECT 'longest_query_seconds', CAST(COALESCE(max(date_diff('second', created, now())), 0) AS varchar) FROM system.runtime.queries \
+             WHERE state IN ('PLANNING', 'STARTING', 'RUNNING', 'FINISHING') \
+             UNION ALL SELECT 'nodes_active', CAST(count(*) AS varchar) FROM system.runtime.nodes WHERE state = 'active' \
+             UNION ALL SELECT 'nodes_inactive', CAST(count(*) AS varchar) FROM system.runtime.nodes WHERE state <> 'active'",
             &[],
         ),
         _ => return None,

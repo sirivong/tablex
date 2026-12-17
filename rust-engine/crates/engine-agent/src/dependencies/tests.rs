@@ -243,6 +243,9 @@ fn every_sql_dialect_reads_its_own_dependency_catalog() {
     // Firebird names no schema: the place is empty, the names come from `RDB$DEPENDENCIES` and `RDB$TRIGGERS`, trimmed.
     let firebird = sql_of(&subject(ConnectionKind::Firebird, "", "ORDERS"));
     assert!(firebird.contains("RDB$DEPENDENCIES") && firebird.contains("RDB$DEPENDED_ON_NAME = 'ORDERS'") && firebird.contains("RDB$TRIGGERS") && firebird.contains("TRIM(") && firebird.contains("FETCH FIRST"), "{firebird}");
+    // Trino has no dependency catalog: the views of the catalog are searched as text.
+    let trino = sql_of(&subject(ConnectionKind::Trino, "sales", "orders"));
+    assert!(trino.contains("information_schema.views") && trino.contains("lower(view_definition) LIKE lower('%orders%')") && trino.contains("table_schema = 'sales'"), "{trino}");
     let sqlite = sql_of(&subject(ConnectionKind::Sqlite, "main", "orders"));
     assert!(sqlite.contains("sqlite_master") && sqlite.contains("tbl_name = 'orders'"), "{sqlite}");
     let duck = sql_of(&subject(ConnectionKind::DuckDb, "main", "orders"));
@@ -274,7 +277,7 @@ fn a_view_also_asks_what_it_uses_and_a_name_with_a_quote_is_refused_not_spliced(
 
 #[test]
 fn a_column_adds_the_columns_of_the_same_name_as_a_read_that_may_fail_and_the_catalog_views_some_servers_lack_are_optional() {
-    for kind in [ConnectionKind::PostgreSql, ConnectionKind::MySql, ConnectionKind::Sqlite, ConnectionKind::DuckDb, ConnectionKind::ClickHouse, ConnectionKind::Mssql, ConnectionKind::Oracle, ConnectionKind::Db2, ConnectionKind::Firebird] {
+    for kind in [ConnectionKind::PostgreSql, ConnectionKind::MySql, ConnectionKind::Sqlite, ConnectionKind::DuckDb, ConnectionKind::ClickHouse, ConnectionKind::Mssql, ConnectionKind::Oracle, ConnectionKind::Db2, ConnectionKind::Firebird, ConnectionKind::Trino] {
         let with_column = Subject { column: Some("total".into()), ..subject(kind, "s", "orders") };
         let all = queries(&with_column).unwrap();
         let last = all.last().unwrap();

@@ -184,6 +184,12 @@ const DB2: &[Pattern] = &["admin_cmd"];
 /// transaction refuses a write); what administers the server is in [`crate::server_sql`].
 const FIREBIRD: &[Pattern] = &["gen_id", "rdb$set_context"];
 
+/// Trino: the table functions that hand a text to the data source behind a catalog (`TABLE(catalog.system.query(query => '...'))`
+/// on the JDBC connectors, BigQuery and Pinot, `raw_query` on Elasticsearch). That text runs on the source as it is, outside
+/// anything the classifier read, and Trino's own read-only transaction is not enforced by every connector, so the driver offers no
+/// read-only run: they are refused. `execute` is the procedure that does the same for a write (`CALL`, a change anyway).
+const TRINO: &[Pattern] = &["query", "raw_query", "execute"];
+
 /// Oracle and Db2 packages (modules) that read or write files, call out to the network, run text or
 /// schedule jobs: any `NAME.` of these, wherever it appears, is refused. `DBMS_*` is refused except
 /// the packages below, which only compute or read the catalog.
@@ -217,6 +223,7 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         ConnectionKind::Oracle => ORACLE,
         ConnectionKind::Db2 => DB2,
         ConnectionKind::Firebird => FIREBIRD,
+        ConnectionKind::Trino => TRINO,
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,

@@ -34,7 +34,7 @@ struct Fixture {
     ran: Arc<Mutex<Vec<(String, bool, bool)>>>,
 }
 
-const KINDS: [(&str, ConnectionKind); 10] = [
+const KINDS: [(&str, ConnectionKind); 11] = [
     ("pg", ConnectionKind::PostgreSql),
     ("my", ConnectionKind::MySql),
     ("ch", ConnectionKind::ClickHouse),
@@ -42,6 +42,7 @@ const KINDS: [(&str, ConnectionKind); 10] = [
     ("ora", ConnectionKind::Oracle),
     ("db2", ConnectionKind::Db2),
     ("fb", ConnectionKind::Firebird),
+    ("tr", ConnectionKind::Trino),
     ("lite", ConnectionKind::Sqlite),
     ("mongo", ConnectionKind::MongoDb),
     ("redis", ConnectionKind::Redis),
@@ -153,7 +154,7 @@ fn value(outcome: ToolOutcome) -> Value {
 #[test]
 fn the_list_is_a_read_only_sample_with_the_own_session_marked_and_credentials_hidden() {
     let fx = fixture(ApprovalDecision::Approve, AgentAccess::ReadWrite);
-    for id in ["pg", "my", "ch", "ms", "ora", "db2", "fb"] {
+    for id in ["pg", "my", "ch", "ms", "ora", "db2", "fb", "tr"] {
         fx.ran.lock().unwrap().clear();
         let listed = value(fx.layer.call("list_processes", json!({"connection_id": id})));
         assert_eq!(listed["count"], 3, "{id}: {listed}");
@@ -176,7 +177,7 @@ fn the_list_is_a_read_only_sample_with_the_own_session_marked_and_credentials_hi
     fx.ran.lock().unwrap().clear();
     value(fx.layer.call("list_processes", json!({"connection_id": "pg", "database": "app"})));
     assert!(fx.ran.lock().unwrap()[0].0.contains("datname = 'app'"));
-    for id in ["ora", "fb"] {
+    for id in ["ora", "fb", "tr"] {
         let refused = fx.layer.call("list_processes", json!({"connection_id": id, "database": "app"}));
         assert_eq!(code(&refused), "agent.invalid_arguments", "{id}: {}", message(&refused));
     }
@@ -230,6 +231,7 @@ fn a_kill_is_put_to_the_user_and_runs_only_after_a_yes() {
         ("ora", "42,99", "ALTER SYSTEM CANCEL SQL '42,99'", "cancel"),
         ("db2", "42", "FORCE APPLICATION (42)", "terminate"),
         ("fb", "42", "DELETE FROM MON$STATEMENTS WHERE MON$ATTACHMENT_ID = 42 AND MON$STATE = 1 AND MON$ATTACHMENT_ID <> CURRENT_CONNECTION", "cancel"),
+        ("tr", "20261217_071938_02028_psdmq", "CALL system.runtime.kill_query(query_id => '20261217_071938_02028_psdmq'", "cancel"),
     ] {
         fx.ran.lock().unwrap().clear();
         fx.approver.asked.lock().unwrap().clear();
@@ -299,6 +301,8 @@ fn a_mode_the_server_does_not_have_and_an_id_that_is_not_one_are_refused_before_
         ("fb", "42 OR 1=1", None),
         ("fb", "-3", Some("terminate")),
         ("ch", "q-1", Some("terminate")),
+        ("tr", "q-1", Some("terminate")),
+        ("tr", "q' OR 1=1 --", None),
         ("pg", "42; DROP TABLE t", None),
         ("my", "-1", None),
         ("ora", "42", None),

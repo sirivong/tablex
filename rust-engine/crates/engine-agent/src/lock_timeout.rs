@@ -98,7 +98,8 @@ impl LockTimeout {
             | ConnectionKind::Mssql
             | ConnectionKind::Oracle
             | ConnectionKind::Db2
-            | ConnectionKind::Firebird => {
+            | ConnectionKind::Firebird
+            | ConnectionKind::Trino => {
                 return Err(AgentError::Unsupported(format!(
                     "`lock_timeout_secs` is supported on PostgreSQL, MySQL and MariaDB connections only; this connection is {}. Send the call without it",
                     kind.driver_id()

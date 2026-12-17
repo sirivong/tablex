@@ -34,13 +34,15 @@ pub enum ConnectionKind {
     Db2,
     /// Firebird 3 and later (driver id `firebird`).
     Firebird,
+    /// Trino (driver id `trino`): a query engine over catalogs of other systems.
+    Trino,
 }
 
 impl ConnectionKind {
     /// Every kind, in declaration order. The test that walks the app's own connection kinds
     /// (`engine-connect`) maps each of them to one of these, so a kind added to the app cannot be
     /// forgotten here.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::PostgreSql,
         Self::MySql,
         Self::MariaDb,
@@ -53,6 +55,7 @@ impl ConnectionKind {
         Self::Oracle,
         Self::Db2,
         Self::Firebird,
+        Self::Trino,
     ];
 
     pub const fn driver_id(self) -> &'static str {
@@ -69,6 +72,7 @@ impl ConnectionKind {
             Self::Oracle => "oracle",
             Self::Db2 => "db2",
             Self::Firebird => "firebird",
+            Self::Trino => "trino",
         }
     }
 
@@ -86,6 +90,7 @@ impl ConnectionKind {
             "oracle" => Self::Oracle,
             "db2" => Self::Db2,
             "firebird" => Self::Firebird,
+            "trino" => Self::Trino,
             _ => return None,
         })
     }
@@ -102,7 +107,8 @@ impl ConnectionKind {
             | Self::Mssql
             | Self::Oracle
             | Self::Db2
-            | Self::Firebird => Language::Sql,
+            | Self::Firebird
+            | Self::Trino => Language::Sql,
             Self::Redis => Language::Redis,
             Self::MongoDb => Language::Mongo,
         }
@@ -123,13 +129,15 @@ impl ConnectionKind {
             Self::Oracle => SqlLexOptions::oracle(),
             Self::Db2 => SqlLexOptions::db2(),
             Self::Firebird => SqlLexOptions::firebird(),
+            Self::Trino => SqlLexOptions::trino(),
             Self::MongoDb | Self::Redis => return None,
         })
     }
 
     /// The engine keeps a transaction on the one session that began it, so `begin_transaction`
     /// can give an agent a session of its own (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL
-    /// Server, Oracle, Db2, Firebird). ClickHouse, MongoDB and Redis have none that fits.
+    /// Server, Oracle, Db2, Firebird). ClickHouse, MongoDB and Redis have none that fits, nor has Trino (a transaction
+    /// is the client's, and many connectors take none).
     pub const fn supports_transactions(self) -> bool {
         matches!(
             self,
@@ -160,6 +168,7 @@ impl ConnectionKind {
             Self::Oracle => "Oracle",
             Self::Db2 => "Db2",
             Self::Firebird => "Firebird",
+            Self::Trino => "Trino",
         }
     }
 }

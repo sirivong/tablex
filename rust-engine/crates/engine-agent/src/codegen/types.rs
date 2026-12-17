@@ -55,6 +55,12 @@ pub(super) fn wrapped_nullable(raw: &str) -> bool {
 /// The kind of the column type `raw` on a server of `kind`.
 pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     let (text, _) = unwrap_clickhouse(raw);
+    // Trino labels a time zone aware timestamp `(utc)` (shown as an instant) and a type text cannot write back `(read-only)`.
+    let text = if server == ConnectionKind::Trino {
+        text.trim_end().trim_end_matches(" (utc)").trim_end_matches(" (read-only)")
+    } else {
+        text
+    };
     let lower = text.to_ascii_lowercase();
     // ClickHouse `Array(x)`, PostgreSQL / DuckDB `x[]` (also `x[3]`), PostgreSQL's catalog name `_int4`.
     if let Some(inner) = lower.strip_prefix("array(").and_then(|rest| rest.strip_suffix(')')) {
@@ -105,7 +111,7 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
         "bit" if mysql => Kind::Bytes,
         "bit" => Kind::Text,
         "int8" if server == ConnectionKind::ClickHouse => int(8),
-        "tinyint" if mysql => int(8),
+        "tinyint" if mysql || server == ConnectionKind::Trino => int(8),
         "tinyint" => int(16),
         "smallint" | "int2" | "smallserial" | "serial2" | "year" | "int16" | "uint16" => Kind::Int { bits: 16, unsigned: unsigned || base == "uint16" },
         "int" | "integer" | "int4" | "mediumint" | "serial" | "serial4" | "int32" | "uint32" | "pls_integer" | "binary_integer" => {
@@ -132,7 +138,8 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
         "timestamp" | "timestamp without time zone" | "datetime" | "datetime2" | "smalldatetime" | "datetime64" | "timestamp_s" | "timestamp_ms" | "timestamp_ns" => Kind::DateTime,
         "timestamptz" | "timestamp with time zone" | "datetimeoffset" | "timestamp with local time zone" | "timestamp_tz" => Kind::DateTimeTz,
         "uuid" | "uniqueidentifier" => Kind::Uuid,
-        "json" | "jsonb" | "object('json')" | "variant" | "struct" | "map" => Kind::Json,
+        "json" | "jsonb" | "object('json')" | "variant" | "struct" | "map" | "row" => Kind::Json,
+        "ipaddress" => Kind::Text,
         other => {
             // Oracle writes the precision after the name: `timestamp(6) with time zone`.
             if other.starts_with("timestamp") && other.contains("time zone") {
@@ -541,6 +548,15 @@ mod tests {
         assert_eq!(kind("DOUBLE PRECISION", Firebird), Kind::Float64);
         assert_eq!(kind("TIMESTAMP WITH TIME ZONE", Firebird), Kind::DateTimeTz);
         assert_eq!(kind("BOOLEAN", Firebird), Kind::Bool);
+        // Trino: the labels of the driver after the type, the precision before `with time zone`, `row` and `array(..)`.
+        assert_eq!(kind("timestamp(3) with time zone (utc)", Trino), Kind::DateTimeTz);
+        assert_eq!(kind("timestamp(6)", Trino), Kind::DateTime);
+        assert_eq!(kind("decimal(38,2)", Trino), Kind::Decimal);
+        assert_eq!(kind("varchar(20)", Trino), Kind::Text);
+        assert_eq!(kind("tinyint", Trino), Kind::Int { bits: 8, unsigned: false });
+        assert_eq!(kind("row(a bigint, b varchar)", Trino), Kind::Json);
+        assert_eq!(kind("array(bigint)", Trino), Kind::Array(Box::new(Kind::Int { bits: 64, unsigned: false })));
+        assert_eq!(kind("hyperloglog (read-only)", Trino), Kind::Other);
     }
 
     #[test]

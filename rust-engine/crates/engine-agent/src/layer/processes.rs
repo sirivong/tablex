@@ -185,6 +185,7 @@ impl ToolLayer {
             ConnectionKind::Redis => Some("clients, not statements: the `query` is the last command, `seconds` the age of the connection; needs a Redis driver of 0.1.4 or later. On a cluster every node lists its own clients: an `id` is `number@host:port`, and the `own` ones are this call's own connections"),
             ConnectionKind::Db2 => Some("reading the monitoring functions needs the EXECUTE privilege on MON_GET_CONNECTION, SYSIBMADM.MON_CURRENT_SQL and SYSIBMADM.MON_LOCKWAITS and one of DATAACCESS, DBADM, SQLADM or WLMADM; Db2 can only end a session (terminate), not stop its statement"),
             ConnectionKind::Firebird => Some("an attachment is listed with its oldest active statement; an account that is not SYSDBA or the owner of the database sees its own attachments only, and can end only those"),
+            ConnectionKind::Trino => Some("queries, not sessions (a Trino session lives in the client): the queries of the cluster that are not over; seeing other users' queries and stopping them needs the right access control rules"),
             _ => None,
         };
         Ok(ListProcessesResult {
@@ -248,6 +249,7 @@ impl ToolLayer {
                     ConnectionKind::Oracle => Some("needs SELECT_CATALOG_ROLE"),
                     ConnectionKind::Db2 => Some("needs EXECUTE on MON_GET_DATABASE and MON_GET_TRANSACTION_LOG and one of DATAACCESS, DBADM, SQLADM or WLMADM; the counters are totals since the database was activated"),
                     ConnectionKind::Firebird => Some("the counters are totals of the database since its first attachment opened it, and start again when the last one leaves; `transactions_total` counts the transactions started, `oldest_active_transaction_gap` how many started since the oldest active one (a gap that keeps growing is a transaction holding back garbage collection); an account that is not SYSDBA or the owner sees its own attachments only"),
+                    ConnectionKind::Trino => Some("the queries of the cluster by state, as the coordinator remembers them (its history is bounded; this call's own query is among the running ones), and its workers"),
                     _ => None,
                 };
                 (stats::from_rows(kind, map, &result.rows), note)

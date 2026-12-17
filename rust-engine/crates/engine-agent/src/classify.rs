@@ -2539,6 +2539,39 @@ CREATE TRIGGER items_set_updated_at BEFORE UPDATE ON items FOR EACH ROW EXECUTE 
         }
     }
 
+    #[test]
+    fn trino_reads_are_reads_and_calls_changes_and_session_words_are_session_state() {
+        let tr = |sql: &str| classified(ConnectionKind::Trino, sql);
+        for sql in [
+            "SELECT 1",
+            "SHOW CATALOGS",
+            "SHOW CREATE TABLE tpch.tiny.nation",
+            "DESCRIBE tpch.tiny.nation",
+            "EXPLAIN SELECT 1",
+            "WITH x AS (SELECT 1 AS a) SELECT * FROM x",
+            "SELECT * FROM \"tpch\".\"tiny\".\"nation\" /* ; DROP TABLE t */",
+        ] {
+            let class = tr(sql);
+            assert_eq!((class.class, class.session_state, class.danger.clone()), (StatementClass::Read, false, None), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "CALL system.runtime.kill_query(query_id => 'x', message => 'y')",
+            "CREATE TABLE t AS SELECT 1 AS a",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "ANALYZE t",
+            "REFRESH MATERIALIZED VIEW mv",
+        ] {
+            assert_eq!(tr(sql).class, StatementClass::Write, "{sql}");
+        }
+        for sql in ["USE tpch.tiny", "SET SESSION query_max_run_time = '1m'", "RESET SESSION query_max_run_time", "START TRANSACTION", "COMMIT", "PREPARE p FROM SELECT 1", "EXECUTE p", "EXECUTE IMMEDIATE 'SELECT 1'", "DEALLOCATE PREPARE p"] {
+            assert!(tr(sql).session_state, "{sql}");
+        }
+        assert!(tr("EXECUTE IMMEDIATE 'DROP TABLE t'").danger.is_some());
+        // Two statements stay two.
+        assert_eq!(tr("SELECT 1; SELECT 2").statements, 2);
+    }
+
     /// Firebird PSQL: a block with sub-routines and later declarations, an ordinary body, and bodies with a change that needs a look.
     const FB_BLOCK: &str = "EXECUTE BLOCK AS\nDECLARE A INT = 1;\nDECLARE FUNCTION F (X INT) RETURNS INT AS BEGIN RETURN X; END\nDECLARE B INT = 2;\nBEGIN\n  INSERT INTO t VALUES (:A);\n  INSERT INTO t VALUES (F(:B));\nEND";
 

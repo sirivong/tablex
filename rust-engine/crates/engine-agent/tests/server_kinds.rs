@@ -194,6 +194,48 @@ fn firebird_reads_read_only_asks_for_a_change_and_refuses_what_reaches_beyond_th
     assert_eq!(TxControl::Begin.sql_for(ConnectionKind::Firebird), "SET TRANSACTION");
 }
 
+/// Trino has no read-only run (the driver does not offer one), so a read is judged by the classifier and the denylist alone, says
+/// it is not enforced, and the table functions that hand a text to a data source never reach the server.
+#[test]
+fn trino_reads_unenforced_asks_for_a_change_and_refuses_what_hands_text_to_a_source() {
+    let provider = FakeProvider::new();
+    let mut session = FakeSession::new(ConnectionKind::Trino);
+    session.read_only_capable = false;
+    let main = session.arc();
+    provider.with_session("tr", Arc::clone(&main));
+    provider.with_extra_session("tr", FakeSession::new(ConnectionKind::Trino).arc());
+    let catalog = FakeCatalog::new(vec![connection("tr", ConnectionKind::Trino, Some(AgentAccess::ReadWrite))]);
+    let approver = ScriptedApprover::new(ApprovalDecision::Approve, false);
+    let layer = ToolLayer::new(catalog, provider, "test").with_approver(approver.clone()).with_transactions();
+    assert!(!layer.call("open_session", json!({"connection_id": "tr"})).is_error());
+    assert_eq!(ConnectionKind::from_driver_id("trino"), Some(ConnectionKind::Trino));
+    let ToolOutcome::Success(read) = layer.call("execute_query", query("tr", "SELECT a FROM tpch.tiny.nation LIMIT 5")) else {
+        panic!("the read failed")
+    };
+    assert_eq!(read["read_only_enforced"], false);
+    assert!(approver.asked.lock().unwrap().is_empty());
+    // A change is approved first; a CALL is a change, and one that stops queries or runs text on a source is dangerous.
+    assert!(!layer.call("execute_query", query("tr", "INSERT INTO memory.default.t VALUES (1)")).is_error());
+    assert_eq!(approver.asked.lock().unwrap().len(), 1);
+    for (sql, wanted) in [
+        ("SELECT * FROM TABLE(mysql.system.query(query => 'DELETE FROM t'))", "agent.blocked_function"),
+        ("CALL system.runtime.kill_query(query_id => 'x', message => 'y')", "agent.dangerous_refused"),
+        ("CALL mysql.system.execute(query => 'DROP TABLE t')", "agent.blocked_function"),
+        ("GRANT SELECT ON t TO USER bob", "agent.dangerous_refused"),
+        ("CREATE CATALOG c USING postgresql WITH (\"connection-url\" = 'x')", "agent.dangerous_refused"),
+        ("EXECUTE IMMEDIATE 'DROP TABLE t'", "agent.unsupported"),
+        ("USE tpch.tiny", "agent.unsupported"),
+        ("SET SESSION query_max_run_time = '1m'", "agent.unsupported"),
+    ] {
+        let outcome = layer.call("execute_query", query("tr", sql));
+        assert!(outcome.is_error(), "{sql}");
+        assert_eq!(code(&outcome), wanted, "{sql}: {}", message(&outcome));
+    }
+    assert_eq!(main.run_count(), 2, "only the read and the approved change reached a server");
+    let transaction = layer.call("begin_transaction", json!({"connection_id": "tr"}));
+    assert_eq!(code(&transaction), "agent.unsupported", "{}", message(&transaction));
+}
+
 #[test]
 fn explain_is_refused_on_sql_server_and_db2_and_a_change_on_oracle() {
     let fx = fixture(AgentAccess::ReadWrite);

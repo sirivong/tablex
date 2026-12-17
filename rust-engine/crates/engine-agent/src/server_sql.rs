@@ -1,4 +1,4 @@
-//! What an agent may not send to SQL Server, Oracle, Db2 or Firebird without a person looking at it, beyond
+//! What an agent may not send to SQL Server, Oracle, Db2, Firebird or Trino without a person looking at it, beyond
 //! what the drivers' own classifier asks about (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`).
 //!
 //! Those engines have verbs that administer the server, its files, its accounts or its
@@ -181,6 +181,22 @@ const FIREBIRD: &[&[&str]] = &[
     &["SET", "ROLE"],
 ];
 
+/// Trino: accounts, roles and privileges, the catalogs themselves (a dynamic catalog connects the server to a data source with
+/// credentials the statement carries), and text built at run time (`EXECUTE IMMEDIATE`). `CALL` of the procedures that
+/// stop queries or run a text on a data source is judged in [`procedure_danger`].
+const TRINO: &[&[&str]] = &[
+    &["GRANT"],
+    &["REVOKE"],
+    &["DENY"],
+    &["CREATE", "ROLE"],
+    &["DROP", "ROLE"],
+    &["SET", "ROLE"],
+    &["CREATE", "CATALOG"],
+    &["DROP", "CATALOG"],
+    &["ALTER", "SYSTEM"],
+    &["EXECUTE", "IMMEDIATE"],
+];
+
 /// Words that, anywhere in a Firebird text, run code of the server's machine or reach beyond the database: `EXTERNAL` (an
 /// external function or table, `EXECUTE STATEMENT ... ON EXTERNAL DATA SOURCE`, a UDR's `EXTERNAL NAME`) and `ENGINE` (the
 /// plugin a UDR runs on).
@@ -314,6 +330,14 @@ fn procedure_danger(kind: ConnectionKind, sql: &str, statement: &[SqlToken], wor
                 )
             })
         }
+        (ConnectionKind::Trino, "CALL") => {
+            let (parts, _) = call_target(sql, statement, 1);
+            let name = parts.last().map(String::as_str)?;
+            // `system.runtime.kill_query` ends another user's query; `execute` runs a text on the source behind the catalog.
+            (parts.iter().any(|part| part == "runtime") || matches!(name, "kill_query" | "execute")).then(|| {
+                format!("`{}` stops queries of the server or runs a text on the data source behind a catalog", parts.join("."))
+            })
+        }
         _ => None,
     }
 }
@@ -326,6 +350,7 @@ pub fn danger(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Optio
         ConnectionKind::Oracle => ORACLE,
         ConnectionKind::Db2 => DB2,
         ConnectionKind::Firebird => FIREBIRD,
+        ConnectionKind::Trino => TRINO,
         _ => return None,
     };
     let scan = tokens(sql, options);
@@ -429,6 +454,28 @@ mod tests {
             (Db2, "CREATE ROLE r"),
         ] {
             assert!(danger_of(kind, sql).is_some(), "{kind:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn trino_privileges_catalogs_and_calls_that_reach_beyond_the_query_are_dangerous() {
+        for sql in [
+            "GRANT SELECT ON t TO USER bob",
+            "REVOKE SELECT ON t FROM USER bob",
+            "DENY SELECT ON t TO USER bob",
+            "CREATE ROLE r",
+            "SET ROLE ALL",
+            "CREATE CATALOG c USING memory",
+            "DROP CATALOG c",
+            "EXECUTE IMMEDIATE 'DROP TABLE t'",
+            "CALL system.runtime.kill_query(query_id => 'x')",
+            "CALL mysql.system.execute(query => 'DROP TABLE t')",
+            "call EXECUTE(query => 'x')",
+        ] {
+            assert!(danger_of(ConnectionKind::Trino, sql).is_some(), "{sql}");
+        }
+        for sql in ["SELECT 1", "CALL iceberg.system.rollback_to_snapshot('s', 't', 1)", "CREATE TABLE roles (a int)", "SELECT current_user"] {
+            assert_eq!(danger_of(ConnectionKind::Trino, sql), None, "{sql}");
         }
     }
 

@@ -152,6 +152,15 @@ fn blocked_functions_are_refused_at_every_access_level_for_every_dialect() {
             ],
         ),
         (
+            ConnectionKind::Trino,
+            &[
+                "SELECT * FROM TABLE(mysql.system.query(query => 'DELETE FROM t'))",
+                "SELECT * FROM TABLE(system.\"query\"(query => 'SELECT 1'))",
+                "SELECT * FROM TABLE(es.system.raw_query(schema => 's', index => 'i', query => '{}'))",
+                "WITH x AS (SELECT * FROM TABLE(pg.system.query(query => 'x'))) SELECT * FROM x",
+            ],
+        ),
+        (
             ConnectionKind::DuckDb,
             &[
                 "SELECT * FROM read_text('/etc/passwd')",
