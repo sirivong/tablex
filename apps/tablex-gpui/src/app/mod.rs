@@ -1155,6 +1155,7 @@ mod tests {
     include!("tests/live_verify_firebird_3b.rs");
     include!("tests/live_verify_firebird_employee.rs");
     include!("tests/live_verify_firebird_user.rs");
+    include!("tests/live_verify_trino.rs");
     include!("tests/sql_table.rs");
     include!("tests/sql_filter.rs");
     include!("tests/sql_columns.rs");

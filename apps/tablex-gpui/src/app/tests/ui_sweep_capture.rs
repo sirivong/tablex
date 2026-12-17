@@ -453,6 +453,12 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v018b-db2-form", "new-connection", "sample", |c| sweep_v018b_db2_dialog(c, true)),
     ("v018b-db2-sidebar", "connection-tree", "sample", |c| sweep_v018b_db2_sidebar(c, false)),
     ("v018b-db2-palette", "connection-tree", "sample", |c| sweep_v018b_db2_sidebar(c, true)),
+    ("v023-trino-picker", "new-connection", "sample", |c| sweep_v023_trino_dialog(c, false)),
+    ("v023-trino-form", "new-connection", "sample", |c| sweep_v023_trino_dialog(c, true)),
+    ("v023-trino-sidebar", "connection-tree", "sample", sweep_v023_trino_sidebar),
+    ("v023-trino-grid", "result-grid", "populated", sweep_v023_trino_grid),
+    ("v023-trino-explain", "result-grid", "sample", sweep_v023_trino_explain),
+    ("v023-trino-processes", "connection-tree", "sample", sweep_v023_trino_processes),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -5035,6 +5041,154 @@ fn sweep_v018b_db2_sidebar(c: &mut SweepCapture, palette: bool) -> Result<(), St
     c.settle();
     c.type_text("db2");
     c.shot_all(&name)
+}
+
+// ---- 0.1.23: Trino ----
+
+/// The New Connection picker with the Trino tile chosen (Analytics), or the form of a Trino connection with a URL pasted (the Secure switch
+/// and the CA file are on the Connection tab, the session properties under the catalog and schema).
+fn sweep_v023_trino_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile("trino", window, cx));
+    c.settle();
+    let name = c.name.clone();
+    if !form {
+        return c.shot_all(&name);
+    }
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    c.type_text("trino://analyst:s3cret@trino.example.com:8443/iceberg/sales?secure=true&query_max_run_time=5m");
+    c.shot_all(&name)
+}
+
+/// A Trino server in the sidebar: the catalogs under the connection, the schemas of one, the tables, views and materialized views of a schema
+/// and the columns of a table (no keys, indexes or triggers: Trino reports none).
+fn sweep_v023_trino_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{database_child, object_child, object_group_id, schema_child, KindOfObject, LoadedChild, NavigatorState};
+    c.settle();
+    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "iceberg");
+    c.with_app(|this, _, cx| {
+        let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
+        this.saved_connections.insert(
+            0,
+            SavedConnection { id, name: "Trino analytics".into(), uri: "trino://analyst@trino.example.com:8443/iceberg?secure=true".into(), kind: ConnectionKind::Trino, save_password: false, is_pinned: false, disabled: false, ssh_tunnel: false, preset: None },
+        );
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.sync_sidebar_connections(cx);
+        let load = |navigator: &mut NavigatorState, id: &NavigatorNodeId, children: Vec<LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: connection.clone() };
+        load(&mut this.navigator, &root, ["iceberg", "jmx", "memory", "system", "tpch"].iter().map(|name| database_child(&connection, name)).collect());
+        let database_id = NavigatorNodeId::Database { connection: connection.clone(), database: database.into() };
+        load(&mut this.navigator, &database_id, ["information_schema", "marketing", "sales"].iter().map(|name| schema_child(&connection, database, name)).collect());
+        let schema = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: "sales".into() };
+        this.navigator.toggle_expansion(&schema);
+        let objects = |names: &[&str], kind| names.iter().map(|name| object_child(&connection, database, "sales", name, kind)).collect::<Vec<_>>();
+        for (group, children) in [
+            (ObjectGroup::Tables, objects(&["customers", "order_items", "orders"], KindOfObject::Table)),
+            (ObjectGroup::Views, objects(&["big_orders"], KindOfObject::View)),
+            (ObjectGroup::MaterializedViews, objects(&["daily_totals"], KindOfObject::MaterializedView)),
+        ] {
+            load(&mut this.navigator, &object_group_id(&connection, database, "sales", group), children);
+        }
+        let orders = NavigatorNodeId::Object { connection: connection.clone(), database: database.into(), schema: "sales".into(), object: "orders".into() };
+        this.navigator.toggle_expansion(&orders);
+        this.navigator.select_visible(&orders, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The fixture's PostgreSQL connection made a Trino one (the kind decides what Explain, the Process List and the dashboard do).
+fn sweep_make_trino(c: &mut SweepCapture) {
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Trino;
+        saved.name = "Trino analytics".into();
+        saved.uri = "trino://analyst@trino.example.com:8443/iceberg?secure=true".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    c.settle();
+}
+
+/// The rows of a table in a grid of a Trino connection (the fixture's rows: the connection is the only thing made Trino): the statement
+/// is Trino's `LIMIT`, written under its schema, and the editor completes with Trino's vocabulary.
+fn sweep_v023_trino_grid(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_trino(c);
+    c.with_app(|this, _, cx| {
+        if let Some(tab) = this.workspace.active_tab_mut() {
+            tab.database = "iceberg".into();
+            tab.schema = Some("sales".into());
+            tab.collection = "orders".into();
+            tab.title = "orders".into();
+            tab.sql = "SELECT * FROM \"sales\".\"orders\"\nLIMIT 50".into();
+        }
+        cx.notify();
+    });
+    c.settle();
+    c.with_app(|this, window, cx| {
+        let tab = this.workspace.active_tab()?.id;
+        let editor = this.query_editors.by_tab.get(&tab)?.clone();
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        Some(())
+    })
+    .ok_or("the fixture tab has no editor")?;
+    c.key("cmd-a");
+    c.type_text("SELECT * FROM \"sales\".\"orders\" WHERE placed >= DATE '2024-09-01' LIMIT 50");
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The Plan view of a Trino statement (the distributed plan as a real server printed it: its fragments hang below the `RemoteSource`s).
+fn sweep_v023_trino_explain(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_explain_plan(c, crate::connections::ConnectionKind::Trino, engine_plan::ExplainDialect::Trino, "trino/join_estimate.json", 12)
+}
+
+/// A Trino coordinator for the Process List: a report that has run for minutes, a query that waits in the queue, a short one and the app's own.
+struct SweepTrinoServer;
+
+impl crate::app::process_list::ProcessSession for SweepTrinoServer {
+    fn rows(&mut self, _: &str) -> Result<crate::sql_account::catalog::TextRows, crate::sql_account::catalog::ReadError> {
+        let row = |cells: &[&str]| -> Vec<Option<String>> { cells.iter().map(|cell| Some((*cell).to_owned())).collect() };
+        // id, user, state, seconds, application, statement, own.
+        Ok(vec![
+            row(&["20261217_083012_00412_k4mpa", "analyst", "RUNNING", "312.4", "trino-cli", "SELECT c.name, sum(o.total) FROM iceberg.sales.orders o JOIN iceberg.sales.customers c ON c.id = o.customer_id GROUP BY c.name ORDER BY 2 DESC", "false"]),
+            row(&["20261217_083500_00431_k4mpa", "etl", "RUNNING", "14.8", "airflow", "INSERT INTO iceberg.marketing.daily SELECT date_trunc('day', placed), count(*) FROM iceberg.sales.orders GROUP BY 1", "false"]),
+            row(&["20261217_083655_00440_k4mpa", "dashboard", "QUEUED", "3.1", "superset", "SELECT * FROM iceberg.sales.big_orders", "false"]),
+            row(&["20261217_083658_00441_k4mpa", "analyst", "RUNNING", "0.2", "tablex", "/*tablex:process-list*/ SELECT query_id, \"user\", state FROM system.runtime.queries", "true"]),
+        ])
+    }
+
+    fn run(&mut self, _: &str) -> Result<(), crate::sql_account::catalog::ReadError> {
+        Ok(())
+    }
+}
+
+/// The Process List of a Trino server: the queries of the cluster that are not over, each with Cancel Query (no session to end).
+fn sweep_v023_trino_processes(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_trino(c);
+    let name = c.name.clone();
+    c.with_app(|this, window, cx| {
+        this.process_list_injected = Some(Arc::new(|| -> Box<dyn crate::app::process_list::ProcessSession> { Box::new(SweepTrinoServer) })
+            as Arc<crate::app::process_list::InjectedSession>);
+        this.open_process_list(crate::ui_fixture::POSTGRES_ID, window, cx);
+    });
+    for _ in 0..10 {
+        c.settle();
+    }
+    c.shot(&name, c.handle)
 }
 
 // ---- 0.1.21: Firebird ----
