@@ -15,7 +15,6 @@ name = "dbengine_trino"
 
 [dependencies]
 arrow-array = { version = "60", features = ["ffi"] }
-arrow-buffer = "60"
 arrow-schema = "60"
 # Basic authentication and the base64 of `varbinary` cells; ureq already depends on it.
 base64 = "0.22"
