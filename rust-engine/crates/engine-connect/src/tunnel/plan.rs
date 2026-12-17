@@ -89,6 +89,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Oracle => "Oracle",
         ConnectionKind::Db2 => "Db2",
         ConnectionKind::Firebird => "Firebird",
+        ConnectionKind::Trino => "Trino",
     }
 }
 
@@ -207,6 +208,7 @@ impl TunnelPlan {
             ConnectionKind::Oracle => oracle_target(&parts)?,
             ConnectionKind::Db2 => db2_target(&parts)?,
             ConnectionKind::Firebird => firebird_target(&parts)?,
+            ConnectionKind::Trino => trino_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
         };
         Ok(Self {
@@ -237,7 +239,7 @@ impl TunnelPlan {
                 .build(),
             ConnectionKind::Mongodb => rewrite_mongodb(&parts, *address),
             ConnectionKind::Mssql => rewrite_mssql(&parts, *address),
-            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird => parts
+            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino => parts
                 .with_endpoint(&address.ip().to_string(), address.port())
                 .build(),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
@@ -738,6 +740,7 @@ const MSSQL_PORT: u16 = 1433;
 const ORACLE_PORT: u16 = 1521;
 const DB2_PORT: u16 = 50000;
 const FIREBIRD_PORT: u16 = 3050;
+const TRINO_PORT: u16 = 8080;
 
 fn mssql_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if !matches!(parts.scheme, "sqlserver" | "mssql") {
@@ -799,6 +802,19 @@ fn firebird_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     // the forwarded address changes nothing the server or the driver verifies.
     let entry = network_host(parts.single_host(ConnectionKind::Firebird)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(FIREBIRD_PORT)))
+}
+
+fn trino_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
+    if parts.scheme != "trino" {
+        return Err(PlanError::InvalidUri("the scheme is not trino://"));
+    }
+    // The driver checks the server's certificate against the name in the URI, which a tunnel would
+    // change to 127.0.0.1: TLS through a tunnel is refused, as for ClickHouse.
+    if parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "ssl") && is_truthy(&pair.value)) {
+        return Err(PlanError::TlsUnsupported(ConnectionKind::Trino));
+    }
+    let entry = network_host(parts.single_host(ConnectionKind::Trino)?)?;
+    Ok(Endpoint::new(entry.name, entry.port.unwrap_or(TRINO_PORT)))
 }
 
 fn rewrite_mssql(parts: &Parts<'_>, local: SocketAddr) -> String {
@@ -1377,6 +1393,22 @@ mod tests {
             rewritten(ConnectionKind::Firebird, "firebird://u:p@db.example.com//data/a.fdb?role=R"),
             "firebird://u:p@127.0.0.1:40001//data/a.fdb?role=R"
         );
+    }
+
+    // --- Trino ------------------------------------------------------------------------------
+
+    #[test]
+    fn trino_goes_through_a_tunnel_over_plain_http_only() {
+        assert_eq!(target(ConnectionKind::Trino, "trino://u@t.example.com/tpch/sf1"), ("t.example.com".into(), 8080));
+        assert_eq!(target(ConnectionKind::Trino, "trino://u@t.example.com:9090/tpch").1, 9090);
+        assert_eq!(
+            rewritten(ConnectionKind::Trino, "trino://u@t.example.com/tpch/sf1?query_max_run_time=5m"),
+            "trino://u@127.0.0.1:40001/tpch/sf1?query_max_run_time=5m"
+        );
+        assert!(matches!(refusal(ConnectionKind::Trino, "db2://u@h/SAMPLE"), PlanError::InvalidUri(_)));
+        for uri in ["trino://u:p@t.example.com:443/tpch?secure=true", "trino://u@t.example.com/tpch?ssl=1"] {
+            assert_eq!(refusal(ConnectionKind::Trino, uri), PlanError::TlsUnsupported(ConnectionKind::Trino), "{uri}");
+        }
     }
 
     // --- Db2 --------------------------------------------------------------------------------

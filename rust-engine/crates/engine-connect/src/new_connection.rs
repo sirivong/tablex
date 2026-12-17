@@ -67,6 +67,7 @@ pub fn default_tls(kind: ConnectionKind, host: &str, port: Option<u16>) -> Optio
     match kind {
         ConnectionKind::Postgres | ConnectionKind::Mysql | ConnectionKind::Mariadb => Some(Tls::Require),
         ConnectionKind::Clickhouse if matches!(port, Some(8443 | 443)) => Some(Tls::Require),
+        ConnectionKind::Trino if matches!(port, Some(8443 | 443)) => Some(Tls::Require),
         _ => None,
     }
 }
@@ -150,6 +151,7 @@ pub fn address_key(uri: &str) -> String {
         "oracle" => 1521,
         "db2" => 50000,
         "firebird" => 3050,
+        "trino" => 8080,
         _ => 0,
     });
     format!("{host}:{port}")
@@ -334,6 +336,10 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
             (ConnectionKind::Redis, _) => None,
             (ConnectionKind::Clickhouse, Tls::Disable) => None,
             (ConnectionKind::Clickhouse, _) => Some(("secure", "true")),
+            // `require` and `verify_full` both mean HTTPS: the driver checks the certificate against the web roots
+            // (and `ca_cert`), there is no mode that skips the check. A password is sent only over it.
+            (ConnectionKind::Trino, Tls::Disable) => None,
+            (ConnectionKind::Trino, _) => Some(("secure", "true")),
             (ConnectionKind::Mssql, Tls::Disable) => Some(("encrypt", "false")),
             // `require` encrypts without checking the certificate (SQL Server's own default
             // certificate is self-signed); `verify_full` checks it against the OS trust store.
@@ -432,7 +438,7 @@ fn with_default_tls(kind: ConnectionKind, uri: String) -> String {
     let pair = match (default_tls(kind, host, url.port()), kind) {
         (Some(_), ConnectionKind::Postgres) => ("sslmode", "require"),
         (Some(_), ConnectionKind::Mysql | ConnectionKind::Mariadb) => ("ssl-mode", "REQUIRED"),
-        (Some(_), ConnectionKind::Clickhouse) => ("secure", "true"),
+        (Some(_), ConnectionKind::Clickhouse | ConnectionKind::Trino) => ("secure", "true"),
         _ => return uri,
     };
     if chosen {
@@ -497,6 +503,7 @@ mod tests {
             (ConnectionKind::Oracle, "oracle"),
             (ConnectionKind::Db2, "db2"),
             (ConnectionKind::Firebird, "firebird"),
+            (ConnectionKind::Trino, "trino"),
         ] {
             let record = build_record(&fields(kind), ID, 0.0).unwrap();
             assert!(record.uri.starts_with(&format!("{scheme}://app@db.local:5432/shop")), "{}", record.uri);
@@ -519,6 +526,8 @@ mod tests {
         assert!(with(ConnectionKind::Mongodb, Tls::Disable).unwrap().ends_with("?tls=false"));
         assert!(with(ConnectionKind::Redis, Tls::Require).unwrap().starts_with("rediss://"));
         assert!(with(ConnectionKind::Clickhouse, Tls::Require).unwrap().ends_with("?secure=true"));
+        assert!(with(ConnectionKind::Trino, Tls::VerifyFull).unwrap().ends_with("?secure=true"));
+        assert!(!with(ConnectionKind::Trino, Tls::Disable).unwrap().contains("secure"));
         assert!(with(ConnectionKind::Mssql, Tls::Disable).unwrap().ends_with("?encrypt=false"));
         assert!(with(ConnectionKind::Mssql, Tls::Require).unwrap().ends_with("?encrypt=true&trustServerCertificate=true"));
         assert!(with(ConnectionKind::Mssql, Tls::VerifyFull).unwrap().ends_with("?encrypt=true"));
@@ -640,6 +649,8 @@ mod tests {
         assert!(uri(ConnectionKind::Clickhouse, "ch.example.com", Some(8443), None).ends_with("?secure=true"));
         // No TLS convention fits these: the driver's default stays.
         assert!(!uri(ConnectionKind::Clickhouse, "ch.example.com", Some(8123), None).contains("secure"));
+        assert!(uri(ConnectionKind::Trino, "trino.example.com", Some(443), None).ends_with("?secure=true"));
+        assert!(!uri(ConnectionKind::Trino, "trino.example.com", Some(8080), None).contains("secure"));
         assert!(uri(ConnectionKind::Redis, "cache.example.com", None, None).starts_with("redis://"));
         assert!(!uri(ConnectionKind::Mongodb, "db.example.com", None, None).contains("tls"));
         for local in ["localhost", "LOCALHOST", "127.0.0.1", "127.9.9.9", "[::1]"] {

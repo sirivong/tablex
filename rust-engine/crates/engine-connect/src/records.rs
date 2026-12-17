@@ -21,6 +21,7 @@ pub const DB_TYPE_MSSQL: &str = "mssql";
 pub const DB_TYPE_ORACLE: &str = "oracle";
 pub const DB_TYPE_DB2: &str = "db2";
 pub const DB_TYPE_FIREBIRD: &str = "firebird";
+pub const DB_TYPE_TRINO: &str = "trino";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -61,12 +62,13 @@ pub enum ConnectionKind {
     Oracle,
     Db2,
     Firebird,
+    Trino,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -79,6 +81,7 @@ impl ConnectionKind {
         Self::Oracle,
         Self::Db2,
         Self::Firebird,
+        Self::Trino,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -95,6 +98,7 @@ impl ConnectionKind {
             DB_TYPE_ORACLE => Some(Self::Oracle),
             DB_TYPE_DB2 => Some(Self::Db2),
             DB_TYPE_FIREBIRD => Some(Self::Firebird),
+            DB_TYPE_TRINO => Some(Self::Trino),
             _ => None,
         }
     }
@@ -114,6 +118,7 @@ impl ConnectionKind {
             Self::Oracle => "oracle",
             Self::Db2 => "db2",
             Self::Firebird => "firebird",
+            Self::Trino => "trino",
         }
     }
 
@@ -134,6 +139,7 @@ impl ConnectionKind {
             Self::Oracle => DB_TYPE_ORACLE,
             Self::Db2 => DB_TYPE_DB2,
             Self::Firebird => DB_TYPE_FIREBIRD,
+            Self::Trino => DB_TYPE_TRINO,
         }
     }
 
@@ -152,6 +158,7 @@ impl ConnectionKind {
                 | Self::Oracle
                 | Self::Db2
                 | Self::Firebird
+                | Self::Trino
         )
     }
 
@@ -162,9 +169,10 @@ impl ConnectionKind {
     }
 
     /// `false` when a staged batch can be left half-applied after a failure
-    /// (ClickHouse has no transactions), which the Apply dialog must say.
+    /// (ClickHouse has no transactions, Trino has none a driver can count on across connectors),
+    /// which the Apply dialog must say.
     pub fn applies_batches_atomically(&self) -> bool {
-        !matches!(self, Self::Clickhouse)
+        !matches!(self, Self::Clickhouse | Self::Trino)
     }
 }
 
@@ -1037,6 +1045,7 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Oracle => scheme == "oracle",
         ConnectionKind::Db2 => scheme == "db2",
         ConnectionKind::Firebird => scheme == "firebird",
+        ConnectionKind::Trino => scheme == "trino",
     };
     if !scheme_ok {
         return Err(format!(
@@ -1365,7 +1374,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 18] = [
+const URI_MARKERS: [&str; 19] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1382,6 +1391,7 @@ const URI_MARKERS: [&str; 18] = [
     "oracle://",
     "db2://",
     "firebird://",
+    "trino://",
     "http://",
     "https://",
 ];

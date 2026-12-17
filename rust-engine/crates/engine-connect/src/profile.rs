@@ -2269,6 +2269,8 @@ mod tests {
             ("firebird://SYSDBA:pw@db.internal:3050//var/lib/firebird/data/ledger.fdb", Some("db.internal:3050/ledger.fdb")),
             ("firebird://SYSDBA@db.internal/C:%5Cdata%5Capp.fdb", Some("db.internal/app.fdb")),
             ("firebird://SYSDBA@db.internal/employee", Some("db.internal/employee")),
+            // Trino: the catalog, not the schema.
+            ("trino://u:pw@trino.internal:8443/iceberg/sales?secure=true", Some("trino.internal:8443/iceberg")),
             ("sqlite:///var/data/app.db", None),
             ("SQLITE:///x.db", None),
             ("not a uri", None),
@@ -2966,11 +2968,12 @@ mod tests {
                 | ConnectionKind::Mssql
                 | ConnectionKind::Oracle
                 | ConnectionKind::Db2
-                | ConnectionKind::Firebird => engine_agent::Language::Sql,
+                | ConnectionKind::Firebird
+                | ConnectionKind::Trino => engine_agent::Language::Sql,
             }
         }
         let settings = ProfileSettings::default();
-        assert_eq!(ConnectionKind::ALL.len(), 12);
+        assert_eq!(ConnectionKind::ALL.len(), 13);
         for kind in ConnectionKind::ALL {
             let unsupported = NOT_SERVED_BY_AGENTS.iter().find(|(listed, _)| *listed == kind);
             let mapped = engine_agent::ConnectionKind::from_driver_id(kind.driver_id());
