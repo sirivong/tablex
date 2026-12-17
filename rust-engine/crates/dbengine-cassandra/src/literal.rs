@@ -201,7 +201,8 @@ fn zone_offset(text: &str) -> Option<i64> {
     };
     let (hours, minutes) = match rest.split_once(':') {
         Some((hours, minutes)) => (small(hours, 2)?, small(minutes, 2)?),
-        None if rest.len() == 4 => (small(&rest[..2], 2)?, small(&rest[2..], 2)?),
+        // `get`, not a slice: a byte index inside a multi-byte character is not a boundary.
+        None if rest.len() == 4 => (small(rest.get(..2)?, 2)?, small(rest.get(2..)?, 2)?),
         None => (small(rest, 2)?, 0),
     };
     (hours <= 18 && minutes <= 59).then(|| sign * (i64::from(hours) * 3600 + i64::from(minutes) * 60))
@@ -429,6 +430,16 @@ mod tests {
         assert_eq!(refused("timestamp", json!("2024-02-29T23:59:59 Europe/Vienna")).0, "mutation.invalid_value");
         assert_eq!(refused("timestamp", json!("yesterday")).0, "mutation.invalid_value");
         assert_eq!(refused("timestamp", json!(5)).0, "mutation.invalid_value");
+    }
+
+    #[test]
+    fn a_zone_with_a_multi_byte_character_is_refused_not_a_panic() {
+        // Byte 2 of the zone text falls inside the character: a slice there would panic.
+        for zone in ["+a\u{e9}1", "+\u{e9}12", "-1\u{e9}1", "+\u{e9}\u{e9}", "+12\u{e9}", "+\u{1F600}"] {
+            let text = format!("2024-01-01T00:00:00{zone}");
+            assert_eq!(refused("timestamp", json!(text)).0, "mutation.invalid_value", "{zone}");
+        }
+        assert_eq!(ok("timestamp", json!("2024-01-01T00:00:00+0100")), "1704063600000");
     }
 
     #[test]
