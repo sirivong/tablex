@@ -27,8 +27,9 @@
 //!   either case. A key may address a row an earlier change of the same batch inserts. When the
 //!   connector reports how many rows a write changed, that count is checked again afterwards.
 //!   **The window**: another client can change the table between the count and the write; a key that
-//!   then matches two rows changes both (and is reported as `mutation.identity_not_unique`, with
-//!   that said in the message).
+//!   then matches two rows changes both. That is reported as `mutation.commit_unknown` (in a batch,
+//!   the change is under `unknown`): the write is done, so the app must reload, and the message says
+//!   the key matched N rows and all of them were changed.
 //! * **Inserts** of consecutive changes with the same columns are one multi-row `INSERT`
 //!   (Trino pays a round trip per statement); an empty `values` is refused (`mutation.unsupported`:
 //!   Trino has no `DEFAULT VALUES`).
@@ -294,6 +295,12 @@ struct Stop {
     error: BackendError,
     /// The server may have applied the stage.
     unknown: bool,
+    /// The stage was never sent (a cancel before the statement went out): it is not attempted,
+    /// not failed.
+    unsent: bool,
+    /// The stage is known to be applied (more widely than asked): `unknown` for the app, which
+    /// must reload, but the message does not say "may have".
+    applied: bool,
 }
 
 impl Stop {
@@ -301,14 +308,50 @@ impl Stop {
         Self {
             error,
             unknown: false,
+            unsent: false,
+            applied: false,
+        }
+    }
+
+    /// A cancel that was seen before the statement was sent: nothing was written.
+    fn unsent() -> Self {
+        Self {
+            unsent: true,
+            ..Self::refused(BackendError::with_code(
+                codes::MUTATION_CANCELLED,
+                "operation cancelled",
+            ))
+        }
+    }
+
+    /// A key that matched `written` rows when the change ran: all of them were changed.
+    fn widened(written: u64) -> Self {
+        Self {
+            unknown: true,
+            applied: true,
+            ..Self::refused(BackendError::with_code(
+                codes::MUTATION_IDENTITY_NOT_UNIQUE,
+                format!(
+                    "the key matched {written} rows when the change ran, and the change was applied \
+                     to all {written} of them, not one: reload the table"
+                ),
+            ))
+        }
+    }
+
+    /// The connection is lost as far as the app is concerned.
+    fn lost(error: BackendError) -> Self {
+        Self {
+            unknown: true,
+            ..Self::refused(error)
         }
     }
 
     fn of(error: HttpError, cancel_requested: bool) -> Self {
         let unknown = error.outcome_unknown() || cancel_requested;
         Self {
-            error: error.into_backend(Area::Mutation, cancel_requested),
             unknown,
+            ..Self::refused(error.into_backend(Area::Mutation, cancel_requested))
         }
     }
 }
@@ -332,12 +375,18 @@ fn partial_error(
             .join(", ")
     };
     applied.sort_unstable();
-    let (failed, unknown): (&[usize], &[usize]) = if stop.unknown {
-        (&[], here)
+    // A stage that was never sent is not attempted, with the ones after it.
+    let not_attempted: Vec<usize> = if stop.unsent {
+        here.iter().chain(later).copied().collect()
     } else {
-        (here, &[])
+        later.to_vec()
     };
-    let what = if stop.unknown {
+    let (failed, unknown): (&[usize], &[usize]) = match (stop.unsent, stop.unknown) {
+        (true, _) => (&[], &[]),
+        (false, true) => (&[], here),
+        (false, false) => (here, &[]),
+    };
+    let what = if stop.unknown && !stop.applied {
         "the outcome of the changes (the server may have applied them)"
     } else {
         "the changes"
@@ -353,7 +402,7 @@ fn partial_error(
             list(&applied),
             list(failed),
             list(unknown),
-            list(later),
+            list(&not_attempted),
         ),
     )
 }
@@ -364,11 +413,27 @@ struct Done {
     update: Option<Update>,
 }
 
+/// Why [`run`] failed.
+struct RunError {
+    error: HttpError,
+    /// The statement went out. `false`: a cancel was seen first, nothing was sent.
+    sent: bool,
+}
+
+impl From<HttpError> for RunError {
+    fn from(error: HttpError) -> Self {
+        Self { error, sent: true }
+    }
+}
+
 /// Runs `sql` in the user's session and waits for it to end.
-fn run(connection: &TrConnection, active: &Active<'_, '_>, sql: &str) -> Result<Done, HttpError> {
+fn run(connection: &TrConnection, active: &Active<'_, '_>, sql: &str) -> Result<Done, RunError> {
     let _mark = connection.inflight.begin(active.operation_id());
     if active.cancel_requested() {
-        return Err(HttpError::cancelled());
+        return Err(RunError {
+            error: HttpError::cancelled(),
+            sent: false,
+        });
     }
     let state = active.state.borrow().clone();
     let mut cursor = Cursor::start(
@@ -383,7 +448,7 @@ fn run(connection: &TrConnection, active: &Active<'_, '_>, sql: &str) -> Result<
     loop {
         if active.cancel_requested() {
             cursor.cancel();
-            return Err(HttpError::cancelled());
+            return Err(HttpError::cancelled().into());
         }
         if let Some(data) = cursor.data() {
             let page: Vec<Vec<Value>> = serde_json::from_str(data)
@@ -410,12 +475,10 @@ fn count_of(done: &Done) -> Option<u64> {
 
 /// Runs one stage; `Ok` when its rows are written.
 fn run_stage(connection: &TrConnection, active: &Active<'_, '_>, stage: &Stage) -> Result<(), Stop> {
-    let fail = |error: HttpError| match connection.abandoned(Area::Mutation) {
-        Some(lost) => Stop {
-            error: lost,
-            unknown: true,
-        },
-        None => Stop::of(error, active.cancel_requested()),
+    let fail = |failure: RunError| match connection.abandoned(Area::Mutation) {
+        Some(lost) => Stop::lost(lost),
+        None if !failure.sent => Stop::unsent(),
+        None => Stop::of(failure.error, active.cancel_requested()),
     };
     let done = run(connection, active, &stage.sql).map_err(fail)?;
     match done.update.and_then(|update| update.count) {
@@ -423,14 +486,7 @@ fn run_stage(connection: &TrConnection, active: &Active<'_, '_>, stage: &Stage) 
             codes::MUTATION_NO_ROWS_AFFECTED,
             "the statement changed no row",
         ))),
-        Some(written) if stage.by_key && written > 1 => Err(Stop {
-            error: BackendError::with_code(
-                codes::MUTATION_IDENTITY_NOT_UNIQUE,
-                format!("the key matched {written} rows when the change ran; all of them were changed"),
-            ),
-            // Applied, more widely than asked: the app must reload.
-            unknown: true,
-        }),
+        Some(written) if stage.by_key && written > 1 => Err(Stop::widened(written)),
         _ => Ok(()),
     }
 }
@@ -585,10 +641,12 @@ pub(crate) fn mutate(
     // The keys are counted in the user's session, so rows of the user's own transaction count.
     let count = |key: &Map<String, Value>| -> Result<u64, BackendError> {
         let sql = format!("SELECT count(*) FROM {table_sql} WHERE {}", predicate(key, &table)?);
-        let done = run(connection, &active, &sql).map_err(|error| {
-            connection
-                .abandoned(Area::Mutation)
-                .unwrap_or_else(|| error.into_backend(Area::Mutation, active.cancel_requested()))
+        let done = run(connection, &active, &sql).map_err(|failure| {
+            connection.abandoned(Area::Mutation).unwrap_or_else(|| {
+                failure
+                    .error
+                    .into_backend(Area::Mutation, active.cancel_requested())
+            })
         })?;
         count_of(&done).ok_or_else(|| {
             BackendError::with_code(codes::MUTATION_FAILED, "the number of rows a key matches is unreadable")
@@ -604,10 +662,7 @@ pub(crate) fn mutate(
                 .collect()
         };
         let stop = if active.cancel_requested() {
-            Stop::refused(BackendError::with_code(
-                codes::MUTATION_CANCELLED,
-                "operation cancelled",
-            ))
+            Stop::unsent()
         } else {
             match run_stage(connection, &active, stage) {
                 Ok(()) => {
@@ -623,7 +678,11 @@ pub(crate) fn mutate(
             (_, true, false) => stop.error,
             (false, true, true) => BackendError::with_code(
                 codes::MUTATION_COMMIT_UNKNOWN,
-                format!("{}; the server may have applied the change", stop.error.message),
+                if stop.applied {
+                    stop.error.message
+                } else {
+                    format!("{}; the server may have applied the change", stop.error.message)
+                },
             ),
             _ => partial_error(&plan.table, &stop, applied, &stage.changes, &later()),
         });
@@ -761,13 +820,27 @@ mod tests {
         assert_eq!(error.code.as_deref(), Some("mutation.partially_applied"));
         assert!(error.message.ends_with("applied: [0, 1, 2]; failed: [3, 4]; unknown: []; not attempted: [5, 6]"), "{}", error.message);
         assert!(error.message.contains("boom (X)") && error.message.contains("NOT rolled back"), "{}", error.message);
-        let unknown = Stop {
-            error: BackendError::with_code("mutation.failed", "connection reset"),
-            unknown: true,
-        };
+        let unknown = Stop::lost(BackendError::with_code("mutation.failed", "connection reset"));
         let error = partial_error("items", &unknown, Vec::new(), &[0], &[1]);
         assert!(error.message.ends_with("applied: []; failed: []; unknown: [0]; not attempted: [1]"), "{}", error.message);
         assert!(error.message.contains("may have applied"), "{}", error.message);
+        // A cancel seen before the statement went out: not attempted, never failed or unknown.
+        let error = partial_error("items", &Stop::unsent(), vec![0], &[1, 2], &[3]);
+        assert!(error.message.ends_with("applied: [0]; failed: []; unknown: []; not attempted: [1, 2, 3]"), "{}", error.message);
+        assert!(error.message.contains("operation cancelled"), "{}", error.message);
+        assert!(!Stop::unsent().unknown);
+        assert_eq!(Stop::unsent().error.code.as_deref(), Some("mutation.cancelled"));
+    }
+
+    #[test]
+    fn a_key_that_matched_several_rows_says_so_and_all_were_changed() {
+        let stop = Stop::widened(3);
+        assert!(stop.unknown && stop.applied && !stop.unsent);
+        assert!(stop.error.message.contains("matched 3 rows") && stop.error.message.contains("all 3"), "{}", stop.error.message);
+        // In a batch the change is `unknown` (applied), and the message is not "may have".
+        let error = partial_error("items", &stop, vec![0], &[1], &[2]);
+        assert!(error.message.ends_with("applied: [0]; failed: []; unknown: [1]; not attempted: [2]"), "{}", error.message);
+        assert!(error.message.contains("matched 3 rows") && !error.message.contains("may have applied"), "{}", error.message);
     }
 
     #[test]
@@ -784,6 +857,13 @@ mod tests {
         assert_eq!(refusal.error.code.as_deref(), Some("mutation.unsupported"));
         let reset = Stop::of(HttpError::Stream("reset".into()), false);
         assert!(reset.unknown);
+        // A reply after the statement was accepted that cannot be used: the server may have run it.
+        let http = |status, accepted| HttpError::Http { status, message: "HTTP".into(), accepted };
+        assert!(Stop::of(http(500, true), false).unknown);
+        assert!(Stop::of(http(401, true), false).unknown);
+        assert!(!Stop::of(http(500, false), false).unknown);
+        assert!(!Stop::of(http(401, false), false).unknown);
+        assert!(Stop::of(HttpError::Protocol("not a result".into()), false).unknown);
         let cancelled = Stop::of(HttpError::cancelled(), true);
         assert!(cancelled.unknown);
         assert_eq!(cancelled.error.code.as_deref(), Some("mutation.cancelled"));
