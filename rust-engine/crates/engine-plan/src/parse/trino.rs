@@ -104,7 +104,7 @@ fn node(o: &Map<String, Value>) -> PlanNode {
     }
     let estimate = o.get("estimates").and_then(Value::as_array).and_then(|estimates| estimates.last()).and_then(Value::as_object);
     let est_rows = estimate.and_then(|estimate| field_number(estimate, "outputRowCount"));
-    for (key, name) in [("outputSizeInBytes", "output_size_bytes"), ("cpuCost", "cpu_cost"), ("memoryCost", "memory_cost"), ("networkCost", "network_cost")] {
+    for (key, name) in [("outputSizeInBytes", "output_bytes"), ("cpuCost", "cpu_cost"), ("memoryCost", "memory_cost"), ("networkCost", "network_cost")] {
         if let Some(value) = estimate.and_then(|estimate| field_number(estimate, key)) {
             props.push((name.to_owned(), value.to_string()));
         }
