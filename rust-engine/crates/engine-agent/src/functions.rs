@@ -225,6 +225,9 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         ConnectionKind::Firebird => FIREBIRD,
         // Judged by `trino_table_function`, an allowlist.
         ConnectionKind::Trino => &[],
+        // CQL has no function that reaches a file or another server; a user-defined function is code a `CREATE FUNCTION` makes
+        // (judged by `server_sql`).
+        ConnectionKind::Cassandra => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,

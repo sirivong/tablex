@@ -88,7 +88,8 @@ pub(crate) fn modes(kind: ConnectionKind) -> &'static [KillMode] {
         Firebird => &[Cancel, Terminate],
         // `system.runtime.kill_query` stops a query: Trino has no session to end (the client keeps its own).
         Trino => &[Cancel],
-        Sqlite | DuckDb => &[],
+        // No portable list of running statements, and no statement that stops one (see `not_applicable`).
+        Sqlite | DuckDb | Cassandra => &[],
     }
 }
 
@@ -98,6 +99,9 @@ pub(crate) fn not_applicable(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Sqlite | ConnectionKind::DuckDb => {
             Some("SQLite and DuckDB run inside the process that opened them: there is no server with other sessions")
         }
+        ConnectionKind::Cassandra => Some(
+            "Cassandra and ScyllaDB have no list of running statements that CQL can read on every version, and no statement that stops one: a node's own tools (nodetool) do that",
+        ),
         _ => None,
     }
 }
@@ -212,7 +216,9 @@ pub(crate) fn list_sql(kind: ConnectionKind, database: Option<&str>) -> Result<O
                  FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') ORDER BY created"
             )
         }
-        ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis => return Ok(None),
+        ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra => {
+            return Ok(None)
+        }
     }))
 }
 
@@ -564,9 +570,9 @@ mod tests {
     fn every_sql_engine_has_a_list_that_answers_nine_columns_and_the_others_say_why() {
         for kind in ConnectionKind::ALL {
             let sql = list_sql(kind, None).unwrap();
-            let sql_engine = !matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis);
+            let sql_engine = !matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra);
             assert_eq!(sql.is_some(), sql_engine, "{kind:?}");
-            if matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb) {
+            if matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::Cassandra) {
                 assert!(not_applicable(kind).is_some());
             }
             // Nine selected expressions: eight commas at the top level of the select list.

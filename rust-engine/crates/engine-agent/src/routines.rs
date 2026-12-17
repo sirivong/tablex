@@ -426,6 +426,9 @@ pub fn split(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Split 
     }
     let classification = classify(sql, options);
     let ranges: Vec<Range<usize>> = classification.statements.iter().map(|statement| statement.range.clone()).collect();
+    if kind == ConnectionKind::Cassandra {
+        return Split { ranges: cql_batches(sql, ranges, options), refused: None };
+    }
     if !matches!(kind, ConnectionKind::MySql | ConnectionKind::MariaDb)
         || ranges.len() < 2
         || !sql.to_ascii_lowercase().contains("begin")
@@ -472,6 +475,42 @@ pub fn split(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Split 
         Split { ranges: merged, refused: None }
     } else {
         Split { ranges, refused: None }
+    }
+}
+
+/// Cassandra: a `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` is one statement (the driver runs it as one), so its `;` are
+/// not split points. A batch that is never closed is left split.
+fn cql_batches(sql: &str, ranges: Vec<Range<usize>>, options: &SqlLexOptions) -> Vec<Range<usize>> {
+    let scan = tokens(sql, options);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    let mut open: Option<usize> = None;
+    for (index, range) in ranges.iter().enumerate() {
+        let own = within(&scan.tokens, range);
+        let first = word(sql, own, 0);
+        let second = word(sql, own, 1);
+        let third = word(sql, own, 2);
+        match open {
+            None => {
+                merged.push(range.clone());
+                let batch = second.as_deref() == Some("BATCH") || (matches!(second.as_deref(), Some("UNLOGGED" | "COUNTER")) && third.as_deref() == Some("BATCH"));
+                if first.as_deref() == Some("BEGIN") && batch {
+                    open = Some(index);
+                }
+            }
+            Some(_) => {
+                if let Some(last) = merged.last_mut() {
+                    last.end = range.end;
+                }
+                if first.as_deref() == Some("APPLY") && second.as_deref() == Some("BATCH") {
+                    open = None;
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        ranges
+    } else {
+        merged
     }
 }
 

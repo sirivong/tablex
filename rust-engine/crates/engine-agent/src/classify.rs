@@ -172,20 +172,27 @@ pub fn classify_sql(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) ->
     // an anonymous block of statements that runs now: it is judged by what it holds ([`routines::danger`]), like any other write.
     let session_state = (SQL_SESSION_WORDS.contains(&first_word.as_str())
         && !(kind == ConnectionKind::Mssql && first_word == "EXECUTE")
-        && !(first_word == "EXECUTE" && is_execute_block(sql, kind, options)))
+        && !(first_word == "EXECUTE" && is_execute_block(sql, kind, options))
+        // CQL's `BEGIN BATCH` is one write, not a transaction.
+        && !(first_word == "BEGIN" && cql_batch(sql, kind, options)))
         || (matches!(kind, ConnectionKind::MySql | ConnectionKind::MariaDb)
             && assigns_user_variable(sql, options))
         || crate::server_sql::changes_session(sql, kind, options);
     // Oracle's `EXPLAIN PLAN FOR` writes its plan into `PLAN_TABLE`: a change, never a read.
     let class = if kind == ConnectionKind::Oracle && verb == "EXPLAIN" {
         StatementClass::Write
-    } else if classification.pageable || wraps_a_read(sql, &classification, options) {
+    } else if classification.pageable
+        || wraps_a_read(sql, &classification, options)
+        || (classification.statements.len() == 1 && cql_list(sql, kind, options))
+    {
         StatementClass::Read
     } else {
         StatementClass::Write
     };
     let schema = class == StatementClass::Write
-        && classification.statements.iter().any(|statement| !changes_data_only(sql, statement));
+        && classification.statements.iter().any(|statement| {
+            !changes_data_only(sql, statement) && !(kind == ConnectionKind::Cassandra && cql_batch_frame(sql, statement, options))
+        });
     Classified {
         statements: split.ranges.len(),
         class,
@@ -209,6 +216,49 @@ fn is_execute_block(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) ->
     let word = |token: SqlToken, name: &str| token.kind == SqlTokenKind::Word && sql[token.range].eq_ignore_ascii_case(name);
     let mut tokens = engine_driver_kit::sql::token_iter(sql, options);
     kind == ConnectionKind::Firebird && tokens.next().is_some_and(|token| word(token, "EXECUTE")) && tokens.next().is_some_and(|token| word(token, "BLOCK"))
+}
+
+/// Cassandra: the text starts with `BEGIN [UNLOGGED | COUNTER] BATCH`.
+fn cql_batch(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> bool {
+    if kind != ConnectionKind::Cassandra {
+        return false;
+    }
+    let words: Vec<String> = engine_driver_kit::sql::token_iter(sql, options)
+        .filter(|token| token.kind == SqlTokenKind::Word)
+        .take(3)
+        .map(|token| sql[token.range].to_ascii_uppercase())
+        .collect();
+    let at = match words.get(1).map(String::as_str) {
+        Some("UNLOGGED" | "COUNTER") => 2,
+        _ => 1,
+    };
+    words.first().map(String::as_str) == Some("BEGIN") && words.get(at).map(String::as_str) == Some("BATCH")
+}
+
+/// Cassandra: a piece of a batch that is no statement of its own, `BEGIN ... BATCH` or `APPLY BATCH`.
+fn cql_batch_frame(sql: &str, statement: &engine_driver_kit::sql::Statement, options: &SqlLexOptions) -> bool {
+    let text = &sql[statement.range.clone()];
+    match statement.keyword {
+        Some(Keyword::Begin) => cql_batch(text, ConnectionKind::Cassandra, options),
+        Some(Keyword::Other) => statement.keyword_range.clone().is_some_and(|range| sql[range].eq_ignore_ascii_case("APPLY")),
+        _ => false,
+    }
+}
+
+/// Cassandra: `LIST ROLES`, `LIST USERS`, `LIST [ALL] PERMISSIONS`, which only read the system's accounts and grants.
+fn cql_list(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> bool {
+    if kind != ConnectionKind::Cassandra {
+        return false;
+    }
+    let mut words = engine_driver_kit::sql::token_iter(sql, options)
+        .filter(|token| token.kind == SqlTokenKind::Word)
+        .map(|token| sql[token.range].to_ascii_uppercase());
+    words.next().as_deref() == Some("LIST")
+        && match words.next().as_deref() {
+            Some("ROLES" | "USERS" | "PERMISSIONS") => true,
+            Some("ALL") => words.next().as_deref() == Some("PERMISSIONS"),
+            _ => false,
+        }
 }
 
 /// The statement is a plain data change: `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `MERGE`, a `WITH`
@@ -2570,6 +2620,85 @@ CREATE TRIGGER items_set_updated_at BEFORE UPDATE ON items FOR EACH ROW EXECUTE 
         assert!(tr("EXECUTE IMMEDIATE 'DROP TABLE t'").danger.is_some());
         // Two statements stay two.
         assert_eq!(tr("SELECT 1; SELECT 2").statements, 2);
+    }
+
+    /// Cassandra's CQL: the reads, the writes, a batch as one write, and what is dangerous or a session.
+    #[test]
+    fn cql_reads_writes_batches_and_dangers() {
+        let cql = |sql: &str| classified(ConnectionKind::Cassandra, sql);
+        for sql in [
+            "SELECT * FROM ks.t WHERE id = 1",
+            "SELECT JSON * FROM ks.t",
+            "DESCRIBE KEYSPACES",
+            "DESCRIBE TABLE ks.t",
+            "LIST ROLES",
+            "list users",
+            "LIST ALL PERMISSIONS OF bob",
+            "LIST PERMISSIONS ON ks.t",
+            "SELECT 'a' FROM t // DROP TABLE t",
+        ] {
+            let class = cql(sql);
+            assert_eq!((class.class, class.session_state, class.danger.clone()), (StatementClass::Read, false, None), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO ks.t (id, v) VALUES (1, 'a')",
+            "UPDATE ks.t SET v = 'b' WHERE id = 1",
+            "CREATE TABLE ks.t (id int PRIMARY KEY)",
+            "ALTER TABLE ks.t ADD c int",
+            "LIST ROLES; DROP TABLE t",
+            "LISTEN x",
+        ] {
+            assert_eq!(cql(sql).class, StatementClass::Write, "{sql}");
+        }
+        // A batch is one statement and one write; its data changes are data, not schema.
+        let batch = cql("BEGIN BATCH INSERT INTO t (id) VALUES (1); UPDATE t SET v = 2 WHERE id = 1; APPLY BATCH");
+        assert_eq!((batch.statements, batch.class, batch.session_state, batch.schema, batch.danger.clone()), (1, StatementClass::Write, false, false, None));
+        assert_eq!(cql("BEGIN UNLOGGED BATCH INSERT INTO t (id) VALUES (1); APPLY BATCH;").statements, 1);
+        assert_eq!(cql("BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH").statements, 1);
+        assert_eq!(cql("INSERT INTO t (id) VALUES (1); INSERT INTO t (id) VALUES (2)").statements, 2);
+        // What is in a batch is judged like the same statement alone.
+        assert!(cql("BEGIN BATCH INSERT INTO t (id) VALUES (1); DELETE FROM t WHERE id = 2; APPLY BATCH").danger.is_some());
+        assert!(cql("BEGIN BATCH DELETE FROM t WHERE id = 2; APPLY BATCH").danger.is_some());
+        assert!(cql("BEGIN UNLOGGED BATCH DELETE FROM t WHERE id = 2; APPLY BATCH").danger.is_some());
+        assert!(cql("BEGIN BATCH DROP TABLE t; APPLY BATCH").danger.is_some());
+        // The rest of a transaction's words are still a session.
+        for sql in ["USE ks", "BEGIN", "COMMIT", "BEGIN TRANSACTION"] {
+            assert!(cql(sql).session_state, "{sql}");
+        }
+        for sql in [
+            "DROP TABLE ks.t",
+            "DROP KEYSPACE ks",
+            "TRUNCATE ks.t",
+            "TRUNCATE TABLE ks.t",
+            "ALTER TABLE ks.t DROP c",
+            "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "DELETE FROM ks.t WHERE id = 1",
+            "DELETE v FROM ks.t WHERE id = 1",
+            "DELETE FROM ks.t",
+            "UPDATE ks.t SET v = 1",
+            "GRANT SELECT ON ks.t TO bob",
+            "REVOKE SELECT ON ks.t FROM bob",
+            "CREATE ROLE bob WITH PASSWORD = 'x'",
+            "ALTER ROLE bob WITH PASSWORD = 'y'",
+            "DROP USER bob",
+            "CREATE OR REPLACE FUNCTION ks.f(a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'",
+            "CREATE AGGREGATE ks.a(int) SFUNC f STYPE int",
+        ] {
+            assert!(cql(sql).danger.is_some(), "{sql}");
+        }
+        for sql in [
+            "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+            "CREATE TABLE ks.t (id int PRIMARY KEY)",
+            "CREATE INDEX ON ks.t (v)",
+            "CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE v IS NOT NULL PRIMARY KEY (v, id)",
+            "CREATE TYPE ks.addr (street text)",
+            "ALTER TABLE ks.t ADD c int",
+            "INSERT INTO ks.t (id) VALUES (1)",
+            "UPDATE ks.t SET v = 1 WHERE id = 1",
+        ] {
+            assert_eq!(cql(sql).danger, None, "{sql}");
+        }
+        assert!(cql("CREATE TABLE ks.t (id int PRIMARY KEY)").schema && !cql("INSERT INTO t (id) VALUES (1)").schema);
     }
 
     /// Firebird PSQL: a block with sub-routines and later declarations, an ordinary body, and bodies with a change that needs a look.

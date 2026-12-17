@@ -56,12 +56,15 @@ pub(super) fn wrapped_nullable(raw: &str) -> bool {
 pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     let (text, _) = unwrap_clickhouse(raw);
     // Trino labels a time zone aware timestamp `(utc)` (shown as an instant) and a type text cannot write back `(read-only)`.
-    let text = if server == ConnectionKind::Trino {
+    let text = if matches!(server, ConnectionKind::Trino | ConnectionKind::Cassandra) {
         text.trim_end().trim_end_matches(" (utc)").trim_end_matches(" (read-only)")
     } else {
         text
     };
     let lower = text.to_ascii_lowercase();
+    if server == ConnectionKind::Cassandra {
+        return classify_cql(text, &lower);
+    }
     // ClickHouse `Array(x)`, PostgreSQL / DuckDB `x[]` (also `x[3]`), PostgreSQL's catalog name `_int4`.
     if let Some(inner) = lower.strip_prefix("array(").and_then(|rest| rest.strip_suffix(')')) {
         return Kind::Array(Box::new(classify(&text[6..6 + inner.len()], server)));
@@ -153,6 +156,43 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
             }
             affinity(other)
         }
+    }
+}
+
+/// A CQL type as the driver reports it (`frozen<list<text>>`, `map<text, int>`, `tuple<..>`, `vector<float, 3>`, a user-defined type
+/// by its name): a list or a set is an array, a map a JSON object, the rest a text.
+fn classify_cql(text: &str, lower: &str) -> Kind {
+    if let Some(inner) = lower.strip_prefix("frozen<").and_then(|rest| rest.strip_suffix('>')) {
+        return classify_cql(&text[7..7 + inner.len()], inner);
+    }
+    for collection in ["list<", "set<"] {
+        if let Some(inner) = lower.strip_prefix(collection).and_then(|rest| rest.strip_suffix('>')) {
+            let start = collection.len();
+            return Kind::Array(Box::new(classify_cql(&text[start..start + inner.len()], inner)));
+        }
+    }
+    if lower.starts_with("map<") {
+        return Kind::Json;
+    }
+    if lower.starts_with("tuple<") || lower.starts_with("vector<") {
+        return Kind::Other;
+    }
+    match lower {
+        "ascii" | "text" | "varchar" | "inet" | "duration" => Kind::Text,
+        "boolean" => Kind::Bool,
+        "tinyint" => Kind::Int { bits: 8, unsigned: false },
+        "smallint" => Kind::Int { bits: 16, unsigned: false },
+        "int" => Kind::Int { bits: 32, unsigned: false },
+        "bigint" | "counter" => Kind::Int { bits: 64, unsigned: false },
+        "float" => Kind::Float32,
+        "double" => Kind::Float64,
+        "decimal" | "varint" => Kind::Decimal,
+        "blob" => Kind::Bytes,
+        "uuid" | "timeuuid" => Kind::Uuid,
+        "date" => Kind::Date,
+        "time" => Kind::Time,
+        "timestamp" => Kind::DateTimeTz,
+        _ => Kind::Other,
     }
 }
 
@@ -557,6 +597,18 @@ mod tests {
         assert_eq!(kind("row(a bigint, b varchar)", Trino), Kind::Json);
         assert_eq!(kind("array(bigint)", Trino), Kind::Array(Box::new(Kind::Int { bits: 64, unsigned: false })));
         assert_eq!(kind("hyperloglog (read-only)", Trino), Kind::Other);
+        // Cassandra: the labels of the driver after the type, `frozen<..>`, `list<..>` and `set<..>` as arrays, a map as JSON.
+        assert_eq!(kind("timestamp (utc)", Cassandra), Kind::DateTimeTz);
+        assert_eq!(kind("counter (read-only)", Cassandra), Kind::Int { bits: 64, unsigned: false });
+        assert_eq!(kind("float", Cassandra), Kind::Float32);
+        assert_eq!(kind("varint", Cassandra), Kind::Decimal);
+        assert_eq!(kind("timeuuid", Cassandra), Kind::Uuid);
+        assert_eq!(kind("ascii", Cassandra), Kind::Text);
+        assert_eq!(kind("frozen<list<int>> (read-only)", Cassandra), Kind::Array(Box::new(Kind::Int { bits: 32, unsigned: false })));
+        assert_eq!(kind("set<text> (read-only)", Cassandra), Kind::Array(Box::new(Kind::Text)));
+        assert_eq!(kind("map<text, int> (read-only)", Cassandra), Kind::Json);
+        assert_eq!(kind("tuple<int, text> (read-only)", Cassandra), Kind::Other);
+        assert_eq!(kind("address (read-only)", Cassandra), Kind::Other);
     }
 
     #[test]

@@ -328,3 +328,44 @@ fn a_lock_timeout_is_not_available() {
         assert_eq!(code(&outcome), "agent.unsupported", "{id}");
     }
 }
+
+/// Cassandra and ScyllaDB advertise a read-only run, but only the driver's own classifier enforces it: the agent judges the text
+/// first. A read runs read-only, a change is approved, a DELETE is dangerous (the agent cannot tell a row from a partition), a
+/// batch is one change, `USE` is refused, and there is no process list, statistics, transaction or dependency list.
+#[test]
+fn cassandra_reads_enforced_asks_for_a_change_and_has_no_session_tools() {
+    let provider = FakeProvider::new();
+    let main = FakeSession::new(ConnectionKind::Cassandra).arc();
+    provider.with_session("cas", Arc::clone(&main));
+    provider.with_extra_session("cas", FakeSession::new(ConnectionKind::Cassandra).arc());
+    let catalog = FakeCatalog::new(vec![connection("cas", ConnectionKind::Cassandra, Some(AgentAccess::ReadWrite))]);
+    let approver = ScriptedApprover::new(ApprovalDecision::Approve, false);
+    let layer = ToolLayer::new(catalog, provider, "test").with_approver(approver.clone()).with_transactions();
+    assert!(!layer.call("open_session", json!({"connection_id": "cas"})).is_error());
+    assert_eq!(ConnectionKind::from_driver_id("cassandra"), Some(ConnectionKind::Cassandra));
+    let ToolOutcome::Success(read) = layer.call("execute_query", query("cas", "SELECT * FROM shop.orders WHERE id = 1")) else {
+        panic!("the read failed")
+    };
+    assert_eq!(read["read_only_enforced"], true);
+    assert!(approver.asked.lock().unwrap().is_empty());
+    // A change is approved first, and so is a batch (one statement).
+    assert!(!layer.call("execute_query", query("cas", "INSERT INTO shop.orders (id) VALUES (1)")).is_error());
+    assert!(!layer.call("execute_query", query("cas", "BEGIN BATCH INSERT INTO shop.orders (id) VALUES (2); UPDATE shop.orders SET v = 1 WHERE id = 2; APPLY BATCH")).is_error());
+    assert_eq!(approver.asked.lock().unwrap().len(), 2);
+    for (sql, wanted) in [
+        ("DELETE FROM shop.orders WHERE id = 1", "agent.dangerous_refused"),
+        ("TRUNCATE shop.orders", "agent.dangerous_refused"),
+        ("DROP KEYSPACE shop", "agent.dangerous_refused"),
+        ("GRANT SELECT ON KEYSPACE shop TO bob", "agent.dangerous_refused"),
+        ("CREATE ROLE bob WITH PASSWORD = 'x'", "agent.dangerous_refused"),
+        ("USE shop", "agent.unsupported"),
+    ] {
+        let outcome = layer.call("execute_query", query("cas", sql));
+        assert!(outcome.is_error(), "{sql}");
+        assert_eq!(code(&outcome), wanted, "{sql}: {}", message(&outcome));
+    }
+    for tool in ["list_processes", "server_stats", "begin_transaction"] {
+        let outcome = layer.call(tool, json!({"connection_id": "cas"}));
+        assert!(outcome.is_error(), "{tool}");
+    }
+}

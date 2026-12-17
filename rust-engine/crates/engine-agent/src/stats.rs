@@ -46,6 +46,9 @@ pub(crate) fn not_available(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Sqlite | ConnectionKind::DuckDb => {
             Some("SQLite and DuckDB run inside the process that opened them: there is no server load to show")
         }
+        ConnectionKind::Cassandra => Some(
+            "Cassandra and ScyllaDB publish their counters through JMX and the metrics endpoint of each node, not through a CQL statement a single connection can read",
+        ),
         _ => None,
     }
 }

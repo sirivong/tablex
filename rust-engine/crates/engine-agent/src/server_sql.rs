@@ -1,4 +1,4 @@
-//! What an agent may not send to SQL Server, Oracle, Db2, Firebird or Trino without a person looking at it, beyond
+//! What an agent may not send to SQL Server, Oracle, Db2, Firebird, Trino or Cassandra without a person looking at it, beyond
 //! what the drivers' own classifier asks about (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`).
 //!
 //! Those engines have verbs that administer the server, its files, its accounts or its
@@ -197,6 +197,27 @@ const TRINO: &[&[&str]] = &[
     &["EXECUTE", "IMMEDIATE"],
 ];
 
+/// Cassandra and ScyllaDB: accounts, roles and privileges (`GRANT` and `REVOKE` too: the kit says so, this says why), server-side code
+/// (`CREATE FUNCTION` and `CREATE AGGREGATE` run Java or JavaScript on every node), and every `DELETE`: the agent cannot tell a
+/// `WHERE` that names the whole primary key from one that removes a partition or a range (the driver asks about that itself, and
+/// answers `query.confirmation_required` to a call that was not flagged).
+const CASSANDRA: &[&[&str]] = &[
+    &["GRANT"],
+    &["REVOKE"],
+    &["CREATE", "ROLE"],
+    &["ALTER", "ROLE"],
+    &["DROP", "ROLE"],
+    &["CREATE", "USER"],
+    &["ALTER", "USER"],
+    &["DROP", "USER"],
+    &["CREATE", "FUNCTION"],
+    &["CREATE", "AGGREGATE"],
+    &["DELETE"],
+    // The kit judges these at the start of a statement; the first statement of a batch starts with `BEGIN BATCH`.
+    &["DROP"],
+    &["TRUNCATE"],
+];
+
 /// Words that, anywhere in a Firebird text, run code of the server's machine or reach beyond the database: `EXTERNAL` (an
 /// external function or table, `EXECUTE STATEMENT ... ON EXTERNAL DATA SOURCE`, a UDR's `EXTERNAL NAME`) and `ENGINE` (the
 /// plugin a UDR runs on).
@@ -350,6 +371,7 @@ pub fn danger(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Optio
         ConnectionKind::Db2 => DB2,
         ConnectionKind::Firebird => FIREBIRD,
         ConnectionKind::Trino => TRINO,
+        ConnectionKind::Cassandra => CASSANDRA,
         _ => return None,
     };
     let scan = tokens(sql, options);
@@ -361,8 +383,16 @@ pub fn danger(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Optio
         return None;
     }
     for statement in scan.tokens.split(|token| token.kind == SqlTokenKind::Semicolon) {
-        let words = lead_words(sql, statement);
+        let mut words = lead_words(sql, statement);
+        // A batch's first statement follows its `BEGIN [UNLOGGED | COUNTER] BATCH` in the same piece.
+        if kind == ConnectionKind::Cassandra && words.first().map(String::as_str) == Some("BEGIN") {
+            let skip = if matches!(words.get(1).map(String::as_str), Some("UNLOGGED" | "COUNTER")) { 3 } else { 2 };
+            words.drain(..skip.min(words.len()));
+        }
         if let Some(pattern) = table.iter().find(|pattern| pattern_matches(pattern, &words)) {
+            if kind == ConnectionKind::Cassandra && pattern == &["DELETE"] {
+                return Some("DELETE removes a row, or a whole partition or a range of rows when its WHERE does not name every primary key column; the agent cannot tell which".to_owned());
+            }
             return Some(format!(
                 "`{}` administers the server, its files, its accounts or its security",
                 pattern.join(" ")
@@ -478,6 +508,28 @@ mod tests {
         }
         for sql in ["SELECT 1", "CREATE TABLE roles (a int)", "SELECT current_user"] {
             assert_eq!(danger_of(ConnectionKind::Trino, sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn cassandra_accounts_server_code_and_deletes_are_dangerous() {
+        for sql in [
+            "GRANT SELECT ON ks.t TO bob",
+            "REVOKE ALL PERMISSIONS ON ks.t FROM bob",
+            "CREATE ROLE r WITH LOGIN = true",
+            "create or replace role r",
+            "ALTER USER u WITH PASSWORD 'x'",
+            "CREATE FUNCTION f(a int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'",
+            "CREATE OR REPLACE AGGREGATE a(int) SFUNC f STYPE int",
+            "DELETE FROM ks.t WHERE id = 1",
+            "INSERT INTO ks.t (id) VALUES (1); DELETE FROM ks.t WHERE id = 1",
+            "BEGIN BATCH DELETE FROM ks.t WHERE id = 1; APPLY BATCH",
+            "BEGIN UNLOGGED BATCH DELETE v FROM ks.t WHERE id = 1; APPLY BATCH",
+        ] {
+            assert!(danger_of(ConnectionKind::Cassandra, sql).is_some(), "{sql}");
+        }
+        for sql in ["SELECT 1 FROM t", "CREATE TABLE roles (id int PRIMARY KEY)", "UPDATE t SET deleted = true WHERE id = 1", "SELECT 'DELETE FROM t' FROM t"] {
+            assert_eq!(danger_of(ConnectionKind::Cassandra, sql), None, "{sql}");
         }
     }
 
