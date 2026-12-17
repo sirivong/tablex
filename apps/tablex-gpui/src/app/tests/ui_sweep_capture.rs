@@ -1345,7 +1345,40 @@ fn sweep_connection_driver_missing(c: &mut SweepCapture) -> Result<(), String> {
     });
     c.settle();
     c.shot_all(&format!("{name}-picker"))?;
-    c.with_app(|_, window, cx| inputs.set_step(ConnectionDialogStep::Config, window, cx));
+    // The list view: the mark sits at the end of the row.
+    c.mouse(303.0, 146.0, gpui::MouseButton::Left);
+    c.shot_all(&format!("{name}-picker-list"))?;
+    c.mouse(274.0, 146.0, gpui::MouseButton::Left);
+    // The "driver is not installed" dialog is held back while a scenario runs; let it open here,
+    // the way it does in the app, for the two Next shots.
+    let handle = c.handle;
+    let service = c.with_app(|this, _, _| {
+        this.driver_ui.installed_loaded = true;
+        this.driver_ui.catalog_policy = Some(this.driver_ui.policy);
+        this.driver_runtime.window.get_or_insert(handle);
+        this.scenario_ui.service.take()
+    });
+    // Next on a preset (TiDB): the dialog names the driver and says the preset uses it.
+    c.mouse(1065.0, 776.0, gpui::MouseButton::Left);
+    c.shot_all(&format!("{name}-next-preset"))?;
+    // Its Cancel button.
+    c.mouse(821.0, 263.0, gpui::MouseButton::Left);
+    // Next on the driver's own tile (MySQL): no preset line.
+    c.with_app(|_, window, cx| {
+        inputs.pick_tile("mysql", window, cx);
+        inputs.set_step(ConnectionDialogStep::Picker, window, cx);
+    });
+    c.settle();
+    c.mouse(1065.0, 776.0, gpui::MouseButton::Left);
+    c.shot_all(&format!("{name}-next-driver"))?;
+    // Its Cancel button (one line shorter: no preset line).
+    c.mouse(821.0, 241.0, gpui::MouseButton::Left);
+    c.with_app(|this, _, _| this.scenario_ui.service = service);
+    c.settle();
+    c.with_app(|_, window, cx| {
+        inputs.pick_tile("tidb", window, cx);
+        inputs.set_step(ConnectionDialogStep::Config, window, cx);
+    });
     c.settle();
     c.shot_all(&format!("{name}-form"))
 }
