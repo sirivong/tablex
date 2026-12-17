@@ -229,6 +229,8 @@ enum SqlForm {
     /// Bare, exact digits (never through a float).
     Number,
     Text,
+    /// Text of a type that Trino only takes as a typed literal (`JSON '…'`, `UUID '…'`, `IPADDRESS '…'`): the keyword. The other engines write it as text.
+    TypedText(&'static str),
     /// Bytes, written as the engine's binary literal.
     Binary,
     /// The value cannot be written as SQL; the reason is shown to the user.
@@ -308,7 +310,12 @@ impl CopyCell {
             {
                 SqlForm::Binary
             }
-            _ => SqlForm::Text,
+            _ => match base_type_head(data_type).as_str() {
+                "json" => SqlForm::TypedText("JSON"),
+                "uuid" => SqlForm::TypedText("UUID"),
+                "ipaddress" => SqlForm::TypedText("IPADDRESS"),
+                _ => SqlForm::Text,
+            },
         }
     }
 
@@ -358,6 +365,8 @@ fn form_literal(form: &SqlForm, raw: &str, target: SqlTarget) -> Result<String, 
         SqlForm::Boolean(value) => if *value { "TRUE" } else { "FALSE" }.into(),
         SqlForm::Number => raw.trim().to_string(),
         SqlForm::Text => sql_string_literal(target.dialect, raw),
+        SqlForm::TypedText(keyword) if target.binary == crate::sql_table::BinaryLiteral::Trino => format!("{keyword} {}", sql_string_literal(target.dialect, raw)),
+        SqlForm::TypedText(_) => sql_string_literal(target.dialect, raw),
         SqlForm::Binary => {
             let trimmed = raw.trim();
             let hex = trimmed
@@ -390,13 +399,19 @@ fn typed_temporal(raw: &str, data_type: &str, time_of_day: bool) -> Option<Strin
         return None;
     }
     let text = raw.trim();
-    // Trino's `time(p)`: `TIME '10:00:00.123'` (Oracle has no time of day).
+    // Trino's `time(p)`: `TIME '10:00:00.123'`, and `time(p) with time zone`: `TIME '10:00:00.123+07:00'` (Oracle has no time of day).
     if head == "time" {
-        let (clock, fraction) = text.split_once('.').map_or((text, None), |(clock, fraction)| (clock, Some(fraction)));
+        let zoned = data_type.to_ascii_lowercase().contains("with time zone");
+        let (clock, zone) = match text.find(['+', '-']).filter(|_| zoned) {
+            Some(at) => (text[..at].trim_end(), Some(&text[at..])),
+            None => (text, None),
+        };
+        let (clock, fraction) = clock.split_once('.').map_or((clock, None), |(clock, fraction)| (clock, Some(fraction)));
         let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit());
         let mut fields = clock.split(':');
         let ok = matches!((fields.next(), fields.next(), fields.next(), fields.next()), (Some(h), Some(m), s, None) if digits(h, 2) && digits(m, 2) && s.is_none_or(|s| digits(s, 2)))
-            && fraction.is_none_or(|fraction| !fraction.is_empty() && fraction.len() <= 12 && fraction.bytes().all(|byte| byte.is_ascii_digit()));
+            && fraction.is_none_or(|fraction| !fraction.is_empty() && fraction.len() <= 12 && fraction.bytes().all(|byte| byte.is_ascii_digit()))
+            && zone.is_none_or(|zone| matches!((zone.as_bytes().first(), zone.split_once(':')), (Some(b'+' | b'-'), Some((h, m))) if digits(&h[1..], 2) && digits(m, 2)));
         return ok.then(|| format!("TIME '{text}'"));
     }
     let (day, time) = match text.split_once([' ', 'T']) {

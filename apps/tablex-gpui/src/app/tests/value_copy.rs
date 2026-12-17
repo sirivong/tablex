@@ -73,6 +73,23 @@ fn trino_writes_dates_times_and_timestamps_as_typed_literals_and_bytes_as_a_hex_
     assert_eq!(literal("it's", "varchar(10)"), "'it''s'");
     assert_eq!(literal("12.5", "decimal(10,2)"), "12.5");
     assert_eq!(literal("0x0a0b", "varbinary"), "X'0a0b'");
+    // A time with a time zone is a TIME literal with its offset.
+    assert_eq!(literal("10:00:00.000+07:00", "time(3) with time zone"), "TIME '10:00:00.000+07:00'");
+    assert_eq!(literal("10:00:00-05:30", "time(0) with time zone"), "TIME '10:00:00-05:30'");
+    assert_eq!(literal("10:00:00Z", "time with time zone"), "'10:00:00Z'");
+    assert_eq!(literal("10:00:00+7", "time(0) with time zone"), "'10:00:00+7'");
+    assert_eq!(literal("10:00:00+07:00", "time(0)"), "'10:00:00+07:00'");
+    // A json, a uuid and an ipaddress only take their typed literal.
+    assert_eq!(literal("{\"a\": [1, \"it's\"]}", "json"), "JSON '{\"a\": [1, \"it''s\"]}'");
+    assert_eq!(literal("6f9619ff-8b86-d011-b42d-00c04fc964ff", "uuid"), "UUID '6f9619ff-8b86-d011-b42d-00c04fc964ff'");
+    assert_eq!(literal("2001:db8::1", "ipaddress"), "IPADDRESS '2001:db8::1'");
+    let postgres = results::copy::SqlTarget::POSTGRES;
+    assert_eq!(results::copy::sql_literal(Some("{}"), "json", postgres).unwrap(), "'{}'");
+    assert_eq!(results::copy::sql_literal(Some("6f9619ff-8b86-d011-b42d-00c04fc964ff"), "uuid", postgres).unwrap(), "'6f9619ff-8b86-d011-b42d-00c04fc964ff'");
+    // The cell a copy keeps writes the same way.
+    let cell = results::copy::CopyCell::new("{\"a\":1}", "json", false);
+    assert_eq!(cell.sql(trino).unwrap(), "JSON '{\"a\":1}'");
+    assert_eq!(cell.sql(postgres).unwrap(), "'{\"a\":1}'");
 }
 
 #[test]
