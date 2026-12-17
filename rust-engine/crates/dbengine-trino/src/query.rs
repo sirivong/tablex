@@ -16,7 +16,7 @@
 //!   returned a result set; a write's `updateCount` is its affected rows.
 //! * Dangerous statements need `payload.confirmed == true` (`query.confirmation_required`,
 //!   message = reason): the classifier's (`DROP`, `TRUNCATE`, `ALTER`, `GRANT`, `DELETE`/`UPDATE`
-//!   without `WHERE`) plus `CALL`, `EXECUTE` and `DENY`.
+//!   without `WHERE`) plus `CALL`, `EXECUTE`, `DENY` and `CREATE OR REPLACE TABLE`.
 //! * `payload.run_to_end == true` runs the one statement as written, reads it to its end and keeps
 //!   at most `limit` rows.
 //! * `payload.read_only` is refused (`query.unsupported`): the driver cannot enforce it, and a
@@ -128,10 +128,10 @@ fn danger_of(sql: &str, classification: &Classification) -> Option<&'static str>
     if let Some(danger) = classification.danger {
         return Some(danger.reason);
     }
-    classification.statements.iter().find_map(|statement| {
-        let first = statement.keyword_range.clone()?;
-        extra_danger(&sql[first])
-    })
+    classification
+        .statements
+        .iter()
+        .find_map(|statement| extra_danger(&sql[statement.range.clone()]))
 }
 
 fn plan(
@@ -503,6 +503,8 @@ mod tests {
         assert!(danger("CALL system.runtime.kill_query('x', 'y')").is_some());
         assert!(danger("SELECT 1; EXECUTE s").is_some());
         assert!(danger("DENY SELECT ON t TO u").is_some());
+        assert!(danger("CREATE OR REPLACE TABLE t AS SELECT 1").is_some());
+        assert_eq!(danger("CREATE TABLE t AS SELECT 1"), None);
         assert_eq!(danger("DELETE FROM t WHERE id = 1"), None);
         assert_eq!(danger("SELECT 'DROP TABLE t'"), None);
         assert_eq!(danger("PREPARE s FROM SELECT 1"), None);

@@ -156,19 +156,49 @@ pub(crate) fn with_limit(statement: &str, offset: u64, limit: u64) -> String {
     out
 }
 
+/// The first `count` words of `statement`, comments skipped.
+fn leading_words(statement: &str, count: usize) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut rest = statement;
+    while words.len() < count {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                break;
+            }
+            words.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    words
+}
+
 /// Statements Trino has that `engine_driver_kit::sql::classify` does not know to be dangerous.
-/// `first` is the statement's first word. Returns the reason shown with
+/// `statement` is one statement's text. Returns the reason shown with
 /// `query.confirmation_required`.
-pub(crate) fn extra_danger(first: &str) -> Option<&'static str> {
-    let is = |keyword: &str| first.eq_ignore_ascii_case(keyword);
-    if is("call") {
+pub(crate) fn extra_danger(statement: &str) -> Option<&'static str> {
+    let words = leading_words(statement, 4);
+    let is = |index: usize, keyword: &str| {
+        words.get(index).is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+    };
+    if is(0, "call") {
         return Some("CALL runs a procedure, which may change data or the cluster");
     }
-    if is("execute") {
+    if is(0, "execute") {
         return Some("EXECUTE runs a statement that cannot be checked here");
     }
-    if is("deny") {
+    if is(0, "deny") {
         return Some("DENY changes who may use database objects");
+    }
+    if is(0, "create") && is(1, "or") && is(2, "replace") && is(3, "table") {
+        return Some("CREATE OR REPLACE TABLE replaces the table and all its rows");
     }
     None
 }
@@ -237,5 +267,25 @@ mod tests {
         assert_eq!(extra_danger("SELECT"), None);
         assert_eq!(extra_danger("INSERT"), None);
         assert_eq!(extra_danger("PREPARE"), None);
+    }
+
+    #[test]
+    fn create_or_replace_table_needs_a_confirmation() {
+        for sql in [
+            "CREATE OR REPLACE TABLE t AS SELECT 1",
+            "create  or\n replace\ttable t (a int)",
+            "-- hi\n/* x */ CREATE /* y */ OR REPLACE TABLE t AS SELECT 1",
+        ] {
+            assert!(extra_danger(sql).is_some(), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "CREATE TABLE IF NOT EXISTS t (a int)",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "SELECT 'CREATE OR REPLACE TABLE t'",
+            "CREATE OR REPLACE",
+        ] {
+            assert_eq!(extra_danger(sql), None, "{sql}");
+        }
     }
 }
