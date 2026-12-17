@@ -82,6 +82,13 @@ fn run_one(
     rule: &'static str,
     scenario: ScenarioFn,
 ) -> ScenarioResult {
+    if let Some(reason) = ctx.fixture.skip_scenario(name) {
+        return ScenarioResult {
+            name,
+            rule,
+            outcome: Outcome::Skipped(reason.to_owned()),
+        };
+    }
     let outcome = match catch_unwind(AssertUnwindSafe(|| scenario(ctx))) {
         Ok(Ok(())) => Outcome::Passed,
         Ok(Err(Failure::Fail(message))) => Outcome::Failed(message),

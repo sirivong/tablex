@@ -10,6 +10,7 @@
 //! TABLEX_TEST_DB2_URI='db2://db2inst1:<password>@127.0.0.1:50000/TESTDB' \
 //! TABLEX_TEST_FIREBIRD_URI='firebird://SYSDBA:<password>@127.0.0.1:3050//var/lib/firebird/data/test.fdb' \
 //! TABLEX_TEST_TRINO_URI='trino://tablex@127.0.0.1:8080/iceberg?query_max_run_time=120s' \
+//! TABLEX_TEST_CASSANDRA_URI='cassandra://127.0.0.1:19042' \
 //!   cargo test -p engine-driver-conformance --test live -- --ignored --nocapture --test-threads=1
 //! ```
 //!
@@ -18,7 +19,7 @@
 //! fail the test. `TABLEX_CONFORMANCE_ONLY=a,b` limits the scenarios.
 
 use engine_driver_conformance::fixtures::{
-    ClickHouseFixture, Db2Fixture, FirebirdFixture, MssqlFixture, MysqlFixture, OracleFixture, PostgresFixture,
+    CassandraFixture, ClickHouseFixture, Db2Fixture, FirebirdFixture, MssqlFixture, MysqlFixture, OracleFixture, PostgresFixture,
     SqliteFixture, TrinoFixture,
 };
 use engine_driver_conformance::{build_release_dylib, run_sql_conformance_report, SqlFixture};
@@ -161,5 +162,17 @@ fn trino() {
         "dbengine_trino",
         &[],
         &TrinoFixture,
+    );
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_CASSANDRA_URI (a dedicated Cassandra or ScyllaDB node, no authentication needed: the suite creates and drops keyspaces)"]
+fn cassandra() {
+    run(
+        "TABLEX_TEST_CASSANDRA_URI",
+        "dbengine-cassandra",
+        "dbengine_cassandra",
+        &[],
+        &CassandraFixture,
     );
 }

@@ -1,4 +1,4 @@
-//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird and Trino.
+//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird, Trino and Cassandra.
 
 use crate::fixture::{MutationTarget, Scratch, SqlFixture};
 use engine_driver_api::sql::SqlObjectRef;
@@ -1662,5 +1662,202 @@ impl SqlFixture for TrinoFixture {
     }
     fn drop_database(&self, _name: &str) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// Apache Cassandra and ScyllaDB (CQL): the scratch is a keyspace (`Scratch::database` is a
+/// placeholder: CQL has no current database, and the navigator and mutations are addressed by the
+/// keyspace). CQL has no transactions, no foreign keys, no `CREATE DATABASE` the driver offers, no
+/// table without a primary key (so `notes` and `dups` have one, and the two scenarios that need
+/// keyless tables are skipped), no `RETURNING`, no way to read the id of the running statement,
+/// no subqueries, no `WITH`, and no statement that runs for a set time (the cancel and
+/// interrupt scenarios are skipped: the driver's own live tests cancel a request held by a stalled
+/// proxy). A row source for `numbers` is a table in a shared keyspace the first connection fills
+/// (`admin_setup`): the 100 005 rows the paging scenario needs, in one partition.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CassandraFixture;
+
+/// The keyspace and the rows `numbers` reads (no scenario lists it: it is not a scratch).
+const CASSANDRA_NUMBERS: &str = "cf_numbers";
+const CASSANDRA_NUMBER_ROWS: u32 = 100_005;
+const CASSANDRA_REPLICATION: &str = "{'class': 'NetworkTopologyStrategy', 'replication_factor': 1}";
+
+impl CassandraFixture {
+    fn quoted(&self, name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+impl SqlFixture for CassandraFixture {
+    fn label(&self) -> &str {
+        "cassandra"
+    }
+    fn driver_id(&self) -> &str {
+        "cassandra"
+    }
+    fn identifier_quote(&self) -> &str {
+        "\""
+    }
+    fn supports_schemas(&self) -> bool {
+        false
+    }
+    fn supports_create_database(&self) -> bool {
+        false
+    }
+    fn supports_external_interrupt(&self) -> bool {
+        false
+    }
+    fn supports_transactions(&self) -> bool {
+        false
+    }
+    fn supports_foreign_keys(&self) -> bool {
+        false
+    }
+    fn supports_views(&self) -> bool {
+        false
+    }
+    fn supports_keyless_tables(&self) -> bool {
+        false
+    }
+    fn skip_scenario(&self, scenario: &str) -> Option<&'static str> {
+        match scenario {
+            "query_not_pageable" => Some("the scenario's statements use WITH ... SELECT and a SELECT without a table, which CQL has not"),
+            "query_confirmation" => Some("the scenario's harmless statements include DELETE ... WHERE id IN (SELECT ...), which CQL has not"),
+            "query_cancelled" | "metadata_not_blocked" | "mutation_cancelled" => {
+                Some("CQL has no statement that runs for a set time: the driver's live tests cancel a stalled request")
+            }
+            _ => None,
+        }
+    }
+    fn delete_all(&self, table: &str) -> String {
+        format!("TRUNCATE TABLE {table}")
+    }
+    fn admin_uri(&self, uri: &str) -> Option<String> {
+        Some(uri.to_owned())
+    }
+    fn admin_setup(&self, _uri: &str) -> Vec<String> {
+        let mut statements = vec![
+            format!("CREATE KEYSPACE IF NOT EXISTS {CASSANDRA_NUMBERS} WITH replication = {CASSANDRA_REPLICATION}"),
+            format!("CREATE TABLE IF NOT EXISTS {CASSANDRA_NUMBERS}.numbers (p int, n int, PRIMARY KEY (p, n))"),
+        ];
+        // Unlogged batches of one partition, small enough for the servers' batch size limits.
+        for first in (1..=CASSANDRA_NUMBER_ROWS).step_by(250) {
+            let last = (first + 249).min(CASSANDRA_NUMBER_ROWS);
+            let mut batch = String::from("BEGIN UNLOGGED BATCH ");
+            for n in first..=last {
+                batch.push_str(&format!("INSERT INTO {CASSANDRA_NUMBERS}.numbers (p, n) VALUES (0, {n}); "));
+            }
+            batch.push_str("APPLY BATCH");
+            statements.push(batch);
+        }
+        statements
+    }
+    fn current_database_query(&self) -> String {
+        // CQL has no current database; the scratch's `database` is not used.
+        "SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'system_schema'".into()
+    }
+    fn create_scratch(&self, scratch: &Scratch) -> Vec<String> {
+        vec![format!(
+            "CREATE KEYSPACE {} WITH replication = {CASSANDRA_REPLICATION}",
+            self.quoted(&scratch.name)
+        )]
+    }
+    fn drop_scratch(&self, scratch: &Scratch) -> Vec<String> {
+        vec![format!("DROP KEYSPACE IF EXISTS {}", self.quoted(&scratch.name))]
+    }
+    fn create_tables(&self, scratch: &Scratch) -> Vec<String> {
+        let table = |name: &str| self.table(scratch, name);
+        vec![
+            format!("CREATE TABLE {} (tenant int, id int, name text, qty int, PRIMARY KEY (tenant, id))", table("items")),
+            format!("CREATE TABLE {} (id int PRIMARY KEY, tenant int, item_id int)", table("refs")),
+            format!("CREATE TABLE {} (owner text PRIMARY KEY, body text)", table("notes")),
+            format!("CREATE TABLE {} (k int PRIMARY KEY, v int)", table("dups")),
+        ]
+    }
+    fn table(&self, scratch: &Scratch, table: &str) -> String {
+        format!("{}.{}", self.quoted(&scratch.name), self.quoted(table))
+    }
+    fn select_row(&self, columns: &str) -> String {
+        // CQL wants a type for a literal in a selection. The one form both servers take is a function
+        // whose argument fixes it: `blobAsInt(intAsBlob(1))`.
+        let typed: Vec<String> = columns
+            .split(", ")
+            .map(|column| {
+                let (expression, alias) = match column.split_once(" AS ") {
+                    Some((expression, alias)) => (expression, Some(alias)),
+                    None => (column, None),
+                };
+                let cast = match expression.chars().next() {
+                    Some('\'') => format!("blobAsText(textAsBlob({expression}))"),
+                    Some(first) if first.is_ascii_digit() => format!("blobAsInt(intAsBlob({expression}))"),
+                    _ => expression.to_owned(),
+                };
+                match alias {
+                    Some(alias) => format!("{cast} AS {alias}"),
+                    None => cast,
+                }
+            })
+            .collect();
+        format!("SELECT {} FROM system.local", typed.join(", "))
+    }
+    fn insert_rows(&self, target: &str, rows: &[&str]) -> String {
+        rows.iter()
+            .map(|row| format!("INSERT INTO {target} VALUES {row}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+    fn numbers(&self, n: u64) -> String {
+        format!("SELECT n FROM {CASSANDRA_NUMBERS}.numbers WHERE p = 0 AND n <= {n}")
+    }
+    fn slow_query(&self, _seconds: u32) -> String {
+        // No statement runs for a set time; the scenarios that need one are skipped.
+        "SELECT * FROM system.local".into()
+    }
+    fn backend_id_query(&self) -> String {
+        "SELECT key FROM system.local".into()
+    }
+    fn interrupt_backend_statement(&self, _id: &str) -> String {
+        "SELECT key FROM system.local".into()
+    }
+    fn write_statements(&self, scratch: &Scratch) -> Vec<String> {
+        let t = self.table(scratch, "items");
+        (1..=3)
+            .map(|id| format!("INSERT INTO {t} (tenant, id, name, qty) VALUES (9, {id}, 'w{id}', {id})"))
+            .collect()
+    }
+    fn write_returning_statements(&self, _scratch: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn grant_statement(&self, scratch: &Scratch) -> String {
+        format!("GRANT SELECT ON TABLE {} TO nobody", self.table(scratch, "items"))
+    }
+    fn create_database_statement(&self, name: &str) -> String {
+        format!("CREATE KEYSPACE {name} WITH replication = {CASSANDRA_REPLICATION}")
+    }
+    fn navigator_tables_request(&self, scratch: &Scratch) -> Value {
+        json!({
+            "parent": null,
+            "database": scratch.name,
+            "payload": {"database": scratch.name},
+            "cursor": null,
+            "limit": 0
+        })
+    }
+    fn object_ref(&self, scratch: &Scratch, table: &str) -> SqlObjectRef {
+        SqlObjectRef {
+            database: Some(scratch.name.clone()),
+            schema: None,
+            object: table.to_owned(),
+        }
+    }
+    fn mutation_target(&self, scratch: &Scratch, table: &str) -> MutationTarget {
+        MutationTarget {
+            database: Some(scratch.name.clone()),
+            object: table.to_owned(),
+            identity: json!({}),
+        }
+    }
+    fn drop_database(&self, name: &str) -> Vec<String> {
+        vec![format!("DROP KEYSPACE IF EXISTS {}", self.quoted(name))]
     }
 }

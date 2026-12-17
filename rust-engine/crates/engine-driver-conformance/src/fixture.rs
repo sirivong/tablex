@@ -94,6 +94,24 @@ pub trait SqlFixture: Sync {
     fn supports_primary_keys(&self) -> bool {
         true
     }
+    /// Whether the database has plain (non-materialized) views, so the navigator must be able to say
+    /// `view`. `false` (Cassandra has only materialized views) skips only that check.
+    fn supports_views(&self) -> bool {
+        true
+    }
+    /// Whether a table can have no primary key, so `notes` (a nullable "key" column) and `dups`
+    /// (duplicate identities) can exist as the module docs say. `false` (every CQL table has a
+    /// primary key, which is never null and never repeats) skips the two scenarios that need them.
+    fn supports_keyless_tables(&self) -> bool {
+        true
+    }
+    /// Why `scenario` cannot run on this dialect, when it cannot: its statements are written in
+    /// SQL the dialect does not have. The report says SKIP with this reason; what the scenario
+    /// checks is then covered by the driver's own live tests.
+    fn skip_scenario(&self, scenario: &str) -> Option<&'static str> {
+        let _ = scenario;
+        None
+    }
     /// A statement that removes every row of `table`, used for scenario setup and
     /// for the check that a *confirmed* unconditional delete runs. ClickHouse has
     /// no `DELETE FROM t` without `WHERE` (it uses `TRUNCATE TABLE`).

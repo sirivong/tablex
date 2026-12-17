@@ -127,6 +127,9 @@ fn capabilities(ctx: &Ctx) -> Check {
         fixture.supports_schemas()
     );
     for kind in ["database", "table", "view", "column"] {
+        if kind == "view" && !fixture.supports_views() {
+            continue;
+        }
         ensure!(
             capabilities.navigator_kinds.iter().any(|k| k == kind),
             "navigator_kinds lacks {kind:?}: {:?}",
@@ -831,6 +834,12 @@ fn mutation_crud(ctx: &Ctx) -> Check {
 }
 
 fn mutation_null_key(ctx: &Ctx) -> Check {
+    if !ctx.fixture.supports_keyless_tables() {
+        return Err(Failure::Skip(format!(
+            "{} has no table without a primary key: a key is never null",
+            ctx.fixture.label()
+        )));
+    }
     let scratch = ctx.scratch(true)?;
     let mut conn = ctx.connect()?;
     let notes = scratch.table("notes");
@@ -867,6 +876,12 @@ fn mutation_null_key(ctx: &Ctx) -> Check {
 }
 
 fn mutation_identity_not_unique(ctx: &Ctx) -> Check {
+    if !ctx.fixture.supports_keyless_tables() {
+        return Err(Failure::Skip(format!(
+            "{} has no table without a primary key: a key addresses one row",
+            ctx.fixture.label()
+        )));
+    }
     let scratch = ctx.scratch(true)?;
     let mut conn = ctx.connect()?;
     let dups = scratch.table("dups");
