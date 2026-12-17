@@ -1,0 +1,35 @@
+[package]
+name = "dbengine-cassandra"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
+# minAppVersion): the Cassandra driver is new in 0.1.23.
+[package.metadata.tablex]
+min-app-version = "0.1.23"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "dbengine_cassandra"
+
+[dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = "60"
+async-trait = "0.1"
+engine-driver-kit = { path = "../engine-driver-kit" }
+engine-ffi-util = { path = "../engine-ffi-util", features = ["runtime"] }
+futures-util = "0.3"
+percent-encoding = "2"
+# The CQL client (vendored, rustls on the ring provider only: rust-engine/vendor/scylla/PATCHES.md).
+scylla = { version = "1.10", default-features = false, features = ["rustls-023"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
+
+[dev-dependencies]
+engine-driver-conformance = { path = "../engine-driver-conformance" }
+engine-driver-api = { path = "../engine-driver-api" }
+engine-driver-host = { path = "../engine-driver-host" }
