@@ -94,6 +94,8 @@ pub struct Splitter {
     psql: PsqlReader,
     /// SQLite: `CREATE TRIGGER` bodies hold `;`.
     trigger_bodies: bool,
+    /// Cassandra: `BEGIN [UNLOGGED | COUNTER] BATCH` holds its statements, up to `APPLY BATCH` (the preset with the `//` comments is CQL).
+    cql_batches: bool,
     stream: TokenStream,
     /// A `DELIMITER` that is not `;`.
     delimiter: Option<Vec<u8>>,
@@ -117,6 +119,7 @@ impl Splitter {
             psql_blocks: lex.psql_blocks,
             psql: PsqlReader::default(),
             trigger_bodies: lex.bracket_identifiers,
+            cql_batches: lex.slash_comments,
             stream: TokenStream::new(lex),
             delimiter: None,
             at: 0,
@@ -283,16 +286,17 @@ impl Splitter {
         if !had_token || range.is_empty() {
             return None;
         }
-        if self.trigger_bodies {
+        if self.trigger_bodies || self.cql_batches {
             if let Some((begin, _)) = self.joining {
-                if head_word(buffer, &head, 0, b"end") {
+                let closes = if self.cql_batches { head_word(buffer, &head, 0, b"apply") && head_word(buffer, &head, 1, b"batch") } else { head_word(buffer, &head, 0, b"end") };
+                if closes {
                     self.joining = None;
                     return Some(Piece::Statement(begin..range.end));
                 }
                 self.joining = Some((begin, range.end));
                 return None;
             }
-            if creates_trigger(buffer, &head) {
+            if if self.cql_batches { begins_batch(buffer, &head) } else { creates_trigger(buffer, &head) } {
                 self.joining = Some((range.start, range.end));
                 return None;
             }
@@ -380,6 +384,12 @@ fn word_is(buffer: &[u8], range: &Range<usize>, word: &[u8]) -> bool {
 
 fn head_word(buffer: &[u8], head: &Head, index: usize, word: &[u8]) -> bool {
     matches!(&head.tokens[index], Some((SqlTokenKind::Word, range)) if word_is(buffer, range, word))
+}
+
+/// `BEGIN [UNLOGGED | COUNTER] BATCH` (CQL).
+fn begins_batch(buffer: &[u8], head: &Head) -> bool {
+    head_word(buffer, head, 0, b"begin")
+        && (head_word(buffer, head, 1, b"batch") || ((head_word(buffer, head, 1, b"unlogged") || head_word(buffer, head, 1, b"counter")) && head_word(buffer, head, 2, b"batch")))
 }
 
 /// `CREATE [TEMP|TEMPORARY] TRIGGER`.

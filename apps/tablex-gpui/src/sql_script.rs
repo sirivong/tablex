@@ -71,6 +71,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cql_batch_is_one_statement_up_to_apply_batch() {
+        let lex = SqlLexOptions::cassandra();
+        let text = "INSERT INTO a (x) VALUES (1); BEGIN UNLOGGED BATCH INSERT INTO t (a) VALUES (1); // a; b\n UPDATE t SET b = 'x;y' WHERE a = 1; APPLY BATCH; select 2; begin batch insert into t (a) values (2); apply batch";
+        assert_eq!(
+            statements_on(text, &lex),
+            [
+                "INSERT INTO a (x) VALUES (1)",
+                "BEGIN UNLOGGED BATCH INSERT INTO t (a) VALUES (1); // a; b\n UPDATE t SET b = 'x;y' WHERE a = 1; APPLY BATCH",
+                "select 2",
+                "begin batch insert into t (a) values (2); apply batch",
+            ]
+        );
+        // A batch that is never applied is the rest of the text, and another dialect has no such thing.
+        assert_eq!(statements_on("begin counter batch update c set n = n + 1 where a = 1;", &lex), ["begin counter batch update c set n = n + 1 where a = 1"]);
+        assert_eq!(statements_on("begin batch insert into t (a) values (1); apply batch", &SqlLexOptions::postgres()).len(), 2);
+        assert_eq!(statement_at(text, 70, &lex).map(|range| &text[range]), Some("BEGIN UNLOGGED BATCH INSERT INTO t (a) VALUES (1); // a; b\n UPDATE t SET b = 'x;y' WHERE a = 1; APPLY BATCH"));
+    }
+
+    #[test]
     fn a_sqlite_trigger_is_one_statement() {
         let lex = SqlLexOptions::sqlite();
         let text = "create table t(a); CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN update t set a = case when 1 then 2 end; delete from t; END; select 1";
