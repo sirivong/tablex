@@ -19,14 +19,16 @@
 //!   without `WHERE`) plus `CALL`, `EXECUTE`, `DENY` and `CREATE OR REPLACE TABLE`.
 //! * `payload.run_to_end == true` runs the one statement as written, reads it to its end and keeps
 //!   at most `limit` rows.
+//! * `SET SESSION AUTHORIZATION` and its `RESET` are refused (`query.unsupported`): the driver
+//!   cannot switch the session's user, and running on as the original user would be wrong.
 //! * `payload.read_only` is refused (`query.unsupported`): the driver cannot enforce it, and a
 //!   promise it cannot keep is worse than none.
 //! * The request's `database` is the catalog and `payload.schema` the schema the statements run
 //!   in; without them, the session's.
 //! * Column types come with the reply (see `types`); there is no `DESCRIBE` round trip.
 
-use crate::http::{Area, Cursor, HttpError, Plane};
-use crate::sql::{extra_danger, scan, with_limit};
+use crate::http::{Area, Client, Cursor, HttpError, Inflight, Plane, SessionState};
+use crate::sql::{extra_danger, scan, unsupported, with_limit};
 use crate::types::{ColumnInfo, Decoder, Ty, Window};
 use crate::{TrConnection, UserSession};
 use arrow_array::RecordBatch;
@@ -34,6 +36,7 @@ use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::api::{PageColumn, PageFlags, QueryRequest};
 use engine_driver_kit::sql::{classify, Classification, Keyword, SqlLexOptions};
 use engine_driver_kit::{ActiveOperation, BackendError, OperationGuard, QueryOutput};
+use std::cell::RefCell;
 use std::sync::MutexGuard;
 
 /// Rows of a page when the request says `limit: 0`.
@@ -134,6 +137,14 @@ fn danger_of(sql: &str, classification: &Classification) -> Option<&'static str>
         .find_map(|statement| extra_danger(&sql[statement.range.clone()]))
 }
 
+/// Why a statement of the script cannot be run at all, if one cannot.
+fn unsupported_statement(sql: &str, classification: &Classification) -> Option<&'static str> {
+    classification
+        .statements
+        .iter()
+        .find_map(|statement| unsupported(&sql[statement.range.clone()]))
+}
+
 fn plan(
     sql: &str,
     classification: &Classification,
@@ -204,6 +215,9 @@ pub(crate) fn open_query(
             "query.unsupported",
             "the Trino driver cannot run a statement read-only: not every connector enforces a read-only transaction",
         ));
+    }
+    if let Some(reason) = unsupported_statement(sql, &classification) {
+        return Err(refused("query.unsupported", reason));
     }
     let run_to_end = flag(request, "run_to_end");
     if run_to_end && (classification.statements.len() != 1 || request.offset > 0) {
@@ -318,7 +332,14 @@ fn run_statement(
     if active.cancel_requested() {
         return Err(cancelled());
     }
-    attempt(connection, active, step).map_err(|error| {
+    attempt(
+        &connection.client,
+        &connection.inflight,
+        &active.state,
+        &|| active.cancel_requested(),
+        step,
+    )
+    .map_err(|error| {
         connection
             .abandoned(Area::Query)
             .unwrap_or_else(|| error.into_backend(Area::Query, active.cancel_requested()))
@@ -330,24 +351,26 @@ fn protocol(reason: impl std::fmt::Display) -> HttpError {
 }
 
 fn attempt(
-    connection: &TrConnection,
-    active: &Active<'_, '_>,
+    client: &Client,
+    inflight: &Inflight,
+    session: &RefCell<SessionState>,
+    cancel_requested: &dyn Fn() -> bool,
     step: &Step,
 ) -> Result<Outcome, HttpError> {
-    let state = active.state.borrow().clone();
+    let state = session.borrow().clone();
     let mut cursor = Cursor::start(
-        &connection.client,
+        client,
         Plane::Query,
         &step.sql,
         &state,
-        Some(&active.state),
-        Some(&connection.inflight),
+        Some(session),
+        Some(inflight),
     )?;
     let mut decoder: Option<Decoder> = None;
     loop {
         // The first reply is published (its `nextUri`) before the flag is read, so a cancel is
         // seen by one side or the other.
-        if active.cancel_requested() {
+        if cancel_requested() {
             cursor.cancel();
             return Err(HttpError::cancelled());
         }
@@ -508,6 +531,38 @@ mod tests {
         assert_eq!(danger("DELETE FROM t WHERE id = 1"), None);
         assert_eq!(danger("SELECT 'DROP TABLE t'"), None);
         assert_eq!(danger("PREPARE s FROM SELECT 1"), None);
+    }
+
+    #[test]
+    fn a_read_that_fills_its_page_stops_the_query_on_the_server() {
+        let (base, server) = crate::http::serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/2","columns":[{"name":"n","type":"integer"}],"data":[[1],[2],[3]]}"#.into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = crate::http::test_client_at(&base);
+        let session = RefCell::new(SessionState::default());
+        let inflight = Inflight::default();
+        let planned = step("SHOW CATALOGS", 0, 2);
+        assert!(planned.stoppable);
+        let outcome = attempt(&client, &inflight, &session, &|| false, &planned).unwrap();
+        let Outcome::Rows { batch, truncated, .. } = outcome else {
+            panic!("expected rows")
+        };
+        // The page and its lookahead row; the rest of the result is not read.
+        assert_eq!((batch.num_rows(), truncated), (2, true));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].starts_with("DELETE /v1/statement/executing/q/x/2"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn a_session_authorization_switch_is_refused_before_anything_runs() {
+        let options = SqlLexOptions::trino();
+        let refused = |sql: &str| unsupported_statement(sql, &classify(sql, &options));
+        assert!(refused("SELECT 1; SET SESSION AUTHORIZATION bob").is_some_and(|reason| reason.contains("AUTHORIZATION")));
+        assert!(refused("RESET SESSION AUTHORIZATION").is_some());
+        assert_eq!(refused("SET SESSION query_max_run_time = '1m'; SELECT 1"), None);
     }
 
     #[test]

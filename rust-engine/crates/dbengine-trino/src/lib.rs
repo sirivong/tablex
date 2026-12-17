@@ -29,8 +29,9 @@
 //!   `NOT_SUPPORTED`). Trino has no transaction a driver can count on across connectors, so a
 //!   `batch` is validated up front but **not atomic** (see there).
 //! * Not supported: `query.read_only` (Trino's read-only transaction is not enforced by every
-//!   connector, so the driver does not pretend), Trino roles (`SET ROLE`) and the spooled result
-//!   protocol (the driver asks for inline JSON).
+//!   connector, so the driver does not pretend), `SET SESSION AUTHORIZATION` and the spooled result
+//!   protocol (the driver asks for inline JSON). `SET ROLE` and `SET PATH` carry over the
+//!   statements of a connection like `SET SESSION`.
 
 mod config;
 mod describe;

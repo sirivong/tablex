@@ -180,6 +180,19 @@ fn leading_words(statement: &str, count: usize) -> Vec<&str> {
     words
 }
 
+/// Statements the driver cannot honour, with why: the session's user cannot be switched (the
+/// protocol carries it in headers this driver does not send), and running on as the original user
+/// would hand the user more rights than the switch meant to leave them.
+pub(crate) fn unsupported(statement: &str) -> Option<&'static str> {
+    let words = leading_words(statement, 3);
+    let is = |index: usize, keyword: &str| {
+        words.get(index).is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+    };
+    ((is(0, "set") || is(0, "reset")) && is(1, "session") && is(2, "authorization")).then_some(
+        "SET SESSION AUTHORIZATION is not supported: the Trino driver cannot switch the user of a session",
+    )
+}
+
 /// Statements Trino has that `engine_driver_kit::sql::classify` does not know to be dangerous.
 /// `statement` is one statement's text. Returns the reason shown with
 /// `query.confirmation_required`.
@@ -267,6 +280,20 @@ mod tests {
         assert_eq!(extra_danger("SELECT"), None);
         assert_eq!(extra_danger("INSERT"), None);
         assert_eq!(extra_danger("PREPARE"), None);
+    }
+
+    #[test]
+    fn a_session_authorization_switch_is_refused() {
+        for sql in [
+            "SET SESSION AUTHORIZATION alice",
+            "reset  session\nauthorization",
+            "/* x */ set session authorization 'bob'",
+        ] {
+            assert!(unsupported(sql).is_some(), "{sql}");
+        }
+        for sql in ["SET SESSION query_max_run_time = '5m'", "SET ROLE admin", "SELECT 'SET SESSION AUTHORIZATION x'"] {
+            assert_eq!(unsupported(sql), None, "{sql}");
+        }
     }
 
     #[test]
