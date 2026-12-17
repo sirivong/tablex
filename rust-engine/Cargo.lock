@@ -1529,12 +1529,14 @@ dependencies = [
  "engine-ffi-util",
  "futures-util",
  "percent-encoding",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "scylla",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

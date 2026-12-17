@@ -27,9 +27,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.42", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
+tokio = { version = "1.42", default-features = false, features = ["rt", "time", "sync", "macros", "net", "io-util"] }
 
 [dev-dependencies]
+# The offline TLS tests build their own certificates and a server on the `ring` provider (no aws-lc).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 engine-driver-conformance = { path = "../engine-driver-conformance" }
 engine-driver-api = { path = "../engine-driver-api" }
 engine-driver-host = { path = "../engine-driver-host" }

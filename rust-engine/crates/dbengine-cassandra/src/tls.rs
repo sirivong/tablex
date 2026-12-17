@@ -159,4 +159,92 @@ mod tests {
         };
         assert!(client_config(&tls).is_ok());
     }
+
+    /// A TLS handshake with `config` to a server of the test (`server_config`), as the client
+    /// library makes it: by IP address.
+    fn handshake(config: Arc<ClientConfig>, server_config: Arc<rustls::ServerConfig>) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(stream).await;
+            });
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+            let outcome = connector.connect(name, stream).await.is_ok();
+            server.abort();
+            outcome
+        })
+    }
+
+    struct Pki {
+        ca_file: PathBuf,
+        server: Arc<rustls::ServerConfig>,
+    }
+
+    /// A CA, a certificate it signed (for the IP address and/or this DNS name), written under `dir`.
+    fn pki(dir: &std::path::Path, name: &str, ip: bool, dns: bool) -> Pki {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        ca_params.distinguished_name.push(DnType::CommonName, format!("{name} test CA"));
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut names = Vec::new();
+        if ip {
+            names.push("127.0.0.1".to_owned());
+        }
+        if dns {
+            names.push("cassandra.test".to_owned());
+        }
+        let mut params = CertificateParams::new(names).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let certificate = params.signed_by(&key, &Issuer::from_params(&ca_params, &ca_key)).unwrap();
+        let ca_file = dir.join(format!("{name}.pem"));
+        std::fs::write(&ca_file, ca.pem()).unwrap();
+        let chain = vec![certificate.der().clone()];
+        let private = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, private)
+            .unwrap();
+        Pki {
+            ca_file,
+            server: Arc::new(server),
+        }
+    }
+
+    #[test]
+    fn the_verify_mode_decides_what_a_handshake_checks() {
+        let directory = std::env::temp_dir().join(format!("tablex-cassandra-pki-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let tls = |pki: &Pki, verify| Tls {
+            ca_cert: Some(pki.ca_file.clone()),
+            verify,
+        };
+        let with_ip = pki(&directory, "ip", true, false);
+        let dns_only = pki(&directory, "dns", false, true);
+        let stranger = pki(&directory, "stranger", true, false);
+        let connect = |trust: &Pki, verify, server: &Pki| handshake(client_config(&tls(trust, verify)).unwrap(), Arc::clone(&server.server));
+        // The certificate of the node's IP address, from the CA that was given: every mode takes it.
+        for verify in [Verify::Full, Verify::Ca, Verify::None] {
+            assert!(connect(&with_ip, verify, &with_ip), "{verify:?}");
+        }
+        // Only DNS names: the client connects by IP, so `full` refuses it and `ca` takes it.
+        assert!(!connect(&dns_only, Verify::Full, &dns_only));
+        assert!(connect(&dns_only, Verify::Ca, &dns_only));
+        // A certificate of another CA is refused unless nothing is verified.
+        assert!(!connect(&with_ip, Verify::Full, &stranger));
+        assert!(!connect(&with_ip, Verify::Ca, &stranger));
+        assert!(connect(&with_ip, Verify::None, &stranger));
+        std::fs::remove_dir_all(&directory).ok();
+    }
 }

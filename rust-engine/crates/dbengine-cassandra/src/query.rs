@@ -540,7 +540,11 @@ async fn execute(
             finish(decoder, false)
         }
         Waited::Done(Err(error)) => Err(failure(Area::Query, &error).error),
-        Waited::Cancelled => Err(Area::Query.cancelled()),
+        // The statement was sent: CQL has no way to take it back, so a write may have been applied.
+        Waited::Cancelled => Err(BackendError::with_code(
+            codes::QUERY_CANCELLED,
+            "operation cancelled; the statement had been sent and the server may still apply it",
+        )),
         Waited::TimedOut => Err(timed_out()),
     }
 }
