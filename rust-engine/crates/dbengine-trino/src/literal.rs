@@ -329,9 +329,11 @@ pub(crate) fn bind(column: &str, ty: &Ty, value: &Value, role: Role) -> Result<B
         Ty::Time { precision } => match value {
             Value::String(text) => {
                 let text = text.trim();
-                let digits = text.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+                let fraction = text.split_once('.').map_or("", |(_, fraction)| fraction);
+                // Digits past the column's precision are fine when they are zeros (what the grid shows carries the server's padding).
+                let kept = fraction.get(usize::from(*precision)..).unwrap_or_default().bytes().all(|digit| digit == b'0');
                 match parse_time(text) {
-                    Some(_) if digits <= usize::from(*precision) => {
+                    Some(_) if kept => {
                         cast(format!("TIME {}", string_literal(text)))
                     }
                     Some(_) => Err(invalid(column, "the time has more fraction digits than the column keeps")),
@@ -458,6 +460,11 @@ mod tests {
         assert_eq!(code(write("date", json!("x'); DROP"))), "mutation.invalid_value");
         assert_eq!(write("time(3)", json!("12:34:56.789")).unwrap(), "CAST(TIME '12:34:56.789' AS time(3))");
         assert_eq!(code(write("time(0)", json!("12:34:56.5"))), "mutation.invalid_value");
+        // Zeros past the precision are the server's padding, anything else would be lost.
+        assert_eq!(write("time(3)", json!("12:34:56.789000")).unwrap(), "CAST(TIME '12:34:56.789000' AS time(3))");
+        assert_eq!(write("time(0)", json!("12:34:56.000")).unwrap(), "CAST(TIME '12:34:56.000' AS time(0))");
+        assert_eq!(code(write("time(3)", json!("12:34:56.789001"))), "mutation.invalid_value");
+        assert_eq!(code(write("time(3)", json!("12:34:56.1234567890"))), "mutation.invalid_value");
         assert_eq!(code(write("time(3)", json!("25:00:00"))), "mutation.invalid_value");
         assert_eq!(
             write("timestamp(3)", json!("2020-01-01T12:34:56.789")).unwrap(),
