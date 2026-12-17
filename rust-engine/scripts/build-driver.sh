@@ -2,7 +2,7 @@
 # Build one driver as an ABI v2 dylib that dyld accepts.
 #
 # Usage: build-driver.sh <driver-id|crate> [--out-dir DIR]
-#   ids: mongodb postgresql mysql mariadb redis sqlite clickhouse duckdb mssql oracle db2 firebird
+#   ids: mongodb postgresql mysql mariadb redis sqlite clickhouse duckdb mssql oracle db2 firebird trino
 # Prints the final dylib path on stdout (everything else goes to stderr).
 #
 # Env:

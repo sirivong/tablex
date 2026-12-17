@@ -158,6 +158,7 @@ DRIVER_META = {
     "oracle": ("sql", "Oracle Database over its own protocol, with TLS and no Oracle Client libraries."),
     "db2": ("sql", "IBM Db2 over its own protocol (DRDA), with TLS and no IBM client libraries."),
     "firebird": ("sql", "Firebird 3 and later over its own wire protocol, with no Firebird client library."),
+    "trino": ("analytics", "Trino over its HTTP client protocol, with TLS and password or no authentication."),
 }
 
 

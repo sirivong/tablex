@@ -2,7 +2,7 @@
 # Sourced by the driver build/package scripts. Single place that knows how each
 # driver is built:  id -> crate, cargo feature args, cdylib file name.
 #
-# ABI v2 is what the GPUI host loads. dbengine-sqlite, dbengine-clickhouse, dbengine-duckdb, dbengine-mssql, dbengine-oracle, dbengine-db2 and dbengine-firebird are v2-only; every other
+# ABI v2 is what the GPUI host loads. dbengine-sqlite, dbengine-clickhouse, dbengine-duckdb, dbengine-mssql, dbengine-oracle, dbengine-db2, dbengine-firebird and dbengine-trino are v2-only; every other
 # crate keeps ABI 1 exports (for the Swift app) unless built with `abi-v2`.
 #
 # resolve_driver <id|alias|crate>  sets: DRIVER_ID CRATE CARGO_FEATURE_ARGS DYLIB_NAME
@@ -12,7 +12,7 @@
 #
 # Bash 3.2 compatible (macOS /bin/bash): no associative arrays.
 
-ALL_DRIVER_IDS="mongodb postgresql mysql mariadb redis sqlite clickhouse duckdb mssql oracle db2 firebird"
+ALL_DRIVER_IDS="mongodb postgresql mysql mariadb redis sqlite clickhouse duckdb mssql oracle db2 firebird trino"
 
 resolve_driver() {
     CARGO_FEATURE_ARGS=""
@@ -41,6 +41,8 @@ resolve_driver() {
             DRIVER_ID=db2; CRATE=dbengine-db2; CARGO_FEATURE_ARGS="" ;;
         firebird|dbengine-firebird)
             DRIVER_ID=firebird; CRATE=dbengine-firebird; CARGO_FEATURE_ARGS="" ;;
+        trino|dbengine-trino)
+            DRIVER_ID=trino; CRATE=dbengine-trino; CARGO_FEATURE_ARGS="" ;;
         *)
             echo "Unknown driver '$1' (known: ${ALL_DRIVER_IDS})" >&2
             return 1 ;;
