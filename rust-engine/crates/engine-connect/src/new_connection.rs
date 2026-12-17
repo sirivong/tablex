@@ -140,6 +140,8 @@ pub fn address_key(uri: &str) -> String {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let host = host.trim_end_matches('.').to_owned();
     let host = if is_local_host(&host) { "localhost".to_owned() } else { host };
+    // Trino's own default is 8080, and 443 with TLS.
+    let trino_tls = url.query_pairs().any(|(key, value)| matches!(key.as_ref(), "secure" | "ssl") && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"));
     let port = url.port().unwrap_or(match url.scheme() {
         "postgresql" | "postgres" => 5432,
         "mysql" | "mariadb" => 3306,
@@ -151,6 +153,7 @@ pub fn address_key(uri: &str) -> String {
         "oracle" => 1521,
         "db2" => 50000,
         "firebird" => 3050,
+        "trino" if trino_tls => 443,
         "trino" => 8080,
         _ => 0,
     });
@@ -712,6 +715,13 @@ mod tests {
         assert_eq!(key, address_key("postgresql://other@DB.example.com/reports"));
         assert_ne!(key, address_key("postgresql://app@db.example.com:5433/shop"));
         assert_ne!(key, address_key("mysql://app@db.example.com/shop"), "another default port");
+        // Trino: 8080, or 443 with TLS (the driver's defaults).
+        let trino = address_key("trino://u@trino.example.com/tpch");
+        assert_eq!(trino, "trino.example.com:8080");
+        assert_eq!(trino, address_key("trino://u@trino.example.com:8080/hive?secure=false"));
+        assert_eq!(address_key("trino://u@trino.example.com/tpch?secure=true"), "trino.example.com:443");
+        assert_eq!(address_key("trino://u@trino.example.com/tpch?ssl=TRUE"), address_key("trino://u@trino.example.com:443/hive?secure=true"));
+        assert_ne!(address_key("trino://u@trino.example.com/tpch?secure=true"), trino);
         assert_eq!(address_key("postgresql://u@localhost/x"), address_key("postgresql://u@127.0.0.1:5432/y"));
         // A trailing root dot and the letter case are the same name.
         assert_eq!(key, address_key("postgresql://app@db.example.com.:5432/shop"));
