@@ -8,7 +8,8 @@
 //!   as query parameters instead. A connection without a catalog still works with
 //!   fully qualified names.
 //! * `ca_cert=<path>` trusts exactly the certificates of that PEM (or DER) file
-//!   instead of the bundled web roots.
+//!   instead of the bundled web roots; without TLS it is refused, as is `secure=false` on an
+//!   `https://` URI (neither is silently dropped).
 //! * `time_zone=<zone>` is the session's time zone (`X-Trino-Time-Zone`). The driver
 //!   shows time-zone-aware values as UTC instants, so it asks for `UTC` itself unless
 //!   the URI says otherwise.
@@ -73,6 +74,8 @@ pub(crate) enum ConfigError {
     Flag { name: &'static str, value: String },
     Property(String),
     PasswordWithoutTls,
+    CaCertWithoutTls,
+    HttpsWithoutTls,
 }
 
 impl fmt::Display for ConfigError {
@@ -93,6 +96,12 @@ impl fmt::Display for ConfigError {
             }
             Self::PasswordWithoutTls => f.write_str(
                 "a password is sent only over TLS: add secure=true (or use an https:// URI)",
+            ),
+            Self::CaCertWithoutTls => f.write_str(
+                "ca_cert applies to TLS only: add secure=true (or use an https:// URI), or drop ca_cert",
+            ),
+            Self::HttpsWithoutTls => f.write_str(
+                "an https:// URI is TLS: drop secure=false (or ssl=false), or use trino:// or http://",
             ),
         }
     }
@@ -171,6 +180,12 @@ impl Config {
                 }
                 name => session.push((name.to_owned(), value.into_owned())),
             }
+        }
+        if scheme_secure && !secure {
+            return Err(ConfigError::HttpsWithoutTls);
+        }
+        if ca_cert.is_some() && !secure {
+            return Err(ConfigError::CaCertWithoutTls);
         }
         // `http://host` means port 80 like any URL; `trino://host` means Trino's own default.
         let port = url.port_or_known_default().unwrap_or(if secure {
@@ -323,6 +338,36 @@ mod tests {
         assert!(Config::parse("https://alice:pw@h").is_ok());
         // No password, no TLS: fine (an unauthenticated server).
         assert!(Config::parse("trino://alice@h").is_ok());
+    }
+
+    #[test]
+    fn tls_options_that_would_be_ignored_are_refused() {
+        assert_eq!(
+            Config::parse("trino://h?ca_cert=/etc/ca.pem").unwrap_err(),
+            ConfigError::CaCertWithoutTls
+        );
+        assert_eq!(
+            Config::parse("http://h?ca_cert=/etc/ca.pem").unwrap_err(),
+            ConfigError::CaCertWithoutTls
+        );
+        assert_eq!(
+            Config::parse("trino://h?ca_cert=/etc/ca.pem&secure=false").unwrap_err(),
+            ConfigError::CaCertWithoutTls
+        );
+        assert!(Config::parse("trino://h?ca_cert=/etc/ca.pem&secure=true").is_ok());
+        assert!(Config::parse("https://h?ca_cert=/etc/ca.pem").is_ok());
+        assert_eq!(
+            Config::parse("https://h?secure=false").unwrap_err(),
+            ConfigError::HttpsWithoutTls
+        );
+        assert_eq!(
+            Config::parse("https://h/hive?ssl=0").unwrap_err(),
+            ConfigError::HttpsWithoutTls
+        );
+        assert!(Config::parse("https://h?secure=true").is_ok());
+        assert!(Config::parse("trino://h?secure=false").is_ok());
+        let error = BackendError::from(ConfigError::CaCertWithoutTls);
+        assert_eq!(error.code.as_deref(), Some("connect.bad_request"));
     }
 
     #[test]
