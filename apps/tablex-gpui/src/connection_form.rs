@@ -810,7 +810,7 @@ impl ConnectionFormState {
     }
 
     /// A Trino password is sent only over TLS: the driver refuses a connection with one and no `secure=true`, and the form says
-    /// so before it is saved.
+    /// so before it is saved. An SSH tunnel refuses TLS, so a password and a tunnel cannot go together.
     fn validate_trino(&self, uri: &str) -> Result<(), String> {
         if self.kind != ConnectionKind::Trino {
             return Ok(());
@@ -821,8 +821,15 @@ impl ConnectionFormState {
         let secure = url.query_pairs().any(|(key, value)| {
             matches!(key.as_ref(), "secure" | "ssl") && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
         });
-        if url.password().is_some_and(|password| !password.is_empty()) && !secure {
-            return Err(t!("connection_form.trino_password_needs_tls").into_owned());
+        if url.password().is_some_and(|password| !password.is_empty()) {
+            // TLS cannot go through an SSH tunnel (the certificate names the host, the tunnel makes it `127.0.0.1`), so the
+            // way the message above asks for is closed: say so, rather than fail when the connection is opened.
+            if self.ssh.as_ref().is_some_and(|ssh| ssh.routed()) {
+                return Err(t!("connection_form.trino_password_through_tunnel").into_owned());
+            }
+            if !secure {
+                return Err(t!("connection_form.trino_password_needs_tls").into_owned());
+            }
         }
         Ok(())
     }
@@ -1868,6 +1875,37 @@ mod tests {
         assert_eq!(anonymous.generated_name("ab12"), "localhost-ab12");
         // A Trino batch is not atomic.
         assert!(!ConnectionKind::Trino.applies_batches_atomically());
+    }
+
+    #[test]
+    fn a_trino_password_and_an_ssh_tunnel_are_refused_in_the_form_with_their_own_message() {
+        let tunnel = || SshSettings { enabled: true, host: "bastion.example.com".into(), user: "ops".into(), ..SshSettings::default() };
+        let mut form = ConnectionFormState::new(ConnectionKind::Trino);
+        form.host = "trino.internal.example.com".into();
+        form.username = "alice".into();
+        form.password = "pw".into();
+        form.ssh = Some(tunnel());
+        let message = form.validate().unwrap_err();
+        assert_eq!(message, t!("connection_form.trino_password_through_tunnel"));
+        assert!(message.contains("tunnel") && !message.contains("secure=true"), "{message}");
+        // With TLS on it is the same reason (the tunnel refuses it); without a password the tunnel is fine.
+        form.secure = true;
+        assert_eq!(form.validate().unwrap_err(), message);
+        form.secure = false;
+        form.password.clear();
+        assert_eq!(form.validate(), Ok(()));
+        // A tunnel that is off asks for TLS, as before.
+        form.password = "pw".into();
+        form.ssh = Some(SshSettings::default());
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.trino_password_needs_tls"));
+        // A password typed into the URL counts too.
+        let mut typed = ConnectionFormState::new(ConnectionKind::Trino);
+        typed.use_uri = true;
+        typed.uri = "trino://alice:pw@trino.internal.example.com/tpch".into();
+        typed.ssh = Some(tunnel());
+        assert_eq!(typed.validate().unwrap_err(), message);
+        let texts: Vec<_> = ["en", "vi", "zh-CN"].map(|locale| rust_i18n::t!("connection_form.trino_password_through_tunnel", locale = locale).into_owned()).into();
+        assert!(texts.iter().all(|text| text.contains("Trino")) && texts[0] != texts[1] && texts[0] != texts[2], "{texts:?}");
     }
 
     #[test]

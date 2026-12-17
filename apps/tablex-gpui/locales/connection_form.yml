@@ -68,6 +68,10 @@ connection_form:
     en: "Enter the database: a path on the server (/var/lib/firebird/data/app.fdb) or an alias"
     vi: "Nhập cơ sở dữ liệu: đường dẫn trên máy chủ (/var/lib/firebird/data/app.fdb) hoặc bí danh"
     zh-CN: 请输入数据库：服务器上的路径（/var/lib/firebird/data/app.fdb）或别名
+  trino_password_through_tunnel:
+    en: "Trino takes a password only over TLS, and TLS cannot go through an SSH tunnel: leave the password out (or use a Trino user without one), or turn the tunnel off"
+    vi: "Trino chỉ nhận mật khẩu qua TLS, mà TLS không đi qua được đường hầm SSH: bỏ mật khẩu (hoặc dùng người dùng Trino không có mật khẩu), hoặc tắt đường hầm"
+    zh-CN: Trino 只在 TLS 下接受密码，而 TLS 无法通过 SSH 隧道：请不填密码（或使用没有密码的 Trino 用户），或关闭隧道
   trino_password_needs_tls:
     en: "Trino takes a password only over TLS: turn on Use HTTPS (TLS) (or add secure=true), or leave the password out"
     vi: "Trino chỉ nhận mật khẩu qua TLS: bật Dùng HTTPS (TLS) (hoặc thêm secure=true), hoặc bỏ mật khẩu"
