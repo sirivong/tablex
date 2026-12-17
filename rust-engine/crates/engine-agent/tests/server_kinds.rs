@@ -348,6 +348,11 @@ fn cassandra_reads_enforced_asks_for_a_change_and_has_no_session_tools() {
     };
     assert_eq!(read["read_only_enforced"], true);
     assert!(approver.asked.lock().unwrap().is_empty());
+    // `LIST ROLES` is a read too, run as it is (the driver's read-only run takes no `LIST`), and the result says it was not enforced.
+    let ToolOutcome::Success(list) = layer.call("execute_query", query("cas", "LIST ROLES")) else { panic!("the list failed") };
+    assert_eq!(list["read_only_enforced"], false);
+    assert!(approver.asked.lock().unwrap().is_empty());
+    assert_eq!(main.read_only_runs.lock().unwrap().as_slice(), [true, false]);
     // A change is approved first, and so is a batch (one statement).
     assert!(!layer.call("execute_query", query("cas", "INSERT INTO shop.orders (id) VALUES (1)")).is_error());
     assert!(!layer.call("execute_query", query("cas", "BEGIN BATCH INSERT INTO shop.orders (id) VALUES (2); UPDATE shop.orders SET v = 1 WHERE id = 2; APPLY BATCH")).is_error());

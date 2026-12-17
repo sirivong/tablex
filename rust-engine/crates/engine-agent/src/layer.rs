@@ -3979,10 +3979,14 @@ impl ToolLayer {
         // the classifier alone. The transaction needs `read_write` and its writes are approved.
         let mysql_transaction = transaction.is_some()
             && matches!(slot.info.kind, ConnectionKind::MySql | ConnectionKind::MariaDb);
+        // Cassandra's `LIST ROLES`, `LIST USERS` and `LIST PERMISSIONS` are reads the classifier proves (see `classify`), and the driver's
+        // read-only run takes `SELECT`, `DESCRIBE` and `USE` only: they run as they are, and the result says the run was not enforced.
+        let cql_list = slot.info.kind == ConnectionKind::Cassandra && classified.verb == "LIST";
         let read_only = classified.class == StatementClass::Read
             && !is_write
             && !classified.session_state
-            && !mysql_transaction;
+            && !mysql_transaction
+            && !cql_list;
         let windowed;
         let limits = match trace.window {
             Some(window) => {
