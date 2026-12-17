@@ -388,35 +388,59 @@ fn show_query_with_run_of_a_read_runs_it_read_only_on_the_normal_path(cx: &mut T
 }
 
 #[gpui::test]
-fn show_query_with_run_is_only_put_in_the_editor_when_the_driver_is_not_known_to_run_read_only(cx: &mut TestAppContext) {
+fn show_query_with_run_is_only_put_in_the_editor_when_the_driver_is_not_known(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     cx.update(|cx| cx.set_reduce_motion(true));
     let (app, visual) = sidebar_test_app(cx);
     settle(visual);
     allow_agents(&app, visual, engine_connect::profile::AgentLevel::Read);
     let id = push_sqlite_connection(&app, visual);
-    // First: nothing is known of the driver (a fresh launch, not connected). Then: it is known and
-    // does not advertise `query.read_only`. Both fail closed, and the reply says why.
-    for features in [None, Some(&[][..])] {
-        if let Some(features) = features {
-            set_driver_features(&app, visual, &id, features);
-        }
-        let reply = channel_request(&app, visual, show(&id, None, "SELECT 1", true));
-        assert!(reply.ok, "{reply:?}");
-        let why = reply.not_run.clone().expect("the agent is told it was not run");
-        assert!(why.contains("read-only"), "{why}");
-        for _ in 0..20 {
-            settle(visual);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let tab = app.read_with(visual, |this, _| this.workspace.active_tab().unwrap().id);
-        assert_eq!(app.read_with(visual, |this, _| this.workspace.tab(tab).unwrap().sql.clone()), "SELECT 1", "the editor has it");
-        assert_eq!(tab_status(&app, visual, tab), crate::query::QueryStatus::Idle, "{features:?}: not run");
-        assert!(app.read_with(visual, |this, _| this.workspace.runtime(tab).unwrap().agent_read_only_text.is_none()));
-        // With run false nothing was asked: nothing to explain.
-        let reply = channel_request(&app, visual, show(&id, None, "SELECT 1", false));
-        assert!(reply.ok && reply.not_run.is_none(), "{reply:?}");
+    // Nothing is known of the driver (a fresh launch, not connected): it fails closed, and the reply says why.
+    let reply = channel_request(&app, visual, show(&id, None, "SELECT 1", true));
+    assert!(reply.ok, "{reply:?}");
+    let why = reply.not_run.clone().expect("the agent is told it was not run");
+    assert!(why.contains("read-only"), "{why}");
+    for _ in 0..20 {
+        settle(visual);
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let tab = app.read_with(visual, |this, _| this.workspace.active_tab().unwrap().id);
+    assert_eq!(app.read_with(visual, |this, _| this.workspace.tab(tab).unwrap().sql.clone()), "SELECT 1", "the editor has it");
+    assert_eq!(tab_status(&app, visual, tab), crate::query::QueryStatus::Idle, "not run");
+    assert!(app.read_with(visual, |this, _| this.workspace.runtime(tab).unwrap().agent_read_only_text.is_none()));
+    // With run false nothing was asked: nothing to explain.
+    let reply = channel_request(&app, visual, show(&id, None, "SELECT 1", false));
+    assert!(reply.ok && reply.not_run.is_none(), "{reply:?}");
+}
+
+/// A driver that does not advertise `query.read_only` (Trino) is treated as the MCP tools treat it: a read that the classifier and
+/// the blocked functions pass runs, without `payload.read_only` (the driver would refuse it); one that they refuse is not run.
+#[gpui::test]
+fn show_query_with_run_on_a_driver_without_a_read_only_run_is_judged_by_the_classifier_and_sent_without_read_only(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (app, visual) = sidebar_test_app(cx);
+    settle(visual);
+    allow_agents(&app, visual, engine_connect::profile::AgentLevel::Read);
+    let id = push_file_connection(&app, visual, ConnectionKind::Trino, "trino", "db");
+    set_driver_features(&app, visual, &id, &[]);
+    for text in [
+        "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM t'))",
+        "SELECT * FROM TABLE(hive.system.unload(input => TABLE(t), location => 's3://b/p', format => 'ORC'))",
+        "DELETE FROM t",
+        "CALL iceberg.system.rollback_to_snapshot('s', 't', 1)",
+    ] {
+        let reply = channel_request(&app, visual, show(&id, None, text, true));
+        assert!(reply.ok && reply.not_run.is_some(), "{text}: {reply:?}");
+        let tab = app.read_with(visual, |this, _| this.workspace.active_tab().unwrap().id);
+        assert!(app.read_with(visual, |this, _| this.workspace.runtime(tab).unwrap().agent_read_only_text.is_none()), "{text}");
+    }
+    let reply = channel_request(&app, visual, show(&id, None, "SELECT * FROM TABLE(sequence(start => 1, stop => 3))", true));
+    assert!(reply.ok && reply.not_run.is_none(), "{reply:?}");
+    settle(visual);
+    let tab = app.read_with(visual, |this, _| this.workspace.active_tab().unwrap().id);
+    assert_ne!(tab_status(&app, visual, tab), crate::query::QueryStatus::Idle, "it ran on the normal path");
+    assert!(!app.read_with(visual, |this, _| this.run_is_read_only(tab, RunKind::Sql, &id)), "the driver is never sent read_only");
 }
 
 #[gpui::test]

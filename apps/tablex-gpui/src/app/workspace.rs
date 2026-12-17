@@ -1807,7 +1807,7 @@ impl AppRoot {
     /// Whether a run of `tab_id` is sent with `payload.read_only`, so the driver refuses a write
     /// (capability `query.read_only`), behind the app's own checks: on a read-only connection,
     /// and for a query an AI agent asked the app to run (see `channel_show_query`) while the tab
-    /// still holds exactly that text, on any connection.
+    /// still holds exactly that text, on any connection; never to a driver known to lack it.
     pub(super) fn run_is_read_only(&self, tab_id: u64, kind: RunKind, connection: &str) -> bool {
         if !matches!(kind, RunKind::Sql | RunKind::Explain(_)) {
             return false;
@@ -1819,8 +1819,9 @@ impl AppRoot {
                 .zip(self.workspace.tab(tab_id))
                 .is_some_and(|(runtime, tab)| runtime.agent_read_only_text.as_deref() == Some(tab.sql.as_str()));
         // A read-only connection also has the driver refuse writes (its server-side read-only run),
-        // for a driver that advertises it.
-        from_agent || (self.effective_for(connection).read_only && !self.explain_driver_lacks_read_only(tab_id))
+        // for a driver that advertises it. A driver that does not (Trino) is never sent `read_only`,
+        // as the MCP tools do: its agent reads are judged by the classifier and the blocked functions.
+        (from_agent || self.effective_for(connection).read_only) && !self.explain_driver_lacks_read_only(tab_id)
     }
 
     /// `run_sql`, or an Explain run (`explain`) of an EXPLAIN statement: the same driver route,

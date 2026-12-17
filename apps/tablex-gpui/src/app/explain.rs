@@ -167,12 +167,12 @@ impl AppRoot {
             .is_some_and(|capabilities| !capabilities.has(engine_driver_api::Capability::QueryReadOnly))
     }
 
-    /// A loaded driver that advertises `query.read_only`. Unknown capabilities (no handle loaded,
-    /// no connection yet) are not a yes: for what must not run without the server's own read-only
-    /// run (an AI agent's query), where [`Self::explain_driver_lacks_read_only`] would pass them.
-    pub(super) fn driver_confirms_read_only(&self, tab_id: u64) -> bool {
-        self.explain_driver(tab_id)
-            .is_some_and(|capabilities| capabilities.has(engine_driver_api::Capability::QueryReadOnly))
+    /// The tab's driver is loaded, so whether it advertises `query.read_only` is known. Unknown
+    /// capabilities (no handle loaded, no connection yet) are not a yes: for what must not run
+    /// before it is known (an AI agent's query), where [`Self::explain_driver_lacks_read_only`]
+    /// would pass them.
+    pub(super) fn driver_capabilities_known(&self, tab_id: u64) -> bool {
+        self.explain_driver(tab_id).is_some()
     }
 
     /// Why Explain Analyze is not available for the editor's current statement: the dialect has

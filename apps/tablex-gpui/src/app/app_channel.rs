@@ -312,11 +312,12 @@ impl AppRoot {
             return Err("could not open a query tab for this connection".into());
         };
         // A SQL run goes to the server read-only (`payload.read_only`), which refuses a write the
-        // checks missed (a stored function that writes): a driver that cannot do that does not run it.
+        // checks missed (a stored function that writes): a driver that cannot do that (Trino) is judged
+        // by the classifier and the blocked functions above, as the MCP tools do.
         let sql_run = !matches!(saved.kind, ConnectionKind::Mongodb | ConnectionKind::Redis);
         // Fail closed: a driver whose capabilities are not known yet (nothing connected on a fresh
         // launch) may ignore `payload.read_only`, so the query is only put in the editor.
-        if run && sql_run && not_run.is_none() && !self.driver_confirms_read_only(tab_id) {
+        if run && sql_run && not_run.is_none() && !self.driver_capabilities_known(tab_id) {
             not_run = Some(
                 "tablex has not confirmed that this connection's driver can run a query read-only (it is known once the connection is open)"
                     .to_owned(),
