@@ -33,7 +33,8 @@
 //! asks the server for a `UTC` session. A value in a named region (`Europe/Vienna`) cannot be
 //! converted without a time-zone database this build does not carry: its column then becomes the
 //! server's text (`<type> (read-only)`, zone included) for that statement instead (see
-//! [`Decoder::push`]); a wrong instant is never shown.
+//! [`Decoder::push`]); a wrong instant is never shown. So does a `timestamp(7..9)` value outside the
+//! years 1677 to 2262, which Arrow's nanoseconds cannot hold.
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
@@ -108,13 +109,13 @@ impl Ty {
             ("real", false) => Some(Ty::Real),
             ("double", false) => Some(Ty::Double),
             ("decimal", false) => match (&numbers, args) {
-                (Some(numbers), _) if numbers.len() == 2 && numbers[0] <= 38 && numbers[1] <= numbers[0] => {
+                (Some(numbers), _) if numbers.len() == 2 && (1..=38).contains(&numbers[0]) && numbers[1] <= numbers[0] => {
                     Some(Ty::Decimal {
                         precision: numbers[0] as u8,
                         scale: numbers[1] as u8,
                     })
                 }
-                (Some(numbers), _) if numbers.len() == 1 && numbers[0] <= 38 => Some(Ty::Decimal {
+                (Some(numbers), _) if numbers.len() == 1 && (1..=38).contains(&numbers[0]) => Some(Ty::Decimal {
                     precision: numbers[0] as u8,
                     scale: 0,
                 }),
@@ -218,9 +219,13 @@ impl Ty {
         }
     }
 
-    /// A `timestamp(p) with time zone` the driver reads as a UTC instant.
-    fn is_zoned_timestamp(&self) -> bool {
-        matches!(self.shape(), Shape::Timestamp { zoned: true, .. })
+    /// A timestamp column a value of which may turn out not to be an instant this build can
+    /// compute: a zone-aware one (a named region) or one in nanoseconds (outside 1677..2262).
+    fn may_become_text(&self) -> bool {
+        matches!(
+            self.shape(),
+            Shape::Timestamp { zoned: true, .. } | Shape::Timestamp { precision: 7.., .. }
+        )
     }
 
     /// Whether a value of this type can be written back from the text the grid shows.
@@ -696,6 +701,8 @@ impl<'de> Visitor<'de> for Cell<'_> {
                     .checked_mul(1_000_000_000)
                     .and_then(|total| total.checked_add(i64::from(nanos)))
                     .ok_or_else(|| {
+                        // The column becomes the server's text (see `Decoder::push`).
+                        region.set(Some(index));
                         bad::<E>(
                             name,
                             format_args!(
@@ -759,7 +766,7 @@ pub(crate) struct Decoder {
 impl Decoder {
     pub(crate) fn new(columns: Vec<ColumnInfo>, window: Window) -> Decoder {
         let cols = columns.iter().map(|column| Col::new(&column.ty)).collect();
-        let zoned = columns.iter().any(|column| column.ty.is_zoned_timestamp());
+        let zoned = columns.iter().any(|column| column.ty.may_become_text());
         Decoder {
             columns,
             cols,
@@ -796,8 +803,9 @@ impl Decoder {
 
     /// Reads one page's `data` (a JSON array of rows).
     ///
-    /// A `timestamp with time zone` value in a named region (`Europe/Vienna`) has no UTC instant
-    /// this build can compute. Its column then becomes the server's text, and the pages read so far
+    /// A `timestamp with time zone` value in a named region (`Europe/Vienna`), or a
+    /// `timestamp(7..9)` value outside the years 1677 to 2262 (Arrow's nanoseconds), has no
+    /// instant this build can compute. Its column then becomes the server's text, and the pages read so far
     /// (kept raw while such a column exists, up to [`RETAIN_LIMIT`]) are read again that way, so
     /// the statement succeeds and nothing shown is wrong. Past the limit the statement fails with
     /// the reason instead.
@@ -996,6 +1004,8 @@ mod tests {
             "HyperLogLog",
             "unknown",
             "decimal(40,2)",
+            "decimal(0,0)",
+            "decimal(0)",
             "varchar(x)",
         ] {
             assert!(matches!(Ty::parse(text), Ty::Other(_)), "{text}");
@@ -1138,8 +1148,30 @@ mod tests {
             batch.column(0).as_primitive::<TimestampNanosecondType>().value(0),
             1_577_836_800_123_456_789
         );
-        let error = decode(&[("at", "timestamp(9)")], &[r#"[["0001-01-01 00:00:00.000000001"]]"#], ALL).unwrap_err();
-        assert!(error.contains("nanosecond") && error.contains("`at`"), "{error}");
+        // A value outside 1677..2262 does not fail the query: its column is the server's text.
+        let batch = decode(
+            &[("n", "integer"), ("at", "timestamp(9)"), ("tz", "timestamp(7) with time zone")],
+            &[
+                r#"[[1,"2020-01-01 00:00:00.123456789","2020-01-01 00:00:00.1234567 UTC"]]"#,
+                r#"[[2,"0001-01-01 00:00:00.000000001","2020-01-01 00:00:00.1234567 +01:00"],[3,null,null]]"#,
+            ],
+            ALL,
+        )
+        .unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        let text = batch.column(1).as_string::<i32>();
+        assert_eq!(text.value(0), "2020-01-01 00:00:00.123456789");
+        assert_eq!(text.value(1), "0001-01-01 00:00:00.000000001");
+        assert!(text.is_null(2));
+        // The other nanosecond column is still an instant.
+        assert_eq!(
+            batch.column(2).as_primitive::<TimestampNanosecondType>().value(1),
+            1_577_833_200_123_456_700
+        );
+        let columns = [column("at", "timestamp(9)")];
+        let mut decoder = Decoder::new(columns.to_vec(), ALL);
+        decoder.push(r#"[["0001-01-01 00:00:00.000000001"]]"#).unwrap();
+        assert_eq!(Decoder::columns(&decoder)[0].ty.label(), "timestamp(9) (read-only)");
         // Picoseconds do not fit Arrow: the server's text, labelled read-only.
         let batch = decode(&[("at", "timestamp(12)")], &[r#"[["2020-01-01 00:00:00.123456789012"]]"#], ALL).unwrap();
         assert_eq!(batch.column(0).as_string::<i32>().value(0), "2020-01-01 00:00:00.123456789012");
