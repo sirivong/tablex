@@ -455,6 +455,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v018b-db2-palette", "connection-tree", "sample", |c| sweep_v018b_db2_sidebar(c, true)),
     ("v023-trino-picker", "new-connection", "sample", |c| sweep_v023_trino_dialog(c, false)),
     ("v023-trino-form", "new-connection", "sample", |c| sweep_v023_trino_dialog(c, true)),
+    ("v023-trino-tunnel-password", "new-connection", "sample", sweep_v023_trino_tunnel_password),
     ("v023-trino-sidebar", "connection-tree", "sample", sweep_v023_trino_sidebar),
     ("v023-trino-grid", "result-grid", "populated", sweep_v023_trino_grid),
     ("v023-trino-explain", "result-grid", "sample", sweep_v023_trino_explain),
@@ -5060,6 +5061,30 @@ fn sweep_v023_trino_dialog(c: &mut SweepCapture, form: bool) -> Result<(), Strin
     c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
     c.settle();
     c.type_text("trino://analyst:s3cret@trino.example.com:8443/iceberg/sales?secure=true&query_max_run_time=5m");
+    c.shot_all(&name)
+}
+
+/// The form of a Trino connection with a password and the SSH tunnel on, after Test: TLS cannot go through the tunnel, so the form says the
+/// password and the tunnel do not go together (the status the Test button writes).
+fn sweep_v023_trino_tunnel_password(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connection_form::ConnectionFormState;
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| {
+        inputs.pick_tile("trino", window, cx);
+        inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx);
+        inputs.ssh.enabled.set(true);
+        inputs.uri.update(cx, |state, cx| state.focus(window, cx));
+    });
+    c.settle();
+    c.type_text("trino://analyst:s3cret@trino.internal.example.com/iceberg/sales");
+    let message = c
+        .with_app(|_, _, cx| inputs.read_form(cx, ConnectionFormState::new(crate::connections::ConnectionKind::Trino)).validate())
+        .err()
+        .ok_or("the form was accepted")?;
+    *inputs.test_status.borrow_mut() = crate::connection_dialog::TestStatus::Failure(message);
+    c.with_app(|_, window, _| window.refresh());
+    c.settle();
+    let name = c.name.clone();
     c.shot_all(&name)
 }
 
