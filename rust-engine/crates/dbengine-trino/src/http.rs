@@ -50,6 +50,15 @@ const META_DEADLINE: Duration = Duration::from_secs(120);
 /// The cancel (`DELETE`), connect and overall: it must not wait the catalog's timeouts on a
 /// black-holed network.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most the user pool waits for the headers of one reply, and for the body of one. The
+/// server answers every `nextUri` within about a second (it long-polls), so a reply that takes
+/// minutes is a dead peer (the laptop slept, the VPN dropped, a proxy lost the connection): the
+/// request then ends as an interrupted statement instead of holding the connection until the user
+/// cancels. A long statement is not affected, it is many short requests. The headers' wait is
+/// short because nothing legitimate keeps them back; the body's is the total for one page, which
+/// is at most [`MAX_PAGE_BYTES`] (512 MiB in 30 minutes is about 0.3 MB/s).
+const QUERY_RECV_RESPONSE: Duration = Duration::from_secs(5 * 60);
+const QUERY_RECV_BODY: Duration = Duration::from_secs(30 * 60);
 /// Below the server's keep-alive, so a pooled connection is never one the server already closed.
 const IDLE_AGE: Duration = Duration::from_secs(20);
 /// A reply `GET` the proxy or a busy coordinator answered with one of these is asked again.
@@ -95,8 +104,14 @@ pub(crate) struct QueryError {
 pub(crate) enum HttpError {
     /// The statement failed on the server.
     Query(QueryError),
-    /// The server answered with an HTTP error that carries no query error.
-    Http { status: u16, message: String },
+    /// The server answered with an HTTP error that carries no query error. `accepted`: the
+    /// statement had been accepted (a `nextUri` came back) before this reply, so the server may
+    /// have run it whatever this reply says.
+    Http {
+        status: u16,
+        message: String,
+        accepted: bool,
+    },
     /// The query is gone (`404` on its `nextUri`): the server dropped it.
     Gone,
     /// The server could not be reached (DNS, connect, TLS, timeout).
@@ -163,11 +178,15 @@ impl HttpError {
     }
 
     /// After a write failed this way, the server may or may not have applied it: the
-    /// connection broke, or the wait was cut short after the statement was accepted. A server's
-    /// own refusal (syntax, type, value, permission) is the opposite: nothing was applied.
+    /// connection broke, or the wait was cut short after the statement was accepted, or the
+    /// reply that followed the acceptance could not be used (an HTTP error on a `nextUri`, a
+    /// reply that is not a statement result). A server's own refusal of the statement (syntax,
+    /// type, value, permission) is the opposite: nothing was applied.
     pub(crate) fn outcome_unknown(&self) -> bool {
         match self {
             Self::Connect(_) | Self::Stream(_) | Self::TooLarge | Self::Gone => true,
+            // Only a 2xx reply is read as a statement result, so the server had the statement.
+            Self::Protocol(_) => true,
             Self::Query(error) => matches!(
                 error.name.as_deref(),
                 Some(
@@ -176,8 +195,9 @@ impl HttpError {
                         | name::ADMINISTRATIVELY_PREEMPTED
                 )
             ) || error.kind.as_deref() == Some("INTERNAL_ERROR"),
-            Self::Http { status, .. } => TRANSIENT.contains(status),
-            Self::Protocol(_) => false,
+            Self::Http {
+                status, accepted, ..
+            } => *accepted || TRANSIENT.contains(status),
         }
     }
 }
@@ -303,6 +323,10 @@ pub(crate) struct SessionState {
     pub prepared: Vec<(String, String)>,
     /// The id of the transaction a `START TRANSACTION` opened.
     pub transaction: Option<String>,
+    /// `SET PATH`: the server's text, sent back as it came.
+    pub path: Option<String>,
+    /// `SET ROLE`: catalog and the server's (URL-encoded) role, sent back as they came.
+    pub roles: Vec<(String, String)>,
 }
 
 /// Java's `URLDecoder`: `+` is a space, `%XX` a byte. The server encodes its header values so.
@@ -356,6 +380,12 @@ impl SessionState {
                 let statement = url_decode(value);
                 self.prepared.retain(|(existing, _)| *existing != statement);
             }
+            "x-trino-set-path" => self.path = Some(value.to_owned()),
+            "x-trino-set-role" => {
+                if let Some((catalog, role)) = value.split_once('=') {
+                    put(&mut self.roles, catalog.to_owned(), role.to_owned());
+                }
+            }
             "x-trino-started-transaction-id" => self.transaction = Some(value.to_owned()),
             "x-trino-clear-transaction-id" => self.transaction = None,
             _ => {}
@@ -379,6 +409,12 @@ impl SessionState {
                 "X-Trino-Prepared-Statement",
                 format!("{}={}", url_encode(statement), url_encode(sql)),
             ));
+        }
+        if let Some(path) = &self.path {
+            headers.push(("X-Trino-Path", path.clone()));
+        }
+        for (catalog, role) in &self.roles {
+            headers.push(("X-Trino-Role", format!("{catalog}={role}")));
         }
         headers.push((
             "X-Trino-Transaction-Id",
@@ -469,7 +505,9 @@ impl Inflight {
     /// Ends the blocked wait of statement `generation`, if it is still the one in flight (under
     /// the lock `begin` takes, so the flag can never reach the next statement).
     pub(crate) fn abandon(&self, generation: u64) {
-        if self.is_current(generation) {
+        // The check and the store under one guard: `begin` cannot slip in between.
+        let slot = self.lock();
+        if slot.as_ref().is_some_and(|slot| slot.generation == generation) {
             self.abandon.store(true, Ordering::Release);
         }
     }
@@ -505,6 +543,7 @@ fn agent(
     connect_timeout: Duration,
     global_timeout: Option<Duration>,
     abandon: Option<&Arc<AtomicBool>>,
+    receive: Option<(Duration, Duration)>,
 ) -> Agent {
     let mut builder = Agent::config_builder()
         .http_status_as_error(false)
@@ -513,6 +552,11 @@ fn agent(
         .timeout_global(global_timeout)
         .max_idle_age(IDLE_AGE)
         .user_agent("tablex-trino-driver");
+    if let Some((response, body)) = receive {
+        builder = builder
+            .timeout_recv_response(Some(response))
+            .timeout_recv_body(Some(body));
+    }
     if let Some(tls) = tls {
         builder = builder.tls_config(tls.clone());
     }
@@ -642,6 +686,17 @@ fn tls_config(ca_cert: &Path) -> Result<TlsConfig, BackendError> {
         .build())
 }
 
+/// A request that got no usable reply. A reply that stopped coming (see [`QUERY_RECV_RESPONSE`])
+/// is an interrupted statement; anything else (DNS, connect, TLS, a reset) is an unreachable server.
+fn transport_error(error: ureq::Error) -> HttpError {
+    match error {
+        ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::RecvBody) => {
+            HttpError::Stream("the server stopped answering".into())
+        }
+        other => HttpError::Connect(other.to_string()),
+    }
+}
+
 /// What the headers of one reply said.
 struct Response {
     status: u16,
@@ -660,9 +715,15 @@ impl Client {
         };
         let abandon = Arc::new(AtomicBool::new(false));
         let client = Self {
-            query_agent: agent(tls.as_ref(), CONNECT_TIMEOUT, None, Some(&abandon)),
-            meta_agent: agent(tls.as_ref(), CONNECT_TIMEOUT, Some(META_TIMEOUT), None),
-            cancel_agent: agent(tls.as_ref(), CANCEL_TIMEOUT, Some(CANCEL_TIMEOUT), None),
+            query_agent: agent(
+                tls.as_ref(),
+                CONNECT_TIMEOUT,
+                None,
+                Some(&abandon),
+                Some((QUERY_RECV_RESPONSE, QUERY_RECV_BODY)),
+            ),
+            meta_agent: agent(tls.as_ref(), CONNECT_TIMEOUT, Some(META_TIMEOUT), None, None),
+            cancel_agent: agent(tls.as_ref(), CANCEL_TIMEOUT, Some(CANCEL_TIMEOUT), None, None),
             base: config.base_url(),
             user: config.user.clone(),
             authorization: config.password.as_ref().map(|password| {
@@ -743,10 +804,7 @@ impl Client {
         for (name, value) in state.headers() {
             request = request.header(name, value);
         }
-        request
-            .send(sql)
-            .map(Self::read)
-            .map_err(|error| HttpError::Connect(error.to_string()))
+        request.send(sql).map(Self::read).map_err(transport_error)
     }
 
     fn get(&self, plane: Plane, uri: &str) -> Result<Response, HttpError> {
@@ -759,16 +817,41 @@ impl Client {
             if let Some(authorization) = &self.authorization {
                 request = request.header("Authorization", authorization);
             }
-            let response = request
-                .call()
-                .map(Self::read)
-                .map_err(|error| HttpError::Connect(error.to_string()))?;
+            let response = request.call().map(Self::read).map_err(transport_error)?;
             if TRANSIENT.contains(&response.status) && tries < RETRIES {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50 * 2_u64.pow(tries)));
                 continue;
             }
             return Ok(response);
+        }
+    }
+
+    /// Whether `uri`, a `nextUri` of the server, is on the origin the client connected to. The
+    /// driver sends the credentials to every `nextUri`, so a uri anywhere else (behind a
+    /// TLS-terminating proxy the server may name itself `http://`, with no password protection on
+    /// the way) is never followed.
+    fn check_origin(&self, uri: &str) -> Result<(), HttpError> {
+        let origin = |text: &str| {
+            let url = url::Url::parse(text).ok()?;
+            Some((
+                url.scheme().to_owned(),
+                url.host_str()?.to_ascii_lowercase(),
+                url.port_or_known_default()?,
+            ))
+        };
+        match (origin(&self.base), origin(uri)) {
+            (Some(ours), Some(theirs)) if ours == theirs => Ok(()),
+            (_, theirs) => Err(HttpError::Protocol(format!(
+                "the server named a continuation address on another origin ({}) than the one \
+                 connected to ({}); it is not followed, so no credentials are sent there. Behind a \
+                 TLS-terminating proxy or load balancer, set http-server.process-forwarded=true on \
+                 the Trino coordinator",
+                theirs.map_or("an unreadable address".to_owned(), |(scheme, host, port)| format!(
+                    "{scheme}://{host}:{port}"
+                )),
+                self.base
+            ))),
         }
     }
 
@@ -883,6 +966,9 @@ pub(crate) struct Cursor<'a> {
     columns: Option<Vec<WireColumn>>,
     update: Option<Update>,
     deadline: Option<Instant>,
+    /// A reply named a `nextUri`: the server has the statement, and may run it whatever
+    /// later replies say.
+    accepted: bool,
 }
 
 /// Reads at most [`MAX_PAGE_BYTES`] of `body` into `buffer`.
@@ -920,6 +1006,7 @@ impl<'a> Cursor<'a> {
             columns: None,
             update: None,
             deadline: (plane == Plane::Meta).then(|| Instant::now() + META_DEADLINE),
+            accepted: false,
         };
         let response = client.post(plane, sql, state)?;
         cursor.take(response)?;
@@ -1005,15 +1092,24 @@ impl<'a> Cursor<'a> {
         };
         let read = read_body(&mut response.body, &mut self.buffer, limit);
         if response.status >= 400 {
-            // Whatever came back, the query is over (or never began).
-            self.next = None;
+            if response.status == 404 {
+                self.next = None;
+                if let Some(inflight) = self.inflight {
+                    inflight.set_uri(None);
+                }
+                return Err(HttpError::Gone);
+            }
+            // Nothing more is read of this query, but the server may still be running it: stop it
+            // (a best effort) before the uri is forgotten.
+            self.cancel();
             if let Some(inflight) = self.inflight {
                 inflight.set_uri(None);
             }
-            if response.status == 404 {
-                return Err(HttpError::Gone);
+            let mut error = http_error(response.status, &self.buffer, read.err());
+            if let HttpError::Http { accepted, .. } = &mut error {
+                *accepted = self.accepted;
             }
-            return Err(http_error(response.status, &self.buffer, read.err()));
+            return Err(error);
         }
         read?;
         let page: Page<'_> = serde_json::from_str(&self.buffer).map_err(|error| {
@@ -1028,6 +1124,14 @@ impl<'a> Cursor<'a> {
         let columns = page.columns;
         let update_type = page.update_type;
         let update_count = page.update_count;
+        self.accepted |= next.is_some();
+        if let (Some(uri), None) = (&next, &error) {
+            if let Err(refused) = self.client.check_origin(uri) {
+                // The uri before this one is on our origin (it was checked): stop the query there.
+                self.cancel();
+                return Err(refused);
+            }
+        }
         self.next = next;
         if let Some(inflight) = self.inflight {
             inflight.set_uri(self.next.as_deref());
@@ -1045,6 +1149,20 @@ impl<'a> Cursor<'a> {
                 }
             }
             return Err(HttpError::Query(error));
+        }
+        if response.trino.iter().any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "x-trino-set-authorization-user" | "x-trino-reset-authorization-user"
+            )
+        }) {
+            // The next statements would run as the wrong user.
+            self.cancel();
+            return Err(HttpError::Protocol(
+                "the statement changed the session's authorization user (SET SESSION AUTHORIZATION), \
+                 which this driver cannot follow"
+                    .into(),
+            ));
         }
         self.data = data;
         if self.columns.is_none() {
@@ -1083,7 +1201,11 @@ fn http_error(status: u16, body: &str, read: Option<HttpError>) -> HttpError {
         (_, true, Some(error)) => format!("HTTP {status}: {error}"),
         (_, true, None) => format!("HTTP {status}"),
     };
-    HttpError::Http { status, message }
+    HttpError::Http {
+        status,
+        message,
+        accepted: false,
+    }
 }
 
 fn suffix(text: &str) -> String {
@@ -1098,9 +1220,9 @@ fn suffix(text: &str) -> String {
 pub(crate) fn test_client() -> Client {
     let abandon = Arc::new(AtomicBool::new(false));
     Client {
-        query_agent: agent(None, CONNECT_TIMEOUT, None, Some(&abandon)),
-        meta_agent: agent(None, CONNECT_TIMEOUT, Some(META_TIMEOUT), None),
-        cancel_agent: agent(None, CANCEL_TIMEOUT, Some(CANCEL_TIMEOUT), None),
+        query_agent: agent(None, CONNECT_TIMEOUT, None, Some(&abandon), None),
+        meta_agent: agent(None, CONNECT_TIMEOUT, Some(META_TIMEOUT), None, None),
+        cancel_agent: agent(None, CANCEL_TIMEOUT, Some(CANCEL_TIMEOUT), None, None),
         base: String::new(),
         user: "tablex".into(),
         authorization: None,
@@ -1110,10 +1232,84 @@ pub(crate) fn test_client() -> Client {
     }
 }
 
+/// A client for the server at `base` (see [`serve`]).
+#[cfg(test)]
+pub(crate) fn test_client_at(base: &str) -> Client {
+    let mut client = test_client();
+    client.base = base.to_owned();
+    client
+}
+
+/// A one-request-at-a-time server that answers each request with the next canned reply.
+#[cfg(test)]
+pub(crate) fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let own_base = base.clone();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for reply in replies {
+            // The canned replies name the server they come from.
+            let reply = reply.replace("BASE", &own_base);
+            // A request that never comes ends the server after a while instead of hanging the test.
+            let started = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(2) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return requests,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            requests.push(format!("{head}\n{}", String::from_utf8_lossy(&body)));
+            // `STATUS:503:` in front of a reply is the status it is sent with.
+            // `HEADER:Name: value:` in front of a reply is one more header it is sent with.
+            let (extra, reply) = match reply.strip_prefix("HEADER:").and_then(|rest| rest.split_once(":{")) {
+                Some((header, rest)) => (format!("{header}\r\n"), format!("{{{rest}")),
+                None => (String::new(), reply),
+            };
+            let (status, reply) = match reply.strip_prefix("STATUS:").and_then(|rest| rest.split_once(':')) {
+                Some((status, rest)) => (status.to_owned(), rest.to_owned()),
+                None => ("200".to_owned(), reply),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Whatever\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Trino-Set-Schema: other\r\n{extra}\r\n{reply}",
+                reply.len()
+            );
+        }
+        requests
+    });
+    (base, handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     fn apply(state: &mut SessionState, headers: &[(&str, &str)]) {
@@ -1166,6 +1362,28 @@ mod tests {
         assert_eq!(state.properties.len(), 1);
         assert!(state.prepared.is_empty());
         assert_eq!(state.transaction, None);
+    }
+
+    #[test]
+    fn a_path_and_roles_are_sent_back_as_the_server_wrote_them() {
+        let mut state = SessionState::at(Some("hive"), None);
+        apply(
+            &mut state,
+            &[
+                ("x-trino-set-path", "hive.web, system.builtin"),
+                ("x-trino-set-role", "hive=ROLE%7Badmin%7D"),
+                ("x-trino-set-role", "tpch=ALL"),
+            ],
+        );
+        // A role set again for the same catalog is replaced.
+        apply(&mut state, &[("x-trino-set-role", "tpch=NONE")]);
+        let headers = state.headers();
+        let find = |name: &str| headers.iter().filter(|(n, _)| *n == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(find("X-Trino-Path"), ["hive.web, system.builtin"]);
+        assert_eq!(find("X-Trino-Role"), ["hive=ROLE%7Badmin%7D", "tpch=NONE"]);
+        // Nothing set, nothing sent.
+        let plain = SessionState::default().headers();
+        assert!(plain.iter().all(|(name, _)| *name != "X-Trino-Path" && *name != "X-Trino-Role"));
     }
 
     #[test]
@@ -1240,50 +1458,6 @@ mod tests {
         assert!(matches!(error, HttpError::Query(_)), "{error:?}");
     }
 
-    /// A one-request-at-a-time server that answers each request with the next canned reply.
-    fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let own_base = base.clone();
-        let handle = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for reply in replies {
-                // The canned replies name the server they come from.
-                let reply = reply.replace("BASE", &own_base);
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut head = String::new();
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    head.push_str(&line);
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                requests.push(format!("{head}\n{}", String::from_utf8_lossy(&body)));
-                // `STATUS:503:` in front of a reply is the status it is sent with.
-                let (status, reply) = match reply.strip_prefix("STATUS:").and_then(|rest| rest.split_once(':')) {
-                    Some((status, rest)) => (status.to_owned(), rest.to_owned()),
-                    None => ("200".to_owned(), reply),
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Whatever\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Trino-Set-Schema: other\r\n\r\n{reply}",
-                    reply.len()
-                );
-            }
-            requests
-        });
-        (base, handle)
-    }
-
     #[test]
     fn a_statement_is_followed_through_its_next_uris() {
         let (base, server) = serve(vec![
@@ -1354,6 +1528,192 @@ mod tests {
         drop(server);
     }
 
+    fn cursor<'a>(client: &'a Client, sql: &str) -> Result<Cursor<'a>, HttpError> {
+        Cursor::start(client, Plane::Query, sql, &SessionState::default(), None, None)
+    }
+
+    fn client_at(base: &str) -> Client {
+        test_client_at(base)
+    }
+
+    #[test]
+    fn a_next_uri_on_another_origin_is_never_followed() {
+        // Behind a TLS-terminating proxy the server may name itself `http://`.
+        let mut client = client_at("https://trino.example.com:8443");
+        client.authorization = Some("Basic YWxpY2U6cHc=".into());
+        for (uri, ok) in [
+            ("https://trino.example.com:8443/v1/statement/executing/q/x/1", true),
+            ("https://TRINO.example.com:8443/v1/statement/executing/q/x/1", true),
+            ("http://trino.example.com:8443/v1/statement/executing/q/x/1", false),
+            ("http://trino.example.com/v1/statement/executing/q/x/1", false),
+            ("https://trino.example.com/v1/statement/executing/q/x/1", false),
+            ("https://trino.example.com:9443/v1/statement/executing/q/x/1", false),
+            ("https://other.example.com:8443/v1/statement/executing/q/x/1", false),
+            ("https://trino.example.com.evil.test:8443/x", false),
+            ("/v1/statement/executing/q/x/1", false),
+            ("not a uri", false),
+        ] {
+            assert_eq!(client.check_origin(uri).is_ok(), ok, "{uri}");
+        }
+        let error = client.check_origin("http://trino.example.com:8443/x").unwrap_err();
+        assert!(matches!(error, HttpError::Protocol(_)));
+        let message = error.to_string();
+        assert!(message.contains("http-server.process-forwarded=true"), "{message}");
+        assert!(message.contains("http://trino.example.com:8443"), "{message}");
+        // The default port of the scheme is the same port.
+        let client = client_at("https://h:443");
+        assert!(client.check_origin("https://h/x").is_ok());
+        assert!(client_at("http://127.0.0.1:8080").check_origin("http://127.0.0.1:8080/x").is_ok());
+        assert!(client_at("http://[::1]:8080").check_origin("http://[::1]:8080/x").is_ok());
+    }
+
+    #[test]
+    fn a_statement_whose_next_uri_leaves_the_origin_stops_and_sends_nothing_there() {
+        // The first reply names another origin: the one request is the POST, and the failure
+        // says the server may have the statement.
+        let (base, server) = serve(vec![r#"{"id":"q","nextUri":"http://127.0.0.1:1/v1/statement/executing/q/x/1"}"#.into()]);
+        let mut client = client_at(&base);
+        client.authorization = Some("Basic YWxpY2U6cHc=".into());
+        let error = cursor(&client, "INSERT INTO t VALUES (1)").err().expect("refused");
+        assert!(matches!(error, HttpError::Protocol(_)), "{error:?}");
+        assert!(error.to_string().contains("process-forwarded"), "{error}");
+        assert!(error.outcome_unknown());
+        assert_eq!(server.join().unwrap().len(), 1);
+        // A later reply that names another origin: the previous uri (ours) is deleted, the new one
+        // is not touched.
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            r#"{"id":"q","nextUri":"http://127.0.0.1:1/v1/statement/executing/q/x/2"}"#.into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = client_at(&base);
+        let mut cursor = cursor(&client, "SELECT 1").unwrap();
+        let error = cursor.advance().unwrap_err();
+        assert!(matches!(error, HttpError::Protocol(_)), "{error:?}");
+        assert!(!cursor.has_more());
+        drop(cursor);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].starts_with("DELETE /v1/statement/executing/q/x/1"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn a_reply_that_follows_the_acceptance_but_cannot_be_used_leaves_the_outcome_unknown() {
+        // The statement was accepted (a nextUri), then the next uri answers with a plain error.
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            "STATUS:500:boom".into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = client_at(&base);
+        let mut running = cursor(&client, "DELETE FROM t WHERE a = 1").unwrap();
+        let error = running.advance().unwrap_err();
+        assert!(matches!(error, HttpError::Http { status: 500, accepted: true, .. }), "{error:?}");
+        assert!(error.outcome_unknown());
+        // The query is stopped on the server (a failed GET is not the end of the query).
+        drop(running);
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("DELETE /v1/statement/executing/q/x/1"), "{}", requests[2]);
+        // A reply that is not a statement result.
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            "<html>proxy</html>".into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = client_at(&base);
+        let mut running = cursor(&client, "DELETE FROM t WHERE a = 1").unwrap();
+        let error = running.advance().unwrap_err();
+        assert!(matches!(error, HttpError::Protocol(_)) && error.outcome_unknown(), "{error:?}");
+        drop(running);
+        drop(server);
+        // The POST itself refused with an HTTP error: nothing was accepted, so nothing was applied.
+        let (base, server) = serve(vec!["STATUS:403:no".into()]);
+        let client = client_at(&base);
+        let error = cursor(&client, "DELETE FROM t WHERE a = 1").err().expect("refused");
+        assert!(matches!(error, HttpError::Http { status: 403, accepted: false, .. }), "{error:?}");
+        assert!(!error.outcome_unknown());
+        server.join().unwrap();
+        // A server's own query error stays definite, and a gone query stays unknown.
+        assert!(!HttpError::Query(QueryError { message: "x".into(), name: Some("SYNTAX_ERROR".into()), kind: Some("USER_ERROR".into()) }).outcome_unknown());
+        assert!(HttpError::Gone.outcome_unknown());
+    }
+
+    #[test]
+    fn a_post_that_gets_503_is_never_sent_again() {
+        // Only the `nextUri` GETs are retried: a statement posted twice could run twice.
+        let (base, server) = serve(vec!["STATUS:503:busy".into()]);
+        let client = client_at(&base);
+        let error = cursor(&client, "INSERT INTO t VALUES (1)").err().expect("503");
+        assert!(matches!(error, HttpError::Http { status: 503, .. }), "{error:?}");
+        // The retry would have been the second request.
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unfinished_cursor_stops_its_query_when_it_is_dropped() {
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/2","columns":[{"name":"n","type":"integer"}],"data":[[1]]}"#.into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = client_at(&base);
+        let mut running = cursor(&client, "SELECT n FROM t").unwrap();
+        assert!(running.advance().unwrap());
+        assert!(running.has_more());
+        drop(running);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        // The newest uri is the one stopped.
+        assert!(requests[2].starts_with("DELETE /v1/statement/executing/q/x/2"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn a_session_user_switch_is_not_carried_on_silently() {
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            "HEADER:X-Trino-Set-Authorization-User: bob:{\"id\":\"q\",\"nextUri\":\"BASE/v1/statement/executing/q/x/2\"}".into(),
+            "STATUS:204:".into(),
+        ]);
+        let client = client_at(&base);
+        let mut running = cursor(&client, "SET SESSION AUTHORIZATION bob").unwrap();
+        let error = running.advance().unwrap_err();
+        assert!(error.to_string().contains("SET SESSION AUTHORIZATION"), "{error}");
+        drop(running);
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("DELETE /v1/statement/executing/q/x/2"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn a_server_that_stops_answering_ends_the_request_with_an_interruption() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts the request and never answers (a dead peer behind a proxy).
+        let silent = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            drop(stream);
+        });
+        let abandon = Arc::new(AtomicBool::new(false));
+        let mut client = client_at(&format!("http://127.0.0.1:{port}"));
+        client.query_agent = agent(
+            None,
+            CONNECT_TIMEOUT,
+            None,
+            Some(&abandon),
+            Some((Duration::from_millis(300), Duration::from_millis(300))),
+        );
+        let started = Instant::now();
+        let error = cursor(&client, "SELECT 1").err().expect("timed out");
+        assert!(matches!(error, HttpError::Stream(_)), "{error:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // An interrupted statement the user did not cancel is retryable `query.interrupted`.
+        let wire = error.into_backend(Area::Query, false);
+        assert_eq!(wire.code.as_deref(), Some("query.interrupted"));
+        assert!(wire.retryable);
+        silent.join().unwrap();
+    }
+
     #[test]
     fn a_ca_certificate_that_cannot_be_read_fails_the_connect_with_its_path() {
         let dir = std::env::temp_dir().join(format!("tablex-trino-ca-{}", std::process::id()));
@@ -1400,7 +1760,7 @@ mod tests {
             drop(stream);
         });
         let abandon = Arc::new(AtomicBool::new(false));
-        let query = agent(None, CONNECT_TIMEOUT, None, Some(&abandon));
+        let query = agent(None, CONNECT_TIMEOUT, None, Some(&abandon), None);
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = Instant::now();
         std::thread::spawn(move || {
