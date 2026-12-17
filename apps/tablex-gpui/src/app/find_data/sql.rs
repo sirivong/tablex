@@ -88,13 +88,14 @@ pub(in crate::app) fn column_kind(data_type: &str) -> Option<ColKind> {
 }
 
 /// How a column's value is written as a literal in the WHERE of a table tab.
-pub(in crate::app) fn filter_kind(data_type: &str) -> SqlFilterColumnKind {
+pub(in crate::app) fn filter_kind(type_name: &str) -> SqlFilterColumnKind {
     use crate::app::results::column_type::{column_type_category, ColumnTypeCategory as Category};
-    match column_type_category(data_type) {
+    match column_type_category(type_name) {
         Category::Number => SqlFilterColumnKind::Number,
         Category::Boolean => SqlFilterColumnKind::Boolean,
         Category::Temporal => SqlFilterColumnKind::Temporal,
         Category::Text => SqlFilterColumnKind::Text,
+        Category::Object if type_name.to_ascii_lowercase().contains("json") => SqlFilterColumnKind::Json,
         Category::Object | Category::Binary | Category::Uuid => SqlFilterColumnKind::Other,
     }
 }
@@ -132,6 +133,8 @@ fn as_text(kind: ConnectionKind, column: &str, col: ColKind) -> String {
         ConnectionKind::Mysql | ConnectionKind::Mariadb => format!("CAST({column} AS CHAR)"),
         ConnectionKind::Mssql => format!("CAST({column} AS NVARCHAR(MAX))"),
         ConnectionKind::Clickhouse => format!("toString({column})"),
+        // `CAST(json AS VARCHAR)` fails on an object or an array; `json_format` writes any json value out.
+        ConnectionKind::Trino if col == ColKind::Json => format!("json_format({column})"),
         // Trino has no `text` type.
         ConnectionKind::Duckdb | ConnectionKind::Trino => format!("CAST({column} AS VARCHAR)"),
         // A JSON column (21c and later) is written out; a number is only compared by value, never as text.
@@ -617,7 +620,7 @@ mod tests {
         let find = |options: &SearchOptions| plan(ConnectionKind::Trino, Some("sales"), "t", &columns, options).unwrap().unwrap().sql;
         let sql = find(&SearchOptions { json: true, ..options("a_b", MatchMode::Contains, false) });
         assert!(sql.starts_with("SELECT \"note\", \"doc\"\nFROM \"sales\".\"t\"\nWHERE "), "{sql}");
-        assert!(sql.contains("UPPER(\"note\") LIKE UPPER('%a!_b%') ESCAPE '!'\n   OR UPPER(CAST(\"doc\" AS VARCHAR)) LIKE UPPER('%a!_b%') ESCAPE '!'"), "{sql}");
+        assert!(sql.contains("UPPER(\"note\") LIKE UPPER('%a!_b%') ESCAPE '!'\n   OR UPPER(json_format(\"doc\")) LIKE UPPER('%a!_b%') ESCAPE '!'"), "{sql}");
         assert!(sql.ends_with("\nLIMIT 50"), "{sql}");
         let on = |cs| condition(ConnectionKind::Trino, &options("a.b", MatchMode::WholeWord, cs));
         assert_eq!(on(false), "regexp_like(note, '(?i)\\ba\\.b\\b')");

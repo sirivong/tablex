@@ -435,7 +435,9 @@ fn array_columns_are_told_by_their_type_names_with_the_kind_of_their_elements() 
     // Everything else is as it was.
     assert_eq!(column_kind_of(Some("integer")), Number);
     assert_eq!(column_kind_of(Some("timestamp with time zone")), Temporal);
-    assert_eq!(column_kind_of(Some("jsonb")), Other);
+    assert_eq!(column_kind_of(Some("jsonb")), crate::sql_filter::SqlFilterColumnKind::Json);
+    assert_eq!(column_kind_of(Some("json")), crate::sql_filter::SqlFilterColumnKind::Json);
+    assert_eq!(column_kind_of(Some("map(varchar, bigint)")), Other);
     assert_eq!(column_kind_of(Some("uuid")), Other);
     assert_eq!(column_kind_of(Some("varchar(20)")), Text);
     assert_eq!(column_kind_of(None), Unknown);

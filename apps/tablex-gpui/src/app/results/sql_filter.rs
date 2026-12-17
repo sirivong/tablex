@@ -123,6 +123,7 @@ pub(in crate::app) fn column_kind_of(type_name: Option<&str>) -> SqlFilterColumn
         Category::Boolean => SqlFilterColumnKind::Boolean,
         Category::Temporal => SqlFilterColumnKind::Temporal,
         Category::Text => SqlFilterColumnKind::Text,
+        Category::Object if type_name.to_ascii_lowercase().contains("json") => SqlFilterColumnKind::Json,
         Category::Object | Category::Binary | Category::Uuid => SqlFilterColumnKind::Other,
     }
 }

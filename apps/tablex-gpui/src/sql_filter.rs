@@ -109,6 +109,7 @@ impl TextCast {
         match self {
             Self::None => col.to_string(),
             Self::Postgres => format!("{col}::text"),
+            Self::Trino if kind == SqlFilterColumnKind::Json => format!("json_format({col})"),
             Self::DuckDb | Self::Trino => format!("CAST({col} AS VARCHAR)"),
             Self::MySql => format!("CAST({col} AS CHAR)"),
             // A legacy `datetime` casts to `Jan 31 2024 10:00AM`; style 121 is ISO for every date and time type.
@@ -273,8 +274,10 @@ pub enum SqlFilterColumnKind {
     Number,
     Boolean,
     Temporal,
-    /// uuid, json, binary: always quoted, never blank-compared to `''`.
+    /// uuid, binary: always quoted, never blank-compared to `''`.
     Other,
+    /// json: as `Other`, and Trino reads it as text with `json_format` (a `CAST` fails on an object or an array).
+    Json,
     /// An array column (`integer[]`, `Array(String)`); `numeric` when its elements are numbers.
     Array { numeric: bool },
 }
@@ -985,6 +988,7 @@ mod tests {
             "db2" => format!("VARCHAR({q})"),
             "firebird" => format!("CAST({q} AS VARCHAR(255))"),
             "sqlite" => q.to_string(),
+            "trino" if kind == Kind::Json => format!("json_format({q})"),
             "duckdb" | "trino" => format!("CAST({q} AS VARCHAR)"),
             "clickhouse" => format!("toString({q})"),
             other => panic!("{other}"),
@@ -995,7 +999,7 @@ mod tests {
             let q = dialect.quote("c");
             let tail = escape(name);
             // Integers, numerics, dates and timestamps, uuid, json, booleans: all but the text column.
-            for kind in [Kind::Number, Kind::Temporal, Kind::Boolean, Kind::Other] {
+            for kind in [Kind::Number, Kind::Temporal, Kind::Boolean, Kind::Other, Kind::Json] {
                 assert_eq!(
                     cond_with((dialect, cast), kind, Like, "7"),
                     format!("{} LIKE '%7%'{tail}", text_of(name, &q, kind)),
