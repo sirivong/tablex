@@ -1,0 +1,33 @@
+[package]
+name = "dbengine-trino"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
+# minAppVersion): the Trino driver is new in 0.1.23.
+[package.metadata.tablex]
+min-app-version = "0.1.23"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "dbengine_trino"
+
+[dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-buffer = "60"
+arrow-schema = "60"
+# Basic authentication and the base64 of `varbinary` cells; ureq already depends on it.
+base64 = "0.22"
+dirs = "5"
+engine-driver-kit = { path = "../engine-driver-kit" }
+percent-encoding = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+
+[dev-dependencies]
+engine-driver-conformance = { path = "../engine-driver-conformance" }
+engine-driver-api = { path = "../engine-driver-api" }
+engine-driver-host = { path = "../engine-driver-host" }
