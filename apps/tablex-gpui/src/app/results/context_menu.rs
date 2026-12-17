@@ -1028,7 +1028,8 @@ impl AppRoot {
         self.saved_connections
             .iter()
             .find(|saved| saved.matches_id(&tab.connection_id))
-            .is_some_and(|saved| crate::navigator::sql_driver::is_sql_kind(saved.kind))
+            // N/A on Cassandra and ScyllaDB: CQL orders a read by its clustering columns only (an `ORDER BY` of any other is an error).
+            .is_some_and(|saved| crate::navigator::sql_driver::is_sql_kind(saved.kind) && saved.kind != crate::connections::ConnectionKind::Cassandra)
     }
     pub(in crate::app) fn prepare_context_edits(
         &self,

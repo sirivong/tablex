@@ -37,6 +37,7 @@ pub fn is_sql_kind(kind: ConnectionKind) -> bool {
             | ConnectionKind::Db2
             | ConnectionKind::Firebird
             | ConnectionKind::Trino
+            | ConnectionKind::Cassandra
     )
 }
 

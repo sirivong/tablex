@@ -72,7 +72,8 @@ impl TlsFamily {
             | ConnectionKind::Oracle
             | ConnectionKind::Db2
             | ConnectionKind::Firebird
-            | ConnectionKind::Trino => None,
+            | ConnectionKind::Trino
+            | ConnectionKind::Cassandra => None,
         }
     }
 

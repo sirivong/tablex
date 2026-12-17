@@ -71,7 +71,8 @@ impl Engine {
             ConnectionKind::Db2 => Self::Db2,
             ConnectionKind::Firebird => Self::Firebird,
             ConnectionKind::Trino => Self::Trino,
-            ConnectionKind::Mongodb | ConnectionKind::Redis => return None,
+            // N/A: CQL has no join, no `GROUP BY` over a table, no `OR` and no `OFFSET`: a `SELECT` of one table is the Generate SQL one.
+            ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra => return None,
         })
     }
 

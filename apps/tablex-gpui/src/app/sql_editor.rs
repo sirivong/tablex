@@ -441,7 +441,7 @@ impl AppRoot {
         self.saved_connections
             .iter()
             .find(|saved| saved.matches_id(connection))
-            .is_some_and(|saved| super::explain::explain_dialect(saved.kind).is_some())
+            .is_some_and(|saved| super::explain::speaks_sql(saved.kind))
     }
 
     fn sql_file_failed(&mut self, error: &SqlFileError, window: &mut Window, cx: &mut Context<Self>) {

@@ -580,7 +580,7 @@ impl<'a> Query<'a, '_> {
         Style {
             quote: Some(self.editor.identifier_quote),
             // Firebird folds an unquoted name to upper case: a name with an upper case letter is quoted, which is exact there too.
-            folds_to_lower: matches!(self.editor.flavor, SqlFlavor::Postgres | SqlFlavor::Firebird | SqlFlavor::Trino),
+            folds_to_lower: matches!(self.editor.flavor, SqlFlavor::Postgres | SqlFlavor::Firebird | SqlFlavor::Trino | SqlFlavor::Cassandra),
             inside_quote: self.typing.in_quote,
             lowercase_words: match self.editor.keyword_case {
                 KeywordCase::Upper => false,

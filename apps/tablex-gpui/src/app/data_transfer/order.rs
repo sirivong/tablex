@@ -89,6 +89,7 @@ pub(in crate::app) fn lex_options(kind: ConnectionKind) -> SqlLexOptions {
         ConnectionKind::Duckdb => SqlLexOptions::duckdb(),
         ConnectionKind::Firebird => SqlLexOptions::firebird(),
         ConnectionKind::Trino => SqlLexOptions::trino(),
+        ConnectionKind::Cassandra => SqlLexOptions::cassandra(),
         _ => SqlLexOptions::postgres(),
     }
 }

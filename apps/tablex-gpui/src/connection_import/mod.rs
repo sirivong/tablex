@@ -168,6 +168,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
+        ConnectionKind::Cassandra => "Cassandra",
     }
 }
 
@@ -513,7 +514,7 @@ impl ImportedConnection {
                         ConnectionKind::Mysql | ConnectionKind::Mariadb => {
                             form.uri_options = "ssl-mode=REQUIRED".into()
                         }
-                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino => form.secure = true,
+                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra => form.secure = true,
                         ConnectionKind::Mssql => {
                             form.uri_options = if self.trust_certificate { "encrypt=true&trustServerCertificate=true" } else { "encrypt=true" }.into()
                         }
@@ -840,7 +841,8 @@ const PRODUCTS: &[Product] = &[
     product("oracle", "Oracle", Some(ConnectionKind::Oracle)),
     product("duckdb", "DuckDB", None),
     product("snowflake", "Snowflake", None),
-    product("cassandra", "Cassandra", None),
+    product("cassandra", "Cassandra", Some(ConnectionKind::Cassandra)),
+    product("scylla", "ScyllaDB", Some(ConnectionKind::Cassandra)),
     product("bigquery", "BigQuery", None),
     product("elasticsearch", "Elasticsearch", None),
     product("easysearch", "Easysearch", None),
@@ -916,6 +918,10 @@ mod tests {
         // And Trino, by its JDBC subprotocol or its name.
         assert_eq!(kind("jdbc:trino://h:8080/tpch/tiny"), Some(ImportKind::Supported(ConnectionKind::Trino)));
         assert_eq!(kind("Trino"), Some(ImportKind::Supported(ConnectionKind::Trino)));
+        // And Cassandra and ScyllaDB, which speak CQL on one driver.
+        assert_eq!(kind("jdbc:cassandra://h:9042/shop"), Some(ImportKind::Supported(ConnectionKind::Cassandra)));
+        assert_eq!(kind("Apache Cassandra"), Some(ImportKind::Supported(ConnectionKind::Cassandra)));
+        assert_eq!(kind("ScyllaDB"), Some(ImportKind::Supported(ConnectionKind::Cassandra)));
         // Redis is a kind the shell drives (the key browser).
         assert_eq!(
             kind("redis"),

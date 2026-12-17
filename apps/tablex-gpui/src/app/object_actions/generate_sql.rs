@@ -76,7 +76,8 @@ fn row_limit(kind: ConnectionKind) -> Option<String> {
         | ConnectionKind::Sqlite
         | ConnectionKind::Clickhouse
         | ConnectionKind::Duckdb
-        | ConnectionKind::Trino => Some(format!("LIMIT {SELECT_ROWS}")),
+        | ConnectionKind::Trino
+        | ConnectionKind::Cassandra => Some(format!("LIMIT {SELECT_ROWS}")),
         // `SELECT TOP n`: the clause goes after SELECT, not at the end (see `generate`).
         ConnectionKind::Mssql => Some(format!("TOP {SELECT_ROWS}")),
         ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird => Some(format!("FETCH FIRST {SELECT_ROWS} ROWS ONLY")),

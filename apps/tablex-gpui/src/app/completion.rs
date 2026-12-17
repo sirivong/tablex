@@ -383,6 +383,7 @@ pub(super) fn flavor_of(kind: Option<ConnectionKind>) -> SqlFlavor {
         Some(ConnectionKind::Mssql) => SqlFlavor::Mssql,
         Some(ConnectionKind::Firebird) => SqlFlavor::Firebird,
         Some(ConnectionKind::Trino) => SqlFlavor::Trino,
+        Some(ConnectionKind::Cassandra) => SqlFlavor::Cassandra,
         _ => SqlFlavor::Postgres,
     }
 }
@@ -897,7 +898,8 @@ fn default_namespace(kind: Option<ConnectionKind>, tab: &Tab) -> Option<&str> {
     let database = Some(tab.database.as_str()).filter(|database| !database.is_empty());
     match kind {
         Some(ConnectionKind::Sqlite) => schema.or(Some("main")),
-        Some(ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse) => {
+        // A keyspace is the namespace of a name (`"shop"."orders"`), as a database is in MySQL.
+        Some(ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Cassandra) => {
             schema.or(database)
         }
         Some(ConnectionKind::Mongodb | ConnectionKind::Redis) => None,

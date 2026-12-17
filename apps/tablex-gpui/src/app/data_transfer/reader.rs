@@ -117,7 +117,9 @@ pub(in crate::app) fn key_type_allowed(kind: ConnectionKind, data_type: &str) ->
         }
         // A ClickHouse key is a sorting key: several rows can share it. Trino reports no key at all, and compares only what has the
         // same type (a date needs `DATE '…'`): its pages are read by offset.
-        ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Mongodb | ConnectionKind::Redis => false,
+        // CQL orders a read by its clustering columns only, so no key can be paged by: its pages are read by offset (the driver keeps the
+        // server's paging state between pages).
+        ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Mongodb | ConnectionKind::Redis => false,
     }
 }
 
@@ -571,6 +573,7 @@ impl PageReader {
             ConnectionKind::Firebird => begun(self, "SET TRANSACTION READ ONLY ISOLATION LEVEL SNAPSHOT"),
             // A transaction is the connector's: many take none, and none promises one snapshot across statements.
             ConnectionKind::Trino => SnapshotState::Unavailable("Trino has no snapshot across statements"),
+            ConnectionKind::Cassandra => SnapshotState::Unavailable("Cassandra has no snapshot across statements"),
             ConnectionKind::Mongodb | ConnectionKind::Redis => SnapshotState::Unavailable("not a SQL connection"),
         }
     }

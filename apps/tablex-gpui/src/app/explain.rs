@@ -53,6 +53,12 @@ pub(super) fn is_pure_read(sql: &str, lex: &SqlLexOptions) -> bool {
     classify(sql, lex).pageable
 }
 
+/// Whether the editor of a connection of `kind` reads SQL (the scanners, the refresh after a DDL, the tab's database): every kind that
+/// has an explain dialect, and CQL, which has none.
+pub(super) fn speaks_sql(kind: ConnectionKind) -> bool {
+    explain_dialect(kind).is_some() || kind == ConnectionKind::Cassandra
+}
+
 /// The explain dialect of a connection kind; `None` for MongoDB, Redis and SQL Server. It also says the connection speaks SQL
 /// the editor's scanners read (see `sql_lex`).
 pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
@@ -71,8 +77,9 @@ pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
         ConnectionKind::Firebird => Some(ExplainDialect::Firebird),
         // `EXPLAIN (FORMAT JSON)`: the distributed plan, an estimate only.
         ConnectionKind::Trino => Some(ExplainDialect::Trino),
+        // N/A: CQL has no EXPLAIN statement (Cassandra can trace a request, which is not a plan), so there is no plan to draw.
         // SHOWPLAN_XML is not parsed into a plan tree yet: no Explain for SQL Server.
-        ConnectionKind::Mssql | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
+        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }
 
@@ -145,8 +152,12 @@ impl AppRoot {
                     .iter()
                     .find(|saved| saved.matches_id(&tab.connection_id))
             })
-            .and_then(|saved| explain_dialect(saved.kind))
-            .map_or_else(SqlLexOptions::postgres, |dialect| self.lex_for(tab_id, dialect))
+            .map_or_else(SqlLexOptions::postgres, |saved| match explain_dialect(saved.kind) {
+                Some(dialect) => self.lex_for(tab_id, dialect),
+                // CQL: `//` comments and `$$` strings.
+                None if saved.kind == ConnectionKind::Cassandra => SqlLexOptions::cassandra(),
+                None => SqlLexOptions::postgres(),
+            })
     }
 
     fn lex_for(&self, tab_id: u64, dialect: ExplainDialect) -> SqlLexOptions {

@@ -74,6 +74,9 @@ pub enum TextCast {
     /// `CAST(col AS VARCHAR)`; an array is matched with `contains(col, v)`. Trino compares only what has the same type, so a date or
     /// a time is written as a typed literal (`DATE '2024-01-31'`, see [`trino_temporal`]).
     Trino,
+    /// CQL: no cast and no `LIKE` over a column, no `OR`, no `NULL` test and no `BETWEEN`: the rules are limited to `=`, `<`, `<=`, `>`, `>=`
+    /// and `IN`, joined by AND ([`cql_refusal`]). A `uuid` and a blob are bare (a quoted one is refused), a timestamp carries its zone.
+    Cql,
 }
 
 impl TextCast {
@@ -90,6 +93,7 @@ impl TextCast {
             ConnectionKind::Clickhouse => Self::ClickHouse,
             ConnectionKind::Duckdb => Self::DuckDb,
             ConnectionKind::Trino => Self::Trino,
+            ConnectionKind::Cassandra => Self::Cql,
             _ => Self::of_flags(dialect),
         }
     }
@@ -107,7 +111,7 @@ impl TextCast {
     /// `col` (of `kind`) as text.
     fn text(self, col: &str, kind: SqlFilterColumnKind) -> String {
         match self {
-            Self::None => col.to_string(),
+            Self::None | Self::Cql => col.to_string(),
             Self::Postgres => format!("{col}::text"),
             Self::Trino if kind == SqlFilterColumnKind::Json => format!("json_format({col})"),
             Self::DuckDb | Self::Trino => format!("CAST({col} AS VARCHAR)"),
@@ -550,9 +554,63 @@ fn literal_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, r
 
 fn literal_of_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, text: &str) -> String {
     match (cast, kind) {
+        (TextCast::Cql, SqlFilterColumnKind::Other) if is_uuid(text) || is_hex_bytes(text) => text.trim().to_owned(),
+        (TextCast::Cql, SqlFilterColumnKind::Temporal) => cql_timestamp(text).unwrap_or_else(|| sql_string_literal(dialect, text)),
         (TextCast::Trino, SqlFilterColumnKind::Temporal) => trino_temporal(text).unwrap_or_else(|| sql_string_literal(dialect, text)),
         _ => literal_of(dialect, kind, text),
     }
+}
+
+/// `8-4-4-4-12` hex digits: a `uuid` or `timeuuid`, which CQL takes bare.
+fn is_uuid(text: &str) -> bool {
+    let text = text.trim();
+    text.len() == 36 && text.bytes().enumerate().all(|(at, byte)| if matches!(at, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() })
+}
+
+/// `0x` and an even number of hex digits: a blob, bare in CQL.
+fn is_hex_bytes(text: &str) -> bool {
+    let text = text.trim();
+    text.strip_prefix("0x").is_some_and(|hex| !hex.is_empty() && hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// `2024-01-31 10:00:00.5` as `'2024-01-31 10:00:00.5+0000'`: a bare one is read in the server's own time zone, and the app shows the UTC
+/// wall time. A text that has a zone, or no time, is left as it is (`None`).
+fn cql_timestamp(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (date, clock) = text.split_once([' ', 'T'])?;
+    let digits = |part: &str, count: usize| part.len() == count && part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut day = date.split('-');
+    let day_ok = matches!((day.next(), day.next(), day.next(), day.next()), (Some(y), Some(m), Some(d), None) if digits(y, 4) && digits(m, 2) && digits(d, 2));
+    let (whole, fraction) = clock.split_once('.').map_or((clock, None), |(whole, fraction)| (whole, Some(fraction)));
+    let mut time = whole.split(':');
+    let time_ok = matches!((time.next(), time.next(), time.next(), time.next()), (Some(h), Some(m), s, None) if digits(h, 2) && digits(m, 2) && s.is_none_or(|s| digits(s, 2)))
+        && fraction.is_none_or(|fraction| !fraction.is_empty() && fraction.len() <= 9 && fraction.bytes().all(|byte| byte.is_ascii_digit()));
+    (day_ok && time_ok).then(|| format!("'{date} {clock}+0000'"))
+}
+
+/// Why CQL cannot take `rules` as a filter, `None` when it can: its `WHERE` takes `=`, `<`, `<=`, `>`, `>=` and `IN` on a key or an indexed
+/// column joined by AND (`ALLOW FILTERING` is added for the rest); no `OR`, `LIKE` over a column, `NULL` test, `NOT` or `BETWEEN`.
+pub fn cql_refusal(rules: &[SqlFilterRule]) -> Option<String> {
+    for (index, rule) in rules.iter().filter(|rule| rule.is_active()).enumerate() {
+        if index > 0 && rule.conjunction == SqlFilterConjunction::Or {
+            return Some("CQL has no OR: join the rules with AND".to_owned());
+        }
+        match rule.mode {
+            SqlFilterMode::Equals
+            | SqlFilterMode::LessThan
+            | SqlFilterMode::LessThanOrEqual
+            | SqlFilterMode::GreaterThan
+            | SqlFilterMode::GreaterThanOrEqual
+            | SqlFilterMode::Between => {}
+            SqlFilterMode::In => {
+                if split_list(&rule.value).iter().any(|(item, quoted)| !quoted && item.eq_ignore_ascii_case("null")) {
+                    return Some("CQL has no NULL in a list: a column without a value is not matched".to_owned());
+                }
+            }
+            mode => return Some(format!("CQL cannot filter with \"{}\": use =, <, <=, >, >=, In list or Between", mode.label())),
+        }
+    }
+    None
 }
 
 /// `2024-01-31` as `DATE '2024-01-31'`, `10:00:00` as `TIME '10:00:00'`, `2024-01-31 10:00:00.5 +07:00` (or with a `T`, or a zone
@@ -751,6 +809,9 @@ pub fn rule_condition_with(
                 (true, true, _) => format!("{col} IS NOT NULL"),
             }
         }
+        SqlFilterMode::Between if cast == TextCast::Cql => {
+            format!("{col} >= {} AND {col} <= {}", value(), literal_for(dialect, cast, kind, &rule.end_value))
+        }
         SqlFilterMode::Between | SqlFilterMode::NotBetween => format!(
             "{col} {}BETWEEN {} AND {}",
             if rule.mode == SqlFilterMode::NotBetween {
@@ -781,6 +842,11 @@ pub fn build_where_with(
     rules: &[SqlFilterRule],
     kind_of: impl Fn(&str) -> SqlFilterColumnKind,
 ) -> Result<String, String> {
+    if cast == TextCast::Cql {
+        if let Some(refusal) = cql_refusal(rules) {
+            return Err(refusal);
+        }
+    }
     for rule in rules.iter().filter(|rule| rule.is_active()) {
         let has_nul = rule.value.contains('\0') || rule.end_value.contains('\0');
         if has_nul {
@@ -801,7 +867,7 @@ pub fn build_where_with(
     let mut result = String::new();
     let mut last: Option<SqlFilterConjunction> = None;
     for (index, (conjunction, condition)) in conditions.into_iter().enumerate() {
-        // `x BETWEEN a AND b AND y` reads badly; fence it when combined.
+        // `x BETWEEN a AND b AND y` reads badly; fence it when combined (CQL has none: its range is two comparisons, which need no fence).
         let condition = if multiple && condition.contains(" BETWEEN ") {
             format!("({condition})")
         } else {
@@ -1054,6 +1120,42 @@ mod tests {
             cond_with((MYSQL, TextCast::MySql), Kind::Text, Like, r"50%_off\"),
             r"`c` LIKE '%50!%!_off\\%' ESCAPE '!'"
         );
+    }
+
+    /// CQL takes `=`, `<`, `<=`, `>`, `>=`, `IN` and a range joined by AND; a `uuid` and a blob are bare and a timestamp has its zone.
+    #[test]
+    fn cql_takes_comparisons_and_in_with_bare_uuids_and_zoned_timestamps_and_refuses_the_rest() {
+        use SqlFilterMode::{Between, Equals, GreaterThanOrEqual, In, IsNull, Like, NotEquals};
+        let cql = (SqlDialect::CASSANDRA, TextCast::Cql);
+        let on = |kind, mode, value: &str| cond_with(cql, kind, mode, value);
+        assert_eq!(on(Kind::Number, Equals, "5"), "\"c\" = 5");
+        assert_eq!(on(Kind::Text, Equals, "it's"), "\"c\" = 'it''s'");
+        assert_eq!(on(Kind::Other, Equals, "123e4567-e89b-12d3-a456-426614174000"), "\"c\" = 123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(on(Kind::Other, Equals, "0x0a0b"), "\"c\" = 0x0a0b");
+        assert_eq!(on(Kind::Other, Equals, "127.0.0.1"), "\"c\" = '127.0.0.1'");
+        assert_eq!(on(Kind::Other, In, "123e4567-e89b-12d3-a456-426614174000, 'x'"), "\"c\" IN (123e4567-e89b-12d3-a456-426614174000, 'x')");
+        assert_eq!(on(Kind::Temporal, GreaterThanOrEqual, "2024-01-31 10:00:00.5"), "\"c\" >= '2024-01-31 10:00:00.5+0000'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31"), "\"c\" = '2024-01-31'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31 10:00:00+0100"), "\"c\" = '2024-01-31 10:00:00+0100'");
+        // A range is two comparisons: CQL has no BETWEEN.
+        let range = SqlFilterRule { column: "c".into(), mode: Between, value: "1".into(), end_value: "9".into(), ..SqlFilterRule::default() };
+        assert_eq!(rule_condition_with(cql.0, cql.1, Kind::Number, &range).unwrap(), "\"c\" >= 1 AND \"c\" <= 9");
+        let build = |rules: &[SqlFilterRule]| build_where_with(cql.0, cql.1, rules, |_| Kind::Number);
+        assert_eq!(build(&[rule("a", Equals, "1"), rule("b", In, "1, 2")]).unwrap(), "\"a\" = 1 AND \"b\" IN (1, 2)");
+        assert!(build(&[rule("a", Like, "x")]).unwrap_err().contains("CQL cannot filter"));
+        assert!(build(&[rule("a", NotEquals, "1")]).is_err() && build(&[rule("a", IsNull, "")]).is_err());
+        assert!(build(&[rule("a", In, "1, null")]).unwrap_err().contains("NULL"));
+        let mut or = rule("b", Equals, "2");
+        or.conjunction = SqlFilterConjunction::Or;
+        assert!(build(&[rule("a", Equals, "1"), or.clone()]).unwrap_err().contains("OR"));
+        // The first rule's own join is not read, and an inactive rule is not judged.
+        let mut first = rule("a", Equals, "1");
+        first.conjunction = SqlFilterConjunction::Or;
+        assert!(build(&[first]).is_ok());
+        let mut off = rule("a", Like, "x");
+        off.disabled = true;
+        assert_eq!(build(&[off, rule("b", Equals, "2")]).unwrap(), "\"b\" = 2");
+        assert_eq!(TextCast::for_connection(ConnectionKind::Cassandra, SqlDialect::CASSANDRA), TextCast::Cql);
     }
 
     /// Trino compares only what has the same type: a date, a time and a timestamp are typed literals, a number is bare.

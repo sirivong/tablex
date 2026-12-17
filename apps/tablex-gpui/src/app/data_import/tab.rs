@@ -64,6 +64,10 @@ impl AppRoot {
         if crate::sql_ddl::dialect_for(saved.kind).is_none() {
             return Err(t!("data_import.data_can_be_written_to_the_tables_of").into_owned());
         }
+        // N/A for Cassandra: CQL takes one row per INSERT, and a load writes many in one statement.
+        if saved.kind == crate::connections::ConnectionKind::Cassandra {
+            return Err(t!("data_import.cql_takes_one_row_per_insert", activity = activity).into_owned());
+        }
         if let Some(message) = self.read_only_connection_message(connection, &t!("data_import.data_is", activity = activity).into_owned()) {
             return Err(message);
         }

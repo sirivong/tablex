@@ -371,6 +371,35 @@ impl AppRoot {
     /// The object actions the row `id` offers, by what its connection's dialect can do. Nothing for
     /// a connection that is not SQL.
     pub(in crate::app) fn object_menu_items(&self, id: &NavigatorNodeId) -> Vec<ObjectMenuItem> {
+        let mut items = self.object_menu_items_of_dialect(id);
+        // N/A on Cassandra and ScyllaDB: CQL has no `INSERT .. SELECT`, no subquery, no multi-row `INSERT` and no rename of a table, so a
+        // transfer, an export, an import, generated test data and a duplicate of a table cannot be written for it.
+        let cassandra = match id {
+            NavigatorNodeId::Database { connection, .. }
+            | NavigatorNodeId::Schema { connection, .. }
+            | NavigatorNodeId::ObjectGroup { connection, .. }
+            | NavigatorNodeId::Object { connection, .. } => self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == crate::connections::ConnectionKind::Cassandra),
+            _ => false,
+        };
+        if cassandra {
+            items.retain(|item| {
+                !matches!(
+                    item,
+                    ObjectMenuItem::ExportData
+                        | ObjectMenuItem::TransferData
+                        | ObjectMenuItem::ImportData
+                        | ObjectMenuItem::GenerateTestData
+                        | ObjectMenuItem::DuplicateTable
+                        | ObjectMenuItem::PasteObjects
+                        | ObjectMenuItem::CopyObjects
+                        | ObjectMenuItem::Rename(ObjectKind::Table)
+                )
+            });
+        }
+        items
+    }
+
+    fn object_menu_items_of_dialect(&self, id: &NavigatorNodeId) -> Vec<ObjectMenuItem> {
         if matches!(id, NavigatorNodeId::TableItem { folder: crate::navigator::TableFolder::Partitions, .. } | NavigatorNodeId::TableFolder { folder: crate::navigator::TableFolder::Partitions, .. }) {
             return self.partition_menu_items(id);
         }

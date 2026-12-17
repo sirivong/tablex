@@ -320,6 +320,13 @@ mod tests {
     }
 
     #[test]
+    fn cassandra_urls_have_no_standard_form_so_the_common_one_is_read() {
+        let url = parse("jdbc:cassandra://app:pw@c1.example.com:9043/shop?ssl=true");
+        assert_eq!((url.host.as_str(), url.port, url.database.as_str(), url.user.as_str(), url.tls), ("c1.example.com", Some(9043), "shop", "app", true));
+        assert_eq!(url.password.unwrap().expose(), "pw");
+    }
+
+    #[test]
     fn authority_form_with_port_database_and_credentials() {
         let target = parse("jdbc:postgresql://u%40x:p%2Fw@db.example.com:5433/shop?ssl=true");
         assert_eq!(target.host, "db.example.com");

@@ -56,7 +56,11 @@ impl AppRoot {
     /// The connection has a SQL dialect and its driver describes tables.
     pub(in crate::app) fn schema_compare_supported(&self, connection: &str) -> bool {
         let Some(saved) = self.saved_connections.iter().find(|saved| saved.matches_id(connection)) else { return false };
-        crate::sql_ddl::dialect_for(saved.kind).is_some()
+        // N/A on Cassandra and ScyllaDB (and so the finders, the profile, the dependencies and the query builder that rest on it): CQL cannot
+        // change a column's type, rename a column that is not a key or change a table's key, so a comparison would show differences that
+        // cannot be applied, and it has no join, no `OR`, no `LIKE` over a column without an index and no aggregate over groups.
+        saved.kind != ConnectionKind::Cassandra
+            && crate::sql_ddl::dialect_for(saved.kind).is_some()
             && self.driver_capabilities(connection, saved.kind.driver_id()).is_none_or(|capabilities| capabilities.has(engine_driver_api::Capability::MetadataTableProperties))
     }
 

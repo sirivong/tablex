@@ -925,7 +925,7 @@ impl AppRoot {
             self.apply_driver_arrow_query_result(request.tab_id, run, request.connection.clone(), result);
         self.note_query_stages(request.tab_id, run, applied, preparing.elapsed());
         if applied {
-            if from_editor && request.kind == RunKind::Sql && self.explain_dialect_of(request.tab_id).is_some() {
+            if from_editor && request.kind == RunKind::Sql && self.saved_connections.iter().any(|saved| saved.matches_id(&request.connection) && super::explain::speaks_sql(saved.kind)) {
                 self.note_ddl_run(request.tab_id, &request.sql);
                 self.refresh_navigator_after_ddl(request.tab_id, cx);
             }

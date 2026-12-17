@@ -330,7 +330,7 @@ impl FileRunView {
 
     /// Whether this connection has transactions to make one of.
     pub(super) fn transactions_available(&self) -> bool {
-        self.kind != ConnectionKind::Clickhouse
+        !matches!(self.kind, ConnectionKind::Clickhouse | ConnectionKind::Cassandra)
     }
 
     /// A transaction mode on a server that commits by itself at DDL cannot be rolled back whole.

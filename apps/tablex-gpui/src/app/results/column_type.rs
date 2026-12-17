@@ -55,7 +55,8 @@ pub(in crate::app) fn column_type_category(type_name: &str) -> ColumnTypeCategor
     use ColumnTypeCategory::*;
     let lower = type_name.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
-    if lower.ends_with("[]") || has(&["array", "object", "json", "map"]) {
+    // `list<int>`, `frozen<set<text>>`, `tuple<..>`, `vector<float, 3>` (CQL): a collection is an object, whatever it holds.
+    if lower.ends_with("[]") || lower.contains('<') || has(&["array", "object", "json", "map"]) {
         return Object;
     }
     if has(&["bool"]) {
@@ -145,7 +146,7 @@ pub(in crate::app) fn value_kind(type_name: &str) -> ValueKind {
         "int" | "integer" | "tinyint" | "smallint" | "mediumint" | "bigint" | "int1" | "int2"
         | "int3" | "int4" | "int8" | "int16" | "int32" | "int64" | "int128" | "int256"
         | "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" | "serial"
-        | "smallserial" | "bigserial" | "serial2" | "serial4" | "serial8" => ValueKind::Integer,
+        | "smallserial" | "bigserial" | "serial2" | "serial4" | "serial8" | "varint" => ValueKind::Integer,
         "numeric" | "decimal" | "dec" | "fixed" | "decimal32" | "decimal64" | "decimal128"
         | "decimal256" => ValueKind::Decimal,
         "real" | "float" | "float4" | "float8" | "float32" | "float64" | "double" | "number" => {

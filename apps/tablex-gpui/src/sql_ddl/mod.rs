@@ -32,6 +32,7 @@ use crate::sql_filter::sql_string_literal;
 use crate::sql_table::SqlDialect;
 
 pub mod apply;
+mod cassandra;
 mod classify;
 pub use classify::Flavor;
 mod clickhouse;
@@ -665,6 +666,7 @@ pub fn dialect_for(kind: ConnectionKind) -> Option<&'static dyn DdlDialect> {
         ConnectionKind::Db2 => Some(&db2::Db2),
         ConnectionKind::Firebird => Some(&firebird::Firebird),
         ConnectionKind::Trino => Some(&trino::Trino),
+        ConnectionKind::Cassandra => Some(&cassandra::Cassandra),
         ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }

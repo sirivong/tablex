@@ -93,6 +93,37 @@ fn trino_writes_dates_times_and_timestamps_as_typed_literals_and_bytes_as_a_hex_
 }
 
 #[test]
+fn cql_writes_uuids_bare_timestamps_with_their_zone_bytes_as_0x_and_refuses_what_text_cannot_write_back() {
+    let cql = SqlTarget {
+        dialect: crate::sql_table::SqlDialect::CASSANDRA,
+        binary: crate::sql_table::BinaryLiteral::for_kind(crate::connections::ConnectionKind::Cassandra),
+    };
+    let literal = |raw: &str, data_type: &str| results::copy::sql_literal(Some(raw), data_type, cql);
+    assert_eq!(literal("123e4567-e89b-12d3-a456-426614174000", "uuid").unwrap(), "123e4567-e89b-12d3-a456-426614174000");
+    assert_eq!(literal("123e4567-e89b-12d3-a456-426614174000", "timeuuid").unwrap(), "123e4567-e89b-12d3-a456-426614174000");
+    assert!(literal("not-a-uuid'; DROP TABLE t; --", "uuid").is_err());
+    assert_eq!(literal("2024-01-31 10:20:30.123", "timestamp (utc)").unwrap(), "'2024-01-31 10:20:30.123+0000'");
+    assert_eq!(literal("tomorrow", "timestamp (utc)").unwrap(), "'tomorrow'");
+    assert_eq!(literal("2024-01-31", "date").unwrap(), "'2024-01-31'");
+    assert_eq!(literal("10:20:30.5", "time").unwrap(), "'10:20:30.5'");
+    assert_eq!(literal("0x0a0b", "blob").unwrap(), "0x0a0b");
+    assert_eq!(literal("12", "varint").unwrap(), "12");
+    assert_eq!(literal("-1.50", "decimal").unwrap(), "-1.50");
+    assert_eq!(literal("NaN", "double").unwrap(), "NaN");
+    assert_eq!(literal("-Infinity", "float").unwrap(), "-Infinity");
+    assert_eq!(literal("NaN", "text").unwrap(), "'NaN'");
+    assert_eq!(literal("it's", "text").unwrap(), "'it''s'");
+    assert_eq!(literal("127.0.0.1", "inet").unwrap(), "'127.0.0.1'");
+    assert_eq!(literal("true", "boolean").unwrap(), "TRUE");
+    for data_type in ["list<text> (read-only)", "frozen<map<text, int>> (read-only)", "counter (read-only)", "duration (read-only)", "address (read-only)"] {
+        assert!(literal("[1, 2]", data_type).is_err(), "{data_type}");
+    }
+    // Every other target writes the same text as a string, as it did before.
+    assert_eq!(results::copy::sql_literal(Some("[1, 2]"), "list<text> (read-only)", copy_postgres()).unwrap(), "'[1, 2]'");
+    assert_eq!(results::copy::sql_literal(Some("NaN"), "double precision", copy_postgres()).unwrap(), "'NaN'");
+}
+
+#[test]
 fn db2_quotes_dates_and_writes_bytes_as_a_blob_of_a_hex_constant() {
     let db2 = SqlTarget {
         dialect: crate::sql_table::SqlDialect::DB2,

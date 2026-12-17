@@ -229,8 +229,16 @@ enum SqlForm {
     /// Bare, exact digits (never through a float).
     Number,
     Text,
-    /// Text of a type that Trino only takes as a typed literal (`JSON '…'`, `UUID '…'`, `IPADDRESS '…'`): the keyword. The other engines write it as text.
+    /// Text of a type that Trino only takes as a typed literal (`JSON '…'`, `UUID '…'`, `IPADDRESS '…'`): the keyword. CQL writes a `uuid` bare;
+    /// the other engines write it as text.
     TypedText(&'static str),
+    /// A value CQL takes bare and the others as text (`NaN`, `Infinity` of a float). (A CQL `uuid` is `TypedText("UUID")`, bare there.)
+    BareWord,
+    /// A CQL `timestamp` shown as its UTC wall time: written with `+0000` in CQL (a bare one is read in the server's zone), text elsewhere.
+    Timestamp,
+    /// A type CQL cannot write back from text (a collection, a tuple, a user-defined type, a `duration`, a `counter`): refused for CQL,
+    /// text elsewhere.
+    ReadOnlyText,
     /// Bytes, written as the engine's binary literal.
     Binary,
     /// The value cannot be written as SQL; the reason is shown to the user.
@@ -300,6 +308,9 @@ impl CopyCell {
             {
                 SqlForm::Number
             }
+            ValueKind::Float if matches!(trimmed, "NaN" | "Infinity" | "-Infinity") => SqlForm::BareWord,
+            _ if data_type.trim_end().ends_with(" (read-only)") => SqlForm::ReadOnlyText,
+            _ if data_type.trim_end().eq_ignore_ascii_case("timestamp (utc)") => SqlForm::Timestamp,
             ValueKind::Binary if super::editing::is_hex_bytes(trimmed) => SqlForm::Binary,
             // PostgreSQL shows bytea as `\x` + hex (`0x` + hex where it is read as bytes).
             _ if base_type_head(data_type) == "bytea"
@@ -312,7 +323,7 @@ impl CopyCell {
             }
             _ => match base_type_head(data_type).as_str() {
                 "json" => SqlForm::TypedText("JSON"),
-                "uuid" => SqlForm::TypedText("UUID"),
+                "uuid" | "timeuuid" => SqlForm::TypedText("UUID"),
                 "ipaddress" => SqlForm::TypedText("IPADDRESS"),
                 _ => SqlForm::Text,
             },
@@ -365,6 +376,31 @@ fn form_literal(form: &SqlForm, raw: &str, target: SqlTarget) -> Result<String, 
         SqlForm::Boolean(value) => if *value { "TRUE" } else { "FALSE" }.into(),
         SqlForm::Number => raw.trim().to_string(),
         SqlForm::Text => sql_string_literal(target.dialect, raw),
+        SqlForm::TypedText(_) if target.binary == crate::sql_table::BinaryLiteral::Cql => {
+            let uuid = raw.trim();
+            let shaped = uuid.len() == 36 && uuid.bytes().enumerate().all(|(at, byte)| if matches!(at, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() });
+            if !shaped {
+                return Err("A uuid is written as 8-4-4-4-12 hex digits".into());
+            }
+            uuid.to_owned()
+        }
+        SqlForm::BareWord if target.binary == crate::sql_table::BinaryLiteral::Cql => raw.trim().to_owned(),
+        SqlForm::BareWord => sql_string_literal(target.dialect, raw),
+        SqlForm::ReadOnlyText if target.binary == crate::sql_table::BinaryLiteral::Cql => {
+            return Err("A collection, tuple, user-defined type, duration or counter cannot be written back as text".into())
+        }
+        SqlForm::ReadOnlyText => sql_string_literal(target.dialect, raw),
+        SqlForm::Timestamp if target.binary == crate::sql_table::BinaryLiteral::Cql => {
+            let text = raw.trim();
+            // `YYYY-MM-DD HH:MM:SS[.fff]`, the UTC wall time the driver shows.
+            let wall = text.len() >= 19 && text.is_char_boundary(10) && text.as_bytes()[10] == b' ' && !text.contains(['+', 'Z']) && !text[11..].contains('-');
+            if wall {
+                sql_string_literal(target.dialect, &format!("{text}+0000"))
+            } else {
+                sql_string_literal(target.dialect, raw)
+            }
+        }
+        SqlForm::Timestamp => sql_string_literal(target.dialect, raw),
         SqlForm::TypedText(keyword) if target.binary == crate::sql_table::BinaryLiteral::Trino => format!("{keyword} {}", sql_string_literal(target.dialect, raw)),
         SqlForm::TypedText(_) => sql_string_literal(target.dialect, raw),
         SqlForm::Binary => {

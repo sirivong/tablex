@@ -432,6 +432,10 @@ data_import:
     en: "This database has no transactions: every batch is loaded on its own and stays when the import stops."
     vi: "Cơ sở dữ liệu này không có giao dịch: mỗi lô được nạp riêng và vẫn ở lại khi việc nhập dừng."
     zh-CN: 此数据库没有事务：每一批各自加载，导入停止时仍会保留。
+  cql_takes_one_row_per_insert:
+    en: "%{activity} is off for Cassandra and ScyllaDB: CQL takes one row per INSERT and a load writes many in one statement. Edit rows in the grid, or run INSERT statements in a SQL tab."
+    vi: "%{activity} bị tắt với Cassandra và ScyllaDB: CQL chỉ nhận một hàng cho mỗi INSERT, còn lần nạp ghi nhiều hàng trong một câu lệnh. Hãy sửa hàng trong lưới, hoặc chạy các câu INSERT trong thẻ SQL."
+    zh-CN: Cassandra 和 ScyllaDB 不支持%{activity}：CQL 每条 INSERT 只写一行，而加载会在一条语句中写入多行。请在网格中编辑行，或在 SQL 标签页中运行 INSERT 语句。
   trino_transactions_depend_on_the_connector:
     en: "Trino transactions depend on the connector: many take none, or one write only. Every batch is loaded on its own and stays when the import stops."
     vi: "Giao dịch của Trino phụ thuộc vào connector: nhiều connector không có, hoặc chỉ cho một lần ghi. Mỗi lô được nạp riêng và vẫn ở lại khi việc nhập dừng."

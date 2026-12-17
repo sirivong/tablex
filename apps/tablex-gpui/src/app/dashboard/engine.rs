@@ -65,6 +65,9 @@ impl Family {
             // N/A: a Trino coordinator keeps a bounded history of queries and no counter that grows, so there is no rate to chart: what
             // it can say (queries running, queued, nodes) is the Process List's and the agent's `server_stats`.
             ConnectionKind::Trino => None,
+            // N/A: Cassandra and ScyllaDB publish their counters through JMX and each node's metrics endpoint, not through a CQL statement a
+            // connection can read, so there is nothing to chart.
+            ConnectionKind::Cassandra => None,
         }
     }
 

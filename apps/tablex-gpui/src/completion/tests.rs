@@ -478,6 +478,24 @@ fn keywords_follow_the_dialect() {
     assert!(run(&firebird, "create table t (a bool|", &EmptyCatalog).has("BOOLEAN"));
     assert!(!run(&firebird, "select * from a where x il|", &EmptyCatalog).has("ILIKE"));
     assert!(!run(&firebird, "create table t (a jsonb|", &EmptyCatalog).has("JSONB"));
+    // Cassandra: CQL's own statements, clauses, types and functions; none of the shared core that CQL lacks (a join, OFFSET, OR).
+    let cql = sql_editor(SqlFlavor::Cassandra);
+    assert!(run(&cql, "select * from t whe|", &EmptyCatalog).has("WHERE"));
+    assert!(run(&cql, "select * from t where a = 1 all|", &EmptyCatalog).has("ALLOW FILTERING"));
+    assert!(run(&cql, "select * from t where a = 1 per|", &EmptyCatalog).has("PER PARTITION LIMIT"));
+    assert!(run(&cql, "insert into t (a) values (1) if not|", &EmptyCatalog).has("IF NOT EXISTS"));
+    assert!(run(&cql, "insert into t (a) values (1) using t|", &EmptyCatalog).has("USING TTL"));
+    assert!(run(&cql, "begin b|", &EmptyCatalog).has("BEGIN BATCH"));
+    assert!(run(&cql, "select tok|", &EmptyCatalog).has("token"));
+    assert!(run(&cql, "select count|", &EmptyCatalog).has("COUNT"));
+    assert!(run(&cql, "create table t (a timeu|", &EmptyCatalog).has("timeuuid"));
+    assert!(!run(&cql, "select * from t j|", &EmptyCatalog).has("JOIN"));
+    assert!(!run(&cql, "select * from t where a = 1 o|", &EmptyCatalog).has("OR"));
+    assert!(!run(&cql, "select * from t off|", &EmptyCatalog).has("OFFSET"));
+    // `//` starts a comment and `$$ .. $$` a string: nothing is completed inside either.
+    assert!(run(&cql, "select a // sel|", &EmptyCatalog).items.is_empty());
+    assert!(run(&cql, "select $$ sel| $$", &EmptyCatalog).items.is_empty());
+    assert!(!run(&sql_editor(SqlFlavor::Postgres), "begin b|", &EmptyCatalog).has("BEGIN BATCH"));
     // What DuckDB does not have is not offered from PostgreSQL's list, and none of it leaks the other way.
     assert!(!run(&duckdb, "create table t (a jsonb|", &EmptyCatalog).has("JSONB"));
     assert!(!run(&duckdb, "create table t (a bigser|", &EmptyCatalog).has("BIGSERIAL"));

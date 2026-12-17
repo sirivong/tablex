@@ -13,7 +13,7 @@ enum Cover {
     NotApplicable(&'static str),
 }
 
-const EVERY_KIND: [ConnectionKind; 13] = [
+const EVERY_KIND: [ConnectionKind; 14] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -24,6 +24,7 @@ const EVERY_KIND: [ConnectionKind; 13] = [
     ConnectionKind::Db2,
     ConnectionKind::Firebird,
     ConnectionKind::Trino,
+    ConnectionKind::Cassandra,
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
@@ -43,6 +44,7 @@ fn dashboard_cover(kind: ConnectionKind) -> Cover {
         | ConnectionKind::Firebird => Cover::Has,
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("an embedded file: nothing it could chart moves unless this app writes"),
         ConnectionKind::Trino => Cover::NotApplicable("a coordinator keeps a bounded history of queries and no counter that grows: no rate to chart (the Process List has the queries)"),
+        ConnectionKind::Cassandra => Cover::NotApplicable("the counters are JMX and metrics-endpoint values of each node, not a CQL statement a connection can read"),
     }
 }
 
@@ -60,6 +62,7 @@ fn process_list_cover(kind: ConnectionKind) -> Cover {
         | ConnectionKind::Firebird
         | ConnectionKind::Trino => Cover::Has,
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("runs inside this app: no other session to list or end"),
+        ConnectionKind::Cassandra => Cover::NotApplicable("no list of running statements that CQL reads on every version, and no statement that stops one"),
     }
 }
 

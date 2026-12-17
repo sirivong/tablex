@@ -1,4 +1,4 @@
-use crate::connection_form::{ConnectionFormState, FirebirdWireCrypt, RedisMode};
+use crate::connection_form::{CassandraConsistency, CassandraVerify, ConnectionFormState, FirebirdWireCrypt, RedisMode};
 use crate::connection_tls::{TlsFamily, TlsMode, TlsSettings};
 use crate::connections::ConnectionKind;
 use crate::agent_access::{agent_select, AgentChoice};
@@ -98,7 +98,7 @@ impl ConfigTab {
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
         if kind.is_file_database() {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
-        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino) {
+        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra) {
             // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
             // these drivers reads a mode or a client certificate.
             vec![Self::Connection, Self::Tunnel, Self::Advanced, Self::Overrides]
@@ -177,6 +177,14 @@ pub struct ConnectionDialogInputs {
     firebird_wire_crypt_select: Entity<SelectState<Vec<gpui::SharedString>>>,
     firebird_charset: Entity<InputState>,
     firebird_role: Entity<InputState>,
+    /// Cassandra and ScyllaDB: the local datacenter and the request timeout, the consistency level and how far a TLS certificate is
+    /// checked (each with its `Select`). TLS itself is `secure`, and the CA file `ca_cert`.
+    cassandra_datacenter: Entity<InputState>,
+    cassandra_request_timeout: Entity<InputState>,
+    pub cassandra_consistency: Rc<Cell<CassandraConsistency>>,
+    cassandra_consistency_select: Entity<SelectState<Vec<gpui::SharedString>>>,
+    pub cassandra_verify: Rc<Cell<CassandraVerify>>,
+    cassandra_verify_select: Entity<SelectState<Vec<gpui::SharedString>>>,
     /// DuckDB: open the file read-only (`?mode=ro`).
     pub read_only: Rc<Cell<bool>>,
     /// The TLS/SSL tab (PostgreSQL, MySQL / MariaDB, MongoDB).
@@ -528,7 +536,31 @@ impl ConnectionDialogInputs {
         });
         let firebird_charset = redis_input(window, cx, &form.firebird_charset, t!("connection_dialog.firebird_charset_placeholder").into_owned(), false);
         let firebird_role = redis_input(window, cx, &form.firebird_role, t!("connection_dialog.firebird_role_placeholder").into_owned(), false);
+        let cassandra_consistency_select = cx.new(|cx| {
+            SelectState::new(
+                CassandraConsistency::ALL.iter().map(|level| gpui::SharedString::from(level.label())).collect::<Vec<_>>(),
+                Some(gpui_component::IndexPath::default().row(CassandraConsistency::ALL.iter().position(|level| *level == form.cassandra_consistency).unwrap_or(0))),
+                window,
+                cx,
+            )
+        });
+        let cassandra_verify_select = cx.new(|cx| {
+            SelectState::new(
+                CassandraVerify::ALL.iter().map(|mode| gpui::SharedString::from(mode.label())).collect::<Vec<_>>(),
+                Some(gpui_component::IndexPath::default().row(CassandraVerify::ALL.iter().position(|mode| *mode == form.cassandra_verify).unwrap_or(0))),
+                window,
+                cx,
+            )
+        });
+        let cassandra_datacenter = redis_input(window, cx, &form.cassandra_datacenter, t!("connection_dialog.cassandra_datacenter_placeholder").into_owned(), false);
+        let cassandra_request_timeout = redis_input(window, cx, &form.cassandra_request_timeout, t!("connection_dialog.cassandra_request_timeout_placeholder").into_owned(), false);
         let mut this = Self {
+            cassandra_datacenter,
+            cassandra_request_timeout,
+            cassandra_consistency: Rc::new(Cell::new(form.cassandra_consistency)),
+            cassandra_consistency_select,
+            cassandra_verify: Rc::new(Cell::new(form.cassandra_verify)),
+            cassandra_verify_select,
             firebird_wire_crypt: Rc::new(Cell::new(form.firebird_wire_crypt)),
             firebird_wire_crypt_select,
             firebird_charset,
@@ -871,6 +903,10 @@ impl ConnectionDialogInputs {
         form.firebird_wire_crypt = self.firebird_wire_crypt.get();
         form.firebird_charset = self.firebird_charset.read(cx).value().trim().to_string();
         form.firebird_role = self.firebird_role.read(cx).value().trim().to_string();
+        form.cassandra_datacenter = self.cassandra_datacenter.read(cx).value().trim().to_string();
+        form.cassandra_request_timeout = self.cassandra_request_timeout.read(cx).value().trim().to_string();
+        form.cassandra_consistency = self.cassandra_consistency.get();
+        form.cassandra_verify = self.cassandra_verify.get();
         form.read_only = self.read_only.get();
         form.tls = self.tls.read(cx);
         form.color_hex = self.color.borrow().clone();
@@ -1057,6 +1093,12 @@ impl ConnectionDialogInputs {
                 "8080",
                 "localhost",
             ),
+            ConnectionKind::Cassandra => (
+                "cassandra://user:password@host1:9042,host2:9042/keyspace",
+                t!("connection_dialog.cassandra_keyspace_placeholder"),
+                "9042",
+                "host1, host2",
+            ),
             ConnectionKind::Redis => (
                 "redis://user:password@host:6379/0",
                 t!("connection_dialog.database_index_defaults_to_0"),
@@ -1080,6 +1122,7 @@ impl ConnectionDialogInputs {
                 ConnectionKind::Postgres => "application_name=tablex",
                 ConnectionKind::Clickhouse => "max_execution_time=30&async_insert=1",
                 ConnectionKind::Trino => "query_max_run_time=5m",
+                ConnectionKind::Cassandra => "page_size=500",
                 _ => "",
             }
             .into(),
@@ -1341,6 +1384,9 @@ impl ConnectionDialogInputs {
         if ConnectionFormState::has_secure_switch(kind) {
             fields = fields.child(self.clickhouse_tls_rows(kind));
         }
+        if kind == ConnectionKind::Cassandra {
+            fields = fields.child(self.cassandra_rows());
+        }
         if kind == ConnectionKind::Redis {
             fields = fields.child(self.redis_tls_rows());
         }
@@ -1351,7 +1397,11 @@ impl ConnectionDialogInputs {
         ));
         fields = fields.child(self.password_rows());
         fields = fields.child(config_row(
-            if kind == ConnectionKind::Trino { t!("connection_dialog.trino_catalog") } else { t!("connection_dialog.database") },
+            match kind {
+                ConnectionKind::Trino => t!("connection_dialog.trino_catalog"),
+                ConnectionKind::Cassandra => t!("connection_dialog.cassandra_keyspace"),
+                _ => t!("connection_dialog.database"),
+            },
             "connection-config-database",
             Input::new(&self.database).appearance(true),
         ));
@@ -1444,6 +1494,65 @@ impl ConnectionDialogInputs {
                 Input::new(&self.ca_cert).appearance(true),
             ))
             .into_any_element()
+    }
+
+    /// Cassandra and ScyllaDB: the local datacenter, the consistency level, TLS (a switch, how far the certificate is checked and an
+    /// optional CA file) and the request timeout. The host above is a list of contact points.
+    fn cassandra_rows(&self) -> AnyElement {
+        let note = |selector: &'static str, text: String| {
+            div()
+                .debug_selector(move || selector.into())
+                .pl(px(LABEL_WIDTH + 12.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child(text)
+        };
+        let tls = Checkbox::new("cassandra-tls")
+            .label(ts!("connection_dialog.cassandra_use_tls"))
+            .checked(self.secure.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.secure.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(note("connection-config-cassandra-hosts-hint", t!("connection_dialog.cassandra_hosts_hint").into_owned()))
+            .child(config_row(
+                t!("connection_dialog.cassandra_datacenter"),
+                "connection-config-cassandra-datacenter",
+                Input::new(&self.cassandra_datacenter).appearance(true),
+            ))
+            .child(config_row(
+                t!("connection_dialog.cassandra_consistency"),
+                "connection-config-cassandra-consistency",
+                div().debug_selector(|| "connection-config-cassandra-consistency-select".into()).w(px(220.0)).child(Select::new(&self.cassandra_consistency_select)),
+            ))
+            .child(config_row(t!("connection_dialog.secure"), "connection-config-secure", tls));
+        if self.secure.get() {
+            rows = rows
+                .child(config_row(
+                    t!("connection_dialog.cassandra_tls_check"),
+                    "connection-config-cassandra-tls-verify",
+                    div().debug_selector(|| "connection-config-cassandra-tls-verify-select".into()).w(px(260.0)).child(Select::new(&self.cassandra_verify_select)),
+                ))
+                .child(config_row(
+                    t!("connection_dialog.ca_cert"),
+                    "connection-config-ca-cert",
+                    Input::new(&self.ca_cert).appearance(true),
+                ));
+        }
+        rows.child(config_row(
+            t!("connection_dialog.cassandra_request_timeout"),
+            "connection-config-cassandra-request-timeout",
+            Input::new(&self.cassandra_request_timeout).appearance(true),
+        ))
+        .into_any_element()
     }
 
     /// Firebird: what the database field takes (a path of the server or an alias), the character set, the SQL role and the wire
@@ -2331,6 +2440,8 @@ impl ConnectionDialogInputs {
             &self.redis_sentinel_user,
             &self.firebird_charset,
             &self.firebird_role,
+            &self.cassandra_datacenter,
+            &self.cassandra_request_timeout,
         ] {
             let field_handler = handler.clone();
             subscriptions.push(cx.subscribe(input, move |_, event: &InputEvent, cx| {
@@ -2359,6 +2470,27 @@ impl ConnectionDialogInputs {
                 crypt.set(FirebirdWireCrypt::ALL[row.min(FirebirdWireCrypt::ALL.len() - 1)]);
                 cx.refresh_windows();
                 defer_sync(handle, &crypt_handler, cx, Self::sync_url_from_fields);
+            }
+        }));
+        // The Cassandra consistency level and TLS check: the URL box says them.
+        let level = self.cassandra_consistency.clone();
+        let level_handler = handler.clone();
+        subscriptions.push(cx.subscribe(&self.cassandra_consistency_select, move |select, event: &SelectEvent<Vec<gpui::SharedString>>, cx| {
+            if matches!(event, SelectEvent::Confirm(Some(_))) {
+                let row = select.read(cx).selected_index(cx).map_or(0, |index| index.row);
+                level.set(CassandraConsistency::ALL[row.min(CassandraConsistency::ALL.len() - 1)]);
+                cx.refresh_windows();
+                defer_sync(handle, &level_handler, cx, Self::sync_url_from_fields);
+            }
+        }));
+        let verify = self.cassandra_verify.clone();
+        let verify_handler = handler.clone();
+        subscriptions.push(cx.subscribe(&self.cassandra_verify_select, move |select, event: &SelectEvent<Vec<gpui::SharedString>>, cx| {
+            if matches!(event, SelectEvent::Confirm(Some(_))) {
+                let row = select.read(cx).selected_index(cx).map_or(0, |index| index.row);
+                verify.set(CassandraVerify::ALL[row.min(CassandraVerify::ALL.len() - 1)]);
+                cx.refresh_windows();
+                defer_sync(handle, &verify_handler, cx, Self::sync_url_from_fields);
             }
         }));
         // A TLS parameter typed into the URL params moves onto the TLS tab once the box is done
@@ -2475,6 +2607,23 @@ impl ConnectionDialogInputs {
         }
     }
 
+    /// The Cassandra options of a URL that was read: the datacenter, the consistency level, the TLS check and the request timeout.
+    fn set_cassandra_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
+        if form.kind != ConnectionKind::Cassandra {
+            return;
+        }
+        self.cassandra_consistency.set(form.cassandra_consistency);
+        let at = CassandraConsistency::ALL.iter().position(|level| *level == form.cassandra_consistency).unwrap_or(0);
+        self.cassandra_consistency_select
+            .update(cx, |select, cx| select.set_selected_index(Some(gpui_component::IndexPath::default().row(at)), window, cx));
+        self.cassandra_verify.set(form.cassandra_verify);
+        let at = CassandraVerify::ALL.iter().position(|mode| *mode == form.cassandra_verify).unwrap_or(0);
+        self.cassandra_verify_select
+            .update(cx, |select, cx| select.set_selected_index(Some(gpui_component::IndexPath::default().row(at)), window, cx));
+        replace_input(&self.cassandra_datacenter, &form.cassandra_datacenter, window, cx);
+        replace_input(&self.cassandra_request_timeout, &form.cassandra_request_timeout, window, cx);
+    }
+
     /// The Firebird options of a URL that was read: the character set, the role and the wire encryption.
     fn set_firebird_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
         if form.kind != ConnectionKind::Firebird {
@@ -2519,6 +2668,10 @@ impl ConnectionDialogInputs {
             firebird_wire_crypt: self.firebird_wire_crypt.get(),
             firebird_charset: self.firebird_charset.read(cx).value().trim().to_string(),
             firebird_role: self.firebird_role.read(cx).value().trim().to_string(),
+            cassandra_datacenter: self.cassandra_datacenter.read(cx).value().trim().to_string(),
+            cassandra_request_timeout: self.cassandra_request_timeout.read(cx).value().trim().to_string(),
+            cassandra_consistency: self.cassandra_consistency.get(),
+            cassandra_verify: self.cassandra_verify.get(),
             tls: self.tls.read(cx),
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
@@ -2720,6 +2873,7 @@ impl ConnectionDialogInputs {
                 self.secure.set(form.secure);
                 self.set_redis_mode(&form, window, cx);
                 self.set_firebird_options(&form, window, cx);
+                self.set_cassandra_options(&form, window, cx);
                 self.read_only.set(form.read_only);
                 self.tls.fill(&form.tls, window, cx);
                 replace_input(&self.file_path, &form.file_path, window, cx);
@@ -3096,6 +3250,7 @@ fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
         "db2" => ConnectionKind::Db2,
         "firebird" => ConnectionKind::Firebird,
         "trino" => ConnectionKind::Trino,
+        "cassandra" => ConnectionKind::Cassandra,
         _ => return None,
     })
 }
@@ -3723,6 +3878,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Db2 => Some("icons/db2.svg"),
         ConnectionKind::Firebird => Some("icons/firebird.svg"),
         ConnectionKind::Trino => Some("icons/trino.svg"),
+        ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
     }
 }
 
@@ -3809,7 +3965,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         | ConnectionKind::Firebird => PickerCategory::Relational,
         ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Trino => PickerCategory::Analytics,
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
-        ConnectionKind::Mongodb | ConnectionKind::Redis => PickerCategory::DocsCacheSearch,
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra => PickerCategory::DocsCacheSearch,
     }
 }
 
@@ -3849,6 +4005,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
+        ConnectionKind::Cassandra => "Cassandra",
     }
 }
 

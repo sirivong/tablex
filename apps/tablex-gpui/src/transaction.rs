@@ -75,6 +75,7 @@ pub fn manual_unavailable(kind: ConnectionKind, read_only: bool, in_memory: bool
         ConnectionKind::Mssql => Some("SQL Server tabs run each statement on its own; open a transaction in the script with BEGIN TRANSACTION and end it with COMMIT or ROLLBACK."),
         // Whether a transaction takes more than one write is the connector's: a tab does not promise a rollback it may not have.
         ConnectionKind::Trino => Some("Trino tabs run each statement on its own; a connector decides what a transaction can hold, so start one in the script with START TRANSACTION and end it with COMMIT or ROLLBACK."),
+        ConnectionKind::Cassandra => Some("CQL has no transactions: a BATCH is its only grouping, and it is not rolled back; each statement of a tab runs on its own."),
         ConnectionKind::Redis => Some("Redis commands run one at a time; there is no commit mode."),
         ConnectionKind::Mongodb => Some("MongoDB tabs do not use SQL transactions."),
         _ if read_only => Some(
@@ -770,6 +771,7 @@ mod tests {
         assert_eq!(begin_statement(ConnectionKind::Firebird), Some("SET TRANSACTION"));
         assert_eq!(start_transaction_statement(ConnectionKind::Firebird), "SET TRANSACTION");
         assert_eq!(manual_unavailable(ConnectionKind::Firebird, false, false), None);
+        assert!(manual_unavailable(ConnectionKind::Cassandra, false, false).is_some_and(|reason| reason.contains("no transactions")));
         // Trino has no manual tab (a connector decides what a transaction holds): the script says START TRANSACTION itself.
         assert_eq!(start_transaction_statement(ConnectionKind::Trino), "START TRANSACTION");
         assert!(manual_unavailable(ConnectionKind::Trino, false, false).is_some_and(|reason| reason.contains("START TRANSACTION")));

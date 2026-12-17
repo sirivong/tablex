@@ -93,6 +93,9 @@ impl SqlDialect {
     /// What the Trino driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes text only, and a name is
     /// `catalog.schema.table` (the catalog is the navigator's database).
     pub const TRINO: Self = Self::POSTGRES;
+    /// What the Cassandra driver advertises: `"…"` names, no schemas (a keyspace and a table), a backslash is an ordinary character, and
+    /// `LIKE` (an index of a text column) takes no cast.
+    pub const CASSANDRA: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -107,6 +110,7 @@ impl SqlDialect {
             ConnectionKind::Db2 => Self::DB2,
             ConnectionKind::Firebird => Self::FIREBIRD,
             ConnectionKind::Trino => Self::TRINO,
+            ConnectionKind::Cassandra => Self::CASSANDRA,
             _ => Self::POSTGRES,
         }
     }
@@ -208,6 +212,9 @@ pub enum BinaryLiteral {
     /// `X'DEADBEEF'`, and a date, a time and a timestamp as typed literals: Trino compares and inserts only what has the same type
     /// (`date_column = '2024-01-31'` is an error there).
     Trino,
+    /// `0xDEADBEEF`, a `uuid` and a `timeuuid` bare (a quoted one is refused), a timestamp with its `+0000` (a bare one is read in the
+    /// server's time zone), a `NaN` or an infinity bare: CQL.
+    Cql,
 }
 
 impl BinaryLiteral {
@@ -216,6 +223,7 @@ impl BinaryLiteral {
             // Firebird reads `X'DEADBEEF'` as bytes too.
             ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Firebird => Self::HexString,
             ConnectionKind::Trino => Self::Trino,
+            ConnectionKind::Cassandra => Self::Cql,
             // `unhex('DEADBEEF')`: the same spelling as ClickHouse's.
             ConnectionKind::Clickhouse | ConnectionKind::Duckdb => Self::ClickHouse,
             ConnectionKind::Mssql => Self::Hex0x,
@@ -238,7 +246,7 @@ impl BinaryLiteral {
             Self::Postgres => format!("decode('{hex}', 'hex')"),
             Self::HexString | Self::Trino => format!("X'{hex}'"),
             Self::ClickHouse => format!("unhex('{hex}')"),
-            Self::Hex0x => format!("0x{hex}"),
+            Self::Hex0x | Self::Cql => format!("0x{hex}"),
             Self::HexToRaw => format!("HEXTORAW('{hex}')"),
             Self::Blob => format!("BLOB(X'{hex}')"),
         }

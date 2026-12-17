@@ -150,6 +150,11 @@ impl<'a> Scanner<'a> {
                 terminated = false;
                 Tok::Comment
             }
+            '/' if rest.starts_with("//") && self.flavor == SqlFlavor::Cassandra => {
+                self.line_comment();
+                terminated = false;
+                Tok::Comment
+            }
             '/' if rest.starts_with("/*") => {
                 terminated = self.block_comment();
                 Tok::Comment
@@ -175,7 +180,7 @@ impl<'a> Scanner<'a> {
                 terminated = self.quoted(']', false);
                 Tok::Quoted
             }
-            '$' if matches!(self.flavor, SqlFlavor::Postgres | SqlFlavor::Duckdb) && self.dollar_quoted_ahead() => {
+            '$' if matches!(self.flavor, SqlFlavor::Postgres | SqlFlavor::Duckdb | SqlFlavor::Cassandra) && self.dollar_quoted_ahead() => {
                 terminated = self.dollar_quoted();
                 Tok::Str
             }

@@ -2,7 +2,7 @@
 //! dialects that accept them. Everything is `&'static` data filtered by a bit
 //! mask at query time, so a keystroke never allocates the catalog.
 
-use super::{sql_data_clickhouse, sql_data_duckdb, sql_data_firebird, sql_data_mssql, sql_data_trino, SqlFlavor};
+use super::{sql_data_cassandra, sql_data_clickhouse, sql_data_duckdb, sql_data_firebird, sql_data_mssql, sql_data_trino, SqlFlavor};
 
 /// Dialect bits for [`Keyword::dialects`] / [`Function::dialects`].
 pub(super) const PG: u16 = 1;
@@ -20,10 +20,13 @@ pub(super) const TR: u16 = 512;
 /// `ANY` adds ClickHouse, SQL Server and Firebird for the shared core.
 const CLASSIC: u16 = PG | SQLITE | MYSQL | MARIADB | DUCK;
 pub(super) const ANY: u16 = CLASSIC | CH | MSSQL | FB | TR;
+/// Cassandra's CQL takes none of the shared core (no join, subquery or `OR`): its own list, `sql_data_cassandra`, has all it needs, and
+/// `ANY` leaves it out.
+pub(super) const CQL: u16 = 1024;
 const MY: u16 = MYSQL | MARIADB;
 /// Function takes no arguments: inserted as `NAME()`.
 pub(super) const NOARG: u16 = 16;
-const DIALECT_BITS: u16 = ANY;
+const DIALECT_BITS: u16 = ANY | CQL;
 
 impl SqlFlavor {
     pub(super) const fn bit(self) -> u16 {
@@ -37,6 +40,7 @@ impl SqlFlavor {
             Self::Mssql => MSSQL,
             Self::Firebird => FB,
             Self::Trino => TR,
+            Self::Cassandra => CQL,
         }
     }
 }
@@ -684,6 +688,7 @@ pub(super) fn functions_for(flavor: SqlFlavor) -> impl Iterator<Item = &'static 
         SqlFlavor::Mssql => sql_data_mssql::FUNCTIONS,
         SqlFlavor::Firebird => sql_data_firebird::FUNCTIONS,
         SqlFlavor::Trino => sql_data_trino::FUNCTIONS,
+        SqlFlavor::Cassandra => sql_data_cassandra::FUNCTIONS,
         _ => &[],
     };
     FUNCTIONS
@@ -719,6 +724,7 @@ pub(super) fn keywords_for(
         SqlFlavor::Mssql => sql_data_mssql::KEYWORDS,
         SqlFlavor::Firebird => sql_data_firebird::KEYWORDS,
         SqlFlavor::Trino => sql_data_trino::KEYWORDS,
+        SqlFlavor::Cassandra => sql_data_cassandra::KEYWORDS,
         _ => &[],
     };
     KEYWORDS

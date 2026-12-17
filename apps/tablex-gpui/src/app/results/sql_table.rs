@@ -190,25 +190,42 @@ impl AppRoot {
     /// built from the APPLIED fragments, never the live editor text. `Err`
     /// carries the validation message shown in the bar.
     pub(in crate::app) fn sql_table_statement(&self, tab: &Tab) -> Result<String, String> {
-        sql_table::build_table_sql(
+        let sql = sql_table::build_table_sql(
             self.sql_table_dialect(tab),
             tab.schema.as_deref(),
             &tab.collection,
             &tab.applied_where,
             &tab.applied_order_by,
-        )
+        );
+        self.with_allow_filtering(tab, &tab.applied_where, sql)
+    }
+
+    /// CQL answers a `WHERE` on a column that is no key and has no index only with `ALLOW FILTERING` (the server reads every row it
+    /// would match against): a table tab on Cassandra or ScyllaDB with a WHERE ends its statement with it, and the statement the bar
+    /// shows says so. Not for a table without a WHERE, which is a plain scan.
+    fn with_allow_filtering(&self, tab: &Tab, where_clause: &str, sql: Result<String, String>) -> Result<String, String> {
+        let cassandra = self.saved_connections.iter().any(|saved| saved.matches_id(&tab.connection_id) && saved.kind == crate::connections::ConnectionKind::Cassandra);
+        let (where_clause, _) = sql_table::normalized_fragments(where_clause, "");
+        match sql {
+            Ok(mut sql) if cassandra && !where_clause.trim().is_empty() => {
+                sql.push_str("\nALLOW FILTERING");
+                Ok(sql)
+            }
+            other => other,
+        }
     }
 
     /// Statement the editor buffers WOULD run if submitted (preview and
     /// validation of Enter / Run).
     pub(in crate::app) fn sql_table_draft_statement(&self, tab: &Tab) -> Result<String, String> {
-        sql_table::build_table_sql(
+        let sql = sql_table::build_table_sql(
             self.sql_table_dialect(tab),
             tab.schema.as_deref(),
             &tab.collection,
             &tab.table_where,
             &tab.table_order_by,
-        )
+        );
+        self.with_allow_filtering(tab, &tab.table_where, sql)
     }
 
     /// Enter / Execute / Run: validates the editor buffers of the `sqlTable`

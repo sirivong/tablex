@@ -27,7 +27,7 @@ impl AppRoot {
     fn tree_copyable(&self, id: &NavigatorNodeId) -> bool {
         let NavigatorNodeId::Object { connection, .. } = id else { return false };
         object_actions::ObjectKind::of(self.navigator.object_kind(id)).is_some()
-            && self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| dialect_for(saved.kind).is_some())
+            && self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| dialect_for(saved.kind).is_some() && saved.kind != crate::connections::ConnectionKind::Cassandra)
     }
 
     /// The tables of the namespace of the first of `ids` (the rest is counted as left out), when they are all tables or views of a SQL
@@ -116,7 +116,7 @@ impl AppRoot {
             NavigatorNodeId::ObjectGroup { connection, group: ObjectGroup::Tables, .. } => connection,
             _ => return false,
         };
-        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| !saved.disabled && dialect_for(saved.kind).is_some())
+        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| !saved.disabled && dialect_for(saved.kind).is_some() && saved.kind != crate::connections::ConnectionKind::Cassandra)
     }
 
     /// Whether the rows `ids` being dragged can be dropped on the row `row`: tables or views of a SQL connection, dropped on another

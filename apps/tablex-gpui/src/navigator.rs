@@ -254,6 +254,8 @@ impl ObjectGroup {
             Some(ConnectionKind::Firebird) => &[Tables, Views, Functions, Procedures, Sequences, Triggers, Packages, Domains, Exceptions, SystemTables],
             // Catalogs hold tables, views and materialized views; Trino has no routines, types or sequences to browse.
             Some(ConnectionKind::Trino) => &[Tables, Views, MaterializedViews],
+            // A keyspace holds tables, materialized views, user-defined types and functions (the aggregates are listed with them); no plain views.
+            Some(ConnectionKind::Cassandra) => &[Tables, MaterializedViews, Types, Functions],
             // DuckDB's navigator lists tables and views; it has no triggers or routines to browse.
             _ => &[Tables, Views],
         }
@@ -308,6 +310,8 @@ impl TableFolder {
             Some(ConnectionKind::Duckdb) if !view => &[Columns, Indexes, Constraints, ForeignKeys],
             // Data-skipping indexes; no foreign keys, constraints or triggers to list.
             Some(ConnectionKind::Clickhouse) if !view => &[Columns, Indexes],
+            // The secondary indexes; a primary key is in the columns (its flags), and CQL has no foreign key, constraint or trigger.
+            Some(ConnectionKind::Cassandra) if !view => &[Columns, Indexes],
             Some(
                 ConnectionKind::Postgres
                 | ConnectionKind::Mysql
@@ -319,7 +323,8 @@ impl TableFolder {
                 | ConnectionKind::Oracle
                 | ConnectionKind::Db2
                 | ConnectionKind::Firebird
-                | ConnectionKind::Trino,
+                | ConnectionKind::Trino
+                | ConnectionKind::Cassandra,
             ) => &[Columns],
             _ => &[],
         }
@@ -2841,11 +2846,12 @@ pub fn driver_title(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
+        ConnectionKind::Cassandra => "Cassandra",
     }
 }
 
 /// The order of the database-type sections.
-const DRIVER_SECTIONS: [ConnectionKind; 13] = [
+const DRIVER_SECTIONS: [ConnectionKind; 14] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -2854,6 +2860,7 @@ const DRIVER_SECTIONS: [ConnectionKind; 13] = [
     ConnectionKind::Db2,
     ConnectionKind::Firebird,
     ConnectionKind::Trino,
+    ConnectionKind::Cassandra,
     ConnectionKind::Sqlite,
     ConnectionKind::Duckdb,
     ConnectionKind::Clickhouse,
@@ -4409,6 +4416,12 @@ mod tests {
         assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Trino), true), [TableFolder::Columns]);
         assert_eq!(driver_title(ConnectionKind::Trino), "Trino");
         assert!(crate::navigator::sql_driver::is_sql_kind(ConnectionKind::Trino));
+        // Cassandra: keyspaces hold tables, materialized views, types and functions; a table has its columns and its secondary indexes.
+        assert_eq!(titles(ConnectionKind::Cassandra), ["Tables", "Materialized Views", "Types", "Functions"]);
+        assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Cassandra), false), [TableFolder::Columns, TableFolder::Indexes]);
+        assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Cassandra), true), [TableFolder::Columns]);
+        assert_eq!(driver_title(ConnectionKind::Cassandra), "Cassandra");
+        assert!(crate::navigator::sql_driver::is_sql_kind(ConnectionKind::Cassandra));
         assert_eq!((Domains.driver_kind(), Exceptions.driver_kind(), SystemTables.driver_kind(), Packages.driver_kind()), (Some("domain"), Some("exception"), Some("system_table"), Some("package")));
         assert_eq!((Tables.driver_kind(), Functions.driver_kind(), Types.driver_kind()), (None, Some("function"), Some("type")));
         assert!(SystemTables.is_table_like() && !Domains.is_table_like());

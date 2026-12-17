@@ -31,6 +31,8 @@ pub enum Flavor {
     Firebird,
     /// Trino: `varchar(n)`, `decimal(p, s)`, `double`, a `timestamp` keeps 3 fractional digits, a `date` has no time.
     Trino,
+    /// Cassandra: `int`, `bigint`, `text`, `timestamp` (milliseconds), `date` without a time; a column's type is never changed.
+    Cassandra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +170,7 @@ fn digits(flavor: Flavor, written: Option<u32>) -> Option<u32> {
         // Firebird counts time in tenths of a millisecond.
         Flavor::Firebird => Some(4),
         // `timestamp` and `time` are `(3)` when no precision is written.
-        Flavor::Trino => Some(3),
+        Flavor::Trino | Flavor::Cassandra => Some(3),
         // `datetime2` and `time` keep 7 digits when none are written.
         Flavor::SqlServer => Some(7),
         Flavor::Sqlite | Flavor::ClickHouse => None,
@@ -181,7 +183,7 @@ fn date_fits(flavor: Flavor, kind: MomentKind, zone: bool) -> bool {
         Flavor::Postgres | Flavor::Sqlite | Flavor::SqlServer | Flavor::Oracle | Flavor::Db2 | Flavor::Firebird | Flavor::Trino => kind == MomentKind::Timestamp && !zone,
         // `timestamp` only covers 1970 to 2038.
         Flavor::MySql => kind == MomentKind::Datetime,
-        Flavor::ClickHouse => false,
+        Flavor::ClickHouse | Flavor::Cassandra => false,
     }
 }
 

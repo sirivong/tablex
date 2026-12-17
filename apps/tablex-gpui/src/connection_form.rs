@@ -84,6 +84,100 @@ impl FirebirdWireCrypt {
     }
 }
 
+/// The consistency level a Cassandra connection runs its statements at. Saved as the `consistency` option of the URI (nothing for
+/// [`Self::LocalQuorum`], the driver's default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CassandraConsistency {
+    #[default]
+    LocalQuorum,
+    One,
+    Two,
+    Three,
+    Quorum,
+    All,
+    EachQuorum,
+    LocalOne,
+    Any,
+}
+
+impl CassandraConsistency {
+    pub const ALL: [Self; 9] =
+        [Self::LocalQuorum, Self::One, Self::Two, Self::Three, Self::Quorum, Self::All, Self::EachQuorum, Self::LocalOne, Self::Any];
+
+    /// The value of the URI's `consistency` option.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalQuorum => "local_quorum",
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Three => "three",
+            Self::Quorum => "quorum",
+            Self::All => "all",
+            Self::EachQuorum => "each_quorum",
+            Self::LocalOne => "local_one",
+            Self::Any => "any",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+
+    /// The level as the protocol names it (`LOCAL_QUORUM`): a name, not a sentence.
+    pub fn label(self) -> String {
+        self.as_str().to_ascii_uppercase()
+    }
+}
+
+/// How far a Cassandra connection checks the server's certificate. Saved as the `tls_verify` option of the URI (nothing for
+/// [`Self::Full`], the driver's default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CassandraVerify {
+    /// The chain and the node's IP address.
+    #[default]
+    Full,
+    /// The chain only: any name (a certificate with DNS names only; an SSH tunnel).
+    Ca,
+    /// Nothing.
+    None,
+}
+
+impl CassandraVerify {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Ca, Self::None];
+
+    /// The value of the URI's `tls_verify` option.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Ca => "ca",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| name.trim().eq_ignore_ascii_case(mode.as_str()))
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Full => t!("connection_form.cassandra_verify_full"),
+            Self::Ca => t!("connection_form.cassandra_verify_ca"),
+            Self::None => t!("connection_form.cassandra_verify_none"),
+        }
+        .into_owned()
+    }
+}
+
+/// What a name must have escaped in the userinfo, the keyspace or an option value of a `cassandra://` URI: everything but the
+/// unreserved characters (the driver reads them with a percent-decoder and no more).
+const CASSANDRA_ESCAPE: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+fn cassandra_escape(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, CASSANDRA_ESCAPE).to_string()
+}
+
 /// The nodes a Redis form lists besides its host: split at commas, spaces and line breaks, without the empty ones.
 pub fn redis_node_list(text: &str) -> Vec<&str> {
     text.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|node| !node.is_empty()).collect()
@@ -154,6 +248,13 @@ pub struct ConnectionFormState {
     pub firebird_charset: String,
     pub firebird_role: String,
     pub firebird_wire_crypt: FirebirdWireCrypt,
+    /// Cassandra and ScyllaDB: the local datacenter (`datacenter=`), the consistency level, how far a TLS certificate is checked
+    /// (`tls_verify=`) and the seconds a statement may take (`request_timeout=`). The host is a list of contact points, `secure` is TLS and
+    /// `database` the keyspace.
+    pub cassandra_datacenter: String,
+    pub cassandra_consistency: CassandraConsistency,
+    pub cassandra_verify: CassandraVerify,
+    pub cassandra_request_timeout: String,
 }
 
 impl Default for ConnectionFormState {
@@ -193,6 +294,10 @@ impl Default for ConnectionFormState {
             firebird_charset: String::new(),
             firebird_role: String::new(),
             firebird_wire_crypt: FirebirdWireCrypt::default(),
+            cassandra_datacenter: String::new(),
+            cassandra_consistency: CassandraConsistency::default(),
+            cassandra_verify: CassandraVerify::default(),
+            cassandra_request_timeout: String::new(),
         }
     }
 }
@@ -298,7 +403,8 @@ impl ConnectionFormState {
             } else if form.kind != ConnectionKind::Redis {
                 parts.push(form.database.trim().to_owned());
             }
-            parts.push(short_host(form.host.trim()));
+            // A list of contact points is named by the first.
+            parts.push(short_host(form.host.split(',').next().unwrap_or_default().trim()));
         }
         parts.retain(|part| !part.is_empty());
         if parts.is_empty() {
@@ -333,6 +439,7 @@ impl ConnectionFormState {
         self.validate_redis_nodes()?;
         self.validate_firebird()?;
         self.validate_trino(&uri)?;
+        self.validate_cassandra()?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
@@ -472,6 +579,7 @@ impl ConnectionFormState {
             ConnectionKind::Db2 => connections::DB_TYPE_DB2.to_string(),
             ConnectionKind::Firebird => connections::DB_TYPE_FIREBIRD.to_string(),
             ConnectionKind::Trino => connections::DB_TYPE_TRINO.to_string(),
+            ConnectionKind::Cassandra => connections::DB_TYPE_CASSANDRA.to_string(),
         };
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
@@ -537,6 +645,10 @@ impl ConnectionFormState {
             return;
         }
 
+        if self.kind == ConnectionKind::Cassandra {
+            self.parse_cassandra_uri();
+            return;
+        }
         let Ok(url) = url::Url::parse(&self.uri) else {
             return;
         };
@@ -809,6 +921,195 @@ impl ConnectionFormState {
         Ok(())
     }
 
+    /// One contact point of a `cassandra://` URL: the host as the field has it, with `port` when it names none (an IPv6 address
+    /// is bracketed).
+    fn cassandra_entry(host: &str, port: &str) -> String {
+        let (name, own) = match host.strip_prefix('[') {
+            Some(rest) => match rest.split_once("]:") {
+                Some((name, own)) => (format!("[{name}]"), Some(own)),
+                None => (host.to_owned(), None),
+            },
+            None => match host.matches(':').count() {
+                0 => (host.to_owned(), None),
+                1 => host.split_once(':').map_or((host.to_owned(), None), |(name, own)| (name.to_owned(), Some(own))),
+                _ => (format!("[{host}]"), None),
+            },
+        };
+        match (own, port) {
+            (Some(own), _) => format!("{name}:{own}"),
+            (None, "") => name,
+            (None, port) => format!("{name}:{port}"),
+        }
+    }
+
+    /// The contact points of the host field, each with its port (the field's, unless it names its own), or what is wrong with one.
+    fn cassandra_entries(&self) -> Result<Vec<String>, String> {
+        let port = self.port.trim();
+        if !port.is_empty() && port.parse::<u16>().ok().filter(|port| *port != 0).is_none() {
+            return Err(t!("connection_form.port_range").into_owned());
+        }
+        let entries: Vec<String> = self
+            .host
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(|host| Self::cassandra_entry(host, port))
+            .collect();
+        for entry in &entries {
+            let own = match entry.strip_prefix('[') {
+                Some(inner) => inner.split_once("]:").map(|(_, own)| own),
+                None => entry.split_once(':').map(|(_, own)| own),
+            };
+            if own.is_some_and(|own| own.parse::<u16>().ok().filter(|port| *port != 0).is_none()) {
+                return Err(t!("connection_form.cassandra_host_invalid", p1 = entry).into_owned());
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The URL of a Cassandra form: `cassandra://user:password@host1:9042,host2:9042/keyspace?...`, which the `url` crate cannot read
+    /// back (a list of contact points with ports), so it is written and read as text.
+    fn cassandra_uri(&self) -> Result<String, String> {
+        let entries = self.cassandra_entries()?;
+        let mut uri = String::from("cassandra://");
+        if !self.username.trim().is_empty() {
+            uri.push_str(&cassandra_escape(self.username.trim()));
+            if !self.password.is_empty() {
+                uri.push(':');
+                uri.push_str(&cassandra_escape(&self.password));
+            }
+            uri.push('@');
+        }
+        uri.push_str(&entries.join(","));
+        if !self.database.trim().is_empty() {
+            uri.push('/');
+            uri.push_str(&cassandra_escape(self.database.trim()));
+        }
+        let mut options: Vec<String> = Vec::new();
+        if !self.cassandra_datacenter.trim().is_empty() {
+            options.push(format!("datacenter={}", cassandra_escape(self.cassandra_datacenter.trim())));
+        }
+        if self.cassandra_consistency != CassandraConsistency::default() {
+            options.push(format!("consistency={}", self.cassandra_consistency.as_str()));
+        }
+        if let Some(seconds) = self.cassandra_request_timeout.trim().parse::<u32>().ok().filter(|seconds| *seconds > 0) {
+            options.push(format!("request_timeout={seconds}"));
+        }
+        if let Some(seconds) = self.connect_timeout.trim().parse::<u32>().ok().filter(|seconds| *seconds > 0) {
+            options.push(format!("connect_timeout={seconds}"));
+        }
+        if self.secure {
+            options.push("tls=true".into());
+            if self.cassandra_verify != CassandraVerify::default() {
+                options.push(format!("tls_verify={}", self.cassandra_verify.as_str()));
+            }
+            if !self.ca_cert.trim().is_empty() {
+                options.push(format!("ca_cert={}", cassandra_escape(self.ca_cert.trim())));
+            }
+        }
+        let typed = self.uri_options.trim().trim_start_matches('?');
+        if !typed.is_empty() {
+            options.push(typed.to_owned());
+        }
+        if !options.is_empty() {
+            uri.push('?');
+            uri.push_str(&options.join("&"));
+        }
+        Ok(uri)
+    }
+
+    /// Reads a `cassandra://` URL into the fields. A list whose contact points name different ports has no field for them: the URL
+    /// stays as it is.
+    fn parse_cassandra_uri(&mut self) {
+        let text = self.uri.trim().to_owned();
+        let Some(rest) = text.get(..12).filter(|scheme| scheme.eq_ignore_ascii_case("cassandra://")).map(|_| &text[12..]) else {
+            return;
+        };
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = before_query.split_once('/').unwrap_or((before_query, ""));
+        let (userinfo, hosts) = authority.rsplit_once('@').map_or((None, authority), |(userinfo, hosts)| (Some(userinfo), hosts));
+        let mut ports: Vec<Option<&str>> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for entry in hosts.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+            let (name, port) = match entry.strip_prefix('[') {
+                Some(inner) => match inner.split_once("]:") {
+                    Some((name, port)) => (format!("[{name}]"), Some(port)),
+                    None => (entry.to_owned(), None),
+                },
+                None => match entry.split_once(':') {
+                    Some((name, port)) => (name.to_owned(), Some(port)),
+                    None => (entry.to_owned(), None),
+                },
+            };
+            names.push(name);
+            ports.push(port);
+        }
+        if names.is_empty() || ports.iter().any(|port| *port != ports[0]) {
+            return;
+        }
+        let (user, password) = match userinfo {
+            Some(userinfo) => match userinfo.split_once(':') {
+                Some((user, password)) => (decode_uri_component(user), Some(decode_uri_component(password))),
+                None => (decode_uri_component(userinfo), None),
+            },
+            None => (String::new(), None),
+        };
+        self.host = names.join(",");
+        self.port = ports[0].unwrap_or_default().to_owned();
+        self.username = user;
+        self.password = password.unwrap_or_default();
+        self.database = decode_uri_component(path);
+        self.cassandra_datacenter.clear();
+        self.cassandra_consistency = CassandraConsistency::default();
+        self.cassandra_verify = CassandraVerify::default();
+        self.cassandra_request_timeout.clear();
+        self.connect_timeout.clear();
+        self.secure = false;
+        self.ca_cert.clear();
+        let mut kept: Vec<&str> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = decode_uri_component(value);
+            match (key.to_ascii_lowercase().as_str(), value.as_str()) {
+                ("datacenter", _) => self.cassandra_datacenter = value,
+                ("consistency", level) if CassandraConsistency::parse(level).is_some() => {
+                    self.cassandra_consistency = CassandraConsistency::parse(level).unwrap_or_default();
+                }
+                ("tls", flag) => self.secure = matches!(flag.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                ("tls_verify", mode) if CassandraVerify::parse(mode).is_some() => {
+                    self.cassandra_verify = CassandraVerify::parse(mode).unwrap_or_default();
+                }
+                ("ca_cert", _) => self.ca_cert = value,
+                ("request_timeout", seconds) if seconds.parse::<u32>().is_ok() => self.cassandra_request_timeout = value,
+                ("connect_timeout", seconds) if seconds.parse::<u32>().is_ok() => self.connect_timeout = value,
+                _ => kept.push(pair),
+            }
+        }
+        self.uri_options = kept.join("&");
+        self.use_uri = false;
+    }
+
+    /// A Cassandra form names its contact points rightly and a CA file only with TLS on (the driver refuses one without).
+    fn validate_cassandra(&self) -> Result<(), String> {
+        if self.kind != ConnectionKind::Cassandra || self.use_uri || self.host.trim().is_empty() {
+            return Ok(());
+        }
+        self.cassandra_entries()?;
+        if !self.cassandra_request_timeout.trim().is_empty()
+            && self.cassandra_request_timeout.trim().parse::<u32>().ok().filter(|seconds| (1..=3600).contains(seconds)).is_none()
+        {
+            return Err(t!("connection_form.cassandra_request_timeout_range").into_owned());
+        }
+        if !self.password.is_empty() && self.username.trim().is_empty() {
+            return Err(t!("connection_form.cassandra_password_needs_user").into_owned());
+        }
+        if !self.secure && !self.ca_cert.trim().is_empty() {
+            return Err(t!("connection_form.cassandra_ca_needs_tls").into_owned());
+        }
+        Ok(())
+    }
+
     /// A Trino password is sent only over TLS: the driver refuses a connection with one and no `secure=true`, and the form says
     /// so before it is saved. An SSH tunnel refuses TLS, so a password and a tunnel cannot go together.
     fn validate_trino(&self, uri: &str) -> Result<(), String> {
@@ -891,6 +1192,9 @@ impl ConnectionFormState {
         if host.is_empty() {
             return Ok(connections::normalize_uri_scheme(self.uri.trim()));
         }
+        if self.kind == ConnectionKind::Cassandra {
+            return self.cassandra_uri();
+        }
         let scheme = match self.kind {
             ConnectionKind::Postgres => "postgresql",
             ConnectionKind::Redis if self.secure => "rediss",
@@ -972,7 +1276,8 @@ impl ConnectionFormState {
 
     pub(crate) fn userinfo_password(&self) -> Option<String> {
         let uri = self.effective_uri().ok()?;
-        if self.kind == ConnectionKind::Mongodb {
+        // A list of contact points with ports is no URL to the `url` crate: the authority is read as text.
+        if matches!(self.kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra) {
             let authority_start = uri.find("://")? + 3;
             let authority_end = uri[authority_start..]
                 .find(['/', '?', '#'])
@@ -1875,6 +2180,102 @@ mod tests {
         assert_eq!(anonymous.generated_name("ab12"), "localhost-ab12");
         // A Trino batch is not atomic.
         assert!(!ConnectionKind::Trino.applies_batches_atomically());
+    }
+
+    #[test]
+    fn a_cassandra_form_writes_its_contact_points_keyspace_and_options_and_reads_them_back() {
+        let mut form = ConnectionFormState::new(ConnectionKind::Cassandra);
+        form.host = "c1.example.com, c2.example.com:9043 ,[::1]".into();
+        form.port = "9142".into();
+        form.username = "app user".into();
+        form.password = "p@ss:w/rd#".into();
+        form.database = "My Space".into();
+        form.cassandra_datacenter = "dc1".into();
+        form.cassandra_consistency = CassandraConsistency::Quorum;
+        form.cassandra_request_timeout = "20".into();
+        form.connect_timeout = "5".into();
+        form.secure = true;
+        form.cassandra_verify = CassandraVerify::Ca;
+        form.ca_cert = "/etc/ca bundle.pem".into();
+        form.uri_options = "page_size=500".into();
+        let uri = form.runtime_uri().unwrap();
+        assert_eq!(
+            uri,
+            "cassandra://app%20user:p%40ss%3Aw%2Frd%23@c1.example.com:9142,c2.example.com:9043,[::1]:9142/My%20Space\
+             ?datacenter=dc1&consistency=quorum&request_timeout=20&connect_timeout=5&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca%20bundle.pem&page_size=500"
+        );
+        assert!(connections::validate_uri(ConnectionKind::Cassandra, &uri).is_ok());
+        assert!(form.validate().is_ok());
+        // The password stays out of what is saved, and the contact points with their ports go through it untouched.
+        let saved = form.persisted_uri().unwrap();
+        assert!(!saved.contains("p%40ss") && saved.starts_with("cassandra://app%20user@c1.example.com:9142,"), "{saved}");
+        assert_eq!(form.password_from_uri().as_deref(), Some("p@ss:w/rd#"));
+
+        // Contact points that name different ports have no field for them: the URL stays as it is.
+        let mut mixed = ConnectionFormState::new(ConnectionKind::Cassandra);
+        mixed.uri = uri.clone();
+        mixed.use_uri = true;
+        mixed.parse_uri_fields();
+        assert!(mixed.use_uri && mixed.host.is_empty());
+
+        // The same contact points on one port fill the fields.
+        let mut same = ConnectionFormState::new(ConnectionKind::Cassandra);
+        same.uri = "cassandra://app%20user:p%40ss@c1.example.com:9142,c2.example.com:9142/My%20Space?datacenter=dc1&consistency=QUORUM&request_timeout=20&connect_timeout=5&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&page_size=500&discovery=false".into();
+        same.parse_uri_fields();
+        assert!(!same.use_uri);
+        assert_eq!((same.host.as_str(), same.port.as_str(), same.username.as_str(), same.password.as_str()), ("c1.example.com,c2.example.com", "9142", "app user", "p@ss"));
+        assert_eq!((same.database.as_str(), same.cassandra_datacenter.as_str(), same.cassandra_consistency), ("My Space", "dc1", CassandraConsistency::Quorum));
+        assert_eq!((same.cassandra_request_timeout.as_str(), same.connect_timeout.as_str(), same.secure, same.cassandra_verify, same.ca_cert.as_str()), ("20", "5", true, CassandraVerify::Ca, "/etc/ca.pem"));
+        // What has no field stays in the free options, and the URL is written again the same.
+        assert_eq!(same.uri_options, "page_size=500&discovery=false");
+        assert_eq!(same.generated_uri().unwrap(), "cassandra://app%20user:p%40ss@c1.example.com:9142,c2.example.com:9142/My%20Space?datacenter=dc1&consistency=quorum&request_timeout=20&connect_timeout=5&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&page_size=500&discovery=false");
+
+        // The driver's defaults write nothing: a bare host, no port, no options.
+        let mut plain = ConnectionFormState::new(ConnectionKind::Cassandra);
+        plain.host = "cass.example.com".into();
+        assert_eq!(plain.runtime_uri().unwrap(), "cassandra://cass.example.com");
+        let mut one = ConnectionFormState::new(ConnectionKind::Cassandra);
+        one.uri = "cassandra://127.0.0.1:19042".into();
+        one.parse_uri_fields();
+        assert_eq!((one.host.as_str(), one.port.as_str(), one.username.as_str(), one.database.as_str()), ("127.0.0.1", "19042", "", ""));
+        assert_eq!(ConnectionKind::from_persisted("cassandra"), Some(ConnectionKind::Cassandra));
+        assert!(!ConnectionKind::Cassandra.applies_batches_atomically());
+        assert!(crate::connection_tls::TlsFamily::of(ConnectionKind::Cassandra).is_none());
+        let mut named = ConnectionFormState::new(ConnectionKind::Cassandra);
+        named.host = "10.0.12.5,10.0.12.6".into();
+        named.database = "shop".into();
+        assert_eq!(named.generated_name("k3f9"), "shop-12.5-k3f9");
+    }
+
+    #[test]
+    fn a_cassandra_form_refuses_a_bad_contact_point_a_lone_password_a_ca_file_without_tls_and_a_timeout_out_of_range() {
+        let mut form = ConnectionFormState::new(ConnectionKind::Cassandra);
+        form.host = "c1.example.com".into();
+        assert!(form.validate().is_ok());
+        let refused = |change: &dyn Fn(&mut ConnectionFormState)| {
+            let mut bad = form.clone();
+            change(&mut bad);
+            bad.validate().unwrap_err()
+        };
+        assert!(refused(&|bad| bad.host = "c1.example.com,c2:notaport".into()).contains("c2:notaport"));
+        assert!(refused(&|bad| bad.host = "c1.example.com:0".into()).contains("c1.example.com:0"));
+        assert!(!refused(&|bad| bad.port = "70000".into()).is_empty());
+        assert!(refused(&|bad| bad.password = "x".into()).contains("user"));
+        assert!(refused(&|bad| bad.ca_cert = "/etc/ca.pem".into()).contains("TLS"));
+        assert!(refused(&|bad| bad.cassandra_request_timeout = "0".into()).contains("1 to 3600"));
+        assert!(refused(&|bad| bad.cassandra_request_timeout = "x".into()).contains("1 to 3600"));
+        // A single contact point goes through an SSH tunnel; a list does not, and TLS with the name check does not either.
+        let tunnel = crate::ssh_tunnel::SshSettings { enabled: true, host: "bastion.example.com".into(), user: "me".into(), ..Default::default() };
+        let mut tunnelled = form.clone();
+        tunnelled.ssh = Some(tunnel.clone());
+        assert!(tunnelled.validate().is_ok(), "{:?}", tunnelled.validate());
+        tunnelled.host = "c1.example.com,c2.example.com".into();
+        assert!(tunnelled.validate().is_err());
+        tunnelled.host = "c1.example.com".into();
+        tunnelled.secure = true;
+        assert!(tunnelled.validate().is_err());
+        tunnelled.cassandra_verify = CassandraVerify::Ca;
+        assert!(tunnelled.validate().is_ok(), "{:?}", tunnelled.validate());
     }
 
     #[test]

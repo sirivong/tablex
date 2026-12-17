@@ -21,6 +21,7 @@ mod sql_data_duckdb;
 mod sql_data_firebird;
 mod sql_data_mssql;
 mod sql_data_trino;
+mod sql_data_cassandra;
 pub(crate) mod sql_lex;
 pub mod diagnose;
 #[cfg(test)]
@@ -55,6 +56,9 @@ pub enum SqlFlavor {
     Firebird,
     /// Trino: `OFFSET` before `LIMIT`, `UNNEST`, `catalog.schema.table` names; names fold to lower case, and every type is strict.
     Trino,
+    /// Cassandra and ScyllaDB (CQL): no join, subquery, `OFFSET` or `OR`; `ALLOW FILTERING`, `USING TTL`, `IF NOT EXISTS`, `BEGIN BATCH`;
+    /// `keyspace.table` names that fold to lower case, `//` comments and `$$` strings.
+    Cassandra,
 }
 
 /// What a candidate is, for the icon / ordering the menu shows.

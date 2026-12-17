@@ -780,3 +780,43 @@ connection_dialog:
     en: Session properties
     vi: Thuộc tính phiên
     zh-CN: 会话属性
+  cassandra_keyspace:
+    en: Keyspace
+    vi: Keyspace
+    zh-CN: Keyspace
+  cassandra_keyspace_placeholder:
+    en: "Optional: the keyspace statements run in"
+    vi: "Tuỳ chọn: keyspace mà câu lệnh chạy trong đó"
+    zh-CN: 可选：语句运行所在的 keyspace
+  cassandra_hosts_hint:
+    en: "Contact points: one or more hosts separated by commas (host1, host2:9043). The port below is for the ones that name none. The rest of the cluster is found from them; a single local address (this computer, Docker, an SSH tunnel) is used alone."
+    vi: "Điểm liên hệ: một hoặc nhiều máy chủ ngăn cách bằng dấu phẩy (host1, host2:9043). Cổng bên dưới dành cho những máy chủ không ghi cổng. Phần còn lại của cụm được tìm từ các điểm này; một địa chỉ cục bộ duy nhất (máy này, Docker, đường hầm SSH) được dùng riêng."
+    zh-CN: "联系节点：一个或多个以逗号分隔的主机（host1, host2:9043）。下方端口用于未写端口的主机。集群的其余节点由它们发现；单个本地地址（本机、Docker、SSH 隧道）将被单独使用。"
+  cassandra_datacenter:
+    en: Datacenter
+    vi: Trung tâm dữ liệu
+    zh-CN: 数据中心
+  cassandra_datacenter_placeholder:
+    en: "Optional: the local datacenter, e.g. dc1"
+    vi: "Tuỳ chọn: trung tâm dữ liệu cục bộ, ví dụ dc1"
+    zh-CN: 可选：本地数据中心，例如 dc1
+  cassandra_consistency:
+    en: Consistency
+    vi: Mức nhất quán
+    zh-CN: 一致性级别
+  cassandra_use_tls:
+    en: Use TLS
+    vi: Dùng TLS
+    zh-CN: 使用 TLS
+  cassandra_tls_check:
+    en: Check certificate
+    vi: Kiểm tra chứng chỉ
+    zh-CN: 证书检查
+  cassandra_request_timeout:
+    en: Request timeout
+    vi: Thời gian chờ yêu cầu
+    zh-CN: 请求超时
+  cassandra_request_timeout_placeholder:
+    en: "Optional: seconds, default 30"
+    vi: "Tuỳ chọn: số giây, mặc định 30"
+    zh-CN: 可选：秒数，默认 30

@@ -136,7 +136,8 @@ impl AppRoot {
     /// Why nothing can be transferred out of `connection`, or its kind.
     fn transfer_source_gate(&self, connection: &str) -> Result<ConnectionKind, Problem> {
         let saved = self.saved_connections.iter().find(|saved| saved.matches_id(connection)).ok_or(Problem::ConnectionGone)?;
-        if crate::sql_ddl::dialect_for(saved.kind).is_none() {
+        // N/A for Cassandra: its pages are read through a sub-select and an ORDER BY, which CQL has neither of.
+        if crate::sql_ddl::dialect_for(saved.kind).is_none() || saved.kind == ConnectionKind::Cassandra {
             return Err(Problem::NotSql);
         }
         if saved.kind.is_file_database() && super::super::structure_edit::apply::sqlite_is_in_memory(&saved.uri) {
@@ -255,7 +256,7 @@ impl AppRoot {
         let Some(tab) = self.workspace.tab(tab_id) else { return false };
         tab.kind == TabKind::Query
             && !tab.connection_id.is_empty()
-            && self.saved_connections.iter().find(|saved| saved.matches_id(&tab.connection_id)).is_some_and(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some())
+            && self.saved_connections.iter().find(|saved| saved.matches_id(&tab.connection_id)).is_some_and(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some() && saved.kind != ConnectionKind::Cassandra)
     }
 
     /// "Whole result…" of a result: the statement the tab shows, or runs from the editor.
@@ -327,7 +328,7 @@ impl AppRoot {
     pub(in crate::app) fn transfer_connections(&self) -> Vec<TargetConnection> {
         self.saved_connections
             .iter()
-            .filter(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some())
+            .filter(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some() && saved.kind != ConnectionKind::Cassandra)
             .filter(|saved| self.scenario_ui.service.is_some() || self.driver_runtime.sessions.contains_key(&saved.id.to_string()))
             .map(|saved| TargetConnection { id: saved.id.to_string(), name: saved.name.clone().into(), kind: saved.kind })
             .collect()

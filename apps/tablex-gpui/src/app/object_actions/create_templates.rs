@@ -293,6 +293,23 @@ const TRINO: Table = &[
     (CreateKind::Column, "-- Name the column and set its type, then run the statement.\nALTER TABLE {tbl}\n  ADD COLUMN {q:new_column} varchar;"),
 ];
 
+/// Cassandra and ScyllaDB. A materialized view (its key is the view's own: every key column must be in the query and `IS NOT NULL`),
+/// a user-defined type, a function (Java or JavaScript, and only where the server turned user-defined functions on), and on a table a
+/// column and a secondary index. No sequence, trigger, procedure, constraint or foreign key exists.
+const CASSANDRA: Table = &[
+    (
+        CreateKind::MaterializedView,
+        "-- Name the materialized view, the table it reads and its key (every key column is also IS NOT NULL), then run the statement.\nCREATE MATERIALIZED VIEW {ns}{q:new_materialized_view} AS\n  SELECT *\n  FROM table_name\n  WHERE column_name IS NOT NULL AND key_column IS NOT NULL\n  PRIMARY KEY (column_name, key_column);",
+    ),
+    (CreateKind::Type, "-- Name the type and its fields, then run the statement.\nCREATE TYPE {ns}{q:new_type} (\n  field_name text\n);"),
+    (
+        CreateKind::Function,
+        "-- Name the function, its arguments and its body, then run the statement (the server must allow user-defined functions).\nCREATE FUNCTION {ns}{q:new_function} (arg int)\n  RETURNS NULL ON NULL INPUT\n  RETURNS int\n  LANGUAGE java\n  AS 'return arg;';",
+    ),
+    (CreateKind::Column, "-- Name the column and set its type, then run the statement.\nALTER TABLE {tbl}\n  ADD {q:new_column} text;"),
+    (CreateKind::Index, "-- Name the index and the column it covers, then run the statement.\nCREATE INDEX {q:new_index}\n  ON {tbl} ({q:column_name});"),
+];
+
 /// MySQL and MariaDB. A routine's or trigger's body is one statement: a `BEGIN ... END` block holds
 /// `;` and needs the client's `DELIMITER`.
 const MYSQL: Table = &[
@@ -380,6 +397,7 @@ fn tables(kind: ConnectionKind) -> [Table; 2] {
         ConnectionKind::Db2 => [DB2, &[]],
         ConnectionKind::Firebird => [FIREBIRD, &[]],
         ConnectionKind::Trino => [TRINO, &[]],
+        ConnectionKind::Cassandra => [CASSANDRA, &[]],
         ConnectionKind::Mongodb | ConnectionKind::Redis => [&[], &[]],
     }
 }
@@ -477,7 +495,7 @@ mod tests {
     use super::*;
     use engine_driver_kit::sql::{classify, Keyword, SqlLexOptions};
 
-    const SQL_KINDS: [ConnectionKind; 9] = [
+    const SQL_KINDS: [ConnectionKind; 10] = [
         ConnectionKind::Postgres,
         ConnectionKind::Mysql,
         ConnectionKind::Mariadb,
@@ -487,6 +505,7 @@ mod tests {
         ConnectionKind::Db2,
         ConnectionKind::Firebird,
         ConnectionKind::Trino,
+        ConnectionKind::Cassandra,
     ];
 
     fn lex(kind: ConnectionKind) -> SqlLexOptions {
@@ -586,6 +605,9 @@ mod tests {
         // Trino: a view, a materialized view and a column; nothing else is made from SQL there.
         assert_eq!(ns(ConnectionKind::Trino), [View, MaterializedView]);
         assert_eq!(table(ConnectionKind::Trino), [Column]);
+        // Cassandra: a materialized view, a type and a function; a column and a secondary index of a table.
+        assert_eq!(ns(ConnectionKind::Cassandra), [MaterializedView, Function, Type]);
+        assert_eq!(table(ConnectionKind::Cassandra), [Column, Index]);
         for kind in [ConnectionKind::Mongodb, ConnectionKind::Redis] {
             assert!(ns(kind).is_empty() && table(kind).is_empty(), "{kind:?}");
         }

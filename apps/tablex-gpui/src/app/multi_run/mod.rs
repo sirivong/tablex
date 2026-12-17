@@ -89,9 +89,9 @@ fn run_targets(kind: ConnectionKind, namespaces: Vec<Namespace>) -> Vec<Namespac
     targets
 }
 
-/// Whether manual transactions are offered on `kind` (ClickHouse has none).
+/// Whether manual transactions are offered on `kind` (ClickHouse and Cassandra have none).
 pub(super) fn transactions_available(kind: ConnectionKind) -> bool {
-    kind != ConnectionKind::Clickhouse
+    !matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Cassandra)
 }
 
 impl AppRoot {

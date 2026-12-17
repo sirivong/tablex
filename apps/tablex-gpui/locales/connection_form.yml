@@ -76,3 +76,31 @@ connection_form:
     en: "Trino takes a password only over TLS: turn on Use HTTPS (TLS) (or add secure=true), or leave the password out"
     vi: "Trino chỉ nhận mật khẩu qua TLS: bật Dùng HTTPS (TLS) (hoặc thêm secure=true), hoặc bỏ mật khẩu"
     zh-CN: Trino 只在 TLS 下接受密码：请开启“使用 HTTPS (TLS)”（或添加 secure=true），或不填密码
+  cassandra_verify_full:
+    en: "Chain and node address"
+    vi: "Chuỗi chứng chỉ và địa chỉ nút"
+    zh-CN: 证书链和节点地址
+  cassandra_verify_ca:
+    en: "Chain only"
+    vi: "Chỉ chuỗi chứng chỉ"
+    zh-CN: 仅证书链
+  cassandra_verify_none:
+    en: "Nothing (insecure)"
+    vi: "Không kiểm tra (không an toàn)"
+    zh-CN: 不检查（不安全）
+  cassandra_host_invalid:
+    en: "%{p1} is not a contact point: write host or host:port, with a port from 1 to 65535"
+    vi: "%{p1} không phải điểm liên hệ: viết host hoặc host:port, cổng từ 1 đến 65535"
+    zh-CN: "%{p1} 不是有效的联系节点：请写成 host 或 host:port，端口为 1 到 65535"
+  cassandra_request_timeout_range:
+    en: "The request timeout is a whole number of seconds from 1 to 3600"
+    vi: "Thời gian chờ yêu cầu là số giây nguyên từ 1 đến 3600"
+    zh-CN: 请求超时为 1 到 3600 的整数秒
+  cassandra_password_needs_user:
+    en: "A password needs a user name: enter the user, or leave the password out"
+    vi: "Mật khẩu cần có tên người dùng: nhập người dùng, hoặc bỏ mật khẩu"
+    zh-CN: 密码需要用户名：请填写用户，或不填密码
+  cassandra_ca_needs_tls:
+    en: "A CA certificate needs TLS: turn on Use TLS, or clear the file"
+    vi: "Chứng chỉ CA cần TLS: bật Dùng TLS, hoặc xóa tệp"
+    zh-CN: CA 证书需要启用 TLS：请开启“使用 TLS”，或清除该文件

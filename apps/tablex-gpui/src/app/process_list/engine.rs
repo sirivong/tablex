@@ -306,7 +306,9 @@ impl ProcessEngine {
             ConnectionKind::Db2 => Some(&DB2),
             ConnectionKind::Firebird => Some(&FIREBIRD),
             ConnectionKind::Trino => Some(&TRINO),
-            ConnectionKind::Sqlite | ConnectionKind::Duckdb => None,
+            // N/A: no list of running statements that CQL reads on every version (`system_views.clients` is Cassandra 4 and later and lists
+            // connections, not statements), and no statement that stops one.
+            ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Cassandra => None,
         }
     }
 
