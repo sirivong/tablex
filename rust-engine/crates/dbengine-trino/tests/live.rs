@@ -68,6 +68,19 @@ fn has_catalog(conn: &mut Conn<'_>, name: &str) -> bool {
     ok(conn.rows("SHOW CATALOGS")).iter().any(|row| row[0] == name)
 }
 
+/// A name no other test of this process (or another process) uses: every test makes its own `Ctx`, whose own counter starts at 0, so
+/// `ctx.unique()` repeats across tests that run on threads of one process.
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{}_{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The slow statement, tagged with a comment no other statement carries, and the text to find it by in `system.runtime.queries`.
+fn marked_slow_query() -> (String, String) {
+    let marker = format!("tablex-live-{}", unique());
+    (format!("/*{marker}*/ {}", TrinoFixture.slow_query(30)), marker)
+}
+
 /// A schema of the `iceberg` catalog the test drops first and last (a unique name, so a test never
 /// meets another's).
 struct Schema<'a> {
@@ -78,7 +91,7 @@ struct Schema<'a> {
 
 impl<'a> Schema<'a> {
     fn new(ctx: &'a Ctx<'a>, catalog: &'static str) -> Self {
-        let name = format!("tx_{}", ctx.unique());
+        let name = format!("tx_{}", unique());
         let mut conn = ok(ctx.connect());
         ok(conn.exec(&format!("CREATE SCHEMA {catalog}.{name}")));
         Self { ctx, catalog, name }
@@ -386,7 +399,8 @@ fn errors_name_the_failure_and_pick_the_wire_code() {
 fn cancel_stops_a_running_query_and_keeps_the_connection() {
     let ctx = load(&uri());
     let mut conn = ok(ctx.connect());
-    let running = ok(conn.spawn_query(&TrinoFixture.slow_query(30)));
+    let (slow, marker) = marked_slow_query();
+    let running = ok(conn.spawn_query(&slow));
     std::thread::sleep(Duration::from_millis(1500));
     let started = Instant::now();
     conn.cancel(running.operation.id()).expect("cancel");
@@ -395,9 +409,9 @@ fn cancel_stops_a_running_query_and_keeps_the_connection() {
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     // The connection is as before, and the server saw a cancelled query, not an abandoned one.
     assert_eq!(ok(conn.scalar("SELECT 1")), "1");
-    let state = ok(conn.scalar(
-        "SELECT state || ' ' || coalesce(error_code, '') FROM system.runtime.queries WHERE query LIKE '%7919%' AND query NOT LIKE '%system.runtime%' ORDER BY created DESC LIMIT 1",
-    ));
+    let state = ok(conn.scalar(&format!(
+        "SELECT state || ' ' || coalesce(error_code, '') FROM system.runtime.queries WHERE query LIKE '/*{marker}*/%' ORDER BY created DESC LIMIT 1"
+    )));
     assert_eq!(state, "FAILED USER_CANCELED");
 }
 
@@ -425,11 +439,12 @@ fn a_query_killed_on_the_server_is_interrupted_not_cancelled() {
     let ctx = load(&uri());
     let mut conn = ok(ctx.connect());
     let mut other = ok(ctx.connect());
-    let running = ok(conn.spawn_query(&TrinoFixture.slow_query(30)));
+    let (slow, marker) = marked_slow_query();
+    let running = ok(conn.spawn_query(&slow));
     std::thread::sleep(Duration::from_millis(1500));
-    let id = ok(other.scalar(
-        "SELECT query_id FROM system.runtime.queries WHERE state = 'RUNNING' AND query LIKE '%7919%' AND query NOT LIKE '%system.runtime%' LIMIT 1",
-    ));
+    let id = ok(other.scalar(&format!(
+        "SELECT query_id FROM system.runtime.queries WHERE state = 'RUNNING' AND query LIKE '/*{marker}*/%' LIMIT 1"
+    )));
     ok(other.exec(&format!("CALL system.runtime.kill_query(query_id => '{id}', message => 'killed by a test')")));
     let (code, retryable, message) = rejected(conn.join(running, Duration::from_secs(20)));
     assert_eq!((code.as_str(), retryable), ("query.interrupted", true), "{message}");
