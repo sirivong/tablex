@@ -1636,6 +1636,18 @@ impl StatementState {
             }
             return;
         }
+        // `EXPLAIN ANALYZE DELETE …`, `EXPLAIN (ANALYZE) UPDATE …`, MariaDB's
+        // `ANALYZE DELETE …`: the wrapped statement runs, so its missing `WHERE` counts
+        // as it would at the start. (After a `(` the nested rule below takes it.)
+        if self.explain_analyze
+            && self.depth == 0
+            && self.prev != Prev::Open
+            && !blocked
+            && matches!(first, Some(Keyword::Explain | Keyword::Describe | Keyword::Analyze))
+            && matches!(keyword, Keyword::Update | Keyword::Delete)
+        {
+            self.push_frame(keyword);
+        }
         // A data-modifying statement nested in parentheses (a CTE body, at any
         // depth and also after a nested `WITH` list). Only a word right after `(`
         // or `)` can start one: `FOR UPDATE`, `ON DUPLICATE KEY UPDATE`,
@@ -2280,6 +2292,42 @@ mod tests {
                 assert_eq!(c.danger.unwrap().statement, 0);
                 assert!(!c.pageable);
             }
+        }
+    }
+
+    #[test]
+    fn explain_analyze_of_a_delete_or_update_without_where_is_dangerous() {
+        let trino = |sql: &str| classify(sql, &SqlLexOptions::trino());
+        for sql in [
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "explain analyze verbose delete from t",
+            "EXPLAIN (ANALYZE) DELETE FROM t",
+            "EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a = 1",
+            "EXPLAIN /* x */ ANALYZE /* y */ UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE WITH x AS (SELECT 1) DELETE FROM t",
+            "EXPLAIN ANALYZE SELECT 1; EXPLAIN ANALYZE DELETE FROM t",
+            "DESCRIBE ANALYZE DELETE FROM t",
+        ] {
+            assert_eq!(danger(&pg(sql)), Some(if sql.to_ascii_lowercase().contains("update") { UPDATE_WITHOUT_WHERE } else { DELETE_WITHOUT_WHERE }), "{sql}");
+        }
+        assert_eq!(danger(&trino("EXPLAIN ANALYZE DELETE FROM t")), Some(DELETE_WITHOUT_WHERE));
+        assert_eq!(danger(&trino("EXPLAIN ANALYZE VERBOSE DELETE FROM t")), Some(DELETE_WITHOUT_WHERE));
+        assert_eq!(danger(&trino("EXPLAIN ANALYZE VERBOSE UPDATE t SET a = 1")), Some(UPDATE_WITHOUT_WHERE));
+        assert_eq!(danger(&maria("ANALYZE DELETE FROM t")), Some(DELETE_WITHOUT_WHERE));
+        assert_eq!(danger(&my("EXPLAIN ANALYZE DELETE FROM t")), Some(DELETE_WITHOUT_WHERE));
+        for sql in [
+            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+            "EXPLAIN (ANALYZE) UPDATE t SET a = 1 WHERE id = 1",
+            "EXPLAIN ANALYZE VERBOSE DELETE FROM t WHERE id IN (SELECT id FROM u)",
+            "EXPLAIN ANALYZE SELECT * FROM t FOR UPDATE",
+            "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2",
+            "EXPLAIN ANALYZE SELECT 1",
+            // Without ANALYZE nothing runs.
+            "EXPLAIN DELETE FROM t",
+            "EXPLAIN UPDATE t SET a = 1",
+        ] {
+            assert_eq!(danger(&pg(sql)), None, "{sql}");
+            assert_eq!(danger(&trino(sql)), None, "{sql}");
         }
     }
 
