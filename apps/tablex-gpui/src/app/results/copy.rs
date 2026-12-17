@@ -375,7 +375,7 @@ fn form_literal(form: &SqlForm, raw: &str, target: SqlTarget) -> Result<String, 
 pub(in crate::app) fn sql_literal(raw: Option<&str>, data_type: &str, target: SqlTarget) -> Result<String, String> {
     match raw {
         None => Ok("NULL".into()),
-        Some(raw) => match target.binary.typed_temporals().then(|| typed_temporal(raw, data_type)).flatten() {
+        Some(raw) => match target.binary.typed_temporals().then(|| typed_temporal(raw, data_type, target.binary == crate::sql_table::BinaryLiteral::Trino)).flatten() {
             Some(literal) => Ok(literal),
             None => form_literal(&CopyCell::sql_form(raw, data_type, false), raw, target),
         },
@@ -384,12 +384,21 @@ pub(in crate::app) fn sql_literal(raw: Option<&str>, data_type: &str, target: Sq
 
 /// `DATE '…'` for a day, `TIMESTAMP '…'` for a day with a time (Oracle's `DATE` has one), for text that reads `YYYY-MM-DD[ HH:MI:SS[.f][ zone]]`;
 /// `None` for another type or another shape (it is then written as text).
-fn typed_temporal(raw: &str, data_type: &str) -> Option<String> {
+fn typed_temporal(raw: &str, data_type: &str, time_of_day: bool) -> Option<String> {
     let head = base_type_head(data_type);
-    if value_kind(data_type) != ValueKind::Temporal || matches!(head.as_str(), "time" | "timetz") {
+    if value_kind(data_type) != ValueKind::Temporal || head == "timetz" || (head == "time" && !time_of_day) {
         return None;
     }
     let text = raw.trim();
+    // Trino's `time(p)`: `TIME '10:00:00.123'` (Oracle has no time of day).
+    if head == "time" {
+        let (clock, fraction) = text.split_once('.').map_or((text, None), |(clock, fraction)| (clock, Some(fraction)));
+        let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit());
+        let mut fields = clock.split(':');
+        let ok = matches!((fields.next(), fields.next(), fields.next(), fields.next()), (Some(h), Some(m), s, None) if digits(h, 2) && digits(m, 2) && s.is_none_or(|s| digits(s, 2)))
+            && fraction.is_none_or(|fraction| !fraction.is_empty() && fraction.len() <= 12 && fraction.bytes().all(|byte| byte.is_ascii_digit()));
+        return ok.then(|| format!("TIME '{text}'"));
+    }
     let (day, time) = match text.split_once([' ', 'T']) {
         Some((day, time)) => (day, Some(time)),
         None => (text, None),

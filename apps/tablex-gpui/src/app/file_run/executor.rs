@@ -243,6 +243,8 @@ pub(in crate::app) fn session_schema_sql(kind: ConnectionKind, schema: &str) -> 
         ConnectionKind::Oracle => Some(format!("ALTER SESSION SET CURRENT_SCHEMA = {}", crate::navigator::quote_identifier(schema))),
         ConnectionKind::Db2 => Some(format!("SET CURRENT SCHEMA {}", crate::navigator::quote_identifier(schema))),
         ConnectionKind::Duckdb => Some(format!("SET schema = '{}'", schema.replace('\'', "''"))),
+        // `USE "schema"` keeps the session's catalog (the driver makes it the session's own for the statements after it).
+        ConnectionKind::Trino => Some(format!("USE {}", crate::navigator::quote_identifier(schema))),
         _ => None,
     }
 }
@@ -332,6 +334,7 @@ mod tests {
         assert_eq!(session_schema_sql(ConnectionKind::Oracle, "HR\"X").as_deref(), Some("ALTER SESSION SET CURRENT_SCHEMA = \"HR\"\"X\""));
         assert_eq!(session_schema_sql(ConnectionKind::Db2, "App").as_deref(), Some("SET CURRENT SCHEMA \"App\""));
         assert_eq!(session_schema_sql(ConnectionKind::Duckdb, "o'k").as_deref(), Some("SET schema = 'o''k'"));
+        assert_eq!(session_schema_sql(ConnectionKind::Trino, "s\"x").as_deref(), Some("USE \"s\"\"x\""));
         for kind in [ConnectionKind::Postgres, ConnectionKind::Mssql, ConnectionKind::Mysql, ConnectionKind::Mariadb, ConnectionKind::Sqlite, ConnectionKind::Clickhouse, ConnectionKind::Firebird] {
             assert_eq!(session_schema_sql(kind, "x"), None, "{kind:?}");
         }

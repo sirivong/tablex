@@ -133,6 +133,8 @@ impl Syntax {
             ExplainDialect::Db2 => base,
             // Firebird's UPDATE and DELETE take `ROWS` and `RETURNING`, which the preview does not need; no other modifier.
             ExplainDialect::Firebird => base,
+            // Trino's UPDATE and DELETE take a table and a WHERE, no modifier, and `LIMIT` is a clause of a SELECT only.
+            ExplainDialect::Trino => base,
         }
     }
 }
@@ -698,6 +700,7 @@ mod tests {
             ExplainDialect::Oracle => SqlLexOptions::oracle(),
             ExplainDialect::Db2 => SqlLexOptions::db2(),
             ExplainDialect::Firebird => SqlLexOptions::firebird(),
+            ExplainDialect::Trino => SqlLexOptions::trino(),
         }
     }
 

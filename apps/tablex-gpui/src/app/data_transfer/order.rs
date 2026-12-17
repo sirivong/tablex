@@ -88,6 +88,7 @@ pub(in crate::app) fn lex_options(kind: ConnectionKind) -> SqlLexOptions {
         // DuckDB's tokenizer is not PostgreSQL's: `` ` `` names, control bytes in words, numbers.
         ConnectionKind::Duckdb => SqlLexOptions::duckdb(),
         ConnectionKind::Firebird => SqlLexOptions::firebird(),
+        ConnectionKind::Trino => SqlLexOptions::trino(),
         _ => SqlLexOptions::postgres(),
     }
 }

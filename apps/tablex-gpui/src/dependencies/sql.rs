@@ -57,6 +57,7 @@ pub fn queries(subject: &Subject) -> Vec<Query> {
         ConnectionKind::Oracle => oracle(subject, &place, &name),
         ConnectionKind::Db2 => db2(subject, &place, &name),
         ConnectionKind::Firebird => firebird(subject, &name),
+        ConnectionKind::Trino => trino(subject, &place, &name, &like),
         ConnectionKind::Mongodb | ConnectionKind::Redis => return Vec::new(),
     };
     if let Some(column) = &column {
@@ -300,6 +301,24 @@ fn firebird(subject: &Subject, name: &str) -> Vec<Query> {
     out
 }
 
+/// Trino records no dependencies: what reads the table is found by the text of the views of the catalog the statement runs in
+/// (`information_schema.views`), which is as far as a name goes (a view in another catalog is not seen).
+fn trino(subject: &Subject, place: &str, name: &str, like: &str) -> Vec<Query> {
+    let mut out = vec![required(format!(
+        "SELECT 'used_by', 'view', table_schema, table_name, 'text', COALESCE(view_definition, '') FROM information_schema.views \
+         WHERE lower(view_definition) LIKE lower({like}) AND NOT (table_schema = {place} AND table_name = {name}) LIMIT {LIMIT}"
+    ))];
+    if subject.is_view {
+        out.push(required(format!(
+            "SELECT 'uses', CASE t.table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END, t.table_schema, t.table_name, 'text', COALESCE(v.view_definition, '') \
+             FROM information_schema.views v JOIN information_schema.tables t ON t.table_schema <> 'information_schema' \
+             AND lower(v.view_definition) LIKE '%' || lower(t.table_name) || '%' \
+             WHERE v.table_schema = {place} AND v.table_name = {name} AND NOT (t.table_schema = v.table_schema AND t.table_name = v.table_name) LIMIT {LIMIT}"
+        )));
+    }
+    out
+}
+
 /// Columns of the same name in other tables: only the name is the same.
 fn same_name(kind: ConnectionKind, place: &str, name: &str, column: &str) -> String {
     match kind {
@@ -330,6 +349,10 @@ fn same_name(kind: ConnectionKind, place: &str, name: &str, column: &str) -> Str
         ConnectionKind::Db2 => format!(
             "SELECT 'related', 'column', tabschema, tabname, 'name', colname FROM syscat.columns \
              WHERE colname = {column} AND NOT (tabschema = {place} AND tabname = {name}) AND tabschema NOT LIKE 'SYS%' FETCH FIRST {LIMIT} ROWS ONLY"
+        ),
+        ConnectionKind::Trino => format!(
+            "SELECT 'related', 'column', table_schema, table_name, 'name', column_name FROM information_schema.columns \
+             WHERE column_name = {column} AND NOT (table_schema = {place} AND table_name = {name}) AND table_schema <> 'information_schema' LIMIT {LIMIT}"
         ),
         ConnectionKind::Firebird => format!(
             "SELECT DISTINCT 'related', 'column', '', TRIM(f.RDB$RELATION_NAME), 'name', TRIM(f.RDB$FIELD_NAME) FROM RDB$RELATION_FIELDS f \

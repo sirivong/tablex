@@ -237,7 +237,7 @@ impl NewColumn {
 
 /// The type a new table gives a column of the file, in the words of `kind`'s dialect.
 pub(in crate::app) fn proposed_type(kind: ConnectionKind, inferred: Inferred) -> &'static str {
-    use ConnectionKind::{Clickhouse, Duckdb, Mariadb, Mssql, Mysql, Postgres, Sqlite};
+    use ConnectionKind::{Clickhouse, Duckdb, Mariadb, Mssql, Mysql, Postgres, Sqlite, Trino};
     match (kind, inferred) {
         (Sqlite, Inferred::Integer) => "INTEGER",
         (Sqlite, Inferred::Decimal | Inferred::Float) => "REAL",
@@ -279,6 +279,13 @@ pub(in crate::app) fn proposed_type(kind: ConnectionKind, inferred: Inferred) ->
         (Mssql, Inferred::Date) => "date",
         (Mssql, Inferred::Timestamp) => "datetime2(6)",
         (Mssql, Inferred::Text) => "nvarchar(max)",
+        (Trino, Inferred::Integer) => "bigint",
+        (Trino, Inferred::Decimal) => "decimal(38,10)",
+        (Trino, Inferred::Float) => "double",
+        (Trino, Inferred::Boolean) => "boolean",
+        (Trino, Inferred::Date) => "date",
+        (Trino, Inferred::Timestamp) => "timestamp(6)",
+        (Trino, Inferred::Text) => "varchar",
         // Not SQL kinds: no table is created there.
         (_, Inferred::Text) => "text",
         (_, _) => "text",
@@ -471,6 +478,7 @@ mod tests {
         assert_eq!(types(ConnectionKind::Sqlite), ["INTEGER", "REAL", "BOOLEAN", "DATE", "DATETIME", "TEXT"]);
         assert_eq!(types(ConnectionKind::Mysql), ["bigint", "decimal(38,10)", "tinyint(1)", "date", "datetime", "text"]);
         assert_eq!(types(ConnectionKind::Clickhouse), ["Int64", "Float64", "Bool", "Date", "DateTime", "String"]);
+        assert_eq!(types(ConnectionKind::Trino), ["bigint", "decimal(38,10)", "boolean", "date", "timestamp(6)", "varchar"]);
     }
 
     #[test]

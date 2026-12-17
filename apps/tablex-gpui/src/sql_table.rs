@@ -90,6 +90,9 @@ impl SqlDialect {
     pub const DB2: Self = Self::ORACLE;
     /// What the Firebird driver advertises: the same flags as Oracle's (`"…"` names, no schemas, a backslash is an ordinary character).
     pub const FIREBIRD: Self = Self::ORACLE;
+    /// What the Trino driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes text only, and a name is
+    /// `catalog.schema.table` (the catalog is the navigator's database).
+    pub const TRINO: Self = Self::POSTGRES;
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -103,6 +106,7 @@ impl SqlDialect {
             ConnectionKind::Oracle => Self::ORACLE,
             ConnectionKind::Db2 => Self::DB2,
             ConnectionKind::Firebird => Self::FIREBIRD,
+            ConnectionKind::Trino => Self::TRINO,
             _ => Self::POSTGRES,
         }
     }
@@ -201,15 +205,17 @@ pub enum BinaryLiteral {
     HexToRaw,
     /// `BLOB(X'DEADBEEF')`: Db2 (a bare `X'…'` is refused by a BLOB column).
     Blob,
+    /// `X'DEADBEEF'`, and a date, a time and a timestamp as typed literals: Trino compares and inserts only what has the same type
+    /// (`date_column = '2024-01-31'` is an error there).
+    Trino,
 }
 
 impl BinaryLiteral {
     pub fn for_kind(kind: ConnectionKind) -> Self {
         match kind {
             // Firebird reads `X'DEADBEEF'` as bytes too.
-            ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Firebird => {
-                Self::HexString
-            }
+            ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Firebird => Self::HexString,
+            ConnectionKind::Trino => Self::Trino,
             // `unhex('DEADBEEF')`: the same spelling as ClickHouse's.
             ConnectionKind::Clickhouse | ConnectionKind::Duckdb => Self::ClickHouse,
             ConnectionKind::Mssql => Self::Hex0x,
@@ -219,17 +225,18 @@ impl BinaryLiteral {
         }
     }
 
-    /// Oracle (the only engine that writes bytes with `HEXTORAW`) reads a quoted date as text through the session's `NLS_DATE_FORMAT`:
-    /// a date or timestamp is written as a typed literal (`DATE '2024-01-31'`, `TIMESTAMP '2024-01-31 10:00:00'`).
+    /// Oracle (the only engine that writes bytes with `HEXTORAW`) reads a quoted date as text through the session's `NLS_DATE_FORMAT`,
+    /// and Trino takes no text for a date at all: a date or timestamp is written as a typed literal (`DATE '2024-01-31'`,
+    /// `TIMESTAMP '2024-01-31 10:00:00'`), and Trino's time as `TIME '10:00:00'`.
     pub fn typed_temporals(self) -> bool {
-        self == Self::HexToRaw
+        matches!(self, Self::HexToRaw | Self::Trino)
     }
 
     /// The literal for `hex` (an even number of hex digits, no `0x`).
     pub fn literal(self, hex: &str) -> String {
         match self {
             Self::Postgres => format!("decode('{hex}', 'hex')"),
-            Self::HexString => format!("X'{hex}'"),
+            Self::HexString | Self::Trino => format!("X'{hex}'"),
             Self::ClickHouse => format!("unhex('{hex}')"),
             Self::Hex0x => format!("0x{hex}"),
             Self::HexToRaw => format!("HEXTORAW('{hex}')"),

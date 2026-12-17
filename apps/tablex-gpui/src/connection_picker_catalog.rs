@@ -154,7 +154,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 46] = [
+const CATALOG: [PickerEntry; 47] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -359,6 +359,13 @@ const CATALOG: [PickerEntry; 46] = [
         monogram: "DK",
     },
     PickerEntry {
+        id: "trino",
+        label: "Trino",
+        category: PickerCategory::Analytics,
+        kind: Some(ConnectionKind::Trino),
+        monogram: "TR",
+    },
+    PickerEntry {
         id: "redshift",
         label: "Amazon Redshift",
         category: PickerCategory::Analytics,
@@ -507,6 +514,7 @@ pub(crate) fn logo_asset(id: &str) -> Option<&'static str> {
         "sql-server" => Some("icons/sql-server.svg"),
         "oracle" => Some("icons/oracle.svg"),
         "firebird" => Some("icons/firebird.svg"),
+        "trino" => Some("icons/trino.svg"),
         "cockroachdb" => Some("icons/cockroachlabs.svg"),
         "cloud-spanner" => Some("icons/cloud-spanner.svg"),
         "db2" => Some("icons/db2.svg"),
@@ -673,6 +681,9 @@ mod tests {
             .is_available(&DriverAvailability::default()));
         assert!(entry_for_kind(ConnectionKind::Firebird)
             .expect("Firebird should be catalogued")
+            .is_available(&DriverAvailability::default()));
+        assert!(entry_for_kind(ConnectionKind::Trino)
+            .expect("Trino should be catalogued")
             .is_available(&DriverAvailability::default()));
         assert!(entry_for_kind(ConnectionKind::Redis)
             .expect("Redis should be catalogued")

@@ -382,6 +382,7 @@ pub(super) fn flavor_of(kind: Option<ConnectionKind>) -> SqlFlavor {
         Some(ConnectionKind::Duckdb) => SqlFlavor::Duckdb,
         Some(ConnectionKind::Mssql) => SqlFlavor::Mssql,
         Some(ConnectionKind::Firebird) => SqlFlavor::Firebird,
+        Some(ConnectionKind::Trino) => SqlFlavor::Trino,
         _ => SqlFlavor::Postgres,
     }
 }
@@ -907,6 +908,8 @@ fn default_namespace(kind: Option<ConnectionKind>, tab: &Tab) -> Option<&str> {
         Some(ConnectionKind::Db2) => schema,
         // Firebird (before 6) has no schemas: its one, nameless schema is the default, so no name is qualified.
         Some(ConnectionKind::Firebird) => Some(""),
+        // Trino: the schema the tab is in; the session's own (`USE`, or the one of the URL) is not known here.
+        Some(ConnectionKind::Trino) => schema,
         _ => schema.or(Some("public")),
     }
 }

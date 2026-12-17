@@ -167,6 +167,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Oracle => "Oracle",
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
+        ConnectionKind::Trino => "Trino",
     }
 }
 
@@ -512,7 +513,7 @@ impl ImportedConnection {
                         ConnectionKind::Mysql | ConnectionKind::Mariadb => {
                             form.uri_options = "ssl-mode=REQUIRED".into()
                         }
-                        ConnectionKind::Clickhouse | ConnectionKind::Redis => form.secure = true,
+                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino => form.secure = true,
                         ConnectionKind::Mssql => {
                             form.uri_options = if self.trust_certificate { "encrypt=true&trustServerCertificate=true" } else { "encrypt=true" }.into()
                         }
@@ -847,6 +848,7 @@ const PRODUCTS: &[Product] = &[
     product("influxdb", "InfluxDB", None),
     product("firebird", "Firebird", Some(ConnectionKind::Firebird)),
     product("jaybird", "Firebird", Some(ConnectionKind::Firebird)),
+    product("trino", "Trino", Some(ConnectionKind::Trino)),
     // Last of the substring matches: `db2` also appears in host and file names.
     product("db2", "IBM Db2", Some(ConnectionKind::Db2)),
     exact("h2", "H2", None),
@@ -911,6 +913,9 @@ mod tests {
         assert_eq!(kind("jdbc:firebird:h:employee"), Some(ImportKind::Supported(ConnectionKind::Firebird)));
         assert_eq!(kind("Jaybird"), Some(ImportKind::Supported(ConnectionKind::Firebird)));
         assert_eq!(kind("Firebird"), Some(ImportKind::Supported(ConnectionKind::Firebird)));
+        // And Trino, by its JDBC subprotocol or its name.
+        assert_eq!(kind("jdbc:trino://h:8080/tpch/tiny"), Some(ImportKind::Supported(ConnectionKind::Trino)));
+        assert_eq!(kind("Trino"), Some(ImportKind::Supported(ConnectionKind::Trino)));
         // Redis is a kind the shell drives (the key browser).
         assert_eq!(
             kind("redis"),

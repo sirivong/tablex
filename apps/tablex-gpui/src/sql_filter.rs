@@ -71,6 +71,9 @@ pub enum TextCast {
     Firebird,
     /// `toString(col)`; an array is matched with `has(col, v)`.
     ClickHouse,
+    /// `CAST(col AS VARCHAR)`; an array is matched with `contains(col, v)`. Trino compares only what has the same type, so a date or
+    /// a time is written as a typed literal (`DATE '2024-01-31'`, see [`trino_temporal`]).
+    Trino,
 }
 
 impl TextCast {
@@ -86,6 +89,7 @@ impl TextCast {
             ConnectionKind::Firebird => Self::Firebird,
             ConnectionKind::Clickhouse => Self::ClickHouse,
             ConnectionKind::Duckdb => Self::DuckDb,
+            ConnectionKind::Trino => Self::Trino,
             _ => Self::of_flags(dialect),
         }
     }
@@ -105,7 +109,7 @@ impl TextCast {
         match self {
             Self::None => col.to_string(),
             Self::Postgres => format!("{col}::text"),
-            Self::DuckDb => format!("CAST({col} AS VARCHAR)"),
+            Self::DuckDb | Self::Trino => format!("CAST({col} AS VARCHAR)"),
             Self::MySql => format!("CAST({col} AS CHAR)"),
             // A legacy `datetime` casts to `Jan 31 2024 10:00AM`; style 121 is ISO for every date and time type.
             Self::SqlServer if kind == SqlFilterColumnKind::Temporal => {
@@ -141,6 +145,7 @@ impl TextCast {
         match self {
             Self::Postgres => Some(format!("{value} = ANY({col})")),
             Self::ClickHouse => Some(format!("has({col}, {value})")),
+            Self::Trino => Some(format!("contains({col}, {value})")),
             _ => None,
         }
     }
@@ -535,6 +540,54 @@ pub fn literal(dialect: SqlDialect, kind: SqlFilterColumnKind, raw: &str) -> Str
     literal_of(dialect, kind, &unwrap_quotes(raw))
 }
 
+/// [`literal`] for the engine whose cast to text is `cast`: Trino writes a date, a time and a timestamp as typed literals.
+fn literal_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, raw: &str) -> String {
+    literal_of_for(dialect, cast, kind, &unwrap_quotes(raw))
+}
+
+fn literal_of_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, text: &str) -> String {
+    match (cast, kind) {
+        (TextCast::Trino, SqlFilterColumnKind::Temporal) => trino_temporal(text).unwrap_or_else(|| sql_string_literal(dialect, text)),
+        _ => literal_of(dialect, kind, text),
+    }
+}
+
+/// `2024-01-31` as `DATE '2024-01-31'`, `10:00:00` as `TIME '10:00:00'`, `2024-01-31 10:00:00.5 +07:00` (or with a `T`, or a zone
+/// name) as `TIMESTAMP '2024-01-31 10:00:00.5 +07:00'`: Trino refuses `date_column > '2024-01-31'`. `None` for text that is none of
+/// them (it is then a quoted string, and the server says what it thinks of it).
+fn trino_temporal(text: &str) -> Option<String> {
+    let text = text.trim();
+    let digits = |part: &str, count: usize| part.len() == count && part.bytes().all(|byte| byte.is_ascii_digit());
+    let is_date = |part: &str| {
+        let mut fields = part.split('-');
+        matches!((fields.next(), fields.next(), fields.next(), fields.next()), (Some(y), Some(m), Some(d), None) if digits(y, 4) && digits(m, 2) && digits(d, 2))
+    };
+    // `hh:mm`, `hh:mm:ss` or `hh:mm:ss.fraction`.
+    let is_time = |part: &str| {
+        let (whole, fraction) = part.split_once('.').map_or((part, None), |(whole, fraction)| (whole, Some(fraction)));
+        let mut fields = whole.split(':');
+        let (hour, minute, second) = (fields.next(), fields.next(), fields.next());
+        fields.next().is_none()
+            && hour.is_some_and(|hour| digits(hour, 2))
+            && minute.is_some_and(|minute| digits(minute, 2))
+            && second.is_none_or(|second| digits(second, 2))
+            && fraction.is_none_or(|fraction| second.is_some() && !fraction.is_empty() && fraction.len() <= 12 && fraction.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if is_date(text) {
+        return Some(format!("DATE '{text}'"));
+    }
+    if is_time(text) {
+        return Some(format!("TIME '{text}'"));
+    }
+    let (date, rest) = text.split_once([' ', 'T'])?;
+    let rest = rest.trim_start();
+    let clock_len = rest.find(|ch: char| !(ch.is_ascii_digit() || ch == ':' || ch == '.')).unwrap_or(rest.len());
+    let (clock, zone) = rest.split_at(clock_len);
+    let zone = zone.trim();
+    let zone_ok = zone.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_+-:".contains(&byte));
+    (is_date(date) && is_time(clock) && zone_ok).then(|| if zone.is_empty() { format!("TIMESTAMP '{date} {clock}'") } else { format!("TIMESTAMP '{date} {clock} {zone}'") })
+}
+
 fn literal_of(dialect: SqlDialect, kind: SqlFilterColumnKind, text: &str) -> String {
     match kind {
         SqlFilterColumnKind::Number | SqlFilterColumnKind::Unknown if is_numeric_literal(text) => {
@@ -605,8 +658,8 @@ fn contains_condition(
     value: &str,
 ) -> String {
     if let SqlFilterColumnKind::Array { numeric } = kind {
-        // PostgreSQL takes an untyped literal for any element type; ClickHouse needs the element's.
-        let element = if numeric && cast == TextCast::ClickHouse {
+        // PostgreSQL takes an untyped literal for any element type; ClickHouse and Trino need the element's.
+        let element = if numeric && matches!(cast, TextCast::ClickHouse | TextCast::Trino) {
             literal(dialect, SqlFilterColumnKind::Number, value)
         } else {
             sql_string_literal(dialect, &unwrap_quotes(value))
@@ -642,7 +695,7 @@ pub fn rule_condition_with(
     }
     let column = dialect.quote(&rule.column);
     let col = column.as_str();
-    let value = || literal(dialect, kind, &rule.value);
+    let value = || literal_for(dialect, cast, kind, &rule.value);
     let compare = |operator: &str| format!("{col} {operator} {}", value());
     Some(match rule.mode {
         SqlFilterMode::Equals => compare("="),
@@ -678,7 +731,7 @@ pub fn rule_condition_with(
                     has_null = true;
                     continue;
                 }
-                let literal = literal_of(dialect, kind, &item);
+                let literal = literal_of_for(dialect, cast, kind, &item);
                 if !literals.contains(&literal) {
                     literals.push(literal);
                 }
@@ -703,7 +756,7 @@ pub fn rule_condition_with(
                 ""
             },
             value(),
-            literal(dialect, kind, &rule.end_value),
+            literal_for(dialect, cast, kind, &rule.end_value),
         ),
     })
 }
@@ -894,7 +947,7 @@ mod tests {
     }
 
     /// Every engine with the cast of its own kind, as the builder gets them from the connection.
-    fn engines() -> [(&'static str, SqlDialect, TextCast); 9] {
+    fn engines() -> [(&'static str, SqlDialect, TextCast); 10] {
         let for_kind = |kind, dialect| TextCast::for_connection(kind, dialect);
         [
             ("postgres", POSTGRES, for_kind(ConnectionKind::Postgres, POSTGRES)),
@@ -903,6 +956,7 @@ mod tests {
             ("oracle", SqlDialect::ORACLE, for_kind(ConnectionKind::Oracle, SqlDialect::ORACLE)),
             ("db2", SqlDialect::DB2, for_kind(ConnectionKind::Db2, SqlDialect::DB2)),
             ("firebird", SqlDialect::FIREBIRD, for_kind(ConnectionKind::Firebird, SqlDialect::FIREBIRD)),
+            ("trino", SqlDialect::TRINO, for_kind(ConnectionKind::Trino, SqlDialect::TRINO)),
             ("sqlite", SQLITE, for_kind(ConnectionKind::Sqlite, SQLITE)),
             ("duckdb", POSTGRES, for_kind(ConnectionKind::Duckdb, POSTGRES)),
             ("clickhouse", SqlDialect::CLICKHOUSE, for_kind(ConnectionKind::Clickhouse, SqlDialect::CLICKHOUSE)),
@@ -931,7 +985,7 @@ mod tests {
             "db2" => format!("VARCHAR({q})"),
             "firebird" => format!("CAST({q} AS VARCHAR(255))"),
             "sqlite" => q.to_string(),
-            "duckdb" => format!("CAST({q} AS VARCHAR)"),
+            "duckdb" | "trino" => format!("CAST({q} AS VARCHAR)"),
             "clickhouse" => format!("toString({q})"),
             other => panic!("{other}"),
         };
@@ -998,6 +1052,32 @@ mod tests {
         );
     }
 
+    /// Trino compares only what has the same type: a date, a time and a timestamp are typed literals, a number is bare.
+    #[test]
+    fn trino_writes_dates_times_and_timestamps_as_typed_literals() {
+        use SqlFilterMode::{Between, Equals, GreaterThan, In};
+        let trino = (SqlDialect::TRINO, TextCast::Trino);
+        let on = |kind, mode, value: &str| cond_with(trino, kind, mode, value);
+        assert_eq!(on(Kind::Temporal, GreaterThan, "2024-01-31"), "\"c\" > DATE '2024-01-31'");
+        assert_eq!(on(Kind::Temporal, Equals, "'2024-01-31 10:00'"), "\"c\" = TIMESTAMP '2024-01-31 10:00'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31T10:00:00.25"), "\"c\" = TIMESTAMP '2024-01-31 10:00:00.25'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31 10:00:00 +07:00"), "\"c\" = TIMESTAMP '2024-01-31 10:00:00 +07:00'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31 10:00:00 Asia/Tokyo"), "\"c\" = TIMESTAMP '2024-01-31 10:00:00 Asia/Tokyo'");
+        assert_eq!(on(Kind::Temporal, Equals, "10:00:00"), "\"c\" = TIME '10:00:00'");
+        assert_eq!(on(Kind::Temporal, In, "2024-01-31, 2024-02-01"), "\"c\" IN (DATE '2024-01-31', DATE '2024-02-01')");
+        let rule = SqlFilterRule { column: "c".into(), mode: Between, value: "2024-01-01".into(), end_value: "2024-12-31".into(), ..SqlFilterRule::default() };
+        assert_eq!(rule_condition_with(trino.0, trino.1, Kind::Temporal, &rule).unwrap(), "\"c\" BETWEEN DATE '2024-01-01' AND DATE '2024-12-31'");
+        // Text that is none of them, and any quote in it, stays a quoted string (the server says what it thinks).
+        assert_eq!(on(Kind::Temporal, Equals, "yesterday"), "\"c\" = 'yesterday'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31' OR 1=1 --"), "\"c\" = '2024-01-31'' OR 1=1 --'");
+        assert_eq!(on(Kind::Temporal, Equals, "2024-01-31 10:00:00 UTC'; DROP"), "\"c\" = '2024-01-31 10:00:00 UTC''; DROP'");
+        // Numbers and text are as everywhere.
+        assert_eq!(on(Kind::Number, Equals, "5"), "\"c\" = 5");
+        assert_eq!(on(Kind::Text, Equals, "2024-01-31"), "\"c\" = '2024-01-31'");
+        // Other engines keep the plain string.
+        assert_eq!(cond_with((POSTGRES, TextCast::Postgres), Kind::Temporal, GreaterThan, "2024-01-31"), "\"c\" > '2024-01-31'");
+    }
+
     #[test]
     fn contains_on_an_array_matches_its_elements_where_the_engine_can() {
         use SqlFilterMode::{Like, NotLike};
@@ -1019,6 +1099,12 @@ mod tests {
                     assert_eq!(on(number_array, Like, "5"), format!("has({q}, 5)"));
                     assert_eq!(on(number_array, Like, "x"), format!("has({q}, 'x')"));
                     assert_eq!(on(text_array, NotLike, "5"), format!("NOT (has({q}, '5'))"));
+                }
+                // `contains` needs the element's own type, as ClickHouse's `has` does.
+                "trino" => {
+                    assert_eq!(on(text_array, Like, "a'b"), format!("contains({q}, 'a''b')"));
+                    assert_eq!(on(number_array, Like, "5"), format!("contains({q}, 5)"));
+                    assert_eq!(on(text_array, NotLike, "5"), format!("NOT (contains({q}, '5'))"));
                 }
                 // No element test: the array is read as its text.
                 _ => {

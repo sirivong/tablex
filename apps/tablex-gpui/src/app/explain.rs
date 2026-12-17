@@ -69,6 +69,8 @@ pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
         ConnectionKind::Db2 => Some(ExplainDialect::Db2),
         // Firebird has no EXPLAIN statement: its plan is the driver's `describe_object` answer (`explain_firebird`).
         ConnectionKind::Firebird => Some(ExplainDialect::Firebird),
+        // `EXPLAIN (FORMAT JSON)`: the distributed plan, an estimate only.
+        ConnectionKind::Trino => Some(ExplainDialect::Trino),
         // SHOWPLAN_XML is not parsed into a plan tree yet: no Explain for SQL Server.
         ConnectionKind::Mssql | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
@@ -276,8 +278,9 @@ impl AppRoot {
                     dialect,
                     mode,
                     // Oracle's EXPLAIN PLAN writes its rows to `PLAN_TABLE` (a session-private table), and Db2's to its explain tables,
-                    // which a read-only run refuses. Firebird's plan is no run at all.
-                    read_only: !matches!(dialect, ExplainDialect::Oracle | ExplainDialect::Db2 | ExplainDialect::Firebird)
+                    // which a read-only run refuses. Firebird's plan is no run at all, and Trino's driver has no read-only run (an
+                    // `EXPLAIN` executes nothing).
+                    read_only: !matches!(dialect, ExplainDialect::Oracle | ExplainDialect::Db2 | ExplainDialect::Firebird | ExplainDialect::Trino)
                         && (mode == ExplainMode::Analyze || read_only),
                 },
             )),

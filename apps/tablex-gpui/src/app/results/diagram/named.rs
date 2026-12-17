@@ -347,6 +347,7 @@ impl AppRoot {
     }
 
     /// Whether the connection's engine has diagrams (the SQL engines).
+    /// Oracle and Trino have none: Trino reports no foreign key, so a diagram of it would be boxes with no line between them.
     pub(in crate::app) fn diagram_connection_supported(&self, connection: &str) -> bool {
         use crate::connections::ConnectionKind;
         self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| {

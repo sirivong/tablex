@@ -75,7 +75,8 @@ fn row_limit(kind: ConnectionKind) -> Option<String> {
         | ConnectionKind::Mariadb
         | ConnectionKind::Sqlite
         | ConnectionKind::Clickhouse
-        | ConnectionKind::Duckdb => Some(format!("LIMIT {SELECT_ROWS}")),
+        | ConnectionKind::Duckdb
+        | ConnectionKind::Trino => Some(format!("LIMIT {SELECT_ROWS}")),
         // `SELECT TOP n`: the clause goes after SELECT, not at the end (see `generate`).
         ConnectionKind::Mssql => Some(format!("TOP {SELECT_ROWS}")),
         ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird => Some(format!("FETCH FIRST {SELECT_ROWS} ROWS ONLY")),
@@ -86,9 +87,10 @@ fn row_limit(kind: ConnectionKind) -> Option<String> {
 /// Whether a row of the connection kind's tables can be told apart by its primary key, which is what
 /// the WHERE of an UPDATE or DELETE rests on. ClickHouse's `primary_key` is a sorting-key prefix
 /// (`system.columns.is_in_primary_key`): many rows share it, so `WHERE key = :key` would touch all of
-/// them, and a plain `UPDATE` is not ClickHouse syntax before 25.x. Such a kind gets SELECT and INSERT.
+/// them, and a plain `UPDATE` is not ClickHouse syntax before 25.x. Trino reports no primary key at all, so a WHERE on one cannot be
+/// written. Such a kind gets SELECT and INSERT.
 fn has_row_identifying_key(kind: ConnectionKind) -> bool {
-    !matches!(kind, ConnectionKind::Clickhouse)
+    !matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino)
 }
 
 /// The statement of `kind` for `table`, with `columns` as described.
@@ -352,6 +354,9 @@ mod tests {
             "SELECT \"a\", \"b\"\nFROM \"ORDERS\"\nFETCH FIRST 100 ROWS ONLY;"
         );
         assert!(has_row_identifying_key(ConnectionKind::Firebird));
+        // Trino: `LIMIT`, and no key to write an UPDATE or a DELETE on.
+        assert_eq!(row_limit(ConnectionKind::Trino).as_deref(), Some("LIMIT 100"));
+        assert!(!has_row_identifying_key(ConnectionKind::Trino));
     }
 
     #[test]

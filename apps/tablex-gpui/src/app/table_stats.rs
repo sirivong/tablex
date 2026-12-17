@@ -271,6 +271,14 @@ pub(super) fn stats_sql(kind: ConnectionKind, database: &str, schema: &str) -> O
              CAST(NULL AS BIGINT), CAST(SUBSTRING(RDB$DESCRIPTION FROM 1 FOR 1000) AS VARCHAR(1000)) \
              FROM RDB$RELATIONS WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 AND RDB$RELATION_TYPE <> 3"
             .to_owned(),
+        // Trino keeps no row count or size in a catalog (`SHOW STATS` is one table at a time, and a connector may have none): only the
+        // comment of a table or view is read, from the catalog the tab is in (the navigator's database).
+        ConnectionKind::Trino => format!(
+            "SELECT table_name, 'TABLE', CAST(NULL AS bigint), CAST(NULL AS bigint), comment FROM system.metadata.table_comments \
+             WHERE catalog_name = {} AND schema_name = {}",
+            literal(dialect, database),
+            literal(dialect, place)
+        ),
         ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Mongodb | ConnectionKind::Redis => return None,
     })
 }
@@ -561,6 +569,9 @@ mod tests {
         assert!(stats_sql(ConnectionKind::Mariadb, "it's", "").unwrap().ends_with("TABLE_SCHEMA = 'it''s'"));
         let clickhouse = stats_sql(ConnectionKind::Clickhouse, "logs", "").unwrap();
         assert!(clickhouse.contains("system.tables") && clickhouse.contains("total_rows") && clickhouse.contains("total_bytes") && clickhouse.ends_with("database = 'logs'"), "{clickhouse}");
+        // Trino: the comments of the catalog's tables (no row count or size is kept), the names as literals.
+        let trino = stats_sql(ConnectionKind::Trino, "ice'berg", "sales").unwrap();
+        assert!(trino.contains("system.metadata.table_comments") && trino.ends_with("catalog_name = 'ice''berg' AND schema_name = 'sales'"), "{trino}");
         for kind in [ConnectionKind::Sqlite, ConnectionKind::Mongodb, ConnectionKind::Redis] {
             assert!(stats_sql(kind, "main", "main").is_none(), "{kind:?}");
         }

@@ -432,6 +432,10 @@ data_import:
     en: "This database has no transactions: every batch is loaded on its own and stays when the import stops."
     vi: "Cơ sở dữ liệu này không có giao dịch: mỗi lô được nạp riêng và vẫn ở lại khi việc nhập dừng."
     zh-CN: 此数据库没有事务：每一批各自加载，导入停止时仍会保留。
+  trino_transactions_depend_on_the_connector:
+    en: "Trino transactions depend on the connector: many take none, or one write only. Every batch is loaded on its own and stays when the import stops."
+    vi: "Giao dịch của Trino phụ thuộc vào connector: nhiều connector không có, hoặc chỉ cho một lần ghi. Mỗi lô được nạp riêng và vẫn ở lại khi việc nhập dừng."
+    zh-CN: Trino 的事务取决于连接器：许多连接器不支持，或只允许一次写入。每一批各自加载，导入停止时仍会保留。
   the_batch_size_must_be_between_1_and:
     en: "The batch size must be between 1 and %{p1}"
     vi: "Cỡ lô phải từ 1 đến %{p1}"

@@ -68,3 +68,7 @@ connection_form:
     en: "Enter the database: a path on the server (/var/lib/firebird/data/app.fdb) or an alias"
     vi: "Nhập cơ sở dữ liệu: đường dẫn trên máy chủ (/var/lib/firebird/data/app.fdb) hoặc bí danh"
     zh-CN: 请输入数据库：服务器上的路径（/var/lib/firebird/data/app.fdb）或别名
+  trino_password_needs_tls:
+    en: "Trino takes a password only over TLS: turn on Use HTTPS (TLS) (or add secure=true), or leave the password out"
+    vi: "Trino chỉ nhận mật khẩu qua TLS: bật Dùng HTTPS (TLS) (hoặc thêm secure=true), hoặc bỏ mật khẩu"
+    zh-CN: Trino 只在 TLS 下接受密码：请开启“使用 HTTPS (TLS)”（或添加 secure=true），或不填密码

@@ -391,6 +391,17 @@ mod tests {
     }
 
     #[test]
+    fn trino_limits_with_limit_and_has_every_join() {
+        let builder = three_tables();
+        let mut limited = builder.clone();
+        limited.limit = Some(10);
+        let sql = generate(&limited, ConnectionKind::Trino).unwrap();
+        assert!(sql.ends_with("\nLIMIT 10") && sql.contains("INNER JOIN \"public\".\"customers\" ON \"orders\".\"customer_id\" = \"customers\".\"id\""), "{sql}");
+        assert_eq!(generate(&builder, ConnectionKind::Trino).unwrap(), generate(&builder, ConnectionKind::Postgres).unwrap());
+        assert_eq!(Engine::of(ConnectionKind::Trino).unwrap().join_kinds(), &JoinKind::ALL);
+    }
+
+    #[test]
     fn names_that_need_quoting_are_quoted_and_a_quote_in_a_name_is_doubled() {
         let mut builder = Builder::default();
         let weird = properties(&["order id", "na\"me", "back`tick"], &[]);

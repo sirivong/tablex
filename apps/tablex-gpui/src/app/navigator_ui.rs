@@ -289,6 +289,7 @@ pub(super) fn connection_brand_asset(
         crate::connections::ConnectionKind::Oracle => Some("icons/oracle.svg"),
         crate::connections::ConnectionKind::Db2 => Some("icons/db2.svg"),
         crate::connections::ConnectionKind::Firebird => Some("icons/firebird.svg"),
+        crate::connections::ConnectionKind::Trino => Some("icons/trino.svg"),
     }
 }
 

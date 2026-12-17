@@ -98,9 +98,9 @@ impl ConfigTab {
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
         if kind.is_file_database() {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
-        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis) {
-            // TLS lives on the Connection tab (Secure toggle, ClickHouse: + CA certificate): neither
-            // driver reads a mode or a client certificate.
+        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino) {
+            // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
+            // these drivers reads a mode or a client certificate.
             vec![Self::Connection, Self::Tunnel, Self::Advanced, Self::Overrides]
         } else {
             vec![Self::Connection, Self::Tls, Self::Tunnel, Self::Advanced, Self::Overrides]
@@ -1051,6 +1051,12 @@ impl ConnectionDialogInputs {
                 "3050",
                 "localhost",
             ),
+            ConnectionKind::Trino => (
+                "trino://user:password@host:8080/catalog/schema",
+                t!("connection_dialog.trino_database_placeholder"),
+                "8080",
+                "localhost",
+            ),
             ConnectionKind::Redis => (
                 "redis://user:password@host:6379/0",
                 t!("connection_dialog.database_index_defaults_to_0"),
@@ -1073,6 +1079,7 @@ impl ConnectionDialogInputs {
             match kind {
                 ConnectionKind::Postgres => "application_name=tablex",
                 ConnectionKind::Clickhouse => "max_execution_time=30&async_insert=1",
+                ConnectionKind::Trino => "query_max_run_time=5m",
                 _ => "",
             }
             .into(),
@@ -1331,8 +1338,8 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Redis && self.redis_mode.get() != RedisMode::Standalone {
             fields = fields.child(self.redis_node_rows());
         }
-        if kind == ConnectionKind::Clickhouse {
-            fields = fields.child(self.clickhouse_tls_rows());
+        if ConnectionFormState::has_secure_switch(kind) {
+            fields = fields.child(self.clickhouse_tls_rows(kind));
         }
         if kind == ConnectionKind::Redis {
             fields = fields.child(self.redis_tls_rows());
@@ -1344,7 +1351,7 @@ impl ConnectionDialogInputs {
         ));
         fields = fields.child(self.password_rows());
         fields = fields.child(config_row(
-            t!("connection_dialog.database"),
+            if kind == ConnectionKind::Trino { t!("connection_dialog.trino_catalog") } else { t!("connection_dialog.database") },
             "connection-config-database",
             Input::new(&self.database).appearance(true),
         ));
@@ -1362,7 +1369,11 @@ impl ConnectionDialogInputs {
             ));
         }
         fields = fields.child(config_row(
-            if kind == ConnectionKind::Clickhouse { t!("connection_dialog.settings") } else { t!("connection_dialog.url_params") },
+            match kind {
+                ConnectionKind::Clickhouse => t!("connection_dialog.settings"),
+                ConnectionKind::Trino => t!("connection_dialog.trino_session_properties"),
+                _ => t!("connection_dialog.url_params"),
+            },
             "connection-config-uri-options",
             Input::new(&self.uri_options).appearance(true),
         ));
@@ -1399,10 +1410,10 @@ impl ConnectionDialogInputs {
             .into_any_element()
     }
 
-    /// ClickHouse: the HTTPS toggle (it moves a default port between 8123 and
+    /// ClickHouse and Trino: the HTTPS toggle (it moves a default port between 8123 and 8443, 8080 and
     /// 8443) and the optional CA certificate file.
-    fn clickhouse_tls_rows(&self) -> AnyElement {
-        let secure = Checkbox::new("clickhouse-secure")
+    fn clickhouse_tls_rows(&self, kind: ConnectionKind) -> AnyElement {
+        let secure = Checkbox::new(if kind == ConnectionKind::Trino { "trino-secure" } else { "clickhouse-secure" })
             .label(ts!("connection_dialog.use_https_tls"))
             .checked(self.secure.get())
             .on_click({
@@ -1410,9 +1421,12 @@ impl ConnectionDialogInputs {
                 move |checked, window, cx| {
                     inputs.secure.set(*checked);
                     let port = inputs.port.read(cx).value().to_string();
-                    if let Some(next) =
+                    let next = if kind == ConnectionKind::Trino {
+                        ConnectionFormState::trino_port_for_secure(&port, *checked)
+                    } else {
                         ConnectionFormState::clickhouse_port_for_secure(&port, *checked)
-                    {
+                    };
+                    if let Some(next) = next {
                         replace_input(&inputs.port, next, window, cx);
                     }
                     inputs.sync_url_from_fields(window, cx);
@@ -2683,7 +2697,7 @@ impl ConnectionDialogInputs {
                     default_kept = true;
                 }
             }
-            if kind == ConnectionKind::Clickhouse && form.secure && !self.secure.get() {
+            if ConnectionFormState::has_secure_switch(kind) && form.secure && !self.secure.get() {
                 as_default.secure = false;
                 if as_default.tls_default_applied() {
                     form.secure = false;
@@ -3081,6 +3095,7 @@ fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
         "sqlserver" | "mssql" => ConnectionKind::Mssql,
         "db2" => ConnectionKind::Db2,
         "firebird" => ConnectionKind::Firebird,
+        "trino" => ConnectionKind::Trino,
         _ => return None,
     })
 }
@@ -3707,6 +3722,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Oracle => Some("icons/oracle.svg"),
         ConnectionKind::Db2 => Some("icons/db2.svg"),
         ConnectionKind::Firebird => Some("icons/firebird.svg"),
+        ConnectionKind::Trino => Some("icons/trino.svg"),
     }
 }
 
@@ -3791,7 +3807,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         | ConnectionKind::Oracle
         | ConnectionKind::Db2
         | ConnectionKind::Firebird => PickerCategory::Relational,
-        ConnectionKind::Clickhouse | ConnectionKind::Duckdb => PickerCategory::Analytics,
+        ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Trino => PickerCategory::Analytics,
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
         ConnectionKind::Mongodb | ConnectionKind::Redis => PickerCategory::DocsCacheSearch,
     }
@@ -3832,6 +3848,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Oracle => "Oracle",
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
+        ConnectionKind::Trino => "Trino",
     }
 }
 
@@ -4032,6 +4049,7 @@ mod tests {
             ("sql-server", "icons/sql-server.svg"),
             ("oracle", "icons/oracle.svg"),
             ("firebird", "icons/firebird.svg"),
+            ("trino", "icons/trino.svg"),
             ("cockroachdb", "icons/cockroachlabs.svg"),
             ("cloud-spanner", "icons/cloud-spanner.svg"),
             ("db2", "icons/db2.svg"),

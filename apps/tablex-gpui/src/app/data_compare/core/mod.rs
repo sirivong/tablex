@@ -91,7 +91,7 @@ fn guardable(kind: Kind, target_kind: ConnectionKind, data_type: &str) -> bool {
 
 fn bool_style(target_kind: ConnectionKind, data_type: &str) -> BoolStyle {
     match family_of(target_kind, data_type) {
-        Family::Boolean if matches!(target_kind, ConnectionKind::Postgres | ConnectionKind::Duckdb | ConnectionKind::Firebird) => BoolStyle::Word,
+        Family::Boolean if matches!(target_kind, ConnectionKind::Postgres | ConnectionKind::Duckdb | ConnectionKind::Firebird | ConnectionKind::Trino) => BoolStyle::Word,
         Family::Boolean | Family::Integer { .. } => BoolStyle::Digit,
         _ => BoolStyle::No,
     }

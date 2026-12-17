@@ -252,6 +252,8 @@ impl ObjectGroup {
             // No schemas: the database holds everything. Domains and exceptions are listed under their own kinds, the `RDB$`
             // tables in a group of theirs.
             Some(ConnectionKind::Firebird) => &[Tables, Views, Functions, Procedures, Sequences, Triggers, Packages, Domains, Exceptions, SystemTables],
+            // Catalogs hold tables, views and materialized views; Trino has no routines, types or sequences to browse.
+            Some(ConnectionKind::Trino) => &[Tables, Views, MaterializedViews],
             // DuckDB's navigator lists tables and views; it has no triggers or routines to browse.
             _ => &[Tables, Views],
         }
@@ -316,7 +318,8 @@ impl TableFolder {
                 | ConnectionKind::Mssql
                 | ConnectionKind::Oracle
                 | ConnectionKind::Db2
-                | ConnectionKind::Firebird,
+                | ConnectionKind::Firebird
+                | ConnectionKind::Trino,
             ) => &[Columns],
             _ => &[],
         }
@@ -2837,11 +2840,12 @@ pub fn driver_title(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Oracle => "Oracle",
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
+        ConnectionKind::Trino => "Trino",
     }
 }
 
 /// The order of the database-type sections.
-const DRIVER_SECTIONS: [ConnectionKind; 12] = [
+const DRIVER_SECTIONS: [ConnectionKind; 13] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -2849,6 +2853,7 @@ const DRIVER_SECTIONS: [ConnectionKind; 12] = [
     ConnectionKind::Oracle,
     ConnectionKind::Db2,
     ConnectionKind::Firebird,
+    ConnectionKind::Trino,
     ConnectionKind::Sqlite,
     ConnectionKind::Duckdb,
     ConnectionKind::Clickhouse,
@@ -4398,6 +4403,12 @@ mod tests {
         assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Firebird), true), [TableFolder::Columns]);
         assert_eq!(driver_title(ConnectionKind::Firebird), "Firebird");
         assert!(crate::navigator::sql_driver::is_sql_kind(ConnectionKind::Firebird));
+        // Trino: catalogs, schemas, tables, views and materialized views; a table or a view has its columns only.
+        assert_eq!(titles(ConnectionKind::Trino), ["Tables", "Views", "Materialized Views"]);
+        assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Trino), false), [TableFolder::Columns]);
+        assert_eq!(crate::navigator::TableFolder::for_kind(Some(ConnectionKind::Trino), true), [TableFolder::Columns]);
+        assert_eq!(driver_title(ConnectionKind::Trino), "Trino");
+        assert!(crate::navigator::sql_driver::is_sql_kind(ConnectionKind::Trino));
         assert_eq!((Domains.driver_kind(), Exceptions.driver_kind(), SystemTables.driver_kind(), Packages.driver_kind()), (Some("domain"), Some("exception"), Some("system_table"), Some("package")));
         assert_eq!((Tables.driver_kind(), Functions.driver_kind(), Types.driver_kind()), (None, Some("function"), Some("type")));
         assert!(SystemTables.is_table_like() && !Domains.is_table_like());

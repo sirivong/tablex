@@ -62,6 +62,9 @@ impl Family {
             ConnectionKind::Db2 => Some(Self::Db2),
             ConnectionKind::Firebird => Some(Self::Firebird),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => None,
+            // N/A: a Trino coordinator keeps a bounded history of queries and no counter that grows, so there is no rate to chart: what
+            // it can say (queries running, queued, nodes) is the Process List's and the agent's `server_stats`.
+            ConnectionKind::Trino => None,
         }
     }
 

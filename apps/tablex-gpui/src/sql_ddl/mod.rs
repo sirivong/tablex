@@ -54,6 +54,7 @@ mod postgres;
 pub mod schema;
 mod sqlite;
 mod text;
+mod trino;
 #[cfg(test)]
 pub(crate) mod live;
 #[cfg(test)]
@@ -663,6 +664,7 @@ pub fn dialect_for(kind: ConnectionKind) -> Option<&'static dyn DdlDialect> {
         ConnectionKind::Oracle => Some(&oracle::Oracle),
         ConnectionKind::Db2 => Some(&db2::Db2),
         ConnectionKind::Firebird => Some(&firebird::Firebird),
+        ConnectionKind::Trino => Some(&trino::Trino),
         ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }

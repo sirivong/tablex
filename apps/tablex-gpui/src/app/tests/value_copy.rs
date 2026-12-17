@@ -58,6 +58,24 @@ fn oracle_writes_dates_as_typed_literals_and_bytes_with_hextoraw() {
 }
 
 #[test]
+fn trino_writes_dates_times_and_timestamps_as_typed_literals_and_bytes_as_a_hex_string() {
+    let trino = SqlTarget {
+        dialect: crate::sql_table::SqlDialect::TRINO,
+        binary: crate::sql_table::BinaryLiteral::for_kind(crate::connections::ConnectionKind::Trino),
+    };
+    let literal = |raw: &str, data_type: &str| results::copy::sql_literal(Some(raw), data_type, trino).unwrap();
+    assert_eq!(literal("2024-01-31", "date"), "DATE '2024-01-31'");
+    assert_eq!(literal("2024-01-31 10:20:30.123", "timestamp(3)"), "TIMESTAMP '2024-01-31 10:20:30.123'");
+    // A zone-aware timestamp is shown as the UTC instant, and is written as one (the session is UTC).
+    assert_eq!(literal("2024-01-31 10:20:30.123", "timestamp(3) with time zone (utc)"), "TIMESTAMP '2024-01-31 10:20:30.123'");
+    assert_eq!(literal("10:20:30.5", "time(3)"), "TIME '10:20:30.5'");
+    assert_eq!(literal("tomorrow", "date"), "'tomorrow'");
+    assert_eq!(literal("it's", "varchar(10)"), "'it''s'");
+    assert_eq!(literal("12.5", "decimal(10,2)"), "12.5");
+    assert_eq!(literal("0x0a0b", "varbinary"), "X'0a0b'");
+}
+
+#[test]
 fn db2_quotes_dates_and_writes_bytes_as_a_blob_of_a_hex_constant() {
     let db2 = SqlTarget {
         dialect: crate::sql_table::SqlDialect::DB2,

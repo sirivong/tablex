@@ -782,7 +782,8 @@ impl ImportView {
     /// an engine without them (MyISAM, Aria, MEMORY, ...): a `BEGIN` there would promise a rollback nothing keeps.
     pub(super) fn transactions(&self) -> bool {
         match self.kind {
-            ConnectionKind::Clickhouse => false,
+            // A transaction is the connector's: many take none, or one write only.
+            ConnectionKind::Clickhouse | ConnectionKind::Trino => false,
             ConnectionKind::Mysql | ConnectionKind::Mariadb => self.engine.as_deref().is_some_and(mapping::is_transactional_engine),
             _ => true,
         }
@@ -795,6 +796,7 @@ impl ImportView {
         }
         Some(match (self.kind, self.engine.as_deref()) {
             (ConnectionKind::Clickhouse, _) => t!("data_import.this_database_has_no_transactions").into_owned(),
+            (ConnectionKind::Trino, _) => t!("data_import.trino_transactions_depend_on_the_connector").into_owned(),
             (_, Some(engine)) => t!("data_import.this_table_uses_the_engine_which_has", engine = engine).into_owned(),
             _ => t!("data_import.the_storage_engine_of_this_table_is").into_owned(),
         })

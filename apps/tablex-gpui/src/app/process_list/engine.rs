@@ -305,6 +305,7 @@ impl ProcessEngine {
             ConnectionKind::Redis => Some(&REDIS),
             ConnectionKind::Db2 => Some(&DB2),
             ConnectionKind::Firebird => Some(&FIREBIRD),
+            ConnectionKind::Trino => Some(&TRINO),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => None,
         }
     }
@@ -857,6 +858,72 @@ static CLICKHOUSE: ProcessEngine = ProcessEngine {
     cancel: Some(Action { label: "Cancel Query", question: "Cancel this query?", statement: clickhouse_cancel }),
     kill: None,
     // No row locks, and `system.processes` says nothing of who waits on whom.
+    blocked_column: None,
+    waits: &[],
+    locks: None,
+};
+
+// ---- Trino ----------------------------------------------------------------------------------------------------------------------------------
+
+/// `system.runtime.queries`: the queries of the cluster that are not over (Trino has no session to list: the client keeps its own).
+/// The comment in front of the text is what tells the row of this very query (it has no id of its own to compare with).
+const TRINO_LIST: &str = "/*tablex:process-list*/ SELECT query_id, \"user\", state, CAST(round(greatest(date_diff('millisecond', created, now()), 0) / 1000.0, 3) AS varchar), \
+     COALESCE(source, ''), query, CAST(query LIKE '/*tablex:process-list*/%' AS varchar) \
+     FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') ORDER BY created";
+
+static TRINO_COLUMNS: [Column; 6] = [
+    column("Query ID", 290.0),
+    column("User", 110.0),
+    column("State", 100.0),
+    number("Elapsed", 90.0),
+    column("Application", 130.0),
+    column("Query", QUERY_WIDTH),
+];
+
+fn trino_row(row: &Fields) -> Result<ProcessRow, String> {
+    let id = row.text(0)?;
+    if id.is_empty() {
+        return Err(t!("process_list.a_query_has_no_id").into_owned());
+    }
+    let user = row.text(1)?;
+    let seconds = row.seconds(3)?;
+    let cells = vec![id.to_owned(), user.to_owned(), row.text(2)?.to_owned(), duration_text(seconds), row.text(4)?.to_owned(), String::new()];
+    Ok(Parts {
+        target: Target::Text(id.to_owned()),
+        cells,
+        summary: t!("process_list.query", p1 = if user.is_empty() { t!("process_list.no_user").into_owned() } else { user.to_owned() }, id = id).into_owned(),
+        user,
+        database: "",
+        query: row.text(5)?,
+        idle: false,
+        resting: false,
+        blocked_by: Vec::new(),
+        wait_note: None,
+        own: row.flag(6)?,
+        seconds,
+    }
+    .build(0, 5))
+}
+
+/// `CALL system.runtime.kill_query(query_id => '…', message => '…')`: the id is a string literal of the dialect, never text in the statement.
+fn trino_cancel(target: &Target) -> Option<String> {
+    match target {
+        Target::Text(id) => Some(format!(
+            "CALL system.runtime.kill_query(query_id => {}, message => 'stopped from the process list of tablex')",
+            literal(dialect_for(ConnectionKind::Trino)?, id)
+        )),
+        Target::Number(_) => None,
+    }
+}
+
+static TRINO: ProcessEngine = ProcessEngine {
+    label: "Trino",
+    list: TRINO_LIST,
+    columns: &TRINO_COLUMNS,
+    parse: trino_row,
+    cancel: Some(Action { label: "Cancel Query", question: "Cancel this query?", statement: trino_cancel }),
+    kill: None,
+    // The queries of the cluster say nothing of who waits on whom, and there are no locks to read.
     blocked_column: None,
     waits: &[],
     locks: None,
@@ -1561,6 +1628,34 @@ mod tests {
             ch.cancel.as_ref().unwrap().statement(&Target::Text("a1-b2".into())).as_deref(),
             Some("KILL QUERY WHERE query_id = 'a1-b2'")
         );
+    }
+
+    #[test]
+    fn trino_lists_the_queries_not_over_and_cancels_one_by_its_id() {
+        let engine = ProcessEngine::of(ConnectionKind::Trino).expect("Trino has a process list");
+        assert!(engine.list.contains("system.runtime.queries") && engine.list.contains("NOT IN ('FINISHED', 'FAILED')") && engine.list.starts_with("/*tablex:process-list*/"));
+        let rows = engine
+            .rows(&answer(&[
+                &["20261217_071938_02028_psdmq", "alice", "RUNNING", "12.5", "trino-cli", "SELECT count(*)\n  FROM big", "false"],
+                &["20261217_071940_02029_psdmq", "tablex", "RUNNING", "0.01", "tablex", "/*tablex:process-list*/ SELECT query_id", "true"],
+                &["20261217_071941_02030_psdmq", "bob", "QUEUED", "3", "", "SELECT 1", "false"],
+            ]))
+            .unwrap();
+        // The longest first, then the app's own (its own query), then the one that waits in the queue.
+        assert_eq!(rows.iter().map(ProcessRow::key).collect::<Vec<_>>(), ["20261217_071938_02028_psdmq", "20261217_071941_02030_psdmq", "20261217_071940_02029_psdmq"]);
+        assert_eq!(rows[0].query.as_ref(), "SELECT count(*) FROM big");
+        assert!(rows[2].own && rows[2].cells[0].contains("(this app)") && !rows[0].own);
+        assert_eq!(engine.columns.len(), rows[0].cells.len());
+        // A query is stopped, not ended: there is no session to end, and no one waits on another.
+        assert!(engine.kill.is_none() && !engine.blocking());
+        assert_eq!(
+            engine.cancel.as_ref().unwrap().statement(&Target::Text("20261217_071938_02028_psdmq".into())).as_deref(),
+            Some("CALL system.runtime.kill_query(query_id => '20261217_071938_02028_psdmq', message => 'stopped from the process list of tablex')")
+        );
+        // The id never leaves its string literal.
+        let hostile = engine.cancel.as_ref().unwrap().statement(&Target::Text("x', message => 'y') --".into())).unwrap();
+        assert!(hostile.contains("query_id => 'x'', message => ''y'') --'"), "{hostile}");
+        assert_eq!(engine.cancel.as_ref().unwrap().statement(&Target::Number(5)), None);
     }
 
     #[test]

@@ -282,6 +282,17 @@ const FIREBIRD: Table = &[
     ),
 ];
 
+/// Trino. A view, a materialized view (the connectors that have them, such as Iceberg: `REFRESH MATERIALIZED VIEW` fills it) and a column;
+/// no routine, sequence, trigger, type, index or key is made from SQL. A name is quoted, and the statement runs in the catalog of the tab.
+const TRINO: Table = &[
+    (CreateKind::View, "-- Name the view and write its query, then run the statement.\nCREATE VIEW {ns}{q:new_view} AS\nSELECT column_name\nFROM table_name;"),
+    (
+        CreateKind::MaterializedView,
+        "-- Name the materialized view and write its query; REFRESH MATERIALIZED VIEW fills it.\nCREATE MATERIALIZED VIEW {ns}{q:new_materialized_view} AS\nSELECT column_name\nFROM table_name;",
+    ),
+    (CreateKind::Column, "-- Name the column and set its type, then run the statement.\nALTER TABLE {tbl}\n  ADD COLUMN {q:new_column} varchar;"),
+];
+
 /// MySQL and MariaDB. A routine's or trigger's body is one statement: a `BEGIN ... END` block holds
 /// `;` and needs the client's `DELIMITER`.
 const MYSQL: Table = &[
@@ -368,6 +379,7 @@ fn tables(kind: ConnectionKind) -> [Table; 2] {
         ConnectionKind::Oracle => [ORACLE, &[]],
         ConnectionKind::Db2 => [DB2, &[]],
         ConnectionKind::Firebird => [FIREBIRD, &[]],
+        ConnectionKind::Trino => [TRINO, &[]],
         ConnectionKind::Mongodb | ConnectionKind::Redis => [&[], &[]],
     }
 }
@@ -465,7 +477,7 @@ mod tests {
     use super::*;
     use engine_driver_kit::sql::{classify, Keyword, SqlLexOptions};
 
-    const SQL_KINDS: [ConnectionKind; 8] = [
+    const SQL_KINDS: [ConnectionKind; 9] = [
         ConnectionKind::Postgres,
         ConnectionKind::Mysql,
         ConnectionKind::Mariadb,
@@ -474,6 +486,7 @@ mod tests {
         ConnectionKind::Duckdb,
         ConnectionKind::Db2,
         ConnectionKind::Firebird,
+        ConnectionKind::Trino,
     ];
 
     fn lex(kind: ConnectionKind) -> SqlLexOptions {
@@ -570,6 +583,9 @@ mod tests {
         // Firebird: no schema, no types or materialized views to create; a trigger names its table.
         assert_eq!(ns(ConnectionKind::Firebird), [View, Function, Procedure, Sequence, Trigger]);
         assert_eq!(table(ConnectionKind::Firebird), [Trigger, Column, Index, Constraint, ForeignKey]);
+        // Trino: a view, a materialized view and a column; nothing else is made from SQL there.
+        assert_eq!(ns(ConnectionKind::Trino), [View, MaterializedView]);
+        assert_eq!(table(ConnectionKind::Trino), [Column]);
         for kind in [ConnectionKind::Mongodb, ConnectionKind::Redis] {
             assert!(ns(kind).is_empty() && table(kind).is_empty(), "{kind:?}");
         }

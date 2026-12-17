@@ -526,7 +526,7 @@ fn a_redis_key_card_shows_type_ttl_count_encoding_and_memory_and_a_namespace_has
 }
 
 /// Every connection kind, once: adding one to `ConnectionKind` stops this from compiling until the card of its rows is decided.
-const QP_KINDS: [ConnectionKind; 12] = [
+const QP_KINDS: [ConnectionKind; 13] = [
     ConnectionKind::Postgres,
     ConnectionKind::Sqlite,
     ConnectionKind::Mongodb,
@@ -539,6 +539,7 @@ const QP_KINDS: [ConnectionKind; 12] = [
     ConnectionKind::Oracle,
     ConnectionKind::Db2,
     ConnectionKind::Firebird,
+    ConnectionKind::Trino,
 ];
 
 /// The card of the object rows of a kind: its columns (a SQL driver describes tables, views, materialized views and the like), a
@@ -560,7 +561,8 @@ fn qp_object_card(kind: ConnectionKind) -> QpObjectCard {
         | ConnectionKind::Mssql
         | ConnectionKind::Oracle
         | ConnectionKind::Db2
-        | ConnectionKind::Firebird => QpObjectCard::Columns,
+        | ConnectionKind::Firebird
+        | ConnectionKind::Trino => QpObjectCard::Columns,
         ConnectionKind::Mongodb => QpObjectCard::Collection,
         ConnectionKind::Redis => QpObjectCard::Key,
     }

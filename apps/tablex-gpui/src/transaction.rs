@@ -56,7 +56,7 @@ pub fn session_setup(kind: ConnectionKind) -> Option<&'static str> {
 /// no such statement: the driver reads `BEGIN TRANSACTION` as "the user manages the transaction from here".
 pub fn start_transaction_statement(kind: ConnectionKind) -> &'static str {
     match kind {
-        ConnectionKind::Mysql | ConnectionKind::Mariadb => "START TRANSACTION",
+        ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Trino => "START TRANSACTION",
         ConnectionKind::Mssql | ConnectionKind::Db2 => "BEGIN TRANSACTION",
         ConnectionKind::Oracle => "SET TRANSACTION READ WRITE",
         ConnectionKind::Firebird => "SET TRANSACTION",
@@ -73,6 +73,8 @@ pub fn manual_unavailable(kind: ConnectionKind, read_only: bool, in_memory: bool
     match kind {
         ConnectionKind::Clickhouse => Some("ClickHouse has no transactions."),
         ConnectionKind::Mssql => Some("SQL Server tabs run each statement on its own; open a transaction in the script with BEGIN TRANSACTION and end it with COMMIT or ROLLBACK."),
+        // Whether a transaction takes more than one write is the connector's: a tab does not promise a rollback it may not have.
+        ConnectionKind::Trino => Some("Trino tabs run each statement on its own; a connector decides what a transaction can hold, so start one in the script with START TRANSACTION and end it with COMMIT or ROLLBACK."),
         ConnectionKind::Redis => Some("Redis commands run one at a time; there is no commit mode."),
         ConnectionKind::Mongodb => Some("MongoDB tabs do not use SQL transactions."),
         _ if read_only => Some(
@@ -768,7 +770,10 @@ mod tests {
         assert_eq!(begin_statement(ConnectionKind::Firebird), Some("SET TRANSACTION"));
         assert_eq!(start_transaction_statement(ConnectionKind::Firebird), "SET TRANSACTION");
         assert_eq!(manual_unavailable(ConnectionKind::Firebird, false, false), None);
-        for kind in [ConnectionKind::Mysql, ConnectionKind::Mariadb, ConnectionKind::Clickhouse, ConnectionKind::Redis, ConnectionKind::Mongodb] {
+        // Trino has no manual tab (a connector decides what a transaction holds): the script says START TRANSACTION itself.
+        assert_eq!(start_transaction_statement(ConnectionKind::Trino), "START TRANSACTION");
+        assert!(manual_unavailable(ConnectionKind::Trino, false, false).is_some_and(|reason| reason.contains("START TRANSACTION")));
+        for kind in [ConnectionKind::Mysql, ConnectionKind::Mariadb, ConnectionKind::Clickhouse, ConnectionKind::Trino, ConnectionKind::Redis, ConnectionKind::Mongodb] {
             assert_eq!(begin_statement(kind), None, "{kind:?}");
         }
         for kind in [ConnectionKind::Mysql, ConnectionKind::Mariadb] {

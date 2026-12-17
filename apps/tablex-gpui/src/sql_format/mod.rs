@@ -167,6 +167,8 @@ pub fn wire_dialect(dialect: ExplainDialect) -> Dialect {
         ExplainDialect::Oracle => Dialect::Ansi,
         ExplainDialect::Db2 => Dialect::Ansi,
         ExplainDialect::Firebird => Dialect::Ansi,
+        // Trino's SQL is ANSI with its own functions.
+        ExplainDialect::Trino => Dialect::Ansi,
     }
 }
 

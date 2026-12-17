@@ -113,9 +113,9 @@ pub struct ConnectionFormState {
     /// Connect timeout in seconds (Advanced tab); lives in the URL params
     /// (`connect_timeout` / `connectTimeoutMS`).
     pub connect_timeout: String,
-    /// ClickHouse: HTTPS (`secure=true`). Redis: TLS (`rediss://`).
+    /// ClickHouse and Trino: HTTPS (`secure=true`). Redis: TLS (`rediss://`).
     pub secure: bool,
-    /// ClickHouse only: PEM/DER file of the trusted CA (`ca_cert=`).
+    /// ClickHouse and Trino: PEM/DER file of the trusted CA (`ca_cert=`).
     pub ca_cert: String,
     /// PostgreSQL / MySQL / MariaDB / MongoDB: the TLS tab. Lives in the URL params
     /// (`sslmode`, `sslrootcert`, ...: see `connection_tls`); a key passphrase has no field because
@@ -218,6 +218,21 @@ impl ConnectionFormState {
         follows.then_some(if secure { TLS } else { PLAIN })
     }
 
+    /// The Trino HTTP port field after the Secure toggle flips: a blank or default port follows the toggle (8080 plain, 8443 TLS);
+    /// a custom port is kept (`None`).
+    pub fn trino_port_for_secure(port: &str, secure: bool) -> Option<&'static str> {
+        const PLAIN: &str = "8080";
+        const TLS: &str = "8443";
+        let port = port.trim();
+        let follows = port.is_empty() || port == PLAIN || port == TLS;
+        follows.then_some(if secure { TLS } else { PLAIN })
+    }
+
+    /// Whether the kind speaks HTTP(S) and so has the Secure switch and the CA file on its Connection tab.
+    pub(crate) fn has_secure_switch(kind: ConnectionKind) -> bool {
+        matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino)
+    }
+
     pub fn from_saved(saved: &SavedConnection) -> Self {
         let mut form = Self {
             id: Some(saved.id),
@@ -317,6 +332,7 @@ impl ConnectionFormState {
         }
         self.validate_redis_nodes()?;
         self.validate_firebird()?;
+        self.validate_trino(&uri)?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
@@ -455,6 +471,7 @@ impl ConnectionFormState {
             ConnectionKind::Oracle => connections::DB_TYPE_ORACLE.to_string(),
             ConnectionKind::Db2 => connections::DB_TYPE_DB2.to_string(),
             ConnectionKind::Firebird => connections::DB_TYPE_FIREBIRD.to_string(),
+            ConnectionKind::Trino => connections::DB_TYPE_TRINO.to_string(),
         };
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
@@ -560,7 +577,7 @@ impl ConnectionFormState {
         if self.kind == ConnectionKind::Redis {
             self.secure = url.scheme() == "rediss";
         }
-        if self.kind == ConnectionKind::Clickhouse {
+        if Self::has_secure_switch(self.kind) {
             self.extract_clickhouse_options(&url);
         }
         if self.kind == ConnectionKind::Mongodb {
@@ -620,12 +637,12 @@ impl ConnectionFormState {
         Some((family, tls, rest))
     }
 
-    /// ClickHouse: Secure is on, as the toggle says or as a new connection to a remote host on
+    /// ClickHouse and Trino: Secure is on, as the toggle says or as a new connection to a remote host on
     /// the TLS port convention (8443, 443) defaults to.
     fn clickhouse_secure(&self) -> bool {
         self.secure
             || (self.tls_secure_default
-                && self.kind == ConnectionKind::Clickhouse
+                && Self::has_secure_switch(self.kind)
                 && !self.ssh_tunnel_enabled()
                 && new_connection::default_tls(self.kind, self.host.trim(), self.port.trim().parse().ok()).is_some())
     }
@@ -792,6 +809,24 @@ impl ConnectionFormState {
         Ok(())
     }
 
+    /// A Trino password is sent only over TLS: the driver refuses a connection with one and no `secure=true`, and the form says
+    /// so before it is saved.
+    fn validate_trino(&self, uri: &str) -> Result<(), String> {
+        if self.kind != ConnectionKind::Trino {
+            return Ok(());
+        }
+        let Ok(url) = url::Url::parse(uri) else {
+            return Ok(());
+        };
+        let secure = url.query_pairs().any(|(key, value)| {
+            matches!(key.as_ref(), "secure" | "ssl") && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+        });
+        if url.password().is_some_and(|password| !password.is_empty()) && !secure {
+            return Err(t!("connection_form.trino_password_needs_tls").into_owned());
+        }
+        Ok(())
+    }
+
     /// A Sentinel or cluster form must say what it needs, and every node must be `host` or `host:port`.
     fn validate_redis_nodes(&self) -> Result<(), String> {
         if self.kind != ConnectionKind::Redis || self.redis_mode == RedisMode::Standalone {
@@ -916,7 +951,7 @@ impl ConnectionFormState {
         }
         let ca_cert = typed_ca.as_deref().unwrap_or(self.ca_cert.trim());
         let secure = typed_secure.unwrap_or_else(|| self.clickhouse_secure());
-        if self.kind == ConnectionKind::Clickhouse && (secure || !ca_cert.is_empty()) {
+        if Self::has_secure_switch(self.kind) && (secure || !ca_cert.is_empty()) {
             let mut pairs = url.query_pairs_mut();
             if secure {
                 pairs.append_pair("secure", "true");
@@ -967,11 +1002,11 @@ impl ConnectionFormState {
     }
 }
 
-/// ClickHouse: the `secure` / `ssl` and `ca_cert` typed into the URL options (what the Connection
+/// ClickHouse and Trino: the `secure` / `ssl` and `ca_cert` typed into the URL options (what the Connection
 /// tab holds as the Secure switch and the CA file), and the options without them. Any other kind
 /// keeps its options.
 pub(crate) fn take_clickhouse_tls(kind: ConnectionKind, options: &str) -> (Option<bool>, Option<String>, String) {
-    if kind != ConnectionKind::Clickhouse {
+    if !ConnectionFormState::has_secure_switch(kind) {
         return (None, None, options.to_string());
     }
     let (mut secure, mut ca_cert) = (None, None);
@@ -1781,6 +1816,67 @@ mod tests {
         legacy.uri = "clickhouse://h/db?ssl=1".to_string();
         legacy.parse_uri_fields();
         assert!(legacy.secure && legacy.port.is_empty() && legacy.uri_options.is_empty());
+    }
+
+    #[test]
+    fn a_trino_form_writes_its_catalog_and_schema_its_tls_and_session_properties_and_reads_them_back() {
+        let mut form = ConnectionFormState::new(ConnectionKind::Trino);
+        form.host = "trino.example.com".into();
+        form.port = "8443".into();
+        form.username = "alice".into();
+        form.password = "p@ss".into();
+        form.database = "iceberg/sales".into();
+        form.uri_options = "query_max_run_time=5m".into();
+        form.secure = true;
+        form.ca_cert = "~/certs/ca.pem".into();
+        let uri = form.runtime_uri().unwrap();
+        assert_eq!(uri, "trino://alice:p%40ss@trino.example.com:8443/iceberg/sales?query_max_run_time=5m&secure=true&ca_cert=%7E%2Fcerts%2Fca.pem");
+        assert!(connections::validate_uri(ConnectionKind::Trino, &uri).is_ok());
+        assert!(form.validate().is_ok());
+
+        let mut parsed = ConnectionFormState::new(ConnectionKind::Trino);
+        parsed.uri = uri;
+        parsed.parse_uri_fields();
+        assert!(!parsed.use_uri && parsed.secure);
+        assert_eq!((parsed.host.as_str(), parsed.port.as_str(), parsed.username.as_str(), parsed.database.as_str()), ("trino.example.com", "8443", "alice", "iceberg/sales"));
+        assert_eq!((parsed.ca_cert.as_str(), parsed.uri_options.as_str()), ("~/certs/ca.pem", "query_max_run_time=5m"));
+
+        // A password is sent only over TLS: the form refuses one with no Secure, in the fields and in a URL.
+        form.secure = false;
+        form.ca_cert.clear();
+        form.port = "8080".into();
+        assert!(form.validate().is_err_and(|error| error.contains("TLS")));
+        // (A new connection to a remote host on the TLS port convention is Secure by itself, as ClickHouse's is.)
+        form.port = "8443".into();
+        assert!(form.validate().is_ok() && form.runtime_uri().unwrap().contains("secure=true"));
+        form.port = "8080".into();
+        form.password.clear();
+        assert!(form.validate().is_ok());
+        let mut typed = ConnectionFormState::new(ConnectionKind::Trino);
+        typed.use_uri = true;
+        typed.uri = "trino://alice:pw@trino.example.com/tpch".into();
+        assert!(typed.validate().is_err());
+        typed.uri = "trino://alice:pw@trino.example.com/tpch?secure=true".into();
+        assert!(typed.validate().is_ok());
+        assert!(connections::validate_uri(ConnectionKind::Trino, "clickhouse://h/x").is_err());
+        assert_eq!(ConnectionKind::from_persisted("trino"), Some(ConnectionKind::Trino));
+        assert!(crate::connection_tls::TlsFamily::of(ConnectionKind::Trino).is_none());
+        // Without a user the driver's own (`tablex`) is used: the form leaves it out.
+        let mut anonymous = ConnectionFormState::new(ConnectionKind::Trino);
+        anonymous.host = "localhost".into();
+        assert_eq!(anonymous.runtime_uri().unwrap(), "trino://localhost");
+        assert_eq!(anonymous.generated_name("ab12"), "localhost-ab12");
+        // A Trino batch is not atomic.
+        assert!(!ConnectionKind::Trino.applies_batches_atomically());
+    }
+
+    #[test]
+    fn the_trino_secure_toggle_moves_only_a_default_or_blank_port() {
+        let port = ConnectionFormState::trino_port_for_secure;
+        assert_eq!(port("8080", true), Some("8443"));
+        assert_eq!(port("8443", false), Some("8080"));
+        assert_eq!(port("", true), Some("8443"));
+        assert_eq!(port("9090", true), None);
     }
 
     #[test]

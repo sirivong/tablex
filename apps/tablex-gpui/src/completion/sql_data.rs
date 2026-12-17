@@ -2,7 +2,7 @@
 //! dialects that accept them. Everything is `&'static` data filtered by a bit
 //! mask at query time, so a keystroke never allocates the catalog.
 
-use super::{sql_data_clickhouse, sql_data_duckdb, sql_data_firebird, sql_data_mssql, SqlFlavor};
+use super::{sql_data_clickhouse, sql_data_duckdb, sql_data_firebird, sql_data_mssql, sql_data_trino, SqlFlavor};
 
 /// Dialect bits for [`Keyword::dialects`] / [`Function::dialects`].
 pub(super) const PG: u16 = 1;
@@ -14,10 +14,12 @@ pub(super) const DUCK: u16 = 64;
 pub(super) const MSSQL: u16 = 128;
 /// Firebird takes the shared core (`ANY`) and what `sql_data_firebird` adds.
 pub(super) const FB: u16 = 256;
+/// Trino takes the shared core (`ANY`) and what `sql_data_trino` adds.
+pub(super) const TR: u16 = 512;
 /// The classic dialects (DuckDB follows PostgreSQL's SQL, and has what the shared core needs);
 /// `ANY` adds ClickHouse, SQL Server and Firebird for the shared core.
 const CLASSIC: u16 = PG | SQLITE | MYSQL | MARIADB | DUCK;
-pub(super) const ANY: u16 = CLASSIC | CH | MSSQL | FB;
+pub(super) const ANY: u16 = CLASSIC | CH | MSSQL | FB | TR;
 const MY: u16 = MYSQL | MARIADB;
 /// Function takes no arguments: inserted as `NAME()`.
 pub(super) const NOARG: u16 = 16;
@@ -34,6 +36,7 @@ impl SqlFlavor {
             Self::Duckdb => DUCK,
             Self::Mssql => MSSQL,
             Self::Firebird => FB,
+            Self::Trino => TR,
         }
     }
 }
@@ -680,6 +683,7 @@ pub(super) fn functions_for(flavor: SqlFlavor) -> impl Iterator<Item = &'static 
         SqlFlavor::Duckdb => sql_data_duckdb::FUNCTIONS,
         SqlFlavor::Mssql => sql_data_mssql::FUNCTIONS,
         SqlFlavor::Firebird => sql_data_firebird::FUNCTIONS,
+        SqlFlavor::Trino => sql_data_trino::FUNCTIONS,
         _ => &[],
     };
     FUNCTIONS
@@ -714,6 +718,7 @@ pub(super) fn keywords_for(
         SqlFlavor::Duckdb => sql_data_duckdb::KEYWORDS,
         SqlFlavor::Mssql => sql_data_mssql::KEYWORDS,
         SqlFlavor::Firebird => sql_data_firebird::KEYWORDS,
+        SqlFlavor::Trino => sql_data_trino::KEYWORDS,
         _ => &[],
     };
     KEYWORDS

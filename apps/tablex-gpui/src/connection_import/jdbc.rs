@@ -104,10 +104,12 @@ pub(super) fn parse(jdbc_url: &str) -> JdbcTarget {
         }
     }
     let (user, password) = (decode(user), decode(password));
+    // Trino: `/catalog/schema` is the whole path, the way tablex's own URL has it.
+    let named = if scheme.eq_ignore_ascii_case("trino") { database.trim_end_matches('/') } else { database.split('/').next().unwrap_or_default() };
     JdbcTarget {
         host,
         port,
-        database: Some(decode(database.split('/').next().unwrap_or_default())).filter(|name| !name.is_empty()).unwrap_or(param_database),
+        database: Some(decode(named)).filter(|name| !name.is_empty()).unwrap_or(param_database),
         user: if user.is_empty() { param_user } else { user },
         password: Secret::new(if password.is_empty() { param_password } else { password }),
         tls,
@@ -304,6 +306,17 @@ mod tests {
         for url in ["jdbc:firebirdsql:embedded:/data/app.fdb", "jdbc:firebirdsql:native:db.example.com/3050:/data/app.fdb", "jdbc:firebirdsql:local:/data/app.fdb"] {
             assert!(parse(url).unsupported.is_some(), "{url}");
         }
+    }
+
+    #[test]
+    fn trino_urls_keep_the_catalog_and_the_schema_and_ask_for_tls_with_ssl() {
+        let plain = parse("jdbc:trino://trino.example.com:8080/iceberg/sales");
+        assert_eq!((plain.host.as_str(), plain.port, plain.database.as_str(), plain.tls), ("trino.example.com", Some(8080), "iceberg/sales", false));
+        let tls = parse("jdbc:trino://trino.example.com:443/tpch?user=alice&password=pw&SSL=true&SSLVerification=NONE");
+        assert_eq!((tls.database.as_str(), tls.user.as_str(), tls.tls), ("tpch", "alice", true));
+        assert_eq!(tls.password.unwrap().expose(), "pw");
+        let bare = parse("jdbc:trino://trino.example.com/");
+        assert_eq!((bare.host.as_str(), bare.port, bare.database.as_str()), ("trino.example.com", None, ""));
     }
 
     #[test]

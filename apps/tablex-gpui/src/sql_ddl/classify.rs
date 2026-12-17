@@ -29,6 +29,8 @@ pub enum Flavor {
     Db2,
     /// Firebird: `double precision`, a `timestamp` keeps 4 fractional digits, a bare `float` is a single, a `date` has no time.
     Firebird,
+    /// Trino: `varchar(n)`, `decimal(p, s)`, `double`, a `timestamp` keeps 3 fractional digits, a `date` has no time.
+    Trino,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +167,8 @@ fn digits(flavor: Flavor, written: Option<u32>) -> Option<u32> {
         Flavor::Postgres | Flavor::Oracle | Flavor::Db2 => Some(6),
         // Firebird counts time in tenths of a millisecond.
         Flavor::Firebird => Some(4),
+        // `timestamp` and `time` are `(3)` when no precision is written.
+        Flavor::Trino => Some(3),
         // `datetime2` and `time` keep 7 digits when none are written.
         Flavor::SqlServer => Some(7),
         Flavor::Sqlite | Flavor::ClickHouse => None,
@@ -174,7 +178,7 @@ fn digits(flavor: Flavor, written: Option<u32>) -> Option<u32> {
 /// Whether a `date` fits the time type `to` without losing a day.
 fn date_fits(flavor: Flavor, kind: MomentKind, zone: bool) -> bool {
     match flavor {
-        Flavor::Postgres | Flavor::Sqlite | Flavor::SqlServer | Flavor::Oracle | Flavor::Db2 | Flavor::Firebird => kind == MomentKind::Timestamp && !zone,
+        Flavor::Postgres | Flavor::Sqlite | Flavor::SqlServer | Flavor::Oracle | Flavor::Db2 | Flavor::Firebird | Flavor::Trino => kind == MomentKind::Timestamp && !zone,
         // `timestamp` only covers 1970 to 2038.
         Flavor::MySql => kind == MomentKind::Datetime,
         Flavor::ClickHouse => false,

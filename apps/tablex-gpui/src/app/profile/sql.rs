@@ -73,6 +73,10 @@ pub(in crate::app) fn kind_of(kind: ConnectionKind, data_type: &str) -> Kind {
     if kind == ConnectionKind::Firebird && data_type.trim_start().to_ascii_lowercase().starts_with("blob") {
         return Kind::Opaque;
     }
+    // Trino cannot cast an array, a map, a row or a sketch to text, and compares none of them.
+    if kind == ConnectionKind::Trino && (head.ends_with("[]") || matches!(head, "array" | "map" | "row" | "hyperloglog" | "p4hyperloglog" | "qdigest" | "tdigest" | "setdigest")) {
+        return Kind::Opaque;
+    }
     if column_type_category(data_type) == ColumnTypeCategory::Binary || matches!(head, "geometry" | "geography") {
         return Kind::Opaque;
     }
@@ -257,7 +261,8 @@ impl Source {
             ConnectionKind::Mysql | ConnectionKind::Mariadb => format!("CAST({column} AS CHAR)"),
             ConnectionKind::Mssql => format!("CAST({column} AS NVARCHAR(MAX))"),
             ConnectionKind::Clickhouse => format!("toString({column})"),
-            ConnectionKind::Duckdb => format!("CAST({column} AS VARCHAR)"),
+            // Trino has no `TEXT`.
+            ConnectionKind::Duckdb | ConnectionKind::Trino => format!("CAST({column} AS VARCHAR)"),
             ConnectionKind::Oracle => format!("TO_CHAR({column})"),
             ConnectionKind::Db2 => format!("CAST({column} AS VARCHAR(1000))"),
             // The longest VARCHAR of a UTF8 database.
@@ -286,7 +291,7 @@ impl Source {
             ConnectionKind::Postgres => format!("CAST({column} AS double precision)"),
             ConnectionKind::Mssql => format!("CAST({column} AS float)"),
             ConnectionKind::Clickhouse => format!("toFloat64({column})"),
-            ConnectionKind::Duckdb | ConnectionKind::Db2 => format!("CAST({column} AS DOUBLE)"),
+            ConnectionKind::Duckdb | ConnectionKind::Db2 | ConnectionKind::Trino => format!("CAST({column} AS DOUBLE)"),
             ConnectionKind::Firebird => format!("CAST({column} AS DOUBLE PRECISION)"),
             // MySQL, MariaDB, SQLite: the arithmetic does it.
             _ => format!("({column} * 1.0)"),
@@ -306,6 +311,8 @@ impl Source {
             // Whole days since 1970-01-01 as seconds, and the seconds of the day.
             ConnectionKind::Db2 => format!("((DAYS(CAST({column} AS TIMESTAMP)) - DAYS('1970-01-01')) * 86400.0e0 + MIDNIGHT_SECONDS(CAST({column} AS TIMESTAMP)))"),
             ConnectionKind::Firebird => format!("DATEDIFF(SECOND, TIMESTAMP '1970-01-01 00:00:00', CAST({column} AS TIMESTAMP))"),
+            // `to_unixtime` takes the instant of a timestamp with a time zone; a date or a plain timestamp is read in the session's zone (UTC).
+            ConnectionKind::Trino => format!("to_unixtime(CAST({column} AS timestamp(3) with time zone))"),
             _ => format!("CAST(epoch({column}) AS DOUBLE)"),
         }
     }
@@ -398,7 +405,7 @@ impl Source {
         let c = self.quote(column)?;
         let at = (non_null - 1) / 2;
         let from = self.from(&c);
-        let sql = if matches!(self.kind, ConnectionKind::Mssql | ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird) {
+        let sql = if matches!(self.kind, ConnectionKind::Mssql | ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino) {
             format!("SELECT {c}\nFROM {from}\nWHERE {c} IS NOT NULL\nORDER BY {c}\nOFFSET {at} ROWS FETCH NEXT 1 ROWS ONLY")
         } else {
             format!("SELECT {c}\nFROM {from}\nWHERE {c} IS NOT NULL\nORDER BY {c}\nLIMIT 1 OFFSET {at}")

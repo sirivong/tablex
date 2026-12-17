@@ -54,6 +54,7 @@ pub(in crate::app) enum Engine {
     Oracle,
     Db2,
     Firebird,
+    Trino,
 }
 
 impl Engine {
@@ -69,6 +70,7 @@ impl Engine {
             ConnectionKind::Oracle => Self::Oracle,
             ConnectionKind::Db2 => Self::Db2,
             ConnectionKind::Firebird => Self::Firebird,
+            ConnectionKind::Trino => Self::Trino,
             ConnectionKind::Mongodb | ConnectionKind::Redis => return None,
         })
     }

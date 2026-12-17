@@ -66,7 +66,7 @@ pub(in crate::app) enum ColKind {
 
 /// Regular expressions are asked of the server: SQLite and SQL Server have none to ask.
 pub(in crate::app) fn supports_regex(kind: ConnectionKind) -> bool {
-    matches!(kind, ConnectionKind::Postgres | ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Oracle)
+    matches!(kind, ConnectionKind::Postgres | ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Oracle | ConnectionKind::Trino)
 }
 
 /// Whether a column of this declared type is searched, and as what. Decided on the base type (`column_type::base_type_head`), never by
@@ -132,7 +132,8 @@ fn as_text(kind: ConnectionKind, column: &str, col: ColKind) -> String {
         ConnectionKind::Mysql | ConnectionKind::Mariadb => format!("CAST({column} AS CHAR)"),
         ConnectionKind::Mssql => format!("CAST({column} AS NVARCHAR(MAX))"),
         ConnectionKind::Clickhouse => format!("toString({column})"),
-        ConnectionKind::Duckdb => format!("CAST({column} AS VARCHAR)"),
+        // Trino has no `text` type.
+        ConnectionKind::Duckdb | ConnectionKind::Trino => format!("CAST({column} AS VARCHAR)"),
         // A JSON column (21c and later) is written out; a number is only compared by value, never as text.
         ConnectionKind::Oracle => format!("JSON_SERIALIZE({column} RETURNING CLOB)"),
         // JSON is text already.
@@ -180,8 +181,8 @@ fn collated(kind: ConnectionKind, subject: &str, case_sensitive: bool) -> String
 
 /// The server's `LIKE` (PostgreSQL, DuckDB: `ILIKE` when case does not matter).
 fn like(kind: ConnectionKind, subject: &str, pattern: &str, case_sensitive: bool) -> String {
-    // Oracle, Db2 and Firebird have no `ILIKE`: both sides are upper-cased (`pattern` is `'literal' ESCAPE '!'`, see `like_pattern`).
-    if matches!(kind, ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird) && !case_sensitive {
+    // Oracle, Db2, Firebird and Trino have no `ILIKE`: both sides are upper-cased (`pattern` is `'literal' ESCAPE '!'`, see `like_pattern`).
+    if matches!(kind, ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino) && !case_sensitive {
         if let Some((text, escape)) = pattern.rsplit_once(" ESCAPE ") {
             return format!("UPPER({subject}) LIKE UPPER({text}) ESCAPE {escape}");
         }
@@ -200,6 +201,11 @@ fn regex_match(kind: ConnectionKind, subject: &str, pattern: &str, case_sensitiv
             format!("match({subject}, {})", literal(kind, &pattern))
         }
         ConnectionKind::Oracle => format!("REGEXP_LIKE({subject}, {}, '{}')", literal(kind, pattern), if case_sensitive { "c" } else { "i" }),
+        // Java's regular expressions: `(?i)` says "any case", `\b` is a word boundary.
+        ConnectionKind::Trino => {
+            let pattern = if case_sensitive { pattern.to_owned() } else { format!("(?i){pattern}") };
+            format!("regexp_like({subject}, {})", literal(kind, &pattern))
+        }
         _ => {
             let flags = if case_sensitive { String::new() } else { ", 'i'".to_owned() };
             format!("regexp_matches({subject}, {}{flags})", literal(kind, pattern))
@@ -603,6 +609,21 @@ mod tests {
         assert!(find(&options("ab", MatchMode::WholeWord, true)).contains("(' ' || \"NOTE\" || ' ') LIKE '% ab %' ESCAPE '!'"));
         assert!(!supports_regex(ConnectionKind::Firebird));
         assert!(plan(ConnectionKind::Firebird, None, "T", &columns, &options("a", MatchMode::Regex, true)).is_err());
+    }
+
+    #[test]
+    fn trino_upper_cases_both_sides_casts_to_varchar_and_matches_with_regexp_like() {
+        let columns = [column("id", "bigint", false), column("note", "varchar(40)", false), column("doc", "json", false), column("tags", "array(varchar) (read-only)", false)];
+        let find = |options: &SearchOptions| plan(ConnectionKind::Trino, Some("sales"), "t", &columns, options).unwrap().unwrap().sql;
+        let sql = find(&SearchOptions { json: true, ..options("a_b", MatchMode::Contains, false) });
+        assert!(sql.starts_with("SELECT \"note\", \"doc\"\nFROM \"sales\".\"t\"\nWHERE "), "{sql}");
+        assert!(sql.contains("UPPER(\"note\") LIKE UPPER('%a!_b%') ESCAPE '!'\n   OR UPPER(CAST(\"doc\" AS VARCHAR)) LIKE UPPER('%a!_b%') ESCAPE '!'"), "{sql}");
+        assert!(sql.ends_with("\nLIMIT 50"), "{sql}");
+        let on = |cs| condition(ConnectionKind::Trino, &options("a.b", MatchMode::WholeWord, cs));
+        assert_eq!(on(false), "regexp_like(note, '(?i)\\ba\\.b\\b')");
+        assert_eq!(on(true), "regexp_like(note, '\\ba\\.b\\b')");
+        assert_eq!(condition(ConnectionKind::Trino, &options("^a'$", MatchMode::Regex, true)), "regexp_like(note, '^a''$')");
+        assert!(supports_regex(ConnectionKind::Trino));
     }
 
     #[test]

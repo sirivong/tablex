@@ -20,6 +20,7 @@ mod sql_data_clickhouse;
 mod sql_data_duckdb;
 mod sql_data_firebird;
 mod sql_data_mssql;
+mod sql_data_trino;
 pub(crate) mod sql_lex;
 pub mod diagnose;
 #[cfg(test)]
@@ -52,6 +53,8 @@ pub enum SqlFlavor {
     Mssql,
     /// Firebird: `FIRST` / `SKIP`, `ROWS`, `OFFSET .. FETCH`, `EXECUTE BLOCK`; names are quoted with `"` and fold to upper case.
     Firebird,
+    /// Trino: `OFFSET` before `LIMIT`, `UNNEST`, `catalog.schema.table` names; names fold to lower case, and every type is strict.
+    Trino,
 }
 
 /// What a candidate is, for the icon / ordering the menu shows.

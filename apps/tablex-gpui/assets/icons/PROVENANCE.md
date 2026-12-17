@@ -30,6 +30,7 @@ geometry; there are no scripts, stylesheets, images, or remote references.
 | OceanBase | `oceanbase.svg` | [simple-icons/icons/oceanbase.svg](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/icons/oceanbase.svg) | [CC0 1.0](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/LICENSE.md) |
 | Databend | `databend.svg` | [databendlabs/databend-docs static/img/logo/logo-no-text.svg](https://github.com/databendlabs/databend-docs/blob/8d2b1933ff5cbd78d5b93a11e2b8cc6fbf9dd502/static/img/logo/logo-no-text.svg) | [Apache 2.0](https://github.com/databendlabs/databend-docs/blob/8d2b1933ff5cbd78d5b93a11e2b8cc6fbf9dd502/LICENSE) |
 | PGlite | `pglite.svg` | [electric-sql/pglite docs/public/img/brand/icon.svg](https://github.com/electric-sql/pglite/blob/d20cb1b775574745dcaa84e34b68196b875f0f4b/docs/public/img/brand/icon.svg) | [Apache 2.0](https://github.com/electric-sql/pglite/blob/d20cb1b775574745dcaa84e34b68196b875f0f4b/LICENSE) |
+| Trino | `trino.svg` | [simple-icons/icons/trino.svg](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/icons/trino.svg) | [CC0 1.0](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/LICENSE.md) |
 
 `sql-server.svg` (devicon, MIT, above) is the icon of the SQL Server connection kind everywhere:
 the picker tile, the connection rows of the sidebar, the connection form and the command palette.
@@ -43,7 +44,7 @@ the same reason; its geometry is the unmodified Simple Icons path. The
 Simple Icons files are CC0; the DuckDB name and logo remain the trademark of
 their owner (the DuckDB Foundation), shown only to name the database.
 
-The Simple Icons marks of TiDB, SingleStore, Neon, Supabase and TimescaleDB are filled with
+The Simple Icons mark of Trino is filled with Trino's color from Simple Icons' own data (`#DD00A1`); geometry is unmodified. The Simple Icons marks of TiDB, SingleStore, Neon, Supabase and TimescaleDB are filled with
 each vendor's brand color from Simple Icons' own data (`#DC150B`, `#AA00FF`, `#34D59A`,
 `#3FCF8E`, `#FDB515`). PlanetScale's (`#000000`) and FerretDB's (`#042133`) colors do not
 read on the dark surface, so both are a neutral grey `#8B8B8B`; Apache Doris' `#444FD9` is

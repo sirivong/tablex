@@ -768,3 +768,15 @@ connection_dialog:
     en: "Needs the PostgreSQL driver 0.1.10 or later. Log in with an md5 password (if the connection fails with \"error parsing response from server\", the server asks for sha256: set password_encryption_type = 1 and an md5 rule in pg_hba.conf). In the postgres database, gaussdb's tables are in the gaussdb schema. Partitions, Backup, Users & Privileges and Dependencies are off."
     vi: "Cần driver PostgreSQL 0.1.10 trở lên. Đăng nhập bằng mật khẩu md5 (nếu kết nối báo \"error parsing response from server\", máy chủ đang yêu cầu sha256: đặt password_encryption_type = 1 và một quy tắc md5 trong pg_hba.conf). Trong cơ sở dữ liệu postgres, bảng của gaussdb nằm trong schema gaussdb. Phân vùng, Sao lưu, Người dùng & Quyền và Phụ thuộc bị tắt."
     zh-CN: "需要 0.1.10 或更高版本的 PostgreSQL 驱动。请使用 md5 密码登录（如果连接报错 \"error parsing response from server\"，说明服务器要求 sha256：请设置 password_encryption_type = 1，并在 pg_hba.conf 中添加 md5 规则）。在 postgres 数据库中，gaussdb 的表位于 gaussdb schema 下。分区、备份、用户与权限和依赖关系已关闭。"
+  trino_catalog:
+    en: Catalog / schema
+    vi: Catalog / schema
+    zh-CN: Catalog / 模式
+  trino_database_placeholder:
+    en: "Optional: a catalog, or catalog/schema"
+    vi: "Tuỳ chọn: một catalog, hoặc catalog/schema"
+    zh-CN: 可选：catalog，或 catalog/schema
+  trino_session_properties:
+    en: Session properties
+    vi: Thuộc tính phiên
+    zh-CN: 会话属性

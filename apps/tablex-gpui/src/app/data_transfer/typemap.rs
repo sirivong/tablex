@@ -34,9 +34,19 @@ pub(in crate::app) fn same_family(a: ConnectionKind, b: ConnectionKind) -> bool 
     a == b || (matches!(a, Mysql | Mariadb) && matches!(b, Mysql | Mariadb))
 }
 
-/// `type` without `Nullable(…)` / `LowCardinality(…)` wrappers.
-fn unwrapped(data_type: &str) -> &str {
+/// `type` without the labels a Trino result column carries after its type (`(utc)`: a zone-aware timestamp shown as the instant it
+/// is; `(read-only)`: the server's text of a type with no text form): not part of a type a table can have.
+fn without_trino_labels(data_type: &str) -> &str {
     let mut text = data_type.trim();
+    for label in [" (utc)", " (read-only)"] {
+        text = text.strip_suffix(label).unwrap_or(text).trim_end();
+    }
+    text
+}
+
+/// `type` without `Nullable(…)` / `LowCardinality(…)` wrappers (and Trino's labels).
+fn unwrapped(data_type: &str) -> &str {
+    let mut text = without_trino_labels(data_type);
     loop {
         let inner = ["nullable(", "lowcardinality("].iter().find_map(|wrapper| {
             let head = text.get(..wrapper.len())?;
@@ -218,7 +228,7 @@ fn read(kind: ConnectionKind, data_type: &str) -> Family {
 
 /// `family` in the words of the server `kind`.
 pub(in crate::app) fn render(family: Family, kind: ConnectionKind) -> String {
-    use ConnectionKind::{Clickhouse, Db2, Duckdb, Firebird, Mariadb, Mssql, Mysql, Oracle, Postgres, Sqlite};
+    use ConnectionKind::{Clickhouse, Db2, Duckdb, Firebird, Mariadb, Mssql, Mysql, Oracle, Postgres, Sqlite, Trino};
     match (kind, family) {
         // An integer past 64 bits and a decimal past 15 digits would be rounded by SQLite's NUMERIC (a double): text keeps them.
         (Sqlite, Family::Integer { bits, unsigned: true }) if bits >= 64 => "TEXT".into(),
@@ -427,6 +437,33 @@ pub(in crate::app) fn render(family: Family, kind: ConnectionKind) -> String {
         (Firebird, Family::Text { .. } | Family::Json | Family::Other) => "BLOB SUB_TYPE TEXT".into(),
         (Firebird, Family::Binary) => "BLOB SUB_TYPE BINARY".into(),
 
+        // Trino: a `decimal` holds 38 digits, a `varchar` has no length of its own to pay for, and a timestamp keeps microseconds (a zone is
+        // part of the type: `timestamp(6) with time zone`). Bytes are `varbinary`, and what has no counterpart travels as text.
+        (Trino, Family::Integer { bits: 8, unsigned: false }) => "tinyint".into(),
+        (Trino, Family::Integer { bits: 8, unsigned: true }) | (Trino, Family::Integer { bits: 16, unsigned: false }) => "smallint".into(),
+        (Trino, Family::Integer { bits: 16 | 24, .. }) | (Trino, Family::Integer { bits: 32, unsigned: false }) => "integer".into(),
+        (Trino, Family::Integer { bits: 32, unsigned: true }) | (Trino, Family::Integer { bits: 64, unsigned: false }) => "bigint".into(),
+        (Trino, Family::Integer { bits: 64, unsigned: true }) => "decimal(20,0)".into(),
+        (Trino, Family::Integer { .. }) => "varchar".into(),
+        (Trino, Family::Decimal { precision: Some(precision), scale }) if precision <= 38 => {
+            format!("decimal({precision},{})", scale.unwrap_or(0).min(precision))
+        }
+        (Trino, Family::Decimal { precision: Some(_), .. }) => "varchar".into(),
+        (Trino, Family::Decimal { precision: None, .. }) => "decimal(38,10)".into(),
+        (Trino, Family::Float { double: false }) => "real".into(),
+        (Trino, Family::Float { double: true }) => "double".into(),
+        (Trino, Family::Boolean) => "boolean".into(),
+        (Trino, Family::Date) => "date".into(),
+        (Trino, Family::Time) => "time(6)".into(),
+        (Trino, Family::Timestamp { zoned: true }) => "timestamp(6) with time zone".into(),
+        (Trino, Family::Timestamp { zoned: false }) => "timestamp(6)".into(),
+        (Trino, Family::Text { length: Some(length), fixed: true }) if length <= 65_535 => format!("char({length})"),
+        (Trino, Family::Text { length: Some(length), .. }) if length <= 2_147_483_646 => format!("varchar({length})"),
+        (Trino, Family::Text { .. } | Family::Other) => "varchar".into(),
+        (Trino, Family::Binary) => "varbinary".into(),
+        (Trino, Family::Json) => "json".into(),
+        (Trino, Family::Uuid) => "uuid".into(),
+
         // Not SQL kinds: no table is created there.
         (_, _) => "text".into(),
     }
@@ -456,7 +493,8 @@ pub(in crate::app) fn map_type(from: ConnectionKind, data_type: &str, to: Connec
 
 /// [`map_type`], with a note where the new type cannot hold everything the old one could.
 pub(in crate::app) fn map_type_noted(from: ConnectionKind, data_type: &str, to: ConnectionKind, labels: Labels) -> Mapped {
-    use ConnectionKind::{Clickhouse, Db2, Duckdb, Firebird, Mariadb, Mysql, Oracle, Postgres};
+    use ConnectionKind::{Clickhouse, Db2, Duckdb, Firebird, Mariadb, Mysql, Oracle, Postgres, Trino};
+    let data_type = without_trino_labels(data_type);
     // A result column of a query is labelled by the driver with a bare type (`varchar`, `char`, `decimal`, `enum`, `datetime`): as
     // written it would make another column (CHAR(1), DECIMAL(10,0), a DATETIME with no fraction, an ENUM with no values, or an
     // error). What the label cannot say is taken from the family, which holds every value. A catalog says the size where it has
@@ -499,6 +537,10 @@ pub(in crate::app) fn map_type_noted(from: ConnectionKind, data_type: &str, to: 
         (_, Firebird, Family::Timestamp { zoned: true }) => Some("TIMESTAMP has no time zone: the instant is stored as its UTC time of day."),
         (_, Firebird, Family::Integer { bits, unsigned }) if bits > 64 || (bits == 64 && unsigned) => Some("Firebird has no integer that wide: the number is kept as text."),
         (_, Firebird, Family::Text { length: Some(length), .. }) if length > 8_191 => Some("A CHAR or VARCHAR holds 8,191 characters in a UTF8 database: longer text is a blob."),
+        (_, Trino, Family::Decimal { precision: None, .. }) => Some("No precision: decimal(38,10) keeps 10 decimals, the rest is rounded. Use varchar to keep every digit."),
+        (_, Trino, Family::Decimal { precision: Some(precision), .. }) if precision > 38 => Some("Trino holds 38 digits: a larger decimal is kept as text."),
+        (_, Trino, Family::Integer { bits, .. }) if bits > 64 => Some("Trino has no integer that wide: the number is kept as text."),
+        (_, Trino, Family::Timestamp { zoned: true }) if from != Trino => Some("The instant is kept with its time zone: a timestamp(6) with time zone, read in UTC."),
         _ => None,
     };
     Mapped { data_type: render(family, to), note }
@@ -871,6 +913,61 @@ mod tests {
     }
 
     #[test]
+    fn trino_types_map_both_ways_and_its_labels_are_not_part_of_a_type() {
+        let trino = ConnectionKind::Trino;
+        for (from, to) in [
+            ("tinyint", "smallint"),
+            ("integer", "integer"),
+            ("bigint", "bigint"),
+            ("decimal(10,2)", "numeric(10,2)"),
+            ("double", "double precision"),
+            ("real", "real"),
+            ("varchar(40)", "varchar(40)"),
+            ("varchar", "text"),
+            ("char(3)", "char(3)"),
+            ("varbinary", "bytea"),
+            ("boolean", "boolean"),
+            ("date", "date"),
+            ("time(3)", "time"),
+            ("timestamp(3)", "timestamp"),
+            ("timestamp(3) with time zone", "timestamptz"),
+            ("timestamp(3) with time zone (utc)", "timestamptz"),
+            ("json", "jsonb"),
+            ("uuid", "uuid"),
+            ("array(bigint) (read-only)", "text"),
+            ("row(a bigint)", "text"),
+            ("ipaddress", "text"),
+        ] {
+            assert_eq!(mapped(trino, from, Postgres), to, "{from}");
+        }
+        for (from, to) in [
+            (("bigint", Postgres), "bigint"),
+            (("smallint", Postgres), "smallint"),
+            (("integer", Mysql), "integer"),
+            (("integer unsigned", Mysql), "bigint"),
+            (("bigint unsigned", Mysql), "decimal(20,0)"),
+            (("numeric(12,2)", Postgres), "decimal(12,2)"),
+            (("numeric(50,2)", Postgres), "varchar"),
+            (("numeric", Postgres), "decimal(38,10)"),
+            (("double precision", Postgres), "double"),
+            (("text", Postgres), "varchar"),
+            (("character varying(20)", Postgres), "varchar(20)"),
+            (("bytea", Postgres), "varbinary"),
+            (("timestamp", Postgres), "timestamp(6)"),
+            (("timestamptz", Postgres), "timestamp(6) with time zone"),
+            (("jsonb", Postgres), "json"),
+        ] {
+            assert_eq!(mapped(from.1, from.0, trino), to, "{} {:?}", from.0, from.1);
+        }
+        // The same dialect keeps the type as the catalog says it; a label of a result column is not part of it.
+        assert_eq!(mapped(trino, "array(varchar)", trino), "array(varchar)");
+        assert_eq!(mapped(trino, "timestamp(3) with time zone (utc)", trino), "timestamp(3) with time zone");
+        assert_eq!(mapped(trino, "hyperloglog (read-only)", trino), "hyperloglog");
+        assert!(map_type_noted(Postgres, "numeric", trino, Labels::Catalog).note.is_some());
+        assert!(map_type_noted(Postgres, "numeric(60,2)", trino, Labels::Catalog).note.is_some());
+    }
+
+    #[test]
     fn clickhouse_wrappers_and_sizes_are_read() {
         assert_eq!(mapped(Clickhouse, "Nullable(Int32)", Postgres), "integer");
         assert_eq!(mapped(Clickhouse, "LowCardinality(Nullable(String))", Postgres), "text");
@@ -964,7 +1061,7 @@ mod tests {
             Family::Json,
             Family::Uuid,
         ];
-        for kind in [Postgres, Mysql, Clickhouse] {
+        for kind in [Postgres, Mysql, Clickhouse, ConnectionKind::Trino] {
             for family in families {
                 let text = render(family, kind);
                 let back = family_of(kind, &text);

@@ -552,6 +552,7 @@ fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Oracle => "Oracle",
         ConnectionKind::Db2 => "IBM Db2",
         ConnectionKind::Firebird => "Firebird",
+        ConnectionKind::Trino => "Trino",
     }
 }
 
