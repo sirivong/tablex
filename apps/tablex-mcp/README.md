@@ -159,20 +159,27 @@ never a user, password or file path) is read from the saved address.
 Every connection kind tablex has is served by the tools. A new kind added to the app fails a test
 until it is mapped (or listed with the reason it is not).
 
-| | PostgreSQL | MySQL, MariaDB | SQLite | DuckDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | MongoDB | Redis |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| list namespaces, tables, describe, routines | yes | yes | yes | yes | yes | yes | yes | yes | yes (no schemas) | yes (catalogs are the databases) | collections | key scan |
-| `execute_query` read (runs read-only) | yes | yes | yes | yes (file access off) | yes | yes (text with a writing word is refused) | yes (`SET TRANSACTION READ ONLY`) | yes (unit of work rolled back) | yes (runs in a read-only transaction) | judged by the classifier and the denylist only: the driver has no read-only run, and the result says `read_only_enforced: false` | shell reads | `execute_redis_command` |
-| `execute_query` change, approved by the user | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes (the connector may refuse it) | `mongo_*` | yes |
-| `begin_transaction` | yes | yes | yes | yes | no (no transactions) | yes (`BEGIN TRANSACTION`) | yes (`SET TRANSACTION READ WRITE`; DDL is refused inside: it commits) | yes | yes (`SET TRANSACTION`) | no (a transaction depends on the connector) | no | no |
-| `explain_query` | yes | yes | yes | yes | yes | no (plans need `SET SHOWPLAN`) | yes, needs `read_write` and approval (the plan goes to `PLAN_TABLE`) | no (explain tables) | no (the plan is a driver call no tool makes yet) | yes | no | no |
-| `lock_timeout_secs` | yes | yes | no | no | no | no | no | no | no | no | no | no |
+| | PostgreSQL | MySQL, MariaDB | SQLite | DuckDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | Cassandra, ScyllaDB | MongoDB | Redis |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| list namespaces, tables, describe, routines | yes | yes | yes | yes | yes | yes | yes | yes | yes (no schemas) | yes (catalogs are the databases) | yes (keyspaces are the databases, no schemas) | collections | key scan |
+| `execute_query` read (runs read-only) | yes | yes | yes | yes (file access off) | yes | yes (text with a writing word is refused) | yes (`SET TRANSACTION READ ONLY`) | yes (unit of work rolled back) | yes (runs in a read-only transaction) | judged by the classifier and the denylist only: the driver has no read-only run, and the result says `read_only_enforced: false` | yes (runs read-only: the driver refuses anything but `SELECT`, `DESCRIBE` and `USE`; `LIST ROLES`, `LIST USERS` and `LIST PERMISSIONS` are reads too, run as they are and reported with `read_only_enforced: false`) | shell reads | `execute_redis_command` |
+| `execute_query` change, approved by the user | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes (the connector may refuse it) | yes (a `DELETE` is always a dangerous change: the agent cannot tell a row from a partition) | `mongo_*` | yes |
+| `begin_transaction` | yes | yes | yes | yes | no (no transactions) | yes (`BEGIN TRANSACTION`) | yes (`SET TRANSACTION READ WRITE`; DDL is refused inside: it commits) | yes | yes (`SET TRANSACTION`) | no (a transaction depends on the connector) | no (CQL has none: a `BEGIN BATCH` is one change, not atomic across partitions) | no | no |
+| `explain_query` | yes | yes | yes | yes | yes | no (plans need `SET SHOWPLAN`) | yes, needs `read_write` and approval (the plan goes to `PLAN_TABLE`) | no (explain tables) | no (the plan is a driver call no tool makes yet) | yes | no (CQL has no plan) | no | no |
+| `lock_timeout_secs` | yes | yes | no | no | no | no | no | no | no | no | no | no | no |
 
 On Trino a read is only as safe as the classifier and the allowlist: a table function other than the read-only built-ins
 (`exclude_columns`, `sequence`, `table_changes`) is refused at every access level (`TABLE(catalog.system.query(...))`, `raw_query`,
 `procedure`, `unload`... hand a text or a job to the source behind a catalog), every `CALL`, `GRANT`, `REVOKE`, `CREATE ROLE` and
 `CREATE CATALOG` is a dangerous change, and `USE`, `SET SESSION`, `PREPARE`, `EXECUTE` and `EXECUTE IMMEDIATE` are session
 statements the tools refuse. Give the connection a Trino user whose access control allows only reads.
+
+On Cassandra and ScyllaDB the driver advertises a read-only run, but only its own classifier enforces it, so the agent judges every text
+first. A `SELECT` (also `SELECT JSON`), `DESCRIBE` and `LIST ROLES`, `LIST USERS` and `LIST PERMISSIONS` are reads; `INSERT`, `UPDATE` and a
+`BEGIN BATCH ... APPLY BATCH` (one change, written one statement at a time and not atomic) are changes the user approves; `DROP`, `TRUNCATE`,
+`ALTER ... DROP`, `GRANT`, `REVOKE`, `CREATE ROLE`, `CREATE FUNCTION` and `CREATE AGGREGATE` (server-side code) and every `DELETE` are
+dangerous changes; `USE` is a session statement the tools refuse (name the keyspace in `database`). The tools find no process list, no
+statistics and no dependencies there, and `list_processes` says why.
 
 On SQL Server, Oracle, Db2 and Firebird what reaches beyond the tables is refused at every access level
 (`OPENROWSET`, `OPENQUERY`, `UTL_*`, `DBMS_*` except a few that only compute, `name@link`,
@@ -186,7 +193,7 @@ change or hide what runs, so the tools refuse them like other session statements
 
 ## Sessions of the server: `list_processes` and `kill_process`
 
-| | PostgreSQL | MySQL, MariaDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | SQLite, DuckDB, MongoDB, Redis |
+| | PostgreSQL | MySQL, MariaDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | Cassandra, ScyllaDB, SQLite, DuckDB, MongoDB, Redis |
 |---|---|---|---|---|---|---|---|---|---|
 | `list_processes` (needs `read`) | `pg_stat_activity` | `PROCESSLIST` | `system.processes` | session and request views | `v$session` | `MON_GET_CONNECTION` with the longest activity (`MON_CURRENT_SQL`) and who holds the lock it waits for (`MON_LOCKWAITS`) | `MON$ATTACHMENTS` with the oldest active statement (`MON$STATEMENTS`) | `system.runtime.queries` (the queries that are not over: a Trino session lives in the client) | not available |
 | `kill_process` `cancel` | yes | yes | yes | no | yes | no | yes (`DELETE FROM MON$STATEMENTS`) | yes (`CALL system.runtime.kill_query`) | not available |
@@ -211,7 +218,7 @@ One snapshot of the numbers the Server Dashboard charts, as `name`, `value` and 
 `bytes`, `seconds`, `percent`, `counter`), with `sampled_at`. A name ending in `_total` is a counter
 since the server started: a rate is the difference of two calls over the difference of their
 `sampled_at`. PostgreSQL, MySQL, MariaDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino, MongoDB and Redis (a
-cluster: the masters' numbers added up, the uptime the shortest); SQLite and DuckDB say why not. It needs
+cluster: the masters' numbers added up, the uptime the shortest); SQLite, DuckDB, Cassandra and ScyllaDB say why not (their counters are JMX and metrics-endpoint values of each node, not a CQL statement). It needs
 access `read`. On Db2 the numbers come from `MON_GET_DATABASE` and
 `MON_GET_TRANSACTION_LOG` (counters since the database was activated; the monitoring functions need
 `EXECUTE` and DATAACCESS, DBADM, SQLADM or WLMADM). On Firebird they come from the `MON$` tables (`MON$DATABASE`,
@@ -236,11 +243,11 @@ The statement that creates one object, as the driver prints it (the text of the 
 It needs access `schema_only` and reads the catalog, never data; the text is scrubbed of secrets and cut
 to a byte limit.
 
-| | PostgreSQL | MySQL, MariaDB | SQLite, DuckDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | MongoDB | Redis |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| table, view | yes | yes | yes | yes | yes | yes | yes | yes | yes (`SHOW CREATE`), materialized views too | collection | not applicable |
-| function, procedure, sequence, type, ... | the kinds the driver lists | function, procedure, trigger, event | triggers | no | function, sequence, ... | function, sequence, package, ... | the kinds the driver lists | function, procedure, trigger, sequence, package | no | no | not applicable |
-| index | `CREATE INDEX` | the index clause of `CREATE TABLE` (`INDEX name (cols) USING BTREE`) | the stored SQL | in the table's DDL (data-skipping indexes) | `CREATE ... INDEX` | composed from its columns | the driver's text, else composed | the table's DDL (its `CREATE INDEX` statements follow the `CREATE TABLE`) | no (Trino has none) | in the collection's JSON | not applicable |
+| | PostgreSQL | MySQL, MariaDB | SQLite, DuckDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | Cassandra, ScyllaDB | MongoDB | Redis |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| table, view | yes | yes | yes | yes | yes | yes | yes | yes | yes (`SHOW CREATE`), materialized views too | table, materialized view (`DESCRIBE`) | collection | not applicable |
+| function, procedure, sequence, type, ... | the kinds the driver lists | function, procedure, trigger, event | triggers | no | function, sequence, ... | function, sequence, package, ... | the kinds the driver lists | function, procedure, trigger, sequence, package | no | function, aggregate, user-defined type | no | not applicable |
+| index | `CREATE INDEX` | the index clause of `CREATE TABLE` (`INDEX name (cols) USING BTREE`) | the stored SQL | in the table's DDL (data-skipping indexes) | `CREATE ... INDEX` | composed from its columns | the driver's text, else composed | the table's DDL (its `CREATE INDEX` statements follow the `CREATE TABLE`) | no (Trino has none) | in the table's DDL (its `CREATE INDEX` statements follow the `CREATE TABLE`) | in the collection's JSON | not applicable |
 
 Where the driver gives no text for an index (Oracle) a `CREATE INDEX` is composed from the index's columns,
 and `note` says so. Checked against live servers: PostgreSQL 17, MySQL 8.4, MariaDB 11.4, SQL Server 2022,
@@ -260,7 +267,7 @@ them:
   `sys.sql_expression_dependencies`, `ALL_DEPENDENCIES`, `SYSCAT.TABDEP`, Firebird's `RDB$DEPENDENCIES`, a trigger's table, a MongoDB
   view's `viewOn`, `$lookup`, `$graphLookup` and `$unionWith`);
 * `likely`: a definition (a view, a routine, a trigger) that names the object with its schema, or a column
-  of it (Trino records no dependency: the views of the catalog are searched as text, and what they say is `likely` or `possible`);
+  of it (Trino records no dependency: the views of the catalog are searched as text, and what they say is `likely` or `possible`; Cassandra and ScyllaDB record none and the answer is empty);
 * `possible`: a definition that holds the bare name as a word, a column of the same name elsewhere.
 
 It needs access `read` (it runs catalog queries on the server; it reads definitions, never data) and takes
@@ -283,7 +290,7 @@ the columns the driver describes: `rust` (serde struct), `go` (struct with `db` 
 `pascal`). The answer is the code, the type's name and the file name it would have. It needs access
 `schema_only`, reads columns and never data, and uses the templates tablex ships (not the user's edited ones).
 
-| | SQL engines (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino) | MongoDB | Redis |
+| | SQL engines (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino, Cassandra, ScyllaDB) | MongoDB | Redis |
 |---|---|---|---|
 | `generate_code` | yes | not applicable: a collection declares no columns (`get_schema_context` shows the fields found in a sample) | not applicable: keys have no columns |
 
@@ -313,7 +320,7 @@ writes.
   query are hidden and a long query is cut. A file that does not read is left out. Like the snippets they
   need no connection and can be switched off with `ai.mcp_tools`.
 
-| | PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino | MongoDB | Redis |
+| | PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino, Cassandra, ScyllaDB | MongoDB | Redis |
 |---|---|---|---|
 | `query_history` | yes | yes (a find's filter is the statement) | yes (the commands) |
 | `list_snippets`, `get_snippet` | not about a connection | | |

@@ -23,6 +23,8 @@ A fast, native, cross-platform database client written in Rust with [GPUI](https
 <img src="https://img.shields.io/badge/IBM%20Db2-054ADA?logo=ibm&logoColor=white" alt="IBM Db2" />
 <img src="https://img.shields.io/badge/Firebird-F40F02?logo=firebird&logoColor=white" alt="Firebird" />
 <img src="https://img.shields.io/badge/Trino-DD00A1?logo=trino&logoColor=white" alt="Trino" />
+<img src="https://img.shields.io/badge/Cassandra-1287B1?logo=apachecassandra&logoColor=white" alt="Cassandra" />
+<img src="https://img.shields.io/badge/ScyllaDB-6CD5E7?logo=scylladb&logoColor=black" alt="ScyllaDB" />
 <img src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
 <img src="https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black" alt="DuckDB" />
 <img src="https://img.shields.io/badge/ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse" />
