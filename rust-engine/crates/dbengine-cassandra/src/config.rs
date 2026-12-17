@@ -23,7 +23,9 @@
 //! Nothing else is accepted: an unknown parameter is an error, never ignored. The password is
 //! sent as the server's authenticator asks for it, over TLS when `tls=true` and over plain TCP
 //! otherwise (as the PostgreSQL and MySQL drivers do); it is never logged and never part of an
-//! error message. `Config` has no `Debug` for the same reason.
+//! error message. `Config` has no `Debug` for the same reason. The user info is everything up to the
+//! last `@` of the URI, so a password may hold a raw `/`, `?` or `#`; an `@` in a parameter value
+//! is written `%40`.
 
 use engine_driver_kit::BackendError;
 use percent_encoding::percent_decode_str;
@@ -167,7 +169,7 @@ fn parse_host(text: &str) -> Result<(String, u16), BackendError> {
             .parse::<u16>()
             .ok()
             .filter(|port| *port != 0)
-            .ok_or_else(|| bad(format!("`{port}` is not a port")))?,
+            .ok_or_else(|| bad("a port is a whole number from 1 to 65535"))?,
     };
     Ok((host.to_owned(), port))
 }
@@ -200,17 +202,20 @@ impl Config {
         let rest = uri
             .strip_prefix("cassandra://")
             .ok_or_else(|| bad("the URI must start with cassandra://"))?;
+        // The user info ends at the LAST `@` of the whole text, before `/`, `?` or `#` are looked for:
+        // a password with a raw `/` or `?` in it must not be cut in two (and half of it echoed in
+        // an error). An `@` in a parameter value has to be written `%40`.
+        let (userinfo, rest) = match rest.rsplit_once('@') {
+            Some((userinfo, rest)) => (Some(userinfo), rest),
+            None => (None, rest),
+        };
         let (before_query, query) = match rest.split_once('?') {
             Some((before, query)) => (before, Some(query)),
             None => (rest, None),
         };
-        let (authority, path) = match before_query.split_once('/') {
-            Some((authority, path)) => (authority, path),
+        let (hosts, path) = match before_query.split_once('/') {
+            Some((hosts, path)) => (hosts, path),
             None => (before_query, ""),
-        };
-        let (userinfo, hosts) = match authority.rsplit_once('@') {
-            Some((userinfo, hosts)) => (Some(userinfo), hosts),
-            None => (None, authority),
         };
         let (user, password) = match userinfo {
             None => (None, None),
@@ -414,5 +419,25 @@ mod tests {
         for uri in ["cassandra://u:topsecret@h?bogus=1", "cassandra://u:topsecret@h:x", "cassandra://u:topsecret@h?page_size=0"] {
             assert!(!refused(uri).contains("topsecret"), "{uri}");
         }
+    }
+
+    #[test]
+    fn a_password_may_hold_a_raw_slash_question_mark_or_hash() {
+        for password in ["pa/ss", "a?b", "a#b", "a/b?c#d", "p@ss/w?rd", "?", "/"] {
+            let config = parse(&format!("cassandra://u:{password}@h1:9043/ks?page_size=5"));
+            assert_eq!(config.user.as_deref(), Some("u"), "{password}");
+            assert_eq!(config.password.as_deref(), Some(password), "{password}");
+            assert_eq!(config.hosts, [("h1".to_owned(), 9043)], "{password}");
+            assert_eq!(config.keyspace.as_deref(), Some("ks"), "{password}");
+            assert_eq!(config.page_size, 5, "{password}");
+            // A bad URI after such a password never echoes any of it.
+            for tail in ["h:x", "h?bogus=1", "h/a/b", "h?page_size=0", ":", "h,"] {
+                let message = refused(&format!("cassandra://u:{password}@{tail}"));
+                assert!(!message.contains(password), "{password} @ {tail}: {message}");
+            }
+        }
+        // No `@`: it is all a host, and the port text is not echoed either.
+        assert!(!refused("cassandra://u:pa55word").contains("pa55word"));
+        assert!(!refused("cassandra://u:pa55word/ks").contains("pa55word"));
     }
 }

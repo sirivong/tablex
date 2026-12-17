@@ -401,6 +401,17 @@ pub const PRESETS: &[Preset] = &[
         tls: false,
         quirks: &[Quirk::NoPartitions, Quirk::NoBackup, Quirk::NoAccounts, Quirk::NoDependencies, Quirk::NoDefaultTls],
     },
+    // Speaks CQL on the Cassandra driver (the keyspaces, tables, views and types of `system_schema`, which Scylla has too).
+    Preset {
+        id: "scylladb",
+        label: "ScyllaDB",
+        kind: ConnectionKind::Cassandra,
+        port: 9042,
+        user: "",
+        database: "",
+        tls: false,
+        quirks: &[],
+    },
 ];
 
 /// The connect request a driver gets: the URI, and the preset's quirks the driver works around (`quirks`). A
@@ -482,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_service_preset_names_its_driver_and_what_a_new_connection_starts_with() {
-        use ConnectionKind::{Mssql, Mysql, Postgres, Redis};
+        use ConnectionKind::{Cassandra, Mssql, Mysql, Postgres, Redis};
         for (id, kind, port, user, database, tls) in [
             ("redshift", Postgres, 5439, "awsuser", "dev", true),
             ("neon", Postgres, 5432, "neondb_owner", "neondb", true),
@@ -502,6 +513,7 @@ mod tests {
             ("azuresql", Mssql, 1433, "", "", true),
             ("elasticache", Redis, 6379, "", "", true),
             ("memorydb", Redis, 6379, "", "", true),
+            ("scylladb", Cassandra, 9042, "", "", false),
         ] {
             let preset = by_id(id).unwrap_or_else(|| panic!("{id} is a preset"));
             assert_eq!((preset.kind, preset.port, preset.user, preset.database, preset.tls), (kind, port, user, database, tls), "{id}");
@@ -541,6 +553,7 @@ mod tests {
             ("azuresql", &[]),
             ("elasticache", &[]),
             ("memorydb", &[]),
+            ("scylladb", &[]),
         ] {
             assert_eq!(by_id(id).unwrap().quirks, quirks, "{id}");
         }
