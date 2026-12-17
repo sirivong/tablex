@@ -85,6 +85,8 @@ pub struct SqlLexOptions {
     pub bracket_identifiers: bool,
     /// `# …` line comments (MySQL/MariaDB).
     pub hash_comments: bool,
+    /// `// …` line comments (Cassandra's CQL).
+    pub slash_comments: bool,
     /// MySQL requires whitespace (or end of input) after `--` to start a comment.
     pub dash_comment_needs_space: bool,
     /// `/*! … */` (and `/*M! … */` for MariaDB): the content is code.
@@ -129,6 +131,7 @@ impl SqlLexOptions {
             nested_block_comments: true,
             bracket_identifiers: false,
             hash_comments: false,
+            slash_comments: false,
             dash_comment_needs_space: false,
             executable_comments: false,
             mariadb_comments: false,
@@ -179,6 +182,17 @@ impl SqlLexOptions {
         options
     }
 
+    /// Cassandra and ScyllaDB (CQL): `'…'` strings (`''` escapes) and `$$…$$` strings, `"…"` identifiers,
+    /// `--` and `//` comments that end at a line feed or a carriage return, and `/* */` comments (not
+    /// nested), as the CQL grammar says; the same reading as Db2's otherwise.
+    pub const fn cassandra() -> Self {
+        let mut options = Self::db2();
+        options.dollar_quotes = true;
+        options.slash_comments = true;
+        options.line_comment_ends_at_cr = true;
+        options
+    }
+
     /// DuckDB (its PEG parser's tokenizer, `src/parser/peg/tokenizer`): PostgreSQL's strings,
     /// dollar quotes and nested block comments, plus `` `…` `` identifiers (`` ` `` ends a word
     /// and opens a name wherever a token starts) and the word and number rules of
@@ -202,6 +216,7 @@ impl SqlLexOptions {
             nested_block_comments: false,
             bracket_identifiers: false,
             hash_comments: true,
+            slash_comments: false,
             dash_comment_needs_space: true,
             executable_comments: true,
             mariadb_comments: false,
@@ -246,6 +261,7 @@ impl SqlLexOptions {
             nested_block_comments: false,
             bracket_identifiers: false,
             hash_comments: true,
+            slash_comments: false,
             dash_comment_needs_space: false,
             executable_comments: false,
             mariadb_comments: false,
@@ -272,6 +288,7 @@ impl SqlLexOptions {
             nested_block_comments: true,
             bracket_identifiers: true,
             hash_comments: false,
+            slash_comments: false,
             dash_comment_needs_space: false,
             executable_comments: false,
             mariadb_comments: false,
@@ -1019,6 +1036,7 @@ impl<'a> Lexer<'a> {
                     self.skip_line();
                 }
                 b'#' if self.options.hash_comments => self.skip_line(),
+                b'/' if self.options.slash_comments && self.peek(1) == Some(b'/') => self.skip_line(),
                 b'/' if self.peek(1) == Some(b'*') => {
                     if !self.start_block_comment() {
                         // `/*! … */` content is code: lexing continues inside it.
@@ -3714,6 +3732,27 @@ mod tests {
         assert!(classify("SHOW CATALOGS", &trino).pageable);
         assert!(classify("DELETE FROM t", &trino).danger.is_some());
         assert!(classify("DROP TABLE t", &trino).danger.is_some());
+    }
+
+    #[test]
+    fn the_cassandra_preset_reads_cql_strings_and_comments() {
+        let cql = SqlLexOptions::cassandra();
+        assert!(cql.double_quote_is_identifier && cql.dollar_quotes && cql.slash_comments);
+        assert!(!cql.backslash_escapes && !cql.nested_block_comments && !cql.hash_comments);
+        // `//` and `--` comments hide an apostrophe and a `;`; a carriage return ends them.
+        let c = classify("SELECT 1 // it's; DROP TABLE t\n; SELECT 2", &cql);
+        assert_eq!(c.statements.len(), 2);
+        assert!(c.danger.is_none());
+        assert_eq!(classify("SELECT 1 -- x\r; SELECT 2", &cql).statements.len(), 2);
+        // `$$…$$` holds a `;` and a quote, `''` stays inside a string.
+        let c = classify("INSERT INTO t (a) VALUES ($$a;'b$$); SELECT 'it''s;', \"a;b\" FROM t", &cql);
+        assert_eq!(c.statements.len(), 2);
+        // Another dialect reads `//` as two slashes.
+        assert_eq!(classify("SELECT 1 // x; SELECT 2", &SqlLexOptions::db2()).statements.len(), 2);
+        assert_eq!(classify("SELECT 1 // x; SELECT 2", &cql).statements.len(), 1);
+        assert!(classify("SELECT * FROM t", &cql).pageable);
+        assert!(classify("TRUNCATE t", &cql).danger.is_some());
+        assert!(classify("DROP KEYSPACE k", &cql).danger.is_some());
     }
 
     #[test]
