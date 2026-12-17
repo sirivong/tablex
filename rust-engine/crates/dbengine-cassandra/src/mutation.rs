@@ -13,7 +13,9 @@
 //! * **Values are typed here, not by the server** (see `literal`): every value becomes a literal
 //!   built from validated digits, dates and hex; a value the column cannot hold is
 //!   `mutation.invalid_value` and nothing is written. `counter`, `duration`, collections, tuples,
-//!   user-defined types and vectors are not editable as text (`mutation.value_not_editable`).
+//!   user-defined types and vectors are not editable as text (`mutation.value_not_editable`), and
+//!   neither is a static column (one cell for the whole partition: a row's edit would change every
+//!   row of it). The server's own keyspaces (`system`, `system_*`) are read-only.
 //! * **The key is the primary key.** A row is addressed by every partition and clustering column,
 //!   and nothing else: an `update` or `delete` whose key names other columns, or leaves one out,
 //!   is `mutation.bad_request`; a null in the key is `mutation.invalid_value`. The primary key
@@ -54,7 +56,7 @@
 use crate::cql::{push_ident, qualified};
 use crate::errors::{failure, Area};
 use crate::literal::{bind, Role};
-use crate::schema::{self, Column, Object};
+use crate::schema::{self, Column, Kind, Object};
 use crate::{CassConnection, Waited, Watch, RUNTIME};
 use engine_driver_kit::api::sql::{codes, SqlBatch, SqlRowChange, SqlRowOp};
 use engine_driver_kit::api::MutationRequest;
@@ -176,6 +178,22 @@ pub(crate) struct Stage {
     pub sql: String,
 }
 
+/// A static column holds one cell for the whole partition: writing it from a row's edit would
+/// change every row of the partition (and an insert would overwrite the shared cell).
+fn not_static(column: &Column) -> Result<(), BackendError> {
+    if column.kind == Kind::Static {
+        return Err(BackendError::with_code(
+            codes::MUTATION_VALUE_NOT_EDITABLE,
+            format!(
+                "column `{}` is static: it is shared by every row of the partition, so it is read-only here; \
+                 change it with a statement",
+                column.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `"k1" = <literal> AND "k2" = <literal>` over every key column, from the key of a change.
 fn predicate(
     table: &Table,
@@ -260,16 +278,14 @@ pub(crate) fn build_stages(changes: &[SqlRowChange], table: &Table) -> Result<Ve
                     }
                     for column in ordered {
                         let value = &change.values[&column.name];
-                        let literal = bind(
-                            &column.name,
-                            &column.ty,
-                            value,
-                            if column.kind.is_key() { Role::Key } else { Role::Write },
-                        )?;
-                        // A null is not written: there is no cell to create.
-                        if value.is_null() {
+                        let key = column.kind.is_key();
+                        // A null is not written (there is no cell to create), whatever the column:
+                        // a null for a column that cannot be edited is not an edit.
+                        if !key && value.is_null() {
                             continue;
                         }
+                        not_static(column)?;
+                        let literal = bind(&column.name, &column.ty, value, if key { Role::Key } else { Role::Write })?;
                         if !names.is_empty() {
                             names.push_str(", ");
                             literals.push_str(", ");
@@ -291,6 +307,7 @@ pub(crate) fn build_stages(changes: &[SqlRowChange], table: &Table) -> Result<Ve
                                 ),
                             ));
                         }
+                        not_static(column)?;
                         let literal = bind(name, &column.ty, value, Role::Write)?;
                         if !set.is_empty() {
                             set.push_str(", ");
@@ -403,11 +420,20 @@ pub(crate) fn mutate(
     RUNTIME.block_on(run(connection, &watch, &plan))
 }
 
+/// The server's own keyspaces are never edited from a grid.
+fn keyspace_editable(keyspace: &str) -> Result<(), BackendError> {
+    if schema::is_virtual(keyspace) {
+        return Err(unsupported(format!("`{keyspace}` is a virtual keyspace: its tables are read-only")));
+    }
+    if schema::is_system(keyspace) {
+        return Err(unsupported(format!("`{keyspace}` is a system keyspace: its tables are read-only")));
+    }
+    Ok(())
+}
+
 async fn load_table(connection: &CassConnection, watch: &Watch<'_>, plan: &Plan) -> Result<Table, BackendError> {
     let session = &connection.session;
-    if schema::is_virtual(&plan.keyspace) {
-        return Err(unsupported(format!("`{}` is a virtual keyspace: its tables are read-only", plan.keyspace)));
-    }
+    keyspace_editable(&plan.keyspace)?;
     let kind = match watch.wait(schema::kind_of(session, &plan.keyspace, &plan.table)).await {
         Waited::Done(Ok(kind)) => kind,
         Waited::Done(Err(error)) => return Err(error.into_backend(Area::Mutation)),
@@ -573,7 +599,6 @@ async fn run(connection: &CassConnection, watch: &Watch<'_>, plan: &Plan) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::Kind;
     use crate::types::Ty;
     use serde_json::{json, Value};
 
@@ -598,6 +623,7 @@ mod tests {
                 column("qty", "int", Kind::Regular),
                 column("tags", "set<text>", Kind::Regular),
                 column("hits", "counter", Kind::Regular),
+                column("total", "decimal", Kind::Static),
             ],
         }
     }
@@ -633,6 +659,52 @@ mod tests {
         assert_eq!(stages[0].key, "1\u{1}7");
         let stages = built(vec![change("insert", json!({}), json!({"tenant": 1, "id": 2, "name": null}))]).unwrap();
         assert_eq!(stages[0].sql, "INSERT INTO \"My \"\"Shop\"\"\".\"items\" (\"tenant\", \"id\") VALUES (1, 2)");
+    }
+
+    #[test]
+    fn a_null_for_a_column_that_cannot_be_edited_is_left_out_of_an_insert() {
+        // The grid sends every column of a new row, the empty ones as null.
+        let stages = built(vec![change(
+            "insert",
+            json!({}),
+            json!({"tenant": 1, "id": 2, "qty": 3, "tags": null, "hits": null, "total": null}),
+        )])
+        .unwrap();
+        assert_eq!(
+            stages[0].sql,
+            "INSERT INTO \"My \"\"Shop\"\"\".\"items\" (\"tenant\", \"id\", \"qty\") VALUES (1, 2, 3)"
+        );
+        // A value for one of them is still refused.
+        let error = built(vec![change("insert", json!({}), json!({"tenant": 1, "id": 2, "tags": ["a"]}))]).err().unwrap();
+        assert_eq!(code(error), "mutation.value_not_editable");
+        // A null in the key is not an empty cell.
+        let error = built(vec![change("insert", json!({}), json!({"tenant": 1, "id": null}))]).err().unwrap();
+        assert_eq!(code(error), "mutation.invalid_value");
+    }
+
+    #[test]
+    fn a_static_column_is_read_only() {
+        for change in [
+            change("insert", json!({}), json!({"tenant": 1, "id": 2, "total": "9.5"})),
+            change("update", json!({"tenant": 1, "id": 2}), json!({"total": "9.5"})),
+            change("update", json!({"tenant": 1, "id": 2}), json!({"qty": 1, "total": null})),
+        ] {
+            let error = built(vec![change]).err().unwrap();
+            assert_eq!(code(error.clone()), "mutation.value_not_editable");
+            assert!(error.message.contains("`total` is static"), "{}", error.message);
+        }
+        // The same insert without a value for it is fine.
+        assert!(built(vec![change("insert", json!({}), json!({"tenant": 1, "id": 2, "total": null}))]).is_ok());
+    }
+
+    #[test]
+    fn the_servers_own_keyspaces_are_not_edited() {
+        for keyspace in ["system", "system_schema", "system_auth", "system_views", "system_virtual_schema"] {
+            assert_eq!(code(keyspace_editable(keyspace).err().unwrap()), "mutation.unsupported", "{keyspace}");
+        }
+        for keyspace in ["shop", "My Space", "systematic"] {
+            assert!(keyspace_editable(keyspace).is_ok(), "{keyspace}");
+        }
     }
 
     #[test]

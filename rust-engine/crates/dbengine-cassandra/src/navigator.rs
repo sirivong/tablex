@@ -24,10 +24,11 @@
 //! Payloads follow the shared SQL contract: `database` nodes `{"database"}`, table-like nodes a
 //! `SqlObjectRef` (no `schema`), `column` nodes a `SqlColumnNode`, types and functions a
 //! `SchemaObjectRef`. A column of the primary key is a `primary_key` and not nullable; its
-//! subtitle says `partition key`, `clustering key ASC|DESC` or `static` next to the type.
+//! subtitle says `partition key`, `clustering key ASC|DESC` or `static (read-only)` next to the type
+//! (a static column is one cell for the whole partition: a row edit cannot write it).
 
 use crate::errors::Area;
-use crate::schema::{self, CatalogError, Column, Object};
+use crate::schema::{self, CatalogError, Column, Kind, Object};
 use crate::CassConnection;
 use engine_driver_kit::api::sql::{
     parse_schema_columns_cursor, schema_columns_cursor, SchemaObjectKind, SchemaObjectRef, SqlColumnNode, SqlObjectRef,
@@ -290,7 +291,8 @@ pub(crate) fn details_of(column: &Column) -> TableColumn {
         is_generated: None,
         default_expression: None,
         auto_increment: None,
-        comment: None,
+        comment: (column.kind == Kind::Static)
+            .then(|| "static: one value for the whole partition, read-only in a row edit".to_owned()),
         attributes: None,
     }
 }
@@ -396,7 +398,6 @@ fn column_node(keyspace: &str, object: &str, column: &Column) -> NavigatorNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::Kind;
     use crate::types::Ty;
 
     fn request(parent: Option<&str>, database: Option<&str>, payload: Option<Value>) -> NavigatorRequest {
@@ -515,5 +516,11 @@ mod tests {
         assert_eq!(regular.payload["primary_key"], false);
         assert_eq!(regular.payload["nullable"], true);
         assert_eq!(regular.payload["data_type"], "frozen<list<text>>");
+        assert!(regular.payload.get("comment").is_none());
+        // A static column says it is read-only, in the node and in the details `describe_object` gives.
+        let total = column("total", "decimal", Kind::Static, true);
+        assert_eq!(column_node("shop", "orders", &total).subtitle.as_deref(), Some("decimal, static (read-only)"));
+        assert!(details_of(&total).comment.is_some_and(|comment| comment.contains("read-only")));
+        assert!(details_of(&column("note", "text", Kind::Regular, true)).comment.is_none());
     }
 }

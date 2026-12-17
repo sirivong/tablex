@@ -209,12 +209,12 @@ pub(crate) struct Column {
 }
 
 impl Column {
-    /// `partition key`, `clustering key ASC`, `static` or nothing.
+    /// `partition key`, `clustering key ASC`, `static (read-only)` or nothing.
     pub(crate) fn role(&self) -> Option<String> {
         match self.kind {
             Kind::Partition => Some("partition key".into()),
             Kind::Clustering => Some(format!("clustering key {}", if self.ascending { "ASC" } else { "DESC" })),
-            Kind::Static => Some("static".into()),
+            Kind::Static => Some("static (read-only)".into()),
             Kind::Regular => None,
         }
     }
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(column(Kind::Partition, true).role().as_deref(), Some("partition key"));
         assert_eq!(column(Kind::Clustering, false).role().as_deref(), Some("clustering key DESC"));
         assert_eq!(column(Kind::Clustering, true).role().as_deref(), Some("clustering key ASC"));
-        assert_eq!(column(Kind::Static, true).role().as_deref(), Some("static"));
+        assert_eq!(column(Kind::Static, true).role().as_deref(), Some("static (read-only)"));
         assert_eq!(column(Kind::Regular, true).role(), None);
         assert!(Kind::parse("partition_key").is_key() && Kind::parse("clustering").is_key());
         assert!(!Kind::parse("regular").is_key() && !Kind::parse("static").is_key());

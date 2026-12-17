@@ -1,6 +1,6 @@
 //! Live tests against a dedicated Cassandra or ScyllaDB node (never a real one: the tests create and
-//! drop keyspaces and tables). Every test makes keyspaces of its own (a process-wide counter in the
-//! name), so they pass side by side with the default number of test threads, on either server:
+//! drop keyspaces and tables). Every test makes keyspaces of its own (the process id and a counter
+//! in the name; each is dropped when its test ends), so they pass side by side with the default number of test threads, on either server:
 //!
 //! ```text
 //! docker run -d --name tablex-cassandra-dev -p 127.0.0.1:19042:9042 cassandra:5.0
@@ -65,7 +65,8 @@ fn unique() -> String {
     format!("{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// A keyspace the test drops first and last.
+/// A keyspace of the test's own (the name is unique per process and counter, so nothing of an
+/// earlier run is in it), dropped when the test ends.
 struct Keyspace<'a> {
     ctx: &'a Ctx<'a>,
     name: String,
@@ -539,7 +540,7 @@ fn the_navigator_and_describe_cover_every_kind_of_object() {
             ("id".to_owned(), "uuid, clustering key ASC".to_owned(), true),
             ("Note".to_owned(), "text".to_owned(), false),
             ("city".to_owned(), "text".to_owned(), false),
-            ("total".to_owned(), "decimal, static".to_owned(), false),
+            ("total".to_owned(), "decimal, static (read-only)".to_owned(), false),
         ]
     );
     // Every column of the keyspace, paged by keyset.
@@ -733,6 +734,8 @@ struct Proxy {
     hold: Arc<AtomicBool>,
     /// A statement text that, once seen going to the server, makes the proxy hold the replies back.
     hold_after: Arc<Mutex<Option<Vec<u8>>>>,
+    /// What each client connection sent to the server, in order (one buffer per connection).
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Proxy {
@@ -742,6 +745,8 @@ impl Proxy {
         let hold = Arc::new(AtomicBool::new(false));
         let hold_after: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let target = target.to_owned();
+        let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_for_thread = Arc::clone(&sent);
         let (hold_for_thread, after_for_thread) = (Arc::clone(&hold), Arc::clone(&hold_after));
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
@@ -749,9 +754,16 @@ impl Proxy {
                 let (mut client_read, mut client_write) = (client.try_clone().unwrap(), client);
                 let (mut server_read, mut server_write) = (server.try_clone().unwrap(), server);
                 let (hold, after) = (Arc::clone(&hold_for_thread), Arc::clone(&after_for_thread));
+                let sent = Arc::clone(&sent_for_thread);
+                let index = {
+                    let mut all = sent.lock().unwrap();
+                    all.push(Vec::new());
+                    all.len() - 1
+                };
                 std::thread::spawn(move || {
                     let mut buffer = [0_u8; 16384];
                     while let Ok(read) = client_read.read(&mut buffer) {
+                        sent.lock().unwrap()[index].extend_from_slice(&buffer[..read]);
                         if read == 0 || server_write.write_all(&buffer[..read]).is_err() {
                             break;
                         }
@@ -781,11 +793,35 @@ impl Proxy {
                 });
             }
         });
-        Self { port, hold, hold_after }
+        Self { port, hold, hold_after, sent }
     }
 
     fn uri(&self, query: &str) -> String {
         format!("cassandra://127.0.0.1:{}{query}", self.port)
+    }
+
+    /// The `QUERY` requests sent through the proxy: the statement text and the timestamp the client
+    /// put on it (`None`: the request has no timestamp, the server picks one). Protocol v4: a frame is
+    /// a 9-byte header (opcode at 4, body length at 5), a `QUERY` body is `[long string][consistency]
+    /// [flags]...`, and flag 0x20 makes the last 8 bytes of the body the timestamp.
+    fn queries(&self) -> Vec<(String, Option<i64>)> {
+        let mut found = Vec::new();
+        for stream in self.sent.lock().unwrap().iter() {
+            let mut at = 0;
+            while let Some(header) = stream.get(at..at + 9) {
+                let length = u32::from_be_bytes(header[5..9].try_into().unwrap()) as usize;
+                let Some(body) = stream.get(at + 9..at + 9 + length) else { break };
+                if header[4] == 0x07 {
+                    let text_length = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
+                    let text = String::from_utf8_lossy(&body[4..4 + text_length]).into_owned();
+                    let flags = body[4 + text_length + 2];
+                    let stamp = (flags & 0x20 != 0).then(|| i64::from_be_bytes(body[body.len() - 8..].try_into().unwrap()));
+                    found.push((text, stamp));
+                }
+                at += 9 + length;
+            }
+        }
+        found
     }
 }
 
@@ -880,4 +916,142 @@ fn connect_failures_are_prompt_and_name_no_password() {
         assert!(!message.contains(secret), "{message}");
         assert!(message.contains("connect"), "{code}: {message}");
     }
+}
+
+#[test]
+#[ignore = "needs TABLEX_CASSANDRA_URL"]
+fn writes_carry_the_clients_rising_timestamps_so_a_delete_then_an_insert_keeps_the_row() {
+    let ctx = load(&uri());
+    let ks = Keyspace::new(&ctx);
+    let mut setup = ok(ctx.connect());
+    let t = ks.table("t");
+    ok(setup.exec(&format!("CREATE TABLE {t} (k int PRIMARY KEY, v int)")));
+    ok(setup.exec(&format!("INSERT INTO {t} (k, v) VALUES (1, 1)")));
+    let proxy = Proxy::new(&target());
+    let mut conn = ok(ctx.connect_to(&proxy.uri("")));
+    // The delete and the insert of one key, one after the other: the insert must outlive the delete.
+    mutate(&mut conn, &ks.name, "t", "batch", json!({"changes": [
+        {"op": "delete", "key": {"k": 1}},
+        {"op": "insert", "values": {"k": 1, "v": 2}},
+    ]}))
+    .unwrap();
+    assert_eq!(ok(setup.scalar(&format!("SELECT v FROM {t} WHERE k = 1"))), "2");
+    let writes: Vec<(String, Option<i64>)> = proxy
+        .queries()
+        .into_iter()
+        .filter(|(text, _)| text.starts_with("DELETE FROM") || text.starts_with("INSERT INTO"))
+        .collect();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64;
+    let stamps: Vec<i64> = writes.iter().map(|(text, stamp)| stamp.unwrap_or_else(|| panic!("`{text}` has no client timestamp"))).collect();
+    assert!(stamps[0] < stamps[1], "{stamps:?}");
+    assert!(stamps.iter().all(|stamp| (now - stamp).abs() < 300_000_000), "{stamps:?} against {now}");
+    // The same holds for a statement of a script.
+    conn.open_page(&format!("INSERT INTO {t} (k, v) VALUES (3, 3)"), 0, 10, true).unwrap();
+    let last = proxy.queries().into_iter().rev().find(|(text, _)| text.starts_with("INSERT INTO")).unwrap();
+    assert!(last.1.is_some_and(|stamp| stamp > stamps[1]), "{last:?}");
+}
+
+#[test]
+#[ignore = "needs TABLEX_CASSANDRA_URL"]
+fn a_use_in_a_script_decides_which_table_a_delete_is_read_against() {
+    let ctx = load(&uri());
+    let (one, two) = (Keyspace::new(&ctx), Keyspace::new(&ctx));
+    let mut conn = ok(ctx.connect());
+    // The session's keyspace has `ev` keyed by `day` alone: a DELETE by day removes one row there.
+    ok(conn.exec(&format!("CREATE TABLE {} (day text PRIMARY KEY, v int)", one.table("ev"))));
+    // The keyspace the script moves to has it keyed by (day, id): a DELETE by day removes a partition.
+    ok(conn.exec(&format!("CREATE TABLE {} (day text, id int, v int, PRIMARY KEY ((day), id))", two.table("ev"))));
+    for id in 1..=3 {
+        ok(conn.exec(&format!("INSERT INTO {} (day, id, v) VALUES ('d', {id}, {id})", two.table("ev"))));
+    }
+    ok(conn.exec(&format!("INSERT INTO {} (day, v) VALUES ('d', 1)", one.table("ev"))));
+    let run = |conn: &mut Conn<'_>, sql: &str, confirmed: bool| {
+        page_in(conn, Some(&one.name), sql, 0, 10, json!({"confirmed": confirmed}))
+    };
+    for sql in [
+        format!("USE {}; DELETE FROM ev WHERE day = 'd'", two.name),
+        format!("USE {}; DELETE FROM ev WHERE day = 'd'", one.name) + &format!("; USE {}; DELETE FROM ev WHERE day = 'd'", two.name),
+        format!("USE {}; BEGIN BATCH DELETE FROM ev WHERE day = 'd'; APPLY BATCH", two.name),
+        // No table of that name where the statement runs: not waved through.
+        "DELETE FROM no_such_table WHERE day = 'd'".to_owned(),
+        format!("USE {}; DELETE FROM ev_no_such WHERE day = 'd'", two.name),
+    ] {
+        let (code, retryable, message) = rejected(run(&mut conn, &sql, false));
+        assert_eq!((code.as_str(), retryable), ("query.confirmation_required", false), "{sql}: {message}");
+    }
+    assert_eq!(ok(conn.count(&two.table("ev"))), 3, "nothing ran");
+    // Pinning the whole key of the table it runs on is fine, whichever keyspace that is.
+    run(&mut conn, &format!("USE {}; DELETE FROM ev WHERE day = 'd' AND id = 1", two.name), false).unwrap();
+    assert_eq!(ok(conn.count(&two.table("ev"))), 2);
+    run(&mut conn, "DELETE FROM ev WHERE day = 'd'", false).unwrap();
+    assert_eq!(ok(conn.count(&one.table("ev"))), 0);
+    // No keyspace at all: the table cannot be found, so the DELETE is asked about.
+    let mut bare = ok(ctx.connect());
+    let (code, _, _) = rejected(page_in(&mut bare, None, "DELETE FROM ev WHERE day = 'd'", 0, 10, json!({})));
+    assert_eq!(code, "query.confirmation_required");
+    // Confirmed, it runs.
+    run(&mut conn, &format!("USE {}; DELETE FROM ev WHERE day = 'd'", two.name), true).unwrap();
+    assert_eq!(ok(conn.count(&two.table("ev"))), 0);
+    // Read-only takes a lone USE, not one among other statements.
+    let read_only = json!({"read_only": true});
+    page_in(&mut conn, None, &format!("USE {}", one.name), 0, 10, read_only.clone()).unwrap();
+    let (code, _, _) = rejected(page_in(&mut conn, None, &format!("USE {}; SELECT * FROM ev", one.name), 0, 10, read_only));
+    assert_eq!(code, "query.read_only_violation");
+}
+
+#[test]
+#[ignore = "needs TABLEX_CASSANDRA_URL"]
+fn static_columns_and_system_keyspaces_are_not_edited_and_nulls_are_left_out() {
+    let ctx = load(&uri());
+    let ks = Keyspace::new(&ctx);
+    let mut conn = ok(ctx.connect());
+    ok(conn.exec(&format!(
+        "CREATE TABLE {} (k int, c int, s text static, v text, tags set<text>, m map<text, int>, PRIMARY KEY (k, c))",
+        ks.table("st")
+    )));
+    ok(conn.exec(&format!("INSERT INTO {} (k, c, s, v) VALUES (1, 1, 'shared', 'a')", ks.table("st"))));
+    let m = |conn: &mut Conn<'_>, kind: &str, payload: Value| mutate(conn, &ks.name, "st", kind, payload);
+    // A new row must not overwrite the partition's static cell, and an update must not change every row.
+    for (kind, payload) in [
+        ("insert", json!({"op": "insert", "values": {"k": 1, "c": 2, "s": "changed"}})),
+        ("update", json!({"op": "update", "key": {"k": 1, "c": 1}, "values": {"s": "changed"}})),
+        ("update", json!({"op": "update", "key": {"k": 1, "c": 1}, "values": {"s": null}})),
+    ] {
+        let (code, _, message) = rejected(m(&mut conn, kind, payload));
+        assert_eq!(code, "mutation.value_not_editable", "{message}");
+    }
+    assert_eq!(ok(conn.scalar(&format!("SELECT s FROM {} WHERE k = 1 LIMIT 1", ks.table("st")))), "shared");
+    assert_eq!(ok(conn.count(&format!("{} WHERE k = 1 AND c = 2", ks.table("st")))), 0);
+    // The grid sends a new row's empty cells as null: collections and statics among them are left out.
+    m(&mut conn, "insert", json!({"op": "insert", "values": {"k": 1, "c": 2, "s": null, "v": "b", "tags": null, "m": null}})).unwrap();
+    assert_eq!(ok(conn.rows(&format!("SELECT v, s FROM {} WHERE k = 1 AND c = 2", ks.table("st")))), [["b", "shared"]]);
+    // The server's own keyspaces are never edited.
+    for (keyspace, table) in [("system", "local"), ("system_schema", "keyspaces"), ("system_auth", "roles")] {
+        let (code, _, message) = rejected(mutate(&mut conn, keyspace, table, "delete", json!({"op": "delete", "key": {"key": "local"}})));
+        assert_eq!(code, "mutation.unsupported", "{keyspace}: {message}");
+    }
+}
+
+#[test]
+#[ignore = "needs TABLEX_CASSANDRA_URL"]
+fn a_statement_that_timed_out_may_have_been_applied_and_is_not_retryable() {
+    let ctx = load(&uri());
+    let ks = Keyspace::new(&ctx);
+    let mut setup = ok(ctx.connect());
+    ok(setup.exec(&format!("CREATE TABLE {} (k int PRIMARY KEY, v int)", ks.table("t"))));
+    let proxy = Proxy::new(&target());
+    let mut conn = ok(ctx.connect_to(&proxy.uri("?request_timeout=2")));
+    assert_eq!(ok(conn.scalar("SELECT key FROM system.local")), "local");
+    // The write goes out and its reply is held back.
+    *proxy.hold_after.lock().unwrap() = Some(b"INSERT INTO".to_vec());
+    let (code, retryable, message) = rejected(conn.open_page(&format!("INSERT INTO {} (k, v) VALUES (1, 1)", ks.table("t")), 0, 10, true));
+    assert_eq!((code.as_str(), retryable), ("query.timeout", false), "{message}");
+    proxy.hold.store(false, Ordering::SeqCst);
+    *proxy.hold_after.lock().unwrap() = None;
+    // A read that timed out can be asked again.
+    proxy.hold.store(true, Ordering::SeqCst);
+    let (code, retryable, _) = rejected(conn.open_page("SELECT * FROM system.local", 0, 10, false));
+    assert_eq!((code.as_str(), retryable), ("query.timeout", true));
+    proxy.hold.store(false, Ordering::SeqCst);
 }

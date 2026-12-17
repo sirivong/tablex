@@ -109,11 +109,14 @@ impl Script {
         matches!(self.statements.as_slice(), [only] if only.kind == Kind::Select)
     }
 
-    /// Every statement is a plain read (`SELECT`, `DESCRIBE`) or a `USE`.
+    /// Every statement is a plain read (`SELECT`, `DESCRIBE`), or the script is one `USE`: a
+    /// `USE` among other statements would change the keyspace the reads after it run in.
     pub(crate) fn reads_only(&self) -> bool {
-        self.statements
-            .iter()
-            .all(|statement| matches!(statement.kind, Kind::Select | Kind::Describe | Kind::Use(_)))
+        self.statements.iter().all(|statement| match statement.kind {
+            Kind::Select | Kind::Describe => true,
+            Kind::Use(_) => self.statements.len() == 1,
+            _ => false,
+        })
     }
 }
 
@@ -336,6 +339,40 @@ pub(crate) fn without_batch_header(tokens: &[Tok]) -> &[Tok] {
     rest
 }
 
+/// Every `DELETE` of a script (one inside a batch too) with the keyspace it runs in: the one its
+/// table names, else the session's at that point of the script. `session` is the keyspace before
+/// the script; each `USE` changes it for the statements after it (`None` when it names none the
+/// driver can read). `Err`: a `DELETE ... WHERE` the reader cannot make sense of.
+pub(crate) fn delete_targets(
+    sql: &str,
+    script: &Script,
+    session: Option<&str>,
+) -> Result<Vec<(Option<String>, DeleteScope)>, &'static str> {
+    let mut current = session.map(str::to_owned);
+    let mut found = Vec::new();
+    for statement in &script.statements {
+        if let Kind::Use(target) = &statement.kind {
+            current.clone_from(target);
+            continue;
+        }
+        for part in &statement.parts {
+            let text = &sql[part.clone()];
+            let all = tokens(text);
+            if without_batch_header(&all).first() != Some(&Tok::Word("delete".into())) {
+                continue;
+            }
+            match delete_scope(text) {
+                Some(scope) => found.push((scope.keyspace.clone().or_else(|| current.clone()), scope)),
+                None if all.contains(&Tok::Word("where".into())) => {
+                    return Err("a DELETE the driver cannot read removes rows it cannot name");
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// `None`: the text is not a `DELETE ... FROM table ... WHERE ...` this reader understands (the
 /// caller treats that as a delete that pins nothing).
 pub(crate) fn delete_scope(statement: &str) -> Option<DeleteScope> {
@@ -465,7 +502,11 @@ mod tests {
         assert!(!split("DESCRIBE TABLE t").pageable());
         assert!(split("DESCRIBE TABLE t").reads_only());
         assert!(split("DESC TABLE t").reads_only());
-        assert!(split("USE ks; SELECT * FROM t").reads_only());
+        assert!(split("USE ks").reads_only());
+        // A `USE` in a script moves the keyspace of the statements after it: not a plain read.
+        assert!(!split("USE ks; SELECT * FROM t").reads_only());
+        assert!(!split("SELECT * FROM t; USE ks").reads_only());
+        assert!(split("SELECT 1 FROM t; DESCRIBE TABLE t").reads_only());
         assert!(!split("SELECT * FROM t; INSERT INTO t (a) VALUES (1)").reads_only());
         assert!(!split("TRUNCATE t").reads_only());
         assert!(!split("BEGIN BATCH APPLY BATCH").reads_only());
@@ -502,6 +543,37 @@ mod tests {
         assert_eq!(target("USE Shop"), Some("shop".into()));
         assert_eq!(target("USE \"Shop\";"), Some("Shop".into()));
         assert_eq!(target("use \"a\"\"b\""), Some("a\"b".into()));
+    }
+
+    #[test]
+    fn a_delete_runs_in_the_keyspace_a_use_before_it_set() {
+        let targets = |sql: &str, session: Option<&str>| {
+            let script = split(sql);
+            delete_targets(sql, &script, session)
+                .unwrap()
+                .into_iter()
+                .map(|(keyspace, scope)| (keyspace, scope.table))
+                .collect::<Vec<_>>()
+        };
+        let at = |keyspace: Option<&str>, table: &str| (keyspace.map(str::to_owned), table.to_owned());
+        assert_eq!(targets("DELETE FROM t WHERE a = 1", Some("ks1")), [at(Some("ks1"), "t")]);
+        // The `USE` of the script wins over the session's keyspace, for what follows it only.
+        assert_eq!(
+            targets("DELETE FROM t WHERE a = 1; USE ks2; DELETE FROM t WHERE a = 1; USE \"Ks3\"; DELETE FROM u WHERE a = 1", Some("ks1")),
+            [at(Some("ks1"), "t"), at(Some("ks2"), "t"), at(Some("Ks3"), "u")]
+        );
+        // A table that names its keyspace is not moved by it.
+        assert_eq!(targets("USE ks2; DELETE FROM ks9.t WHERE a = 1", Some("ks1")), [at(Some("ks9"), "t")]);
+        // No keyspace known: none is guessed.
+        assert_eq!(targets("DELETE FROM t WHERE a = 1", None), [at(None, "t")]);
+        assert_eq!(targets("USE; DELETE FROM t WHERE a = 1", Some("ks1")), [at(None, "t")]);
+        // In a batch too, and a read in between is not a delete.
+        assert_eq!(
+            targets("USE ks2; SELECT * FROM t; BEGIN BATCH INSERT INTO t (a) VALUES (1); DELETE FROM t WHERE a = 2; APPLY BATCH", Some("ks1")),
+            [at(Some("ks2"), "t")]
+        );
+        let sql = "DELETE FROM WHERE a = 1";
+        assert!(delete_targets(sql, &split(sql), Some("ks")).is_err());
     }
 
     #[test]

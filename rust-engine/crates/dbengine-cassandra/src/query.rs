@@ -18,9 +18,11 @@
 //! * Dangerous statements need `payload.confirmed == true` (`query.confirmation_required`,
 //!   message = reason): the classifier's (`DROP`, `TRUNCATE`, `ALTER`, `GRANT`, `REVOKE`, `UPDATE`
 //!   or `DELETE` without `WHERE`), `CREATE KEYSPACE` and `CREATE ROLE`, and a `DELETE` whose
-//!   `WHERE` does not pin the whole primary key (it removes a partition, or a column of every row
-//!   in it); a batch is as dangerous as the statements in it.
-//! * `payload.read_only == true` runs only `SELECT`, `DESCRIBE` and `USE`: the lexer is exact
+//!   `WHERE` does not pin the whole primary key of its table, found in the keyspace the table names or
+//!   the one a `USE` before it in the script set, and any `DELETE` whose table is not found (it
+//!   removes a partition, or a column of every row in it); a batch is as dangerous as the statements in it.
+//! * `payload.read_only == true` runs only `SELECT` and `DESCRIBE` statements, or one `USE` (not among
+//!   others: it would move the keyspace of what follows): the lexer is exact
 //!   about CQL statements, so a write is refused before anything is sent
 //!   (`query.read_only_violation`).
 //! * `payload.run_to_end == true` runs the one statement as written, reads it to its end and
@@ -28,7 +30,7 @@
 //! * A write reports no affected rows (CQL says none): the page is a zero-column page with 0.
 
 use crate::cql::{self, Kind, Script};
-use crate::errors::{failure, Area};
+use crate::errors::{failure, Area, Failure};
 use crate::schema;
 use crate::types::{ColumnInfo, Decoder, Ty};
 use crate::{CassConnection, UserState, Waited, Watch, RUNTIME};
@@ -197,7 +199,7 @@ async fn run(
                 Outcome::Command
             }
             Kind::Select => read(connection, &watch, active, text, mode, take).await?,
-            _ => execute(connection, &watch, text, take).await?,
+            kind => execute(connection, &watch, text, take, *kind != Kind::Describe).await?,
         };
         if matches!(outcome, Outcome::Rows { .. }) {
             rows = Some(outcome);
@@ -253,6 +255,29 @@ fn timed_out() -> BackendError {
     .retryable()
 }
 
+/// The error of a statement that is not a plain read: when the node may have applied it
+/// (`unknown`), asking again could apply it twice, so it is never `retryable`.
+fn write_error(failed: Failure) -> BackendError {
+    let mut error = failed.error;
+    if failed.unknown {
+        error.retryable = false;
+    }
+    error
+}
+
+fn write_timed_out() -> BackendError {
+    let mut error = timed_out();
+    error.retryable = false;
+    error
+}
+
+/// Whether a `DELETE` pinning `pinned` removes more than one row of a table with `keys` as its
+/// primary key. No key columns (the table is not there, or not readable) cannot be told: it is
+/// asked about, never waved through.
+fn removes_more_than_a_row(keys: &[&str], pinned: &[String]) -> bool {
+    keys.is_empty() || !keys.iter().all(|key| pinned.iter().any(|name| name == key))
+}
+
 /// Why the script needs the user's confirmation, if it does.
 async fn danger(
     connection: &CassConnection,
@@ -266,40 +291,39 @@ async fn danger(
     }
     for statement in &script.statements {
         for part in &statement.parts {
-            let text = &sql[part.clone()];
-            if let Some(reason) = cql::extra_danger(text) {
+            if let Some(reason) = cql::extra_danger(&sql[part.clone()]) {
                 return Ok(Some(reason.to_owned()));
             }
-            let all = cql::tokens(text);
-            let tokens = cql::without_batch_header(&all);
-            if tokens.first() != Some(&cql::Tok::Word("delete".into())) {
-                continue;
-            }
-            let Some(scope) = cql::delete_scope(text) else {
-                if tokens.contains(&cql::Tok::Word("where".into())) {
-                    return Ok(Some("a DELETE the driver cannot read removes rows it cannot name".to_owned()));
-                }
-                continue;
-            };
-            let keyspace = scope.keyspace.clone().or_else(|| active.borrow().keyspace.clone());
-            let Some(keyspace) = keyspace else { continue };
-            let columns = match watch.wait(schema::columns(&connection.session, &keyspace, &scope.table)).await {
-                Waited::Done(Ok(columns)) => columns,
-                Waited::Done(Err(error)) => return Err(error.into_backend(Area::Query)),
-                Waited::Cancelled => return Err(Area::Query.cancelled()),
-                Waited::TimedOut => return Err(timed_out()),
-            };
-            // A table the server does not know: its own error is the answer.
-            let pinned_all = columns
-                .iter()
-                .filter(|column| column.kind.is_key())
-                .all(|column| scope.pinned.contains(&column.name));
-            if !columns.is_empty() && !pinned_all {
-                return Ok(Some(
-                    "this DELETE does not name the whole primary key: it removes a partition, a range of rows, or a column of many rows"
-                        .to_owned(),
-                ));
-            }
+        }
+    }
+    let session = active.borrow().keyspace.clone();
+    let targets = match cql::delete_targets(sql, script, session.as_deref()) {
+        Ok(targets) => targets,
+        Err(reason) => return Ok(Some(reason.to_owned())),
+    };
+    for (keyspace, scope) in targets {
+        let Some(keyspace) = keyspace else {
+            return Ok(Some(
+                "this DELETE names no keyspace and the session has none: the driver cannot tell which table it removes from"
+                    .to_owned(),
+            ));
+        };
+        let columns = match watch.wait(schema::columns(&connection.session, &keyspace, &scope.table)).await {
+            Waited::Done(Ok(columns)) => columns,
+            Waited::Done(Err(error)) => return Err(error.into_backend(Area::Query)),
+            Waited::Cancelled => return Err(Area::Query.cancelled()),
+            Waited::TimedOut => return Err(timed_out()),
+        };
+        let keys: Vec<&str> = columns
+            .iter()
+            .filter(|column| column.kind.is_key())
+            .map(|column| column.name.as_str())
+            .collect();
+        if removes_more_than_a_row(&keys, &scope.pinned) {
+            return Ok(Some(
+                "this DELETE does not name the whole primary key of its table (or the driver cannot find the table's key): it may remove a partition, a range of rows, or a column of many rows"
+                    .to_owned(),
+            ));
         }
     }
     Ok(None)
@@ -523,6 +547,7 @@ async fn execute(
     watch: &Watch<'_>,
     text: &str,
     take: usize,
+    write: bool,
 ) -> Result<Outcome, BackendError> {
     match watch
         .wait(connection.session.query_unpaged(Statement::new(text), &[]))
@@ -539,19 +564,49 @@ async fn execute(
             decode(&mut decoder, &rows, take)?;
             finish(decoder, false)
         }
-        Waited::Done(Err(error)) => Err(failure(Area::Query, &error).error),
+        Waited::Done(Err(error)) => {
+            let failed = failure(Area::Query, &error);
+            Err(if write { write_error(failed) } else { failed.error })
+        }
         // The statement was sent: CQL has no way to take it back, so a write may have been applied.
         Waited::Cancelled => Err(BackendError::with_code(
             codes::QUERY_CANCELLED,
             "operation cancelled; the statement had been sent and the server may still apply it",
         )),
-        Waited::TimedOut => Err(timed_out()),
+        Waited::TimedOut => Err(if write { write_timed_out() } else { timed_out() }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_may_have_been_applied_is_not_retryable() {
+        let timeout = || failure(Area::Query, &scylla::errors::ExecutionError::RequestTimeout(std::time::Duration::from_secs(1)));
+        // A read that timed out is asked again freely; a write is not.
+        assert!(timeout().error.retryable);
+        let error = write_error(timeout());
+        assert_eq!(error.code.as_deref(), Some("query.timeout"));
+        assert!(!error.retryable);
+        assert!(!write_timed_out().retryable && timed_out().retryable);
+        assert_eq!(write_timed_out().code.as_deref(), Some("query.timeout"));
+        // A refusal that applied nothing keeps what it was.
+        let unavailable = failure(Area::Query, &scylla::errors::ExecutionError::EmptyPlan);
+        assert!(!unavailable.unknown && write_error(unavailable).retryable);
+    }
+
+    #[test]
+    fn a_delete_that_does_not_pin_every_key_column_asks_first() {
+        let pinned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        assert!(!removes_more_than_a_row(&["a", "b"], &pinned(&["b", "a"])));
+        assert!(!removes_more_than_a_row(&["a"], &pinned(&["a", "x"])));
+        assert!(removes_more_than_a_row(&["a", "b"], &pinned(&["a"])));
+        assert!(removes_more_than_a_row(&["a"], &pinned(&[])));
+        // No key columns found (an unknown table, or one the driver cannot read): never waved through.
+        assert!(removes_more_than_a_row(&[], &pinned(&["a"])));
+        assert!(removes_more_than_a_row(&[], &pinned(&[])));
+    }
 
     #[test]
     fn pages_default_and_cap() {

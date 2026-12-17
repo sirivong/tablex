@@ -28,7 +28,11 @@
 //! * Mutations: `mutation`. CQL writes are upserts: a change by key is checked against the table
 //!   first, so an insert never overwrites a row and an update never creates one. `batch` is
 //!   validated up front but **not atomic** (see there).
-//! * Not supported: transactions (CQL has none), `create_database` (a keyspace needs a replication
+//! * Writes carry a timestamp the client makes (`MonotonicTimestampGenerator`, one per connection),
+//!   so two writes of one connection are ordered whichever coordinators take them.
+//! * Not supported: transactions (CQL has none; Cassandra 6's `BEGIN TRANSACTION ... COMMIT
+//!   TRANSACTION` is cut at its `;` like any script and its statements run one by one, not as one
+//!   transaction), `create_database` (a keyspace needs a replication
 //!   strategy: a statement), tracing, counters and collections as editable cells.
 
 mod config;
@@ -55,6 +59,7 @@ use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::policies::address_translator::{AddressTranslator, UntranslatedPeer};
+use scylla::policies::timestamp_generator::MonotonicTimestampGenerator;
 use std::cell::RefCell;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -278,6 +283,10 @@ async fn open(config: &Config) -> Result<Session, BackendError> {
         .connection_timeout(config.connect_timeout)
         // The catalog is read by the driver's own queries: the client library's copy is not used.
         .fetch_schema_metadata(false)
+        // The client stamps every write, strictly rising: with the server's clock a write can get an
+        // older stamp than the one before it when two coordinators' clocks differ (a delete then an
+        // insert of one key would lose the insert).
+        .timestamp_generator(Arc::new(MonotonicTimestampGenerator::new()))
         .tcp_nodelay(true);
     if let Some(keyspace) = &config.keyspace {
         builder = builder.use_keyspace(keyspace, true);
