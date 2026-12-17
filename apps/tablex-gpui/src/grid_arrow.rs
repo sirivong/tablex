@@ -160,6 +160,13 @@ impl ArrowGridSource {
     /// Records the type names the driver reported for the page's columns.
     pub fn with_driver_types(mut self, types: impl IntoIterator<Item = String>) -> Self {
         self.driver_types = types.into_iter().collect();
+        // A driver that puts no native type in its Arrow schema still says a column cannot be written back from its text
+        // (`set<text> (read-only)`: Cassandra, Trino): that label is the column's native type, which the editing reads.
+        for (native, driver) in self.native_types.iter_mut().zip(&self.driver_types) {
+            if native.is_none() && driver.trim_end().ends_with("(read-only)") {
+                *native = Some(driver.clone());
+            }
+        }
         self
     }
 
@@ -1426,6 +1433,24 @@ pub(crate) mod tests {
         assert_eq!(grid.column_name(0), Some("id"));
         assert_eq!(grid.column_name(1), Some("name"));
         assert_eq!(grid.column_name(2), None);
+    }
+
+    #[test]
+    fn a_read_only_label_the_driver_reports_is_the_native_type_of_a_column_that_has_none() {
+        let native = std::collections::HashMap::from([(NATIVE_TYPE_METADATA_KEY.to_owned(), "bigint".to_owned())]);
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(native),
+            Field::new("tags", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int64Array::from(vec![1])) as arrow_array::ArrayRef, Arc::new(StringArray::from(vec!["[1]"])), Arc::new(StringArray::from(vec!["a"]))],
+        )
+        .unwrap();
+        let grid = crate::grid::GridState::new(ArrowGridSource::new(vec![Arc::new(batch)]).with_driver_types(["bigint (read-only)", "set<int> (read-only)", "text"].map(str::to_owned)));
+        // The driver's own native type stays; the label fills the gap; a type with no label is no native type.
+        assert_eq!((grid.native_type(0), grid.native_type(1), grid.native_type(2)), (Some("bigint"), Some("set<int> (read-only)"), None));
     }
 
     #[test]
