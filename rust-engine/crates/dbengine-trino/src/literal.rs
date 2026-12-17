@@ -152,7 +152,11 @@ fn timestamp_parts(
     zoned: bool,
 ) -> Result<(String, Option<String>), BackendError> {
     let text = text.trim();
-    let normalised = text.replacen('T', " ", 1);
+    // Only the separator after the date (`2020-01-01T12:..`) is a `T`: the one of `UTC` is not.
+    let normalised = match text.as_bytes().get(10) {
+        Some(b'T') => format!("{} {}", &text[..10], &text[11..]),
+        _ => text.to_owned(),
+    };
     let mut parts = normalised.splitn(2, ' ');
     let (date, rest) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
     let clock_length = rest
@@ -164,11 +168,14 @@ fn timestamp_parts(
     if parse_date(date).is_none() {
         return Err(invalid(column, format_args!("`{text}` is not a date and time ({shape})")));
     }
-    let Some((_, nanos)) = parse_time(clock) else {
+    if parse_time(clock).is_none() {
         return Err(invalid(column, format_args!("`{text}` is not a date and time ({shape})")));
-    };
-    let digits = clock.split_once('.').map_or(0, |(_, fraction)| fraction.len());
-    if digits > usize::from(precision) && nanos != 0 || digits > 9 {
+    }
+    let fraction = clock.split_once('.').map_or("", |(_, fraction)| fraction);
+    // Digits past the column's precision are fine when they are zeros (`.500` in a `timestamp(1)`:
+    // the grid shows a value with its server-side padding).
+    let extra = fraction.get(usize::from(precision)..).unwrap_or_default();
+    if extra.bytes().any(|digit| digit != b'0') || fraction.len() > 9 {
         return Err(invalid(
             column,
             format_args!("`{text}` has more fraction digits than the column keeps ({precision})"),
@@ -463,6 +470,46 @@ mod tests {
         assert_eq!(code(write("timestamp(3)", json!("2020-01-01 12:34:56.7891"))), "mutation.invalid_value");
         assert_eq!(code(write("timestamp(3)", json!("2020-01-01 12:34:56 UTC"))), "mutation.invalid_value");
         assert_eq!(code(write("timestamp(3)", json!("2020-13-01 12:34:56"))), "mutation.invalid_value");
+    }
+
+    #[test]
+    fn only_the_separator_after_the_date_is_a_t() {
+        // The `T` of `UTC` is not the date and time separator: the zone is read as written.
+        let ty = "timestamp(3) with time zone";
+        for zone in ["UTC", "GMT", "UT", "Z"] {
+            assert_eq!(
+                write(ty, json!(format!("2020-01-01 12:34:56 {zone}"))).unwrap(),
+                "CAST(TIMESTAMP '2020-01-01 12:34:56 +00:00' AS timestamp(3) with time zone)",
+                "{zone}"
+            );
+        }
+        assert_eq!(
+            write(ty, json!("2020-01-01T12:34:56 UTC")).unwrap(),
+            "CAST(TIMESTAMP '2020-01-01 12:34:56 +00:00' AS timestamp(3) with time zone)"
+        );
+        // Without a zone column, a zone is still refused (not mangled into another error).
+        let error = write("timestamp(3)", json!("2020-01-01 12:34:56 UTC")).unwrap_err();
+        assert!(error.message.contains("has a time zone"), "{}", error.message);
+    }
+
+    #[test]
+    fn fraction_digits_past_the_precision_are_fine_when_they_are_zeros() {
+        // What the grid shows for a `timestamp(p)` carries the server's padding.
+        for (ty, text, literal) in [
+            ("timestamp(1)", "2020-01-01 12:34:56.500", "2020-01-01 12:34:56.500"),
+            ("timestamp(4)", "2020-01-01 12:34:56.123400", "2020-01-01 12:34:56.123400"),
+            ("timestamp(7)", "2020-01-01 12:34:56.123456700", "2020-01-01 12:34:56.123456700"),
+        ] {
+            let expected = format!("CAST(TIMESTAMP '{literal}' AS {ty})");
+            assert_eq!(write(ty, json!(text)).unwrap(), expected);
+            let key = bind("c", &Ty::parse(ty), &json!(text), Role::Key).unwrap();
+            assert_eq!(key.sql, expected);
+        }
+        // A digit that is not a zero would be lost.
+        assert_eq!(code(write("timestamp(1)", json!("2020-01-01 12:34:56.501"))), "mutation.invalid_value");
+        assert_eq!(code(write("timestamp(4)", json!("2020-01-01 12:34:56.123450"))), "mutation.invalid_value");
+        assert_eq!(code(write("timestamp(9)", json!("2020-01-01 12:34:56.1234567890"))), "mutation.invalid_value");
+        assert_eq!(code(write("timestamp(9)", json!("2020-01-01 12:34:56.0000000000"))), "mutation.invalid_value");
     }
 
     #[test]
