@@ -1,0 +1,56 @@
+-- server: Trino 484
+-- statement: EXPLAIN (FORMAT JSON) SELECT orderkey, totalprice FROM tpch.tiny.orders WHERE orderkey = 7
+{
+  "0" : {
+    "id" : "6",
+    "name" : "Output",
+    "descriptor" : {
+      "columnNames" : "[orderkey, totalprice]"
+    },
+    "outputs" : [ {
+      "type" : "bigint",
+      "name" : "orderkey"
+    }, {
+      "type" : "double",
+      "name" : "totalprice"
+    } ],
+    "details" : [ ],
+    "estimates" : [ {
+      "outputRowCount" : 1.0,
+      "outputSizeInBytes" : 18.0,
+      "cpuCost" : 0.0,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    } ],
+    "children" : [ {
+      "id" : "1",
+      "name" : "ScanFilter",
+      "descriptor" : {
+        "table" : "tpch:tiny:orders",
+        "filterPredicate" : "(orderkey = bigint '7')"
+      },
+      "outputs" : [ {
+        "type" : "bigint",
+        "name" : "orderkey"
+      }, {
+        "type" : "double",
+        "name" : "totalprice"
+      } ],
+      "details" : [ "orderkey := tpch:orderkey", "totalprice := tpch:totalprice", "tpch:orderstatus", "    :: [[F], [O], [P]]" ],
+      "estimates" : [ {
+        "outputRowCount" : 15000.0,
+        "outputSizeInBytes" : 270000.0,
+        "cpuCost" : 270000.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      }, {
+        "outputRowCount" : 1.0,
+        "outputSizeInBytes" : 18.0,
+        "cpuCost" : 270000.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ ]
+    } ]
+  }
+}

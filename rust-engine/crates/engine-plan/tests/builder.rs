@@ -351,3 +351,12 @@ fn firebird_asks_the_driver_for_the_plan_of_the_statement_itself() {
     assert_eq!(err(D::Firebird, M::Estimate, " ; ", true), E::EmptyStatement);
     assert_eq!(err(D::Firebird, M::Estimate, "explain select 1", true), E::AlreadyExplain("EXPLAIN".into()));
 }
+
+#[test]
+fn trino_wraps_the_statement_in_explain_json_and_has_no_analyze() {
+    let statement = explain_sql(D::Trino, M::Estimate, "  select * from tpch.tiny.nation where name = ';' ;  ", true).unwrap();
+    assert_eq!((statement.sql.as_str(), statement.format), ("EXPLAIN (FORMAT JSON) select * from tpch.tiny.nation where name = ';'", PlanFormat::Json));
+    assert_eq!(err(D::Trino, M::Analyze, "select 1", true), E::AnalyzeUnsupported(D::Trino));
+    assert_eq!(err(D::Trino, M::Estimate, "select 1; select 2", true), E::MultipleStatements);
+    assert_eq!(err(D::Trino, M::Estimate, "explain select 1", true), E::AlreadyExplain("EXPLAIN".into()));
+}

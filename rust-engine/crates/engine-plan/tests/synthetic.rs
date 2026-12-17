@@ -611,3 +611,18 @@ fn parallel_edge_cases() {
     let json = pg(r#"{"Node Type": "Gather", "Plans": [{"Node Type": "Seq Scan", "Actual Loops": 4, "Actual Total Time": 5}]}"#);
     assert_eq!(parse(D::Postgres, M::Analyze, &json).unwrap().nodes[1].actual_time_ms, Some(20.0));
 }
+
+#[test]
+fn a_trino_plan_with_fragments_that_name_each_other_or_nothing_is_still_a_tree() {
+    // Fragment 0 names itself and 1, 1 names itself, 0 and a fragment that is not there: each fragment is shown once.
+    let plan = parse(
+        D::Trino,
+        M::Estimate,
+        r#"{"0":{"name":"RemoteSource","descriptor":{"sourceFragmentIds":"[0, 1]"},"children":[]},"1":{"name":"RemoteSource","descriptor":{"sourceFragmentIds":"[1,0,9]"},"children":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(plan.nodes.iter().map(|node| (node.operation.as_str(), node.depth)).collect::<Vec<_>>(), [("RemoteSource", 0), ("RemoteSource", 1)]);
+    // A single tree with no fragments, and text that is not a plan.
+    assert_eq!(parse(D::Trino, M::Estimate, r#"{"name":"Output","children":[]}"#).unwrap().nodes.len(), 1);
+    assert!(parse(D::Trino, M::Estimate, "[]").is_err() && parse(D::Trino, M::Estimate, "{}").is_err() && parse(D::Trino, M::Estimate, "Fragment 0").is_err());
+}

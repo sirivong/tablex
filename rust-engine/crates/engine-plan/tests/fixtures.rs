@@ -29,6 +29,7 @@ fn all_fixtures() -> Vec<(D, M, String)> {
         (D::Oracle, "oracle"),
         (D::Db2, "db2"),
         (D::Firebird, "firebird"),
+        (D::Trino, "trino"),
     ] {
         let path = format!("{}/tests/fixtures/{dir}", env!("CARGO_MANIFEST_DIR"));
         for entry in std::fs::read_dir(path).unwrap() {
@@ -44,7 +45,7 @@ fn all_fixtures() -> Vec<(D, M, String)> {
 #[test]
 fn every_fixture_has_a_header_and_parses() {
     let fixtures = all_fixtures();
-    assert_eq!(fixtures.len(), 49);
+    assert_eq!(fixtures.len(), 52);
     for (d, m, path) in fixtures {
         let full = format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(full).unwrap();
@@ -109,6 +110,9 @@ fn node_counts_and_roots() {
         ("firebird/window_estimate.txt", M::Estimate, D::Firebird, 9, "Select Expression"),
         ("firebird/union_estimate.txt", M::Estimate, D::Firebird, 5, "Select Expression"),
         ("firebird/legacy_join_estimate.txt", M::Estimate, D::Firebird, 23, "PLAN"),
+        ("trino/join_estimate.json", M::Estimate, D::Trino, 19, "Output"),
+        ("trino/union_estimate.json", M::Estimate, D::Trino, 11, "Output"),
+        ("trino/scan_estimate.json", M::Estimate, D::Trino, 2, "Output"),
     ];
     for (path, mode, dialect, count, root) in expected {
         let plan = parse_fixture(dialect, mode, path);
@@ -466,6 +470,32 @@ fn firebird_values() {
     assert!(legacy.nodes.iter().any(|node| node.operation == "INDEX" && node.object.as_deref() == Some("O")));
     // No Analyze on Firebird.
     assert!(matches!(Plan::parse(D::Firebird, M::Analyze, &PlanRows::default()), Err(engine_plan::ExplainError::AnalyzeUnsupported(D::Firebird))));
+}
+
+#[test]
+fn trino_values() {
+    let join = parse_fixture(D::Trino, M::Estimate, "trino/join_estimate.json");
+    // The tables of the scans, and the join's own words.
+    let scan = find(&join, "ScanFilterProject", Some("tpch:tiny:nation"));
+    approx(scan.est_rows, 18.75);
+    assert_eq!(scan.detail.as_deref(), Some("filterPredicate: (bigint '1' < regionkey)"));
+    assert!(scan.props.iter().any(|(key, value)| key == "details" && value.contains("regionkey := tpch:regionkey")));
+    assert!(scan.props.iter().any(|(key, value)| key == "outputs" && value == "nationkey bigint, name varchar(25)"));
+    assert!(find(&join, "InnerJoin", None).detail.as_deref().is_some_and(|detail| detail.contains("criteria: (nationkey_2 = nationkey)") && detail.contains("distribution: REPLICATED")));
+    // A fragment hangs below the `RemoteSource` that reads it, once, and says which fragment it is.
+    let fragments: Vec<_> = join.nodes.iter().filter_map(|node| node.props.iter().find(|(key, _)| key == "fragment")).map(|(_, value)| value.as_str()).collect();
+    assert_eq!(fragments, ["1", "2", "3"]);
+    for (index, node) in join.nodes.iter().enumerate() {
+        if node.props.iter().any(|(key, _)| key == "fragment") {
+            assert_eq!(join.nodes[node.parent.unwrap()].operation, "RemoteSource", "node {index}");
+        }
+    }
+    // No `NaN` costs, no totals Trino does not give, no `Analyze`.
+    assert!(join.nodes.iter().flat_map(|node| &node.props).all(|(_, value)| value != "NaN"));
+    assert!(join.total_cost.is_none() && join.warnings.is_empty());
+    let union = parse_fixture(D::Trino, M::Estimate, "trino/union_estimate.json");
+    assert!(union.nodes.iter().any(|node| node.object.as_deref() == Some("tpch:tiny:region")));
+    assert!(matches!(Plan::parse(D::Trino, M::Analyze, &PlanRows::default()), Err(engine_plan::ExplainError::AnalyzeUnsupported(D::Trino))));
 }
 
 /// openGauss (a PostgreSQL 9.2 fork) prints its run time as `Total Runtime`: the plan reads it as the execution time, not as a property.

@@ -56,6 +56,9 @@ pub enum ExplainDialect {
     /// Firebird: the server has no `EXPLAIN` statement. The plan is the driver's `describe_object` `{"kind": "plan", "sql": ..}`
     /// (`legacy`, `explained` and `truncated`), see [`PlanFormat::Describe`].
     Firebird,
+    /// Trino: `EXPLAIN (FORMAT JSON)`, the distributed plan as one tree (its fragments joined at their `RemoteSource`s). No
+    /// `Analyze`: `EXPLAIN ANALYZE` answers text only.
+    Trino,
 }
 
 impl ExplainDialect {
@@ -71,6 +74,7 @@ impl ExplainDialect {
             Self::Oracle => "Oracle",
             Self::Db2 => "Db2",
             Self::Firebird => "Firebird",
+            Self::Trino => "Trino",
         }
     }
 
@@ -89,6 +93,7 @@ impl ExplainDialect {
             Self::Oracle => SqlLexOptions::oracle(),
             Self::Db2 => SqlLexOptions::db2(),
             Self::Firebird => SqlLexOptions::firebird(),
+            Self::Trino => SqlLexOptions::trino(),
         }
     }
 

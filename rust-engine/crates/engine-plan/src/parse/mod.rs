@@ -8,6 +8,7 @@ pub(crate) mod mysql_tree;
 pub(crate) mod oracle;
 pub(crate) mod postgres;
 pub(crate) mod sqlite;
+pub(crate) mod trino;
 
 use serde_json::Value;
 

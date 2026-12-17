@@ -1,0 +1,218 @@
+-- server: Trino 484
+-- statement: EXPLAIN (FORMAT JSON) SELECT name FROM tpch.tiny.nation WHERE regionkey = 1 UNION SELECT name FROM tpch.tiny.region
+{
+  "0" : {
+    "id" : "13",
+    "name" : "Output",
+    "descriptor" : {
+      "columnNames" : "[name]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name"
+    } ],
+    "details" : [ ],
+    "estimates" : [ {
+      "outputRowCount" : 5.0,
+      "outputSizeInBytes" : 59.7,
+      "cpuCost" : 0.0,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    } ],
+    "children" : [ {
+      "id" : "10",
+      "name" : "Aggregate",
+      "descriptor" : {
+        "type" : "FINAL",
+        "keys" : "[name]"
+      },
+      "outputs" : [ {
+        "type" : "varchar(25)",
+        "name" : "name"
+      } ],
+      "details" : [ ],
+      "estimates" : [ {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 59.7,
+        "cpuCost" : 119.4,
+        "memoryCost" : 59.7,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ {
+        "id" : "329",
+        "name" : "LocalExchange",
+        "descriptor" : {
+          "partitioning" : "HASH",
+          "isReplicateNullsAndAny" : "",
+          "arguments" : "[name::varchar(25)]"
+        },
+        "outputs" : [ {
+          "type" : "varchar(25)",
+          "name" : "name"
+        } ],
+        "details" : [ ],
+        "estimates" : [ {
+          "outputRowCount" : 10.0,
+          "outputSizeInBytes" : 119.4,
+          "cpuCost" : 119.4,
+          "memoryCost" : 0.0,
+          "networkCost" : 0.0
+        } ],
+        "children" : [ {
+          "id" : "326",
+          "name" : "Project",
+          "descriptor" : { },
+          "outputs" : [ {
+            "type" : "varchar(25)",
+            "name" : "name"
+          } ],
+          "details" : [ "name := name_0" ],
+          "estimates" : [ {
+            "outputRowCount" : 5.0,
+            "outputSizeInBytes" : 60.4,
+            "cpuCost" : 60.4,
+            "memoryCost" : 0.0,
+            "networkCost" : 0.0
+          } ],
+          "children" : [ {
+            "id" : "338",
+            "name" : "RemoteSource",
+            "descriptor" : {
+              "sourceFragmentIds" : "[1]"
+            },
+            "outputs" : [ {
+              "type" : "varchar(25)",
+              "name" : "name_0"
+            } ],
+            "details" : [ ],
+            "estimates" : [ ],
+            "children" : [ ]
+          } ]
+        }, {
+          "id" : "328",
+          "name" : "Project",
+          "descriptor" : { },
+          "outputs" : [ {
+            "type" : "varchar(25)",
+            "name" : "name"
+          } ],
+          "details" : [ "name := name_3" ],
+          "estimates" : [ {
+            "outputRowCount" : 5.0,
+            "outputSizeInBytes" : 59.0,
+            "cpuCost" : 59.0,
+            "memoryCost" : 0.0,
+            "networkCost" : 0.0
+          } ],
+          "children" : [ {
+            "id" : "344",
+            "name" : "RemoteSource",
+            "descriptor" : {
+              "sourceFragmentIds" : "[2]"
+            },
+            "outputs" : [ {
+              "type" : "varchar(25)",
+              "name" : "name_3"
+            } ],
+            "details" : [ ],
+            "estimates" : [ ],
+            "children" : [ ]
+          } ]
+        } ]
+      } ]
+    } ]
+  },
+  "1" : {
+    "id" : "336",
+    "name" : "Aggregate",
+    "descriptor" : {
+      "type" : "PARTIAL",
+      "keys" : "[name_0]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name_0"
+    } ],
+    "details" : [ ],
+    "estimates" : [ {
+      "outputRowCount" : 5.0,
+      "outputSizeInBytes" : 60.4,
+      "cpuCost" : "NaN",
+      "memoryCost" : "NaN",
+      "networkCost" : "NaN"
+    } ],
+    "children" : [ {
+      "id" : "4",
+      "name" : "ScanFilterProject",
+      "descriptor" : {
+        "table" : "tpch:tiny:nation",
+        "filterPredicate" : "(regionkey = bigint '1')"
+      },
+      "outputs" : [ {
+        "type" : "varchar(25)",
+        "name" : "name_0"
+      } ],
+      "details" : [ "regionkey := tpch:regionkey", "name_0 := tpch:name" ],
+      "estimates" : [ {
+        "outputRowCount" : 25.0,
+        "outputSizeInBytes" : 302.0,
+        "cpuCost" : 527.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      }, {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 60.4,
+        "cpuCost" : 527.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      }, {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 60.4,
+        "cpuCost" : 60.4,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ ]
+    } ]
+  },
+  "2" : {
+    "id" : "342",
+    "name" : "Aggregate",
+    "descriptor" : {
+      "type" : "PARTIAL",
+      "keys" : "[name_3]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name_3"
+    } ],
+    "details" : [ ],
+    "estimates" : [ {
+      "outputRowCount" : 5.0,
+      "outputSizeInBytes" : 59.0,
+      "cpuCost" : "NaN",
+      "memoryCost" : "NaN",
+      "networkCost" : "NaN"
+    } ],
+    "children" : [ {
+      "id" : "5",
+      "name" : "TableScan",
+      "descriptor" : {
+        "table" : "tpch:tiny:region"
+      },
+      "outputs" : [ {
+        "type" : "varchar(25)",
+        "name" : "name_3"
+      } ],
+      "details" : [ "name_3 := tpch:name" ],
+      "estimates" : [ {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 59.0,
+        "cpuCost" : 59.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ ]
+    } ]
+  }
+}

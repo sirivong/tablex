@@ -1,0 +1,444 @@
+-- server: Trino 484
+-- statement: EXPLAIN (FORMAT JSON) SELECT n.name, count(*) c FROM tpch.tiny.nation n JOIN tpch.tiny.customer c ON c.nationkey = n.nationkey WHERE n.regionkey > 1 GROUP BY n.name ORDER BY c DESC LIMIT 5
+{
+  "0" : {
+    "id" : "20",
+    "name" : "Output",
+    "descriptor" : {
+      "columnNames" : "[name, c]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name"
+    }, {
+      "type" : "bigint",
+      "name" : "count"
+    } ],
+    "details" : [ "c := count" ],
+    "estimates" : [ {
+      "outputRowCount" : 5.0,
+      "outputSizeInBytes" : 105.4,
+      "cpuCost" : 0.0,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    } ],
+    "children" : [ {
+      "id" : "318",
+      "name" : "TopN",
+      "descriptor" : {
+        "count" : "5",
+        "orderBy" : "[count DESC NULLS LAST]"
+      },
+      "outputs" : [ {
+        "type" : "varchar(25)",
+        "name" : "name"
+      }, {
+        "type" : "bigint",
+        "name" : "count"
+      } ],
+      "details" : [ ],
+      "estimates" : [ {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 105.4,
+        "cpuCost" : "NaN",
+        "memoryCost" : "NaN",
+        "networkCost" : "NaN"
+      } ],
+      "children" : [ {
+        "id" : "463",
+        "name" : "LocalExchange",
+        "descriptor" : {
+          "partitioning" : "SINGLE",
+          "isReplicateNullsAndAny" : "",
+          "arguments" : "[]"
+        },
+        "outputs" : [ {
+          "type" : "varchar(25)",
+          "name" : "name"
+        }, {
+          "type" : "bigint",
+          "name" : "count"
+        } ],
+        "details" : [ ],
+        "estimates" : [ {
+          "outputRowCount" : 5.0,
+          "outputSizeInBytes" : 105.4,
+          "cpuCost" : 0.0,
+          "memoryCost" : 0.0,
+          "networkCost" : 0.0
+        } ],
+        "children" : [ {
+          "id" : "363",
+          "name" : "RemoteSource",
+          "descriptor" : {
+            "sourceFragmentIds" : "[1]"
+          },
+          "outputs" : [ {
+            "type" : "varchar(25)",
+            "name" : "name"
+          }, {
+            "type" : "bigint",
+            "name" : "count"
+          } ],
+          "details" : [ ],
+          "estimates" : [ ],
+          "children" : [ ]
+        } ]
+      } ]
+    } ]
+  },
+  "1" : {
+    "id" : "481",
+    "name" : "TopNPartial",
+    "descriptor" : {
+      "count" : "5",
+      "orderBy" : "[count DESC NULLS LAST]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name"
+    }, {
+      "type" : "bigint",
+      "name" : "count"
+    } ],
+    "details" : [ ],
+    "estimates" : [ {
+      "outputRowCount" : 5.0,
+      "outputSizeInBytes" : 105.4,
+      "cpuCost" : "NaN",
+      "memoryCost" : "NaN",
+      "networkCost" : "NaN"
+    } ],
+    "children" : [ {
+      "id" : "482",
+      "name" : "LocalExchange",
+      "descriptor" : {
+        "partitioning" : "SINGLE",
+        "isReplicateNullsAndAny" : "",
+        "arguments" : "[]"
+      },
+      "outputs" : [ {
+        "type" : "varchar(25)",
+        "name" : "name"
+      }, {
+        "type" : "bigint",
+        "name" : "count"
+      } ],
+      "details" : [ ],
+      "estimates" : [ {
+        "outputRowCount" : 5.0,
+        "outputSizeInBytes" : 105.4,
+        "cpuCost" : 0.0,
+        "memoryCost" : 0.0,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ {
+        "id" : "479",
+        "name" : "TopNPartial",
+        "descriptor" : {
+          "count" : "5",
+          "orderBy" : "[count DESC NULLS LAST]"
+        },
+        "outputs" : [ {
+          "type" : "varchar(25)",
+          "name" : "name"
+        }, {
+          "type" : "bigint",
+          "name" : "count"
+        } ],
+        "details" : [ ],
+        "estimates" : [ {
+          "outputRowCount" : 5.0,
+          "outputSizeInBytes" : 105.4,
+          "cpuCost" : "NaN",
+          "memoryCost" : "NaN",
+          "networkCost" : "NaN"
+        } ],
+        "children" : [ {
+          "id" : "480",
+          "name" : "LocalExchange",
+          "descriptor" : {
+            "partitioning" : "ROUND_ROBIN",
+            "isReplicateNullsAndAny" : "",
+            "arguments" : "[]"
+          },
+          "outputs" : [ {
+            "type" : "varchar(25)",
+            "name" : "name"
+          }, {
+            "type" : "bigint",
+            "name" : "count"
+          } ],
+          "details" : [ ],
+          "estimates" : [ {
+            "outputRowCount" : 5.0,
+            "outputSizeInBytes" : 105.4,
+            "cpuCost" : 105.4,
+            "memoryCost" : 0.0,
+            "networkCost" : 0.0
+          } ],
+          "children" : [ {
+            "id" : "317",
+            "name" : "TopNPartial",
+            "descriptor" : {
+              "count" : "5",
+              "orderBy" : "[count DESC NULLS LAST]"
+            },
+            "outputs" : [ {
+              "type" : "varchar(25)",
+              "name" : "name"
+            }, {
+              "type" : "bigint",
+              "name" : "count"
+            } ],
+            "details" : [ ],
+            "estimates" : [ {
+              "outputRowCount" : 5.0,
+              "outputSizeInBytes" : 105.4,
+              "cpuCost" : "NaN",
+              "memoryCost" : "NaN",
+              "networkCost" : "NaN"
+            } ],
+            "children" : [ {
+              "id" : "11",
+              "name" : "Aggregate",
+              "descriptor" : {
+                "type" : "FINAL",
+                "keys" : "[name]"
+              },
+              "outputs" : [ {
+                "type" : "varchar(25)",
+                "name" : "name"
+              }, {
+                "type" : "bigint",
+                "name" : "count"
+              } ],
+              "details" : [ "count := count(count_4)" ],
+              "estimates" : [ {
+                "outputRowCount" : 18.75,
+                "outputSizeInBytes" : 395.25,
+                "cpuCost" : 23715.0,
+                "memoryCost" : 395.25,
+                "networkCost" : 0.0
+              } ],
+              "children" : [ {
+                "id" : "516",
+                "name" : "LocalExchange",
+                "descriptor" : {
+                  "partitioning" : "HASH",
+                  "isReplicateNullsAndAny" : "",
+                  "arguments" : "[name::varchar(25)]"
+                },
+                "outputs" : [ {
+                  "type" : "varchar(25)",
+                  "name" : "name"
+                }, {
+                  "type" : "bigint",
+                  "name" : "count_4"
+                } ],
+                "details" : [ ],
+                "estimates" : [ {
+                  "outputRowCount" : 1125.0,
+                  "outputSizeInBytes" : 23715.0,
+                  "cpuCost" : 23715.0,
+                  "memoryCost" : 0.0,
+                  "networkCost" : 0.0
+                } ],
+                "children" : [ {
+                  "id" : "522",
+                  "name" : "RemoteSource",
+                  "descriptor" : {
+                    "sourceFragmentIds" : "[2]"
+                  },
+                  "outputs" : [ {
+                    "type" : "varchar(25)",
+                    "name" : "name"
+                  }, {
+                    "type" : "bigint",
+                    "name" : "count_4"
+                  } ],
+                  "details" : [ ],
+                  "estimates" : [ ],
+                  "children" : [ ]
+                } ]
+              } ]
+            } ]
+          } ]
+        } ]
+      } ]
+    } ]
+  },
+  "2" : {
+    "id" : "527",
+    "name" : "Aggregate",
+    "descriptor" : {
+      "type" : "INTERMEDIATE",
+      "keys" : "[name]"
+    },
+    "outputs" : [ {
+      "type" : "varchar(25)",
+      "name" : "name"
+    }, {
+      "type" : "bigint",
+      "name" : "count_4"
+    } ],
+    "details" : [ "count_4 := count(count_4)" ],
+    "estimates" : [ {
+      "outputRowCount" : 1125.0,
+      "outputSizeInBytes" : 23715.0,
+      "cpuCost" : "NaN",
+      "memoryCost" : "NaN",
+      "networkCost" : "NaN"
+    } ],
+    "children" : [ {
+      "id" : "303",
+      "name" : "InnerJoin",
+      "descriptor" : {
+        "criteria" : "(nationkey_2 = nationkey)",
+        "distribution" : "REPLICATED"
+      },
+      "outputs" : [ {
+        "type" : "bigint",
+        "name" : "count_4"
+      }, {
+        "type" : "varchar(25)",
+        "name" : "name"
+      } ],
+      "details" : [ "Distribution: REPLICATED", "dynamicFilterAssignments = {nationkey -> #df_409}" ],
+      "estimates" : [ {
+        "outputRowCount" : 1125.0,
+        "outputSizeInBytes" : 23715.0,
+        "cpuCost" : 51110.25,
+        "memoryCost" : 395.25,
+        "networkCost" : 0.0
+      } ],
+      "children" : [ {
+        "id" : "520",
+        "name" : "Aggregate",
+        "descriptor" : {
+          "type" : "PARTIAL",
+          "keys" : "[nationkey_2]"
+        },
+        "outputs" : [ {
+          "type" : "bigint",
+          "name" : "nationkey_2"
+        }, {
+          "type" : "bigint",
+          "name" : "count_4"
+        } ],
+        "details" : [ "count_4 := count(*)" ],
+        "estimates" : [ {
+          "outputRowCount" : 1500.0,
+          "outputSizeInBytes" : 27000.0,
+          "cpuCost" : "NaN",
+          "memoryCost" : "NaN",
+          "networkCost" : "NaN"
+        } ],
+        "children" : [ {
+          "id" : "410",
+          "name" : "ScanFilter",
+          "descriptor" : {
+            "table" : "tpch:tiny:customer",
+            "filterPredicate" : "",
+            "dynamicFilters" : "{nationkey_2 = #df_409}"
+          },
+          "outputs" : [ {
+            "type" : "bigint",
+            "name" : "nationkey_2"
+          } ],
+          "details" : [ "nationkey_2 := tpch:nationkey" ],
+          "estimates" : [ {
+            "outputRowCount" : 1500.0,
+            "outputSizeInBytes" : 13500.0,
+            "cpuCost" : 13500.0,
+            "memoryCost" : 0.0,
+            "networkCost" : 0.0
+          }, {
+            "outputRowCount" : 1500.0,
+            "outputSizeInBytes" : 13500.0,
+            "cpuCost" : 13500.0,
+            "memoryCost" : 0.0,
+            "networkCost" : 0.0
+          } ],
+          "children" : [ ]
+        } ]
+      }, {
+        "id" : "461",
+        "name" : "LocalExchange",
+        "descriptor" : {
+          "partitioning" : "SINGLE",
+          "isReplicateNullsAndAny" : "",
+          "arguments" : "[]"
+        },
+        "outputs" : [ {
+          "type" : "bigint",
+          "name" : "nationkey"
+        }, {
+          "type" : "varchar(25)",
+          "name" : "name"
+        } ],
+        "details" : [ ],
+        "estimates" : [ {
+          "outputRowCount" : 18.75,
+          "outputSizeInBytes" : 395.25,
+          "cpuCost" : 0.0,
+          "memoryCost" : 0.0,
+          "networkCost" : 0.0
+        } ],
+        "children" : [ {
+          "id" : "361",
+          "name" : "RemoteSource",
+          "descriptor" : {
+            "sourceFragmentIds" : "[3]"
+          },
+          "outputs" : [ {
+            "type" : "bigint",
+            "name" : "nationkey"
+          }, {
+            "type" : "varchar(25)",
+            "name" : "name"
+          } ],
+          "details" : [ ],
+          "estimates" : [ ],
+          "children" : [ ]
+        } ]
+      } ]
+    } ]
+  },
+  "3" : {
+    "id" : "191",
+    "name" : "ScanFilterProject",
+    "descriptor" : {
+      "table" : "tpch:tiny:nation",
+      "filterPredicate" : "(bigint '1' < regionkey)"
+    },
+    "outputs" : [ {
+      "type" : "bigint",
+      "name" : "nationkey"
+    }, {
+      "type" : "varchar(25)",
+      "name" : "name"
+    } ],
+    "details" : [ "name := tpch:name", "regionkey := tpch:regionkey", "nationkey := tpch:nationkey" ],
+    "estimates" : [ {
+      "outputRowCount" : 25.0,
+      "outputSizeInBytes" : 527.0,
+      "cpuCost" : 752.0,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    }, {
+      "outputRowCount" : 18.75,
+      "outputSizeInBytes" : 395.25,
+      "cpuCost" : 752.0,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    }, {
+      "outputRowCount" : 18.75,
+      "outputSizeInBytes" : 395.25,
+      "cpuCost" : 395.25,
+      "memoryCost" : 0.0,
+      "networkCost" : 0.0
+    } ],
+    "children" : [ ]
+  }
+}
