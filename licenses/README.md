@@ -22,12 +22,14 @@ with the client library of its database, which keeps its own licence:
 | Oracle | `oracledb` (Oracle's own pure-Rust client, vendored in `rust-engine/vendor/oracledb`, changed; no Oracle Client libraries) | UPL-1.0 OR Apache-2.0 |
 | Firebird | `rsfbclient`, `rsfbclient-core`, `rsfbclient-rust` (the pure-Rust Firebird client, vendored in `rust-engine/vendor`, changed; no `fbclient` library), and what it brings in (`encoding-next` MIT, with its `encoding-next-index-*` tables CC0-1.0; `num_enum` BSD-3-Clause OR MIT OR Apache-2.0; `lru-cache` MIT OR Apache-2.0) | MIT |
 | Trino | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
+| Cassandra, ScyllaDB | `scylla`, `scylla-cql`, `scylla-cql-core`, `scylla-macros` (ScyllaDB's Rust CQL driver; `scylla` is vendored in `rust-engine/vendor/scylla`, changed), and what it brings in (`dashmap` MIT, `darling` MIT, `rand_pcg` MIT OR Apache-2.0, `hashbrown` 0.14 MIT OR Apache-2.0) | MIT OR Apache-2.0 |
 
 ## Vendored code
 
 | Crate | Where | Licence | Change |
 | --- | --- | --- | --- |
 | `tiberius` 0.13.0 | `rust-engine/vendor/tiberius` | MIT OR Apache-2.0 | see its `PATCHES.md` |
+| `scylla` 1.10.0 | `rust-engine/vendor/scylla` | MIT OR Apache-2.0 | rustls without its aws-lc default, see its `PATCHES.md` |
 | `oracledb` 26.0.0-beta.6 | `rust-engine/vendor/oracledb` | UPL-1.0 OR Apache-2.0 | see its `PATCHES.md` |
 | `rsfbclient` 0.30.0, `rsfbclient-core` 0.30.0, `rsfbclient-rust` 0.30.0 | `rust-engine/vendor/rsfbclient`, `rust-engine/vendor/rsfbclient-core`, `rust-engine/vendor/rsfbclient-rust` | MIT | see `rust-engine/vendor/rsfbclient/PATCHES.md` |
 | `gpui-macros` 0.3.0 | `vendor/gpui-macros` | Apache-2.0 | proc macros (build time only); test teardown changed, see its `PATCHES.md` |
