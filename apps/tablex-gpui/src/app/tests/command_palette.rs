@@ -571,6 +571,35 @@ fn about_menu_action_opens_the_about_dialog(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn sponsor_menu_action_and_palette_command_open_the_sponsor_page(cx: &mut TestAppContext) {
+    let (app, visual) = palette_app(cx);
+    visual.update(|_, cx| menus::finish_launch(cx, |_| {}));
+    assert_eq!(visual.cx.opened_url(), None);
+    visual.dispatch_action(menus::OpenSponsorPage);
+    palette_settle(visual);
+    assert_eq!(visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
+
+    palette_open(visual);
+    palette_type(visual, "sponsor");
+    let found = palette_snapshot(&app, visual);
+    assert!(palette_titles(&found, "Actions").contains(&"Sponsor tablex".to_string()), "{found:?}");
+}
+
+#[gpui::test]
+fn the_about_dialog_offers_the_sponsor_link(cx: &mut TestAppContext) {
+    let (_app, visual) = palette_app(cx);
+    visual.update(|_, cx| menus::finish_launch(cx, |_| {}));
+    assert!(visual.debug_bounds("about-sponsor").is_none());
+    visual.dispatch_action(menus::About);
+    palette_settle(visual);
+    assert!(visual.debug_bounds("about-sponsor").is_some(), "the dialog shows the sponsor link");
+    assert_eq!(visual.cx.opened_url(), None, "nothing opens by itself");
+    click_debug_button(visual, "about-sponsor");
+    palette_settle(visual);
+    assert_eq!(visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
+}
+
+#[gpui::test]
 fn driver_manager_menu_action_opens_the_driver_manager_tab(cx: &mut TestAppContext) {
     let (app, visual) = palette_app(cx);
     visual.update(|_, cx| menus::finish_launch(cx, |_| {}));

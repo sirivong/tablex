@@ -16,6 +16,9 @@ const MAX_WIDTH: f32 = 820.0;
 /// The narrowest a section gets before the next one wraps under it.
 const SECTION_MIN_WIDTH: f32 = 280.0;
 const REPOSITORY: &str = "https://github.com/tablex-org/tablex";
+/// Where "Sponsor tablex" leads, from the welcome page, the Help menu, the About dialog and the
+/// update notice. One place, to point it at the sponsors page later.
+pub(super) const SPONSOR_URL: &str = "https://github.com/tablex-org/tablex#support";
 const RELEASE_NOTES: &str = concat!("https://github.com/tablex-org/tablex/releases/tag/v", env!("CARGO_PKG_VERSION"));
 
 /// When each saved connection last came up (the store's `last_connected`, seconds since 1970).
@@ -416,7 +419,8 @@ impl AppRoot {
         };
         let links = section("welcome-links", ts!("welcome.links"))
             .child(link("welcome-link-repository", t!("welcome.repository"), REPOSITORY))
-            .child(link("welcome-link-release-notes", t!("welcome.release_notes"), RELEASE_NOTES));
+            .child(link("welcome-link-release-notes", t!("welcome.release_notes"), RELEASE_NOTES))
+            .child(link("welcome-link-sponsor", t!("welcome.sponsor"), SPONSOR_URL));
 
         div()
             .debug_selector(|| "welcome-page".into())

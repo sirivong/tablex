@@ -400,6 +400,7 @@ impl AppRoot {
                                     this.skip_update(&offer.release, cx)
                                 }).ghost()),
                         )
+                        .child(div().mt_1().child(center::sponsor_hint(cx)))
                         .into_any_element()
                 });
             window.push_notification(notice, cx);

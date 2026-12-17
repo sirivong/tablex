@@ -633,6 +633,18 @@ menu:
     en: Help
     vi: Trợ giúp
     zh-CN: 帮助
+  sponsor:
+    en: Sponsor tablex…
+    vi: Tài trợ tablex…
+    zh-CN: 赞助 tablex…
+  sponsor_text:
+    en: tablex is free and open source. If it helps you, you can sponsor it.
+    vi: tablex miễn phí và mã nguồn mở. Nếu nó giúp ích cho bạn, bạn có thể tài trợ cho nó.
+    zh-CN: tablex 免费且开源。如果它对你有帮助，欢迎赞助。
+  sponsor_button:
+    en: Sponsor tablex
+    vi: Tài trợ tablex
+    zh-CN: 赞助 tablex
   error_detail:
     en: "Error: %{error}"
     vi: "Lỗi: %{error}"
