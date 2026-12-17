@@ -1268,9 +1268,14 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 requests.push(format!("{head}\n{}", String::from_utf8_lossy(&body)));
+                // `STATUS:503:` in front of a reply is the status it is sent with.
+                let (status, reply) = match reply.strip_prefix("STATUS:").and_then(|rest| rest.split_once(':')) {
+                    Some((status, rest)) => (status.to_owned(), rest.to_owned()),
+                    None => ("200".to_owned(), reply),
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Trino-Set-Schema: other\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} Whatever\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Trino-Set-Schema: other\r\n\r\n{reply}",
                     reply.len()
                 );
             }
@@ -1312,6 +1317,60 @@ mod tests {
         assert!(requests[0].contains("x-trino-catalog: memory") && requests[0].contains("x-trino-user: tablex"), "{}", requests[0]);
         assert!(requests[0].contains("x-trino-source: tablex") && requests[0].contains("SELECT n FROM t"), "{}", requests[0]);
         assert!(requests[1].starts_with("GET /v1/statement/executing/q1/x/1"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn a_busy_server_is_asked_again_and_credentials_travel_in_a_header() {
+        let (base, server) = serve(vec![
+            r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.into(),
+            "STATUS:503:Trino is busy".into(),
+            "STATUS:502:bad gateway".into(),
+            r#"{"id":"q","columns":[{"name":"n","type":"integer"}],"data":[[1]]}"#.into(),
+        ]);
+        let mut client = test_client();
+        client.base = base;
+        client.authorization = Some("Basic YWxpY2U6cHc=".into());
+        let mut cursor = Cursor::start(&client, Plane::Query, "SELECT 1", &SessionState::default(), None, None).unwrap();
+        assert!(cursor.advance().unwrap());
+        assert_eq!(cursor.data(), Some("[[1]]"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            assert!(request.contains("authorization: Basic YWxpY2U6cHc="), "{request}");
+        }
+        // A server that keeps saying 503 ends in the error it gave, with the status.
+        let (base, server) = serve(
+            std::iter::once(r#"{"id":"q","nextUri":"BASE/v1/statement/executing/q/x/1"}"#.to_owned())
+                .chain((0..=RETRIES).map(|_| "STATUS:503:still busy".to_owned()))
+                .collect(),
+        );
+        let mut patient = test_client();
+        patient.base = base;
+        let mut cursor = Cursor::start(&patient, Plane::Query, "SELECT 1", &SessionState::default(), None, None).unwrap();
+        let error = cursor.advance().unwrap_err();
+        assert!(matches!(error, HttpError::Http { status: 503, .. }), "{error:?}");
+        assert!(error.to_string().contains("still busy"), "{error}");
+        drop(cursor);
+        drop(server);
+    }
+
+    #[test]
+    fn a_ca_certificate_that_cannot_be_read_fails_the_connect_with_its_path() {
+        let dir = std::env::temp_dir().join(format!("tablex-trino-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.pem");
+        let error = tls_config(&missing).expect_err("no such file");
+        assert_eq!(error.code.as_deref(), Some("connect.bad_request"));
+        assert!(error.message.contains("missing.pem"), "{}", error.message);
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").unwrap();
+        let error = tls_config(&empty).expect_err("no certificate");
+        assert!(error.message.contains("no certificate"), "{}", error.message);
+        let torn = dir.join("torn.pem");
+        std::fs::write(&torn, "-----BEGIN CERTIFICATE-----\nAAAA\n").unwrap();
+        let error = tls_config(&torn).expect_err("no END line");
+        assert!(error.message.contains("no END line"), "{}", error.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

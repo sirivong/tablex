@@ -403,6 +403,24 @@ fn cancel_stops_a_running_query_and_keeps_the_connection() {
 
 #[test]
 #[ignore = "needs TABLEX_TRINO_URL"]
+fn a_cancel_that_races_the_start_of_the_statement_is_not_lost() {
+    let ctx = load(&uri());
+    let mut conn = ok(ctx.connect());
+    for round in 0..5 {
+        let running = ok(conn.spawn_query(&TrinoFixture.slow_query(30)));
+        // Right away: the first reply may not be in yet, so there is no uri to delete.
+        std::thread::sleep(Duration::from_millis(round * 3));
+        let started = Instant::now();
+        conn.cancel(running.operation.id()).expect("cancel");
+        let (code, ..) = rejected(conn.join(running, Duration::from_secs(20)));
+        assert_eq!(code, "query.cancelled", "round {round}");
+        assert!(started.elapsed() < Duration::from_secs(10), "round {round}: {:?}", started.elapsed());
+    }
+    assert_eq!(ok(conn.scalar("SELECT 1")), "1");
+}
+
+#[test]
+#[ignore = "needs TABLEX_TRINO_URL"]
 fn a_query_killed_on_the_server_is_interrupted_not_cancelled() {
     let ctx = load(&uri());
     let mut conn = ok(ctx.connect());
