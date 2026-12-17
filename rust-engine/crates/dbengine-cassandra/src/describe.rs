@@ -131,6 +131,19 @@ fn routine_source(connection: &CassConnection, keyspace: &str, object: &SchemaOb
     }
 }
 
+/// Whether the server answered `DESCRIBE` with a syntax error, which is how a server without the
+/// statement says so. Any other refusal (`Invalid`: the object is not there, a bad name) says
+/// nothing about the statement, and must not switch it off for the connection.
+fn is_unknown_statement(error: &scylla::errors::ExecutionError) -> bool {
+    matches!(
+        error,
+        scylla::errors::ExecutionError::LastAttemptError(scylla::errors::RequestAttemptError::DbError(
+            scylla::errors::DbError::SyntaxError,
+            _,
+        ))
+    )
+}
+
 /// The server's own `DESCRIBE`, when it has one: its `create_statement`. `None` for a server
 /// without the statement (asked once, remembered) or when it did not answer.
 fn server_describe(connection: &CassConnection, what: &str, keyspace: &str, name: &str) -> Option<String> {
@@ -159,10 +172,7 @@ fn server_describe(connection: &CassConnection, what: &str, keyspace: &str, name
             (!parts.is_empty()).then(|| parts.join("\n\n"))
         }
         // The server does not know the statement: do not ask again.
-        Ok(Err(scylla::errors::ExecutionError::LastAttemptError(scylla::errors::RequestAttemptError::DbError(
-            scylla::errors::DbError::SyntaxError | scylla::errors::DbError::Invalid,
-            _,
-        )))) => {
+        Ok(Err(error)) if is_unknown_statement(&error) => {
             connection.server_describe.store(2, Ordering::Relaxed);
             None
         }
@@ -503,6 +513,16 @@ mod tests {
     use crate::types::Ty;
     use scylla::value::Row;
 
+    #[test]
+    fn only_a_syntax_error_says_the_server_has_no_describe() {
+        use scylla::errors::{DbError, ExecutionError, RequestAttemptError};
+        let db = |error: DbError| ExecutionError::LastAttemptError(RequestAttemptError::DbError(error, "x".into()));
+        assert!(is_unknown_statement(&db(DbError::SyntaxError)));
+        assert!(!is_unknown_statement(&db(DbError::Invalid)));
+        assert!(!is_unknown_statement(&db(DbError::Unauthorized)));
+        assert!(!is_unknown_statement(&ExecutionError::EmptyPlan));
+    }
+
     fn column(name: &str, cql_type: &str, kind: Kind, ascending: bool) -> Column {
         Column {
             name: name.into(),
@@ -728,7 +748,6 @@ mod tests {
         run(&rebuilt(&ty));
         let properties = load(&connection, &from, "orders").unwrap();
         let ddl = properties.ddl.expect("ddl");
-        eprintln!("{ddl}");
         for statement in rebuilt(&ddl).split(";\n\n") {
             run(statement.trim_end_matches(';'));
         }
