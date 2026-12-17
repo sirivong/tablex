@@ -133,6 +133,24 @@ pub fn address_key(uri: &str) -> String {
             return format!("file:{}", canonical.to_string_lossy());
         }
     }
+    // A list of contact points (`a:9042,b`) is no URL: its hosts, in the order given, each with its port.
+    if let Some(rest) = lower.strip_prefix("cassandra://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
+        let hosts: Vec<String> = hosts
+            .split(',')
+            .map(|entry| {
+                let named = entry.trim_end_matches('.');
+                let (host, port) = match named.rsplit_once(':') {
+                    Some((host, port)) if !host.ends_with(':') && port.bytes().all(|byte| byte.is_ascii_digit()) => (host, port),
+                    _ => (named, "9042"),
+                };
+                let host = if is_local_host(host.trim_end_matches('.')) { "localhost" } else { host.trim_end_matches('.') };
+                format!("{host}:{port}")
+            })
+            .collect();
+        return hosts.join(",");
+    }
     let Ok(url) = url::Url::parse(uri) else {
         return format!("raw:{}", lower.split(['?', '#']).next().unwrap_or_default());
     };
@@ -155,6 +173,7 @@ pub fn address_key(uri: &str) -> String {
         "firebird" => 3050,
         "trino" if trino_tls => 443,
         "trino" => 8080,
+        "cassandra" => 9042,
         _ => 0,
     });
     format!("{host}:{port}")
@@ -343,6 +362,14 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
             // (and `ca_cert`), there is no mode that skips the check. A password is sent only over it.
             (ConnectionKind::Trino, Tls::Disable) => None,
             (ConnectionKind::Trino, _) => Some(("secure", "true")),
+            // `require` encrypts and checks the chain but not the node's name (the driver's `tls_verify=ca`); `verify_full` checks
+            // the name too (the default of `tls=true`).
+            (ConnectionKind::Cassandra, Tls::Disable) => None,
+            (ConnectionKind::Cassandra, Tls::VerifyFull) => Some(("tls", "true")),
+            (ConnectionKind::Cassandra, Tls::Require) => {
+                url.query_pairs_mut().append_pair("tls", "true");
+                Some(("tls_verify", "ca"))
+            }
             (ConnectionKind::Mssql, Tls::Disable) => Some(("encrypt", "false")),
             // `require` encrypts without checking the certificate (SQL Server's own default
             // certificate is self-signed); `verify_full` checks it against the OS trust store.
@@ -507,6 +534,7 @@ mod tests {
             (ConnectionKind::Db2, "db2"),
             (ConnectionKind::Firebird, "firebird"),
             (ConnectionKind::Trino, "trino"),
+            (ConnectionKind::Cassandra, "cassandra"),
         ] {
             let record = build_record(&fields(kind), ID, 0.0).unwrap();
             assert!(record.uri.starts_with(&format!("{scheme}://app@db.local:5432/shop")), "{}", record.uri);
@@ -531,6 +559,9 @@ mod tests {
         assert!(with(ConnectionKind::Clickhouse, Tls::Require).unwrap().ends_with("?secure=true"));
         assert!(with(ConnectionKind::Trino, Tls::VerifyFull).unwrap().ends_with("?secure=true"));
         assert!(!with(ConnectionKind::Trino, Tls::Disable).unwrap().contains("secure"));
+        assert!(with(ConnectionKind::Cassandra, Tls::VerifyFull).unwrap().ends_with("?tls=true"));
+        assert!(with(ConnectionKind::Cassandra, Tls::Require).unwrap().ends_with("?tls=true&tls_verify=ca"));
+        assert!(!with(ConnectionKind::Cassandra, Tls::Disable).unwrap().contains("tls"));
         assert!(with(ConnectionKind::Mssql, Tls::Disable).unwrap().ends_with("?encrypt=false"));
         assert!(with(ConnectionKind::Mssql, Tls::Require).unwrap().ends_with("?encrypt=true&trustServerCertificate=true"));
         assert!(with(ConnectionKind::Mssql, Tls::VerifyFull).unwrap().ends_with("?encrypt=true"));
@@ -722,6 +753,10 @@ mod tests {
         assert_eq!(address_key("trino://u@trino.example.com/tpch?secure=true"), "trino.example.com:443");
         assert_eq!(address_key("trino://u@trino.example.com/tpch?ssl=TRUE"), address_key("trino://u@trino.example.com:443/hive?secure=true"));
         assert_ne!(address_key("trino://u@trino.example.com/tpch?secure=true"), trino);
+        // Cassandra: 9042; a list of contact points is told by its text.
+        assert_eq!(address_key("cassandra://u@cass.example.com/shop"), address_key("cassandra://v@CASS.example.com:9042/other?consistency=one"));
+        assert_ne!(address_key("cassandra://u@cass.example.com/shop"), address_key("cassandra://u@cass.example.com:9043/shop"));
+        assert_eq!(address_key("cassandra://u@a:9042,b:9042/shop"), address_key("cassandra://V@A:9042,b:9042/shop"));
         assert_eq!(address_key("postgresql://u@localhost/x"), address_key("postgresql://u@127.0.0.1:5432/y"));
         // A trailing root dot and the letter case are the same name.
         assert_eq!(key, address_key("postgresql://app@db.example.com.:5432/shop"));

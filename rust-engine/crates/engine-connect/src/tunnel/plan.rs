@@ -90,6 +90,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Db2 => "Db2",
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
+        ConnectionKind::Cassandra => "Cassandra",
     }
 }
 
@@ -209,6 +210,7 @@ impl TunnelPlan {
             ConnectionKind::Db2 => db2_target(&parts)?,
             ConnectionKind::Firebird => firebird_target(&parts)?,
             ConnectionKind::Trino => trino_target(&parts)?,
+            ConnectionKind::Cassandra => cassandra_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
         };
         Ok(Self {
@@ -239,7 +241,7 @@ impl TunnelPlan {
                 .build(),
             ConnectionKind::Mongodb => rewrite_mongodb(&parts, *address),
             ConnectionKind::Mssql => rewrite_mssql(&parts, *address),
-            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino => parts
+            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra => parts
                 .with_endpoint(&address.ip().to_string(), address.port())
                 .build(),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
@@ -741,6 +743,7 @@ const ORACLE_PORT: u16 = 1521;
 const DB2_PORT: u16 = 50000;
 const FIREBIRD_PORT: u16 = 3050;
 const TRINO_PORT: u16 = 8080;
+const CASSANDRA_PORT: u16 = 9042;
 
 fn mssql_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if !matches!(parts.scheme, "sqlserver" | "mssql") {
@@ -815,6 +818,21 @@ fn trino_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     }
     let entry = network_host(parts.single_host(ConnectionKind::Trino)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(TRINO_PORT)))
+}
+
+fn cassandra_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
+    if parts.scheme != "cassandra" {
+        return Err(PlanError::InvalidUri("the scheme is not cassandra://"));
+    }
+    // The driver checks the certificate for the address it connects to, which a tunnel makes `127.0.0.1`: only the modes that
+    // leave the name out (`tls_verify=ca` or `none`, chosen by the user) work through one.
+    let tls = parts.param("tls").is_some_and(|value| is_truthy(&value));
+    if tls && !matches!(parts.param("tls_verify").as_deref().map(str::to_ascii_lowercase).as_deref(), Some("ca" | "none")) {
+        return Err(PlanError::TlsUnsupported(ConnectionKind::Cassandra));
+    }
+    // The cluster is not discovered through one forwarded port: the driver pins a single loopback contact point.
+    let entry = network_host(parts.single_host(ConnectionKind::Cassandra)?)?;
+    Ok(Endpoint::new(entry.name, entry.port.unwrap_or(CASSANDRA_PORT)))
 }
 
 fn rewrite_mssql(parts: &Parts<'_>, local: SocketAddr) -> String {
@@ -1408,6 +1426,27 @@ mod tests {
         assert!(matches!(refusal(ConnectionKind::Trino, "db2://u@h/SAMPLE"), PlanError::InvalidUri(_)));
         for uri in ["trino://u:p@t.example.com:443/tpch?secure=true", "trino://u@t.example.com/tpch?ssl=1"] {
             assert_eq!(refusal(ConnectionKind::Trino, uri), PlanError::TlsUnsupported(ConnectionKind::Trino), "{uri}");
+        }
+    }
+
+    // --- Cassandra --------------------------------------------------------------------------
+
+    #[test]
+    fn cassandra_goes_through_a_tunnel_as_one_contact_point_and_with_tls_only_without_the_name_check() {
+        assert_eq!(target(ConnectionKind::Cassandra, "cassandra://u@c.example.com/shop"), ("c.example.com".into(), 9042));
+        assert_eq!(target(ConnectionKind::Cassandra, "cassandra://u@c.example.com:9043/shop?consistency=one").1, 9043);
+        assert_eq!(
+            rewritten(ConnectionKind::Cassandra, "cassandra://u:p@c.example.com/shop?datacenter=dc1"),
+            "cassandra://u:p@127.0.0.1:40001/shop?datacenter=dc1"
+        );
+        assert!(matches!(refusal(ConnectionKind::Cassandra, "db2://u@h/SAMPLE"), PlanError::InvalidUri(_)));
+        assert_eq!(refusal(ConnectionKind::Cassandra, "cassandra://u@a:9042,b:9042/shop"), PlanError::MultipleHosts(ConnectionKind::Cassandra));
+        for uri in ["cassandra://u@c.example.com/shop?tls=true", "cassandra://u@c.example.com/shop?tls=1&tls_verify=full"] {
+            assert_eq!(refusal(ConnectionKind::Cassandra, uri), PlanError::TlsUnsupported(ConnectionKind::Cassandra), "{uri}");
+        }
+        for mode in ["ca", "CA", "none"] {
+            let uri = format!("cassandra://u@c.example.com/shop?tls=true&tls_verify={mode}");
+            assert_eq!(target(ConnectionKind::Cassandra, &uri).1, 9042, "{uri}");
         }
     }
 

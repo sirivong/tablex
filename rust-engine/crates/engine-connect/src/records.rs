@@ -22,6 +22,7 @@ pub const DB_TYPE_ORACLE: &str = "oracle";
 pub const DB_TYPE_DB2: &str = "db2";
 pub const DB_TYPE_FIREBIRD: &str = "firebird";
 pub const DB_TYPE_TRINO: &str = "trino";
+pub const DB_TYPE_CASSANDRA: &str = "cassandra";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -63,12 +64,13 @@ pub enum ConnectionKind {
     Db2,
     Firebird,
     Trino,
+    Cassandra,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -82,6 +84,7 @@ impl ConnectionKind {
         Self::Db2,
         Self::Firebird,
         Self::Trino,
+        Self::Cassandra,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -99,6 +102,7 @@ impl ConnectionKind {
             DB_TYPE_DB2 => Some(Self::Db2),
             DB_TYPE_FIREBIRD => Some(Self::Firebird),
             DB_TYPE_TRINO => Some(Self::Trino),
+            DB_TYPE_CASSANDRA => Some(Self::Cassandra),
             _ => None,
         }
     }
@@ -119,6 +123,7 @@ impl ConnectionKind {
             Self::Db2 => "db2",
             Self::Firebird => "firebird",
             Self::Trino => "trino",
+            Self::Cassandra => "cassandra",
         }
     }
 
@@ -140,6 +145,7 @@ impl ConnectionKind {
             Self::Db2 => DB_TYPE_DB2,
             Self::Firebird => DB_TYPE_FIREBIRD,
             Self::Trino => DB_TYPE_TRINO,
+            Self::Cassandra => DB_TYPE_CASSANDRA,
         }
     }
 
@@ -159,6 +165,7 @@ impl ConnectionKind {
                 | Self::Db2
                 | Self::Firebird
                 | Self::Trino
+                | Self::Cassandra
         )
     }
 
@@ -169,10 +176,11 @@ impl ConnectionKind {
     }
 
     /// `false` when a staged batch can be left half-applied after a failure
-    /// (ClickHouse has no transactions, Trino has none a driver can count on across connectors),
-    /// which the Apply dialog must say.
+    /// (ClickHouse has no transactions, Trino has none a driver can count on across connectors,
+    /// a Cassandra batch is a series of writes that stops at the first failure), which the Apply
+    /// dialog must say.
     pub fn applies_batches_atomically(&self) -> bool {
-        !matches!(self, Self::Clickhouse | Self::Trino)
+        !matches!(self, Self::Clickhouse | Self::Trino | Self::Cassandra)
     }
 }
 
@@ -464,7 +472,7 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
     if let Some(scheme) = file_database_scheme(&uri) {
         return Ok(format!("{scheme}{}", &uri[scheme.len()..]));
     }
-    if is_mongodb_uri(&uri) {
+    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) {
         if has_unencoded_mongodb_password(&uri) {
             return Err(MONGODB_PASSWORD_ENCODING.to_string());
         }
@@ -497,7 +505,7 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
 
 /// The URI options (lowercase) that [`public_connection_uri`] keeps: routing and TLS choices, never
 /// a secret.
-pub const SHAREABLE_OPTIONS: [&str; 27] = [
+pub const SHAREABLE_OPTIONS: [&str; 34] = [
     "authsource",
     "authmechanism",
     "replicaset",
@@ -529,6 +537,14 @@ pub const SHAREABLE_OPTIONS: [&str; 27] = [
     "nodes",
     "master",
     "sentinel_user",
+    // Cassandra: the datacenter, the consistency levels, how far TLS is checked, and the page size and the request timeout, never a credential.
+    "datacenter",
+    "consistency",
+    "serial_consistency",
+    "tls_verify",
+    "page_size",
+    "request_timeout",
+    "discovery",
 ];
 
 /// A shareable URI: no userinfo password, secret-valued query option, or fragment.
@@ -988,7 +1004,7 @@ pub fn runtime_uri(uri: &str, password: &str) -> Result<String, String> {
     if password.is_empty() {
         return Ok(uri);
     }
-    if is_mongodb_uri(&uri) {
+    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) {
         let (authority_start, authority_end) = mongodb_authority_bounds(&uri)?;
         let authority = &uri[authority_start..authority_end];
         let encoded_password = encode_mongodb_password(password)?;
@@ -1021,6 +1037,10 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
     if kind.is_file_database() && file_database_scheme(uri) == Some(kind_file_scheme(kind)) {
         return Ok(());
     }
+    // A list of contact points with ports (`h1:9042,h2:9042`) is no URL to the `url` crate: the authority is checked as text.
+    if kind == ConnectionKind::Cassandra && is_cassandra_uri(uri) {
+        return mongodb_authority_bounds(uri).map(|_| ());
+    }
     if kind == ConnectionKind::Mongodb && is_mongodb_uri(uri) {
         if has_unencoded_mongodb_password(uri) {
             return Err(MONGODB_PASSWORD_ENCODING.to_string());
@@ -1046,6 +1066,7 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Db2 => scheme == "db2",
         ConnectionKind::Firebird => scheme == "firebird",
         ConnectionKind::Trino => scheme == "trino",
+        ConnectionKind::Cassandra => scheme == "cassandra",
     };
     if !scheme_ok {
         return Err(format!(
@@ -1070,6 +1091,11 @@ fn is_mongodb_uri(uri: &str) -> bool {
         || uri
             .get(..14)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mongodb+srv://"))
+}
+
+/// `cassandra://`, whose host list (`h1:9042,h2:9042`) the `url` crate cannot read: the authority is cut as text, as MongoDB's is.
+fn is_cassandra_uri(uri: &str) -> bool {
+    uri.get(..12).is_some_and(|scheme| scheme.eq_ignore_ascii_case("cassandra://"))
 }
 
 fn mongodb_authority_bounds(uri: &str) -> Result<(usize, usize), String> {
@@ -1374,7 +1400,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 19] = [
+const URI_MARKERS: [&str; 20] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1392,6 +1418,7 @@ const URI_MARKERS: [&str; 19] = [
     "db2://",
     "firebird://",
     "trino://",
+    "cassandra://",
     "http://",
     "https://",
 ];
@@ -2255,6 +2282,34 @@ mod tests {
         // The whole URI goes from an error text.
         let redacted = redact_secrets("failed db2://u:hunter2@h:50000/SAMPLE now");
         assert!(redacted.starts_with("failed ") && redacted.ends_with(" now") && !redacted.contains("hunter2") && !redacted.contains("SAMPLE"), "{redacted}");
+    }
+
+    #[test]
+    fn a_cassandra_uri_with_contact_points_loses_its_password_and_keeps_its_routing() {
+        let uri = "cassandra://app:s%2Fcr%40t@c1.internal:9043,c2.internal:9043/shop?datacenter=dc1&consistency=quorum&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&page_size=500";
+        assert_eq!(
+            sanitized_uri(uri).unwrap(),
+            "cassandra://app@c1.internal:9043,c2.internal:9043/shop?datacenter=dc1&consistency=quorum&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&page_size=500"
+        );
+        assert!(validate_uri(ConnectionKind::Cassandra, uri).is_ok());
+        assert!(validate_uri(ConnectionKind::Cassandra, "cassandra://h").is_ok());
+        assert!(validate_uri(ConnectionKind::Cassandra, "cassandra://").is_err());
+        assert!(validate_uri(ConnectionKind::Cassandra, "trino://h/x").is_err());
+        assert!(validate_uri(ConnectionKind::Trino, "cassandra://h").is_err());
+        // The password goes back in the way the driver reads it (percent-encoded, after the user).
+        let runtime = runtime_uri("cassandra://app@c1:9042,c2:9042/shop?tls=true", "p/w@:#").unwrap();
+        assert!(runtime.starts_with("cassandra://app:") && runtime.ends_with("@c1:9042,c2:9042/shop?tls=true"), "{runtime}");
+        assert!(!runtime.contains("p/w@"), "{runtime}");
+        // A shared copy keeps the routing options and drops what it does not know.
+        assert_eq!(
+            public_connection_uri("cassandra://app:pw@c1:9042,c2/shop?datacenter=dc1&consistency=one&ca_cert=%2Fca.pem&secret=x").unwrap(),
+            "cassandra://app@c1:9042,c2/shop?datacenter=dc1&consistency=one&ca_cert=%2Fca.pem"
+        );
+        assert_eq!(ConnectionKind::from_persisted("cassandra"), Some(ConnectionKind::Cassandra));
+        assert_eq!((ConnectionKind::Cassandra.driver_id(), ConnectionKind::Cassandra.expected_scheme()), ("cassandra", "cassandra"));
+        assert!(ConnectionKind::Cassandra.is_supported() && !ConnectionKind::Cassandra.applies_batches_atomically());
+        let redacted = redact_secrets("failed cassandra://u:hunter2@h:9042,h2/ks now");
+        assert!(!redacted.contains("hunter2"), "{redacted}");
     }
 
     #[test]
