@@ -1655,7 +1655,8 @@ impl AppRoot {
                     .py(px(4.0))
                     .text_size(px(12.0))
                     .child(div().w(px(110.0)).text_color(theme::text_muted()).child(t!("settings.about.sponsor")))
-                    .child(div().flex_1().min_w_0().child(super::menus::sponsor_link("settings-about-sponsor"))),
+                    // A flex row keeps the button as wide as its label, at the start of the column.
+                    .child(div().flex_1().min_w_0().flex().child(super::menus::sponsor_link("settings-about-sponsor"))),
             )
             .into_any_element()
     }

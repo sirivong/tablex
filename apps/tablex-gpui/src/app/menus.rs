@@ -286,7 +286,8 @@ impl AppRoot {
                         .text_color(crate::theme::text_muted())
                         .child(t!("menu.sponsor_text")),
                 )
-                .child(sponsor_link("about-sponsor"))
+                // In a flex row the link keeps its label's width and stays left, under the text.
+                .child(gpui::div().flex().child(sponsor_link("about-sponsor")))
         });
     }
 }
