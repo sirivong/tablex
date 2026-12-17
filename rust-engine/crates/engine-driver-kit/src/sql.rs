@@ -170,6 +170,15 @@ impl SqlLexOptions {
         options
     }
 
+    /// Trino: `'…'` strings (`''` escapes; `U&'…'` and `X'…'` read as a word and a string), `"…"`
+    /// identifiers, `--` comments that end at a line feed or a carriage return, and `/* */` comments
+    /// (not nested), as its grammar says; the same reading as Db2's otherwise.
+    pub const fn trino() -> Self {
+        let mut options = Self::db2();
+        options.line_comment_ends_at_cr = true;
+        options
+    }
+
     /// DuckDB (its PEG parser's tokenizer, `src/parser/peg/tokenizer`): PostgreSQL's strings,
     /// dollar quotes and nested block comments, plus `` `…` `` identifiers (`` ` `` ends a word
     /// and opens a name wherever a token starts) and the word and number rules of
@@ -3638,6 +3647,25 @@ mod tests {
         assert!(classify("DELETE FROM t WHERE a = q'{x'y}'", &SqlLexOptions::firebird()).danger.is_none());
         // Where q-strings are not read (Db2) the same text has a WHERE after a short string.
         assert!(classify(sql, &SqlLexOptions::db2()).danger.is_none());
+    }
+
+    #[test]
+    fn the_trino_preset_reads_quotes_and_comments_like_standard_sql() {
+        let trino = SqlLexOptions::trino();
+        assert!(trino.double_quote_is_identifier && !trino.backslash_escapes && !trino.dollar_quotes);
+        assert!(!trino.q_strings && !trino.nested_block_comments && !trino.psql_blocks);
+        // `''` stays inside the string, a quoted name may hold a `;`, a block comment does not nest.
+        let c = classify("SELECT 'it''s;', \"a;b\" FROM t /* a /* b */; DELETE FROM t WHERE a = 1", &trino);
+        assert_eq!(c.statements.len(), 2);
+        assert!(c.danger.is_none());
+        // A backslash is an ordinary character in a string.
+        assert_eq!(classify("SELECT 'a\\'; SELECT 2", &trino).statements.len(), 2);
+        // A carriage return ends a `--` comment, as Trino's grammar says.
+        assert_eq!(classify("SELECT 1 -- x\r; SELECT 2", &trino).statements.len(), 2);
+        assert!(classify("SELECT * FROM t", &trino).pageable);
+        assert!(classify("SHOW CATALOGS", &trino).pageable);
+        assert!(classify("DELETE FROM t", &trino).danger.is_some());
+        assert!(classify("DROP TABLE t", &trino).danger.is_some());
     }
 
     #[test]
