@@ -2,7 +2,7 @@
 # One command: rebuild + verify + repackage drivers for local testing and write
 # dist/drivers/drivers-manifest.json (what debug GPUI builds read).
 #
-# Usage: rust-engine/scripts/dev-drivers.sh [driver-id ...]   (default: all nine + the plugins)
+# Usage: rust-engine/scripts/dev-drivers.sh [driver-id ...]   (default: every driver in driver-registry.sh + the plugins)
 #   ids: mongodb postgresql mysql mariadb redis sqlite clickhouse duckdb mssql oracle db2 firebird trino
 #        mongo-shell  (the MongoDB Shell plugin, an add-on of the mongodb driver: build-plugin.sh
 #                      then package-plugin.sh with an ad hoc signature; it requires the mongodb
