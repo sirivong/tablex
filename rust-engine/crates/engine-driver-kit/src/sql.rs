@@ -193,6 +193,17 @@ impl SqlLexOptions {
         options
     }
 
+    /// Elasticsearch SQL and OpenSearch SQL: `'…'` strings (`''` escapes), `"…"` identifiers (and
+    /// OpenSearch's `` `…` `` ones), `--` comments that end at a line feed or a carriage return, and
+    /// `/* */` comments. Elasticsearch nests block comments and OpenSearch does not; they are read as
+    /// not nested, so text that either server could read as code is never taken for a comment here
+    /// (the classifier may see more code than the server does, never less).
+    pub const fn elasticsearch() -> Self {
+        let mut options = Self::trino();
+        options.backtick_identifiers = true;
+        options
+    }
+
     /// DuckDB (its PEG parser's tokenizer, `src/parser/peg/tokenizer`): PostgreSQL's strings,
     /// dollar quotes and nested block comments, plus `` `…` `` identifiers (`` ` `` ends a word
     /// and opens a name wherever a token starts) and the word and number rules of
@@ -3753,6 +3764,22 @@ mod tests {
         assert!(classify("SELECT * FROM t", &cql).pageable);
         assert!(classify("TRUNCATE t", &cql).danger.is_some());
         assert!(classify("DROP KEYSPACE k", &cql).danger.is_some());
+    }
+
+    #[test]
+    fn the_elasticsearch_preset_reads_quotes_and_comments_like_standard_sql() {
+        let es = SqlLexOptions::elasticsearch();
+        assert!(es.double_quote_is_identifier && es.backtick_identifiers && !es.backslash_escapes);
+        assert!(!es.nested_block_comments && !es.dollar_quotes && !es.q_strings);
+        // `''` stays inside the string, a quoted name may hold a `;`, a block comment does not nest.
+        let c = classify("SELECT 'it''s;', \"a;b\", `c;d` FROM t /* a /* b */; DELETE FROM t WHERE a = 1", &es);
+        assert_eq!(c.statements.len(), 2);
+        assert!(c.danger.is_none());
+        assert_eq!(classify("SELECT 1 -- x\r; SELECT 2", &es).statements.len(), 2);
+        assert!(classify("SELECT * FROM t", &es).pageable);
+        assert!(classify("SHOW TABLES", &es).pageable);
+        assert!(classify("DESCRIBE t", &es).pageable);
+        assert!(classify("DELETE FROM t", &es).danger.is_some());
     }
 
     #[test]
