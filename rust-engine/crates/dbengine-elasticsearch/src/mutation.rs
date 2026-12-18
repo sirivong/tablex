@@ -515,21 +515,26 @@ pub(crate) fn mutate(
             opaque: Some(&opaque),
         },
     );
-    let reply = reply.map_err(|error| {
-        // The request was sent: if the wait broke, the server may have applied it.
-        if error.outcome_unknown() {
-            connection.abandoned(Area::Mutation).unwrap_or_else(|| {
-                BackendError::with_code(
-                    codes::MUTATION_COMMIT_UNKNOWN,
-                    format!("the request may have been applied: reload the data ({error})"),
-                )
-            })
-        } else {
-            map(error)
-        }
-    })?;
+    let reply = reply.map_err(|error| bulk_failure(connection, error, active.cancel_requested()))?;
     let items = read_items(&reply).map_err(map)?;
     outcome(items, plan.batch, request.wants_inserted_keys())
+}
+
+/// The error of a `_bulk` request that was sent. When the wait broke, the server may have applied
+/// it: `mutation.commit_unknown`, also when the cancel's grace ran out (the connection is lost
+/// then, and the abandon flag stays up, but the outcome is still unknown, not "not connected").
+fn bulk_failure(connection: &EsConnection, error: HttpError, cancel_requested: bool) -> BackendError {
+    if !error.outcome_unknown() {
+        return error.into_backend(Area::Mutation, cancel_requested);
+    }
+    let message = if connection.abandoned(Area::Mutation).is_some() {
+        format!(
+            "the server did not react to the cancel and the request was dropped: it may have been applied; reconnect and reload the data ({error})"
+        )
+    } else {
+        format!("the request may have been applied: reload the data ({error})")
+    };
+    BackendError::with_code(codes::MUTATION_COMMIT_UNKNOWN, message)
 }
 
 fn is_data_stream(connection: &EsConnection, name: &str) -> Result<bool, HttpError> {
@@ -567,6 +572,8 @@ fn first_missing(connection: &EsConnection, index: &str, ids: &[String]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http;
+    use engine_driver_kit::api::OperationId;
 
     #[test]
     fn a_date_offset_with_a_multi_byte_character_is_no_date_and_no_panic() {
@@ -582,5 +589,30 @@ mod tests {
         let field = Field { name: "at".into(), ty: "date".into(), multi: false };
         let error = prepare(&field, &json!("2024-01-31T10:20:30+a\u{e9}1")).unwrap_err();
         assert_eq!(error.code.as_deref(), Some(codes::MUTATION_INVALID_VALUE));
+    }
+
+    #[test]
+    fn a_bulk_whose_wait_broke_is_commit_unknown_even_when_the_connection_was_abandoned() {
+        let connection = EsConnection::new(http::test_client());
+        let broke = || HttpError::Stream("reset".into());
+        // The wait broke: the request may have been applied.
+        let error = bulk_failure(&connection, broke(), false);
+        assert_eq!(error.code.as_deref(), Some(codes::MUTATION_COMMIT_UNKNOWN));
+        assert!(error.message.contains("reload"), "{}", error.message);
+        // The cancel's grace ran out: the connection is lost, the outcome is still unknown.
+        let (_mark, _) = connection.inflight.begin(OperationId(1), 0);
+        let (generation, _) = connection.inflight.target(OperationId(1)).unwrap();
+        connection.inflight.abandon(generation);
+        assert!(connection.abandoned(Area::Mutation).is_some(), "the connection stays marked lost");
+        let error = bulk_failure(&connection, broke(), true);
+        assert_eq!(error.code.as_deref(), Some(codes::MUTATION_COMMIT_UNKNOWN));
+        assert!(
+            error.message.contains("may have been applied") && error.message.contains("reconnect"),
+            "{}",
+            error.message
+        );
+        // A refusal by the server is no unknown: nothing was applied.
+        let refused = HttpError::Server { status: 400, kind: Some("x".into()), message: "bad".into() };
+        assert_eq!(bulk_failure(&connection, refused, false).code.as_deref(), Some("mutation.failed"));
     }
 }
