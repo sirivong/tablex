@@ -157,7 +157,10 @@ impl AppRoot {
             )
             .and_then(|capabilities| capabilities.sql_dialect.as_ref());
         match advertised {
-            Some(info) => Some(SqlDialect::from_capabilities(info)),
+            Some(info) => Some(SqlDialect {
+                cql: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Cassandra),
+                ..SqlDialect::from_capabilities(info)
+            }),
             None => saved.map(|saved| SqlDialect::for_kind(saved.kind)),
         }
     }

@@ -46,6 +46,9 @@ pub struct SqlDialect {
     /// `[name]` quotes an identifier (SQLite; MariaDB under `MSSQL`;
     /// `SqlDialectInfo::bracket_identifiers`).
     pub bracket_identifiers: bool,
+    /// CQL (Cassandra, ScyllaDB): `$$…$$` is a string and `//` starts a line comment. The driver cannot advertise it, so only
+    /// [`Self::for_kind`] and a connection's own kind set it.
+    pub cql: bool,
 }
 
 impl SqlDialect {
@@ -56,6 +59,7 @@ impl SqlDialect {
         like_requires_text_cast: true,
         double_quote_identifiers: true,
         bracket_identifiers: false,
+        cql: false,
     };
     pub const SQLITE: Self = Self {
         identifier_quote: '"',
@@ -64,6 +68,7 @@ impl SqlDialect {
         like_requires_text_cast: false,
         double_quote_identifiers: true,
         bracket_identifiers: true,
+        cql: false,
     };
     pub const MYSQL: Self = Self {
         identifier_quote: '`',
@@ -72,6 +77,7 @@ impl SqlDialect {
         like_requires_text_cast: false,
         double_quote_identifiers: false,
         bracket_identifiers: false,
+        cql: false,
     };
     /// What the SQL Server driver advertises: `"…"` and `[…]` both name things (the session sets
     /// `QUOTED_IDENTIFIER ON`), a backslash is an ordinary character. Statements the app writes for it
@@ -83,6 +89,7 @@ impl SqlDialect {
         like_requires_text_cast: false,
         double_quote_identifiers: true,
         bracket_identifiers: true,
+        cql: false,
     };
     /// What the Oracle driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes any operand.
     pub const ORACLE: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
@@ -94,8 +101,8 @@ impl SqlDialect {
     /// `catalog.schema.table` (the catalog is the navigator's database).
     pub const TRINO: Self = Self::POSTGRES;
     /// What the Cassandra driver advertises: `"…"` names, no schemas (a keyspace and a table), a backslash is an ordinary character, and
-    /// `LIKE` (an index of a text column) takes no cast.
-    pub const CASSANDRA: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
+    /// `LIKE` (an index of a text column) takes no cast, `$$…$$` is a string and `//` a comment.
+    pub const CASSANDRA: Self = Self { like_requires_text_cast: false, cql: true, ..Self::POSTGRES };
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -134,6 +141,7 @@ impl SqlDialect {
             like_requires_text_cast: info.like_requires_text_cast,
             double_quote_identifiers: info.double_quote_identifiers,
             bracket_identifiers: info.bracket_identifiers,
+            cql: false,
         }
     }
 
@@ -281,7 +289,8 @@ pub fn base_select(dialect: SqlDialect, schema: Option<&str>, table: &str) -> Re
 /// identifiers, ClickHouse included) treats `#` as a line comment in every
 /// mode. PostgreSQL is lexed as `standard_conforming_strings = on` (the default
 /// since 9.1): a backslash in a plain string is an ordinary character, except
-/// in an `E'…'` string, and `$$…$$` / `$tag$…$tag$` are strings too.
+/// in an `E'…'` string, and `$$…$$` / `$tag$…$tag$` are strings too. CQL (`SqlDialect::cql`) has `$$…$$` strings
+/// and `//` comments.
 ///
 /// The fragment must stay ONE boolean expression spliced into the tab's own
 /// `SELECT * FROM <table>`: a statement separator, a comment (it would swallow
@@ -316,6 +325,15 @@ pub fn validate_fragment(dialect: SqlDialect, label: &str, text: &str) -> Result
                 } else {
                     quote = None;
                 }
+            }
+            continue;
+        }
+        if dialect.cql && ch == '$' && word_start.is_none() && text[at..].starts_with("$$") {
+            // CQL's only dollar quote has no tag.
+            let end = text[at + 2..].find("$$").map(|close| at + 2 + close + 2);
+            let end = end.ok_or_else(|| format!("{label}: unterminated quoted text"))?;
+            while chars.peek().is_some_and(|(next, _)| *next < end) {
+                chars.next();
             }
             continue;
         }
@@ -362,6 +380,9 @@ pub fn validate_fragment(dialect: SqlDialect, label: &str, text: &str) -> Result
                 return Err(format!("{label}: comments are not allowed"))
             }
             '/' if chars.peek().map(|(_, next)| *next) == Some('*') => {
+                return Err(format!("{label}: comments are not allowed"))
+            }
+            '/' if dialect.cql && chars.peek().map(|(_, next)| *next) == Some('/') => {
                 return Err(format!("{label}: comments are not allowed"))
             }
             '(' => depth += 1,
@@ -722,6 +743,29 @@ mod tests {
         // A column merely starting with the keyword is not stripped.
         let column = build_table_sql(SqlDialect::POSTGRES, None, "t", "whereabouts = 1", "").unwrap();
         assert!(column.contains("WHERE whereabouts = 1"));
+    }
+
+    /// CQL reads `$$…$$` as a string and `//` as a comment: a `;` or a quote the other dialects would see inside them must not
+    /// split the fragment into several statements.
+    #[test]
+    fn a_cql_fragment_reads_dollar_strings_and_refuses_slash_comments() {
+        let cql = SqlDialect::CASSANDRA;
+        let hidden = "a = $$ ' $$; INSERT INTO ks.t (id) VALUES (1); SELECT * FROM ks.t WHERE a = $$ ' $$";
+        let error = validate_fragment(cql, "WHERE", hidden).unwrap_err();
+        assert!(error.contains("';'"), "{error}");
+        assert!(build_table_sql(cql, Some("ks"), "t", hidden, "").is_err());
+        // A `;` or a `'` inside a `$$…$$` string is text; a `//` outside one is a comment.
+        for fine in ["a = $$ ' $$", "a = $$;$$ AND b = $$ -- $$", "a = $$ // $$", "a = 'x//y'", "a = 1 AND b = $$$$"] {
+            assert!(validate_fragment(cql, "WHERE", fine).is_ok(), "{fine}");
+        }
+        for refused in ["a = 1 // x", "a = $$ x", "a = $$ x $ y", "a = 1; DELETE FROM t", "a = 1 /* x */"] {
+            assert!(validate_fragment(cql, "WHERE", refused).is_err(), "{refused}");
+        }
+        // Where the dialect has no dollar quote, `$$` is no string and `//` is no comment.
+        assert!(validate_fragment(SqlDialect::ORACLE, "WHERE", "a = 1 // x").is_ok());
+        assert!(validate_fragment(SqlDialect::ORACLE, "WHERE", "a = $$ ' $$").is_err());
+        assert!(SqlDialect::for_kind(ConnectionKind::Cassandra).cql);
+        assert!(!SqlDialect::for_kind(ConnectionKind::Oracle).cql);
     }
 
     /// A fragment is spliced into `SELECT * FROM <table> WHERE <fragment>`: a set
