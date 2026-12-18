@@ -160,6 +160,7 @@ DRIVER_META = {
     "firebird": ("sql", "Firebird 3 and later over its own wire protocol, with no Firebird client library."),
     "trino": ("analytics", "Trino over its HTTP client protocol, with TLS and password or no authentication."),
     "cassandra": ("nosql", "Apache Cassandra and ScyllaDB over the CQL native protocol, with TLS and password authentication."),
+    "elasticsearch": ("nosql", "Elasticsearch and OpenSearch over their REST API, with SQL and search requests, TLS, password or API key."),
 }
 
 
