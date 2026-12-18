@@ -137,7 +137,7 @@ fn identifier(sql: &str, token: &SqlToken) -> Option<String> {
 }
 
 /// Adds the databases `sql` names. A text the lexer cannot read to the end names an unknown one.
-fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>, targets: &mut Targets) {
+pub(crate) fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>, targets: &mut Targets) {
     let Some(lex) = lex.copied().or_else(|| kind.lex_options()) else {
         targets.unknown = true;
         return;

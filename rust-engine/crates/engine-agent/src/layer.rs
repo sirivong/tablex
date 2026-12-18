@@ -2642,7 +2642,7 @@ impl ToolLayer {
             // reason: a script never runs one, whatever the front end allows.
             let mut classified = classified;
             if classified.class == StatementClass::Write && !classified.session_state && classified.danger.is_none() {
-                if let Some(reason) = Self::system_database(&info, request.database.as_deref(), self.used_database(trace)) {
+                if let Some(reason) = Self::system_database(&info, request.database.as_deref(), self.used_database(trace), text) {
                     classified.danger = Some(reason);
                 }
             }
@@ -3658,7 +3658,7 @@ impl ToolLayer {
             && classified.class == StatementClass::Write
             && !classified.session_state
             && classified.danger.is_none())
-        .then(|| Self::system_database(info, database, self.used_database(trace)))
+        .then(|| Self::system_database(info, database, self.used_database(trace), text))
         .flatten();
         let adjusted;
         let classified = match system {
@@ -3815,10 +3815,12 @@ impl ToolLayer {
     /// `database` argument of the call, else the one a pinned session switched to with `USE`, else
     /// the connection's own (the `/database` of its endpoint) is `mysql`, `sys`, `performance_schema`
     /// or `information_schema` (MySQL and MariaDB: an unqualified `UPDATE user SET ...` there writes
-    /// the privilege tables). PostgreSQL has no such context an agent can change: it cannot `SET`
+    /// the privilege tables). On Cassandra the keyspace is `system` or one of the `system_*` ones, the
+    /// one the write runs in or one its text names (`INSERT INTO system_auth.roles ...`). PostgreSQL has no such context an agent can change: it cannot `SET`
     /// the search path, and an unqualified `pg_...` name is judged by the statement itself.
-    fn system_database(info: &ConnectionInfo, database: Option<&str>, used: Option<String>) -> Option<String> {
-        if !matches!(info.kind, ConnectionKind::MySql | ConnectionKind::MariaDb) {
+    fn system_database(info: &ConnectionInfo, database: Option<&str>, used: Option<String>, text: &str) -> Option<String> {
+        let cassandra = info.kind == ConnectionKind::Cassandra;
+        if !cassandra && !matches!(info.kind, ConnectionKind::MySql | ConnectionKind::MariaDb) {
             return None;
         }
         let current = database
@@ -3830,7 +3832,21 @@ impl ToolLayer {
                 let endpoint = info.endpoint.as_deref()?;
                 let path = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
                 path.rsplit_once('/').map(|(_, name)| name.to_owned())
+            });
+        if cassandra {
+            // The keyspace the write runs in, and every one its text names (`INSERT INTO system_auth.roles ...`).
+            let mut names = crate::targets::Targets::default();
+            crate::targets::named_databases(text, info.kind, None, &mut names);
+            let system = current.into_iter().chain(names.names).find(|name| {
+                let name = name.to_ascii_lowercase();
+                matches!(
+                    name.as_str(),
+                    "system" | "system_auth" | "system_schema" | "system_distributed" | "system_traces" | "system_views" | "system_virtual_schema"
+                )
             })?;
+            return Some(format!("it writes in `{}`, a keyspace of the server itself", clean_name(&system, MAX_NAME_CHARS)));
+        }
+        let current = current?;
         ["mysql", "sys", "performance_schema", "information_schema"]
             .contains(&current.to_ascii_lowercase().as_str())
             .then(|| format!("it runs in `{}`, a database of the server itself", clean_name(&current, MAX_NAME_CHARS)))

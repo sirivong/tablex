@@ -1055,6 +1055,42 @@ fn a_write_in_the_connections_own_system_database_is_dangerous_too() {
     }
 }
 
+#[test]
+fn a_cassandra_write_in_a_system_keyspace_is_dangerous_in_the_one_it_runs_in_or_names() {
+    let kind = ConnectionKind::Cassandra;
+    for keyspace in ["system", "system_auth", "system_schema", "system_distributed", "system_traces", "system_views", "System_Virtual_Schema"] {
+        // The connection's own keyspace, the call's, and one the text names.
+        let own = rig_at(kind, Box::leak(format!("c1.example:9042/{keyspace}").into_boxed_str()));
+        let outcome = own.layer.call("execute_query", json!({"connection_id": PG, "statement": "INSERT INTO roles (role) VALUES ('x')"}));
+        assert_eq!(code(&outcome), "agent.dangerous_refused", "{keyspace}: {}", outcome.to_text());
+        let rig = rig_at(kind, "c1.example:9042/shop");
+        let argument = rig.layer.call(
+            "execute_query",
+            json!({"connection_id": PG, "database": keyspace, "statement": "INSERT INTO roles (role) VALUES ('x')"}),
+        );
+        assert_eq!(code(&argument), "agent.dangerous_refused", "{keyspace}: {}", argument.to_text());
+        let named = rig.layer.call(
+            "execute_query",
+            json!({"connection_id": PG, "statement": format!("INSERT INTO {keyspace}.roles (role) VALUES ('x')")}),
+        );
+        assert_eq!(code(&named), "agent.dangerous_refused", "{keyspace}: {}", named.to_text());
+        let batch = rig.call(script(&format!("UPDATE {keyspace}.roles SET can_login = true WHERE role = 'x'")));
+        assert_eq!(code(&batch), "agent.dangerous_refused", "{keyspace}: {}", batch.to_text());
+        assert!(rig.shared_ran().is_empty() && own.shared_ran().is_empty(), "{keyspace}: nothing ran");
+    }
+    let rig = rig_at(kind, "c1.example:9042/shop");
+    let plain = rig.layer.call(
+        "execute_query",
+        json!({"connection_id": PG, "statement": "INSERT INTO shop.items (id) VALUES (1)"}),
+    );
+    assert!(!plain.is_error(), "{}", plain.to_text());
+    let alike = rig.layer.call(
+        "execute_query",
+        json!({"connection_id": PG, "statement": "INSERT INTO systems.items (id) VALUES (1)"}),
+    );
+    assert!(!alike.is_error(), "{}", alike.to_text());
+}
+
 fn rig_for_shop(kind: ConnectionKind) -> Rig {
     rig_at(kind, "db.example:3306/shop")
 }
