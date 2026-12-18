@@ -104,7 +104,11 @@ fn collect_documents(value: &Value, out: &mut Vec<bson::Document>, targets: &mut
 /// engines whose schema is the database, `db.schema.table` on the others.
 fn parts_for_database(kind: ConnectionKind) -> usize {
     match kind {
-        ConnectionKind::MySql | ConnectionKind::MariaDb | ConnectionKind::ClickHouse | ConnectionKind::Sqlite => 2,
+        ConnectionKind::MySql
+        | ConnectionKind::MariaDb
+        | ConnectionKind::ClickHouse
+        | ConnectionKind::Sqlite
+        | ConnectionKind::Cassandra => 2,
         _ => 3,
     }
 }
@@ -147,11 +151,13 @@ fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>,
     let needed = parts_for_database(kind);
     let mut at = 0;
     while at < tokens.len() {
-        // `CREATE|DROP|ALTER DATABASE [IF [NOT] EXISTS] name` (`SCHEMA` where it is the database).
+        // `CREATE|DROP|ALTER DATABASE [IF [NOT] EXISTS] name` (`SCHEMA` where it is the database,
+        // `KEYSPACE` on Cassandra).
         if tokens[at].kind == SqlTokenKind::Word {
             let word = sql[tokens[at].range.clone()].to_ascii_uppercase();
             let schema_is_database = needed == 2;
-            if word == "DATABASE" || (word == "SCHEMA" && schema_is_database) {
+            let keyspace = kind == ConnectionKind::Cassandra && word == "KEYSPACE";
+            if word == "DATABASE" || keyspace || (word == "SCHEMA" && schema_is_database) {
                 let mut next = at + 1;
                 while tokens.get(next).is_some_and(|token| {
                     token.kind == SqlTokenKind::Word
@@ -226,6 +232,25 @@ mod tests {
         assert!(production(ConnectionKind::Mssql, Some("other"), "DELETE FROM shop..orders WHERE id = 1"));
         // A string is not a name.
         assert!(!production(MySql, Some("other"), "UPDATE t SET a = 'shop.orders' WHERE id = 2"));
+    }
+
+    #[test]
+    fn a_cassandra_keyspace_is_a_target() {
+        let cql = |sql: &str| production(ConnectionKind::Cassandra, Some("dev"), sql);
+        assert!(cql("INSERT INTO shop.orders (id) VALUES (1)"));
+        assert!(cql("INSERT INTO \"Shop\".orders (id) VALUES (1)"));
+        assert!(cql("UPDATE shop.orders SET a = 1 WHERE id = 2"));
+        assert!(cql("DELETE FROM shop.orders WHERE id = 2"));
+        assert!(cql("ALTER KEYSPACE shop WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+        assert!(cql("DROP KEYSPACE shop"));
+        assert!(cql("DROP KEYSPACE IF EXISTS shop"));
+        assert!(cql("CREATE KEYSPACE IF NOT EXISTS shop WITH replication = {'class': 'SimpleStrategy'}"));
+        assert!(cql("TRUNCATE shop.orders"));
+        assert!(!cql("INSERT INTO other.orders (id) VALUES (1)"));
+        assert!(!cql("DROP KEYSPACE other"));
+        assert!(!cql("INSERT INTO orders (id) VALUES ('shop.orders')"), "a string is not a name");
+        // KEYSPACE names a database on Cassandra only.
+        assert!(!production(ConnectionKind::MySql, Some("other"), "DROP KEYSPACE shop"));
     }
 
     #[test]
