@@ -201,6 +201,10 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<(i64, u32)> {
             _ => {
                 let sign = if offset.starts_with('-') { -1 } else { 1 };
                 let body = offset[1..].replace(':', "");
+                // Digits only: the slices below are byte offsets, and must not cut a character.
+                if !body.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
                 let (hours, minutes) = match body.len() {
                     2 => (digits(&body, 2, 2)?, 0),
                     4 => (digits(&body[..2], 2, 2)?, digits(&body[2..], 2, 2)?),
@@ -533,7 +537,19 @@ mod tests {
         assert_eq!(parse_timestamp("2020-01-02T03:04:05.123456789Z"), Some((1_577_934_245, 123_456_789)));
         assert_eq!(parse_timestamp("1969-12-31T23:59:59Z"), Some((-1, 0)));
         assert_eq!(parse_timestamp("2024-02-29T00:00:00Z").map(|t| t.0), Some(1_709_164_800));
-        for bad in ["2023-02-29", "2020-13-01", "2020-01-02T25:00:00Z", "yesterday", "2020-01-02T03:04:05.Z", "2020-01-02T03:04:05+1"] {
+        for bad in [
+            "2023-02-29",
+            "2020-13-01",
+            "2020-01-02T25:00:00Z",
+            "yesterday",
+            "2020-01-02T03:04:05.Z",
+            "2020-01-02T03:04:05+1",
+            // A multi-byte character in the offset: no byte slice may cut it.
+            "2024-01-31T10:20:30+a\u{e9}1",
+            "2024-01-31T10:20:30+\u{e9}\u{e9}",
+            "2024-01-31T10:20:30-\u{e9}1:0",
+            "2024-01-31T10:20:30+0a",
+        ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
     }

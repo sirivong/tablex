@@ -563,3 +563,24 @@ fn first_missing(connection: &EsConnection, index: &str, ids: &[String]) -> Resu
         .find(|doc| doc.get("found").and_then(Value::as_bool) != Some(true))
         .map(|doc| doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_offset_with_a_multi_byte_character_is_no_date_and_no_panic() {
+        for text in ["2024-01-31T10:20:30+a\u{e9}1", "2024-01-31 10:20:30-\u{e9}\u{e9}", "2024-01-31T10:20:30+0\u{e9}"] {
+            assert_eq!(iso_date(text), None, "{text}");
+        }
+        assert_eq!(iso_date("2024-01-31 10:20:30.123").as_deref(), Some("2024-01-31T10:20:30.123Z"));
+        assert_eq!(iso_date("2024-01-31T10:20:30+01:00").as_deref(), Some("2024-01-31T10:20:30+01:00"));
+    }
+
+    #[test]
+    fn a_bad_date_is_an_invalid_value_before_anything_is_sent() {
+        let field = Field { name: "at".into(), ty: "date".into(), multi: false };
+        let error = prepare(&field, &json!("2024-01-31T10:20:30+a\u{e9}1")).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(codes::MUTATION_INVALID_VALUE));
+    }
+}
