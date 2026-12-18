@@ -199,6 +199,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fixture_names_the_scenarios_it_cannot_run() {
+        for (name, _, _) in SCENARIOS {
+            assert!(!name.is_empty());
+        }
+        // The names a fixture skips are the scenarios' own: a misspelt one would skip nothing.
+        let known: Vec<_> = SCENARIOS.iter().map(|(name, _, _)| *name).collect();
+        for (name, why) in crate::fixtures::ES_SKIPPED {
+            assert!(known.contains(&name), "{name}");
+            assert!(!why.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
     fn scenario_names_are_unique() {
         let mut names: Vec<_> = SCENARIOS.iter().map(|(name, _, _)| *name).collect();
         let total = names.len();

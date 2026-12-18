@@ -11,6 +11,8 @@
 //! TABLEX_TEST_FIREBIRD_URI='firebird://SYSDBA:<password>@127.0.0.1:3050//var/lib/firebird/data/test.fdb' \
 //! TABLEX_TEST_TRINO_URI='trino://tablex@127.0.0.1:8080/iceberg?query_max_run_time=120s' \
 //! TABLEX_TEST_CASSANDRA_URI='cassandra://127.0.0.1:19042' \
+//! TABLEX_TEST_ELASTICSEARCH_URI='elasticsearch://elastic:<password>@127.0.0.1:9200?secure=true&ca_cert=/path/http_ca.crt' \
+//! TABLEX_TEST_OPENSEARCH_URI='opensearch://admin:<password>@127.0.0.1:9200?secure=true&ca_cert=/path/root-ca.pem' \
 //!   cargo test -p engine-driver-conformance --test live -- --ignored --nocapture --test-threads=1
 //! ```
 //!
@@ -19,8 +21,8 @@
 //! fail the test. `TABLEX_CONFORMANCE_ONLY=a,b` limits the scenarios.
 
 use engine_driver_conformance::fixtures::{
-    CassandraFixture, ClickHouseFixture, Db2Fixture, FirebirdFixture, MssqlFixture, MysqlFixture, OracleFixture, PostgresFixture,
-    SqliteFixture, TrinoFixture,
+    CassandraFixture, ClickHouseFixture, Db2Fixture, ElasticsearchFixture, FirebirdFixture, MssqlFixture, MysqlFixture,
+    OpenSearchFixture, OracleFixture, PostgresFixture, SqliteFixture, TrinoFixture,
 };
 use engine_driver_conformance::{build_release_dylib, run_sql_conformance_report, SqlFixture};
 use std::path::Path;
@@ -174,5 +176,29 @@ fn cassandra() {
         "dbengine_cassandra",
         &[],
         &CassandraFixture,
+    );
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_ELASTICSEARCH_URI (a dedicated Elasticsearch cluster)"]
+fn elasticsearch() {
+    run(
+        "TABLEX_TEST_ELASTICSEARCH_URI",
+        "dbengine-elasticsearch",
+        "dbengine_elasticsearch",
+        &[],
+        &ElasticsearchFixture,
+    );
+}
+
+#[test]
+#[ignore = "needs TABLEX_TEST_OPENSEARCH_URI (a dedicated OpenSearch cluster)"]
+fn opensearch() {
+    run(
+        "TABLEX_TEST_OPENSEARCH_URI",
+        "dbengine-elasticsearch",
+        "dbengine_elasticsearch",
+        &[],
+        &OpenSearchFixture,
     );
 }

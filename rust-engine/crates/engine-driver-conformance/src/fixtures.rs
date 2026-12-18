@@ -1,4 +1,5 @@
-//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird, Trino and Cassandra.
+//! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird, Trino,
+//! Cassandra, Elasticsearch and OpenSearch.
 
 use crate::fixture::{MutationTarget, Scratch, SqlFixture};
 use engine_driver_api::sql::SqlObjectRef;
@@ -1861,3 +1862,187 @@ impl SqlFixture for CassandraFixture {
         vec![format!("DROP KEYSPACE IF EXISTS {}", self.quoted(name))]
     }
 }
+
+/// How much of the suite fits a search engine: the scenarios that need `CREATE TABLE`, `INSERT`,
+/// `DELETE FROM ... WHERE`, a script of several statements or a composite key are skipped with
+/// their reason (`skip_scenario`); the live tests of `dbengine-elasticsearch` cover what the
+/// engine has instead.
+pub(crate) const ES_SKIPPED: [(&str, &str); 14] = [
+    ("query_not_pageable", "the SQL endpoint is read-only: the scenario's writes, scripts and `DELETE ... WHERE` cannot be expressed"),
+    ("query_nonpageable_truncation", "the SQL endpoint is read-only and runs one statement: no write returns rows"),
+    ("query_nested_with_write", "the SQL endpoint has no data-modifying statement or CTE"),
+    ("query_script_last_result_set", "the SQL endpoint runs one statement per request"),
+    ("query_confirmation", "the scenario's setup and its harmless `DELETE`/`UPDATE ... WHERE` need a SQL write path; console writes are covered by the live tests"),
+    ("navigator_payloads", "columns come from the mapping in alphabetical order, all nullable, and the key is `_id`, not a column"),
+    ("mutation_crud", "a document is addressed by `_id`, not by the composite key (tenant, id) of the scenario; covered by the live tests"),
+    ("mutation_null_key", "a document has no nullable key; covered by the live tests"),
+    ("mutation_identity_not_unique", "an `_id` names at most one document"),
+    ("mutation_batch", "a batch is validated, not atomic (`_bulk`); covered by the live tests"),
+    ("mutation_values_are_bound", "values are typed from the mapping and written as JSON, not bound as SQL parameters; covered by the live tests"),
+    ("describe_object", "the key is `_id` and the columns follow the mapping's alphabetical order, not the scenario's (tenant, id) key"),
+    ("mutation_in_user_transaction", "there are no transactions"),
+    ("mutation_cancelled", "a bulk request is not a cancellable task; the grace period is covered by unit tests"),
+];
+
+fn elasticsearch_bulk_numbers() -> Vec<String> {
+    // 100 005 documents `{"n": 1}` .. `{"n": 100005}`, in requests of 10 000: re-indexing is
+    // idempotent, so a run never meets the leftovers of the last one.
+    let total = 100_005_u32;
+    let mut statements = Vec::new();
+    let mut first = 1;
+    while first <= total {
+        let last = (first + 9_999).min(total);
+        let mut text = String::from("POST cfnumbers/_bulk?refresh=true\n");
+        for n in first..=last {
+            text.push_str(&format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"n\":{n}}}\n"));
+        }
+        statements.push(text);
+        first = last + 1;
+    }
+    statements
+}
+
+/// A statement of the search engine's own language: the console request that runs for a long time
+/// (a filter script over every document of `cfnumbers`, within painless's limit of a million loop
+/// statements per document), bounded by the server's own `timeout`.
+fn elasticsearch_slow_query() -> String {
+    "GET cfnumbers/_search {\"timeout\":\"60s\",\"size\":1,\"track_total_hits\":true,\"query\":{\"bool\":{\"filter\":{\"script\":{\"script\":{\"lang\":\"painless\",\"source\":\"double s = 0; for (int i = 0; i < 3000; i++) { for (int j = 0; j < 200; j++) { s += Math.sqrt(i + j); } } return s > 0;\"}}}}}}"
+        .into()
+}
+
+const ES_TABLES: &str = "items,refs,notes,dups";
+
+macro_rules! search_engine_fixture {
+    ($name:ident, $label:literal, $doc:literal, $skipped:expr) => {
+        #[doc = $doc]
+        #[derive(Debug, Default, Clone, Copy)]
+        pub struct $name;
+
+        impl SqlFixture for $name {
+            fn label(&self) -> &str {
+                $label
+            }
+            fn driver_id(&self) -> &str {
+                "elasticsearch"
+            }
+            fn identifier_quote(&self) -> &str {
+                "\""
+            }
+            fn supports_schemas(&self) -> bool {
+                false
+            }
+            fn supports_create_database(&self) -> bool {
+                false
+            }
+            fn supports_transactions(&self) -> bool {
+                false
+            }
+            fn supports_foreign_keys(&self) -> bool {
+                false
+            }
+            fn supports_primary_keys(&self) -> bool {
+                false
+            }
+            fn skip_scenario(&self, scenario: &str) -> Option<&'static str> {
+                ES_SKIPPED.iter().chain($skipped).find(|(name, _)| *name == scenario).map(|(_, why)| *why)
+            }
+            fn admin_uri(&self, uri: &str) -> Option<String> {
+                Some(uri.to_owned())
+            }
+            fn admin_setup(&self, _uri: &str) -> Vec<String> {
+                elasticsearch_bulk_numbers()
+            }
+            fn current_database_query(&self) -> String {
+                // The navigator's one database is the cluster's name.
+                "GET /_cluster/health?filter_path=cluster_name".into()
+            }
+            fn create_scratch(&self, _scratch: &Scratch) -> Vec<String> {
+                // The cluster has one namespace of indices: a scenario's tables are the four
+                // indices of the contract, removed first in case a run left them behind.
+                vec![format!("DELETE {ES_TABLES}?ignore_unavailable=true")]
+            }
+            fn drop_scratch(&self, _scratch: &Scratch) -> Vec<String> {
+                vec![format!("DELETE {ES_TABLES}?ignore_unavailable=true")]
+            }
+            fn create_tables(&self, _scratch: &Scratch) -> Vec<String> {
+                let fields = |properties: &str| format!("{{\"mappings\":{{\"properties\":{{{properties}}}}}}}");
+                vec![
+                    format!("PUT items {}", fields("\"tenant\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"keyword\"},\"qty\":{\"type\":\"integer\"}")),
+                    format!("PUT refs {}", fields("\"id\":{\"type\":\"integer\"},\"tenant\":{\"type\":\"integer\"},\"item_id\":{\"type\":\"integer\"}")),
+                    format!("PUT notes {}", fields("\"owner\":{\"type\":\"keyword\"},\"body\":{\"type\":\"keyword\"}")),
+                    format!("PUT dups {}", fields("\"k\":{\"type\":\"integer\"},\"v\":{\"type\":\"integer\"}")),
+                ]
+            }
+            fn table(&self, _scratch: &Scratch, table: &str) -> String {
+                table.to_owned()
+            }
+            fn delete_all(&self, table: &str) -> String {
+                format!("POST {table}/_delete_by_query?refresh=true {{\"query\":{{\"match_all\":{{}}}}}}")
+            }
+            fn numbers(&self, n: u64) -> String {
+                format!("SELECT n FROM cfnumbers WHERE n <= {n} ORDER BY n")
+            }
+            fn slow_query(&self, _seconds: u32) -> String {
+                elasticsearch_slow_query()
+            }
+            fn backend_id_query(&self) -> String {
+                "GET /_cluster/health?filter_path=cluster_name".into()
+            }
+            fn interrupt_backend_statement(&self, _id: &str) -> String {
+                // Cancels every running search of the (dedicated test) cluster.
+                "POST _tasks/_cancel?actions=indices:data/read/*".into()
+            }
+            fn write_statements(&self, _scratch: &Scratch) -> Vec<String> {
+                (1..=3)
+                    .map(|id| format!("POST items/_doc?refresh=true {{\"tenant\":9,\"id\":{id},\"name\":\"w{id}\",\"qty\":{id}}}"))
+                    .collect()
+            }
+            fn write_returning_statements(&self, _scratch: &Scratch) -> Vec<String> {
+                Vec::new()
+            }
+            fn grant_statement(&self, _scratch: &Scratch) -> String {
+                "PUT _security/role/cf_nobody {}".into()
+            }
+            fn navigator_tables_request(&self, scratch: &Scratch) -> Value {
+                json!({
+                    "parent": null,
+                    "database": scratch.database,
+                    "payload": {"database": scratch.database},
+                    "cursor": null,
+                    "limit": 0
+                })
+            }
+            fn object_ref(&self, scratch: &Scratch, table: &str) -> SqlObjectRef {
+                SqlObjectRef {
+                    database: Some(scratch.database.clone()),
+                    schema: None,
+                    object: table.to_owned(),
+                }
+            }
+            fn mutation_target(&self, scratch: &Scratch, table: &str) -> MutationTarget {
+                MutationTarget {
+                    database: Some(scratch.database.clone()),
+                    object: table.to_owned(),
+                    identity: json!({}),
+                }
+            }
+            fn drop_database(&self, _name: &str) -> Vec<String> {
+                Vec::new()
+            }
+        }
+    };
+}
+
+search_engine_fixture!(
+    ElasticsearchFixture,
+    "elasticsearch",
+    "Elasticsearch (8.x): see `ES_SKIPPED` for what a search engine cannot run of the suite.",
+    &[]
+);
+
+search_engine_fixture!(
+    OpenSearchFixture,
+    "opensearch",
+    "OpenSearch (2.x), served by the same driver. The server keeps indices of its own (`top_queries-*`) that the navigator lists.",
+    &[("navigator_filter", "the server's own indices (`top_queries-...`) contain `_`: the filter scenario expects none")]
+);
