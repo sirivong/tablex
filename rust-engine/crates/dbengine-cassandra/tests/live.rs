@@ -430,6 +430,17 @@ fn dangerous_statements_need_confirmation_and_read_only_refuses_writes() {
         assert_eq!(code, "query.read_only_violation", "{sql}");
     }
     assert_eq!(ok(conn.count(&t)), 2);
+    // The listings of accounts and grants read only: a read-only run takes them (the server may refuse them without an authorizer, but
+    // never as a read-only violation), and one hidden among writes is still refused.
+    for sql in ["LIST ROLES", "LIST USERS", "LIST PERMISSIONS", "LIST ALL PERMISSIONS"] {
+        match page_in(&mut conn, None, sql, 0, 10, read_only.clone()) {
+            Ok(_) => {}
+            Err(error) => assert_ne!(rejected(Err::<(), _>(error)).0, "query.read_only_violation", "{sql}"),
+        }
+    }
+    let (code, _, _) = rejected(page_in(&mut conn, None, &format!("LIST ROLES; TRUNCATE {t}"), 0, 10, read_only.clone()));
+    assert_eq!(code, "query.read_only_violation");
+    assert_eq!(ok(conn.count(&t)), 2);
     // Confirmed: runs.
     conn.open_page(&format!("DELETE FROM {t} WHERE a = 8"), 0, 10, true).unwrap();
     assert_eq!(ok(conn.count(&t)), 1);

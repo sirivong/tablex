@@ -93,7 +93,9 @@ pub(crate) enum Kind {
     Update,
     Delete,
     Batch,
-    /// `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `LIST` ... anything else.
+    /// `LIST ROLES`, `LIST USERS`, `LIST PERMISSIONS`, `LIST ALL PERMISSIONS`: they read the accounts and grants and write nothing.
+    List,
+    /// `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT` ... anything else.
     Other,
 }
 
@@ -109,11 +111,11 @@ impl Script {
         matches!(self.statements.as_slice(), [only] if only.kind == Kind::Select)
     }
 
-    /// Every statement is a plain read (`SELECT`, `DESCRIBE`), or the script is one `USE`: a
+    /// Every statement is a plain read (`SELECT`, `DESCRIBE`, `LIST ROLES|USERS|PERMISSIONS`), or the script is one `USE`: a
     /// `USE` among other statements would change the keyspace the reads after it run in.
     pub(crate) fn reads_only(&self) -> bool {
         self.statements.iter().all(|statement| match statement.kind {
-            Kind::Select | Kind::Describe => true,
+            Kind::Select | Kind::Describe | Kind::List => true,
             Kind::Use(_) => self.statements.len() == 1,
             _ => false,
         })
@@ -165,6 +167,11 @@ pub(crate) fn split(sql: &str) -> Script {
             Some(Keyword::Update) => Kind::Update,
             Some(Keyword::Delete) => Kind::Delete,
             _ if word(0) == Some("desc") => Kind::Describe,
+            _ if word(0) == Some("list")
+                && (matches!(word(1), Some("roles" | "users" | "permissions")) || (word(1) == Some("all") && word(2) == Some("permissions"))) =>
+            {
+                Kind::List
+            }
             _ => Kind::Other,
         };
         statements.push(Stmt {
@@ -503,6 +510,15 @@ mod tests {
         assert!(split("DESCRIBE TABLE t").reads_only());
         assert!(split("DESC TABLE t").reads_only());
         assert!(split("USE ks").reads_only());
+        // `LIST ROLES`, `USERS` and `PERMISSIONS` only read the accounts.
+        for list in ["LIST ROLES", "list roles of bob NORECURSIVE", "LIST USERS", "LIST PERMISSIONS", "LIST ALL PERMISSIONS ON ks.t OF bob", "/* x */ LIST ROLES;"] {
+            assert!(split(list).reads_only(), "{list}");
+            assert!(!split(list).pageable(), "{list}");
+        }
+        assert!(split("SELECT 1 FROM t; LIST ROLES").reads_only());
+        for other in ["LIST", "LIST ALL", "LIST SERVICE_LEVEL x", "LIST ROLES; DROP TABLE t", "LIST ROLES; USE ks", "GRANT SELECT ON ks.t TO bob", "SELECT 1 FROM t; LIST ROLES; TRUNCATE t"] {
+            assert!(!split(other).reads_only(), "{other}");
+        }
         // A `USE` in a script moves the keyspace of the statements after it: not a plain read.
         assert!(!split("USE ks; SELECT * FROM t").reads_only());
         assert!(!split("SELECT * FROM t; USE ks").reads_only());
