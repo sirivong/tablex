@@ -393,6 +393,12 @@ fn console_requests_page_flatten_and_classify() {
         );
         assert_eq!(columns[0].0, "aggregations");
         assert!(rows[0][0].contains("25"), "{label}: {}", rows[0][0]);
+        // A `+` in the query string is a space for the server.
+        let (_, rows, _) = labelled(&mut conn, &format!("GET {}/_search?q=n:1+OR+n:2", index.name), 0, 10, json!({}));
+        assert_eq!(rows.len(), 2, "{label}");
+        // A search that opens a scroll is not a read.
+        let (code, ..) = rejected(conn.open_page(&format!("GET {}/_search?scroll=1m", index.name), 0, 10, false));
+        assert_eq!(code, "query.confirmation_required", "{label}");
         // Counts, cat tables and a HEAD all come back as pages.
         assert_eq!(ok(conn.scalar(&format!("GET {}/_count", index.name))), "25");
         let (columns, rows, _) = labelled(&mut conn, "GET _cat/indices?format=json", 0, 100, json!({}));

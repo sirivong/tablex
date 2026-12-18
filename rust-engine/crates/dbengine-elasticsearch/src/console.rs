@@ -20,7 +20,8 @@
 //! `_msearch`, `_mget`, `_mtermvectors`, `_termvectors`, `_field_caps`, `_validate/query`,
 //! `_explain` and `_analyze`. A POST to `_mapping`, `_aliases` or `_settings` changes the
 //! cluster; `_search/scroll`, `_pit`, `_async_search` and `_sql` create server-side state and are
-//! not in the list either. The path is compared after percent-decoding and is sent re-encoded
+//! not in the list either, and neither is a request with a `scroll` parameter (`_search?scroll=1m`
+//! opens a scroll context). The path is compared after percent-decoding and is sent re-encoded
 //! from the decoded segments, so what is classified is what the server routes.
 //!
 //! # The reply as rows
@@ -136,7 +137,10 @@ impl Console {
             .filter(|pair| !pair.is_empty())
             .map(|pair| {
                 let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                let decode = |part: &str| percent_decode_str(part).decode_utf8_lossy().into_owned();
+                // The server reads `+` as a space in a query string; `%2B` is a plus.
+                let decode = |part: &str| {
+                    percent_decode_str(&part.replace('+', " ")).decode_utf8_lossy().into_owned()
+                };
                 (decode(name), decode(value))
             })
             .collect();
@@ -198,6 +202,10 @@ impl Console {
 
     /// Whether the request is one of the known reads (see the module docs).
     pub(crate) fn is_read(&self) -> bool {
+        // `scroll` keeps a search context open on the server.
+        if self.param("scroll").is_some() {
+            return false;
+        }
         let reads_with_get = matches!(self.method.as_str(), "GET" | "HEAD");
         let reads_with_post = self.method == "POST" || self.method == "GET";
         let segments: Vec<&str> = self.segments.iter().map(String::as_str).collect();
@@ -621,6 +629,28 @@ mod tests {
         assert_eq!(aggs.rows[0][0], json!({"n": {"value": 3}}));
         let empty = table_of(r#"{"hits":{"hits":[]}}"#);
         assert_eq!((empty.names.as_slice(), empty.rows.len()), (["_id".to_owned(), "_index".to_owned()].as_slice(), 0));
+    }
+
+    #[test]
+    fn a_plus_in_a_query_string_is_a_space_and_a_scroll_is_not_a_read() {
+        let request = parse("GET idx/_search?q=a+b&x=1%2B2&y=p%20q");
+        assert_eq!(request.param("q"), Some("a b"));
+        assert_eq!(request.param("x"), Some("1+2"));
+        assert_eq!(request.param("y"), Some("p q"));
+        // Sent as the server reads it: a space is `%20`, a plus `%2B`.
+        assert_eq!(request.target(), "/idx/_search?q=a%20b&x=1%2B2&y=p%20q");
+        assert!(request.is_read());
+        for text in [
+            "GET idx/_search?scroll=1m",
+            "POST idx/_search?scroll=1m&size=10",
+            "GET idx/_search?scroll",
+            "GET _search?q=a&scroll=30s",
+        ] {
+            let scroll = parse(text);
+            assert!(!scroll.is_read(), "{text}");
+            assert!(scroll.danger().is_some(), "{text}");
+            assert!(!scroll.server_pageable(), "{text}");
+        }
     }
 
     #[test]
