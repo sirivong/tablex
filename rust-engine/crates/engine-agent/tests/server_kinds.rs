@@ -374,3 +374,43 @@ fn cassandra_reads_enforced_asks_for_a_change_and_has_no_session_tools() {
         assert!(outcome.is_error(), "{tool}");
     }
 }
+
+/// Elasticsearch and OpenSearch: a SQL statement is judged like SQL, a console request by its path. A read runs read-only, a document
+/// change is approved, what removes or administers is dangerous, a script is refused, and there is no session tool.
+#[test]
+fn elasticsearch_judges_a_console_request_by_its_path_and_has_no_script_or_session_tools() {
+    let provider = FakeProvider::new();
+    let main = FakeSession::new(ConnectionKind::Elasticsearch).arc();
+    provider.with_session("es", Arc::clone(&main));
+    let catalog = FakeCatalog::new(vec![connection("es", ConnectionKind::Elasticsearch, Some(AgentAccess::ReadWrite))]);
+    let approver = ScriptedApprover::new(ApprovalDecision::Approve, false);
+    let layer = ToolLayer::new(catalog, provider, "test").with_approver(approver.clone());
+    assert!(!layer.call("open_session", json!({"connection_id": "es"})).is_error());
+    assert_eq!(ConnectionKind::from_driver_id("elasticsearch"), Some(ConnectionKind::Elasticsearch));
+    for text in ["SELECT * FROM shop", "GET shop/_search {\"query\":{\"match_all\":{}}}", "GET _cat/indices?format=json", "POST shop/_count"] {
+        let ToolOutcome::Success(read) = layer.call("execute_query", query("es", text)) else { panic!("{text} failed") };
+        assert_eq!(read["read_only_enforced"], true, "{text}");
+    }
+    assert!(approver.asked.lock().unwrap().is_empty());
+    for text in ["POST shop/_doc {\"a\":1}", "PUT shop/_doc/1 {\"a\":1}", "POST shop/_update_by_query {\"query\":{\"term\":{\"a\":1}}}", "PUT shop {}"] {
+        assert!(!layer.call("execute_query", query("es", text)).is_error(), "{text}");
+    }
+    assert_eq!(approver.asked.lock().unwrap().len(), 4);
+    for text in [
+        "DELETE shop",
+        "POST shop/_delete_by_query {\"query\":{\"match_all\":{}}}",
+        "POST shop/_update_by_query",
+        "PUT _cluster/settings {\"persistent\":{}}",
+        "PUT _security/user/bob {}",
+        "POST _bulk\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}",
+        "POST .kibana/_doc {}",
+    ] {
+        let outcome = layer.call("execute_query", query("es", text));
+        assert_eq!(code(&outcome), "agent.dangerous_refused", "{text}: {}", message(&outcome));
+    }
+    let batch = layer.call("execute_batch", json!({"connection_id": "es", "script": "SELECT 1; SELECT 2"}));
+    assert_eq!(code(&batch), "agent.unsupported", "{}", message(&batch));
+    for tool in ["list_processes", "server_stats", "begin_transaction"] {
+        assert!(layer.call(tool, json!({"connection_id": "es"})).is_error(), "{tool}");
+    }
+}

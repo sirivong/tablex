@@ -56,7 +56,7 @@ pub(super) fn wrapped_nullable(raw: &str) -> bool {
 pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     let (text, _) = unwrap_clickhouse(raw);
     // Trino labels a time zone aware timestamp `(utc)` (shown as an instant) and a type text cannot write back `(read-only)`.
-    let text = if matches!(server, ConnectionKind::Trino | ConnectionKind::Cassandra) {
+    let text = if matches!(server, ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch) {
         text.trim_end().trim_end_matches(" (utc)").trim_end_matches(" (read-only)")
     } else {
         text
@@ -64,6 +64,9 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     let lower = text.to_ascii_lowercase();
     if server == ConnectionKind::Cassandra {
         return classify_cql(text, &lower);
+    }
+    if server == ConnectionKind::Elasticsearch {
+        return classify_search(&lower);
     }
     // ClickHouse `Array(x)`, PostgreSQL / DuckDB `x[]` (also `x[3]`), PostgreSQL's catalog name `_int4`.
     if let Some(inner) = lower.strip_prefix("array(").and_then(|rest| rest.strip_suffix(')')) {
@@ -161,6 +164,24 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
 
 /// A CQL type as the driver reports it (`frozen<list<text>>`, `map<text, int>`, `tuple<..>`, `vector<float, 3>`, a user-defined type
 /// by its name): a list or a set is an array, a map a JSON object, the rest a text.
+/// Elasticsearch and OpenSearch: the type names of a mapping or of a SQL reply, as the driver labels them.
+fn classify_search(lower: &str) -> Kind {
+    match lower {
+        "keyword" | "text" | "string" | "ip" | "constant_keyword" | "wildcard" | "match_only_text" | "version" | "search_as_you_type" => Kind::Text,
+        "boolean" | "bool" => Kind::Bool,
+        "byte" | "tinyint" => Kind::Int { bits: 8, unsigned: false },
+        "short" | "smallint" => Kind::Int { bits: 16, unsigned: false },
+        "integer" | "int" => Kind::Int { bits: 32, unsigned: false },
+        "long" | "bigint" => Kind::Int { bits: 64, unsigned: false },
+        "unsigned_long" => Kind::Int { bits: 64, unsigned: true },
+        "float" | "half_float" => Kind::Float32,
+        "double" | "scaled_float" => Kind::Float64,
+        "date" | "datetime" | "date_nanos" | "timestamp" => Kind::DateTimeTz,
+        "binary" => Kind::Bytes,
+        _ => Kind::Other,
+    }
+}
+
 fn classify_cql(text: &str, lower: &str) -> Kind {
     if let Some(inner) = lower.strip_prefix("frozen<").and_then(|rest| rest.strip_suffix('>')) {
         return classify_cql(&text[7..7 + inner.len()], inner);
@@ -597,6 +618,14 @@ mod tests {
         assert_eq!(kind("row(a bigint, b varchar)", Trino), Kind::Json);
         assert_eq!(kind("array(bigint)", Trino), Kind::Array(Box::new(Kind::Int { bits: 64, unsigned: false })));
         assert_eq!(kind("hyperloglog (read-only)", Trino), Kind::Other);
+        // Elasticsearch: the mapping's names, with the driver's `(utc)` and `(read-only)` labels.
+        assert_eq!(kind("keyword", Elasticsearch), Kind::Text);
+        assert_eq!(kind("long", Elasticsearch), Kind::Int { bits: 64, unsigned: false });
+        assert_eq!(kind("unsigned_long", Elasticsearch), Kind::Int { bits: 64, unsigned: true });
+        assert_eq!(kind("scaled_float", Elasticsearch), Kind::Float64);
+        assert_eq!(kind("date (utc)", Elasticsearch), Kind::DateTimeTz);
+        assert_eq!(kind("geo_point (read-only)", Elasticsearch), Kind::Other);
+        assert_eq!(kind("nested (read-only)", Elasticsearch), Kind::Other);
         // Cassandra: the labels of the driver after the type, `frozen<..>`, `list<..>` and `set<..>` as arrays, a map as JSON.
         assert_eq!(kind("timestamp (utc)", Cassandra), Kind::DateTimeTz);
         assert_eq!(kind("counter (read-only)", Cassandra), Kind::Int { bits: 64, unsigned: false });

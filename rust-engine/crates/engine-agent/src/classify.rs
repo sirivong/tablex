@@ -144,6 +144,10 @@ pub const REDIS_SESSION_VERBS: &[&str] = &[
 
 /// Classifies SQL text for `kind` (whose lexer settings are `options`).
 pub fn classify_sql(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Classified {
+    // A console request (`GET idx/_search {...}`) is no SQL: its JSON body is no text the SQL lexer can split.
+    if kind == ConnectionKind::Elasticsearch && crate::elasticsearch::is_console(sql) {
+        return crate::elasticsearch::classify(sql);
+    }
     // DuckDB rewrites some Unicode spaces to ASCII ones before it reads the text, and the lexer
     // takes them for word bytes: the text is judged as DuckDB reads it, and an agent never needs
     // such a character in code, so a text that has one is refused (it can only hide what the

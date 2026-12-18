@@ -2576,6 +2576,12 @@ impl ToolLayer {
             trace.secrets.clone_from(&slot.secrets);
         }
         Self::require_sql(&slot, ToolName::ExecuteBatch)?;
+        if slot.info.kind == ConnectionKind::Elasticsearch {
+            return Err(AgentError::Unsupported(
+                "Elasticsearch and OpenSearch run one SQL statement or one console request per call (a request's JSON body is no text a script can be split in, and neither server has a transaction): send each with execute_query"
+                    .into(),
+            ));
+        }
         Self::require_locked_file_access(&slot, ToolName::ExecuteBatch)?;
         if in_transaction {
             Self::check_transaction_database(&slot, request.database.as_deref())?;

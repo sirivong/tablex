@@ -228,6 +228,9 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         // CQL has no function that reaches a file or another server; a user-defined function is code a `CREATE FUNCTION` makes
         // (judged by `server_sql`).
         ConnectionKind::Cassandra => &[],
+        // The SQL of both servers has no function that reaches a file or another server; a console request is judged by
+        // its path (`elasticsearch`).
+        ConnectionKind::Elasticsearch => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,

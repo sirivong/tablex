@@ -152,8 +152,8 @@ pub fn queries(subject: &Subject) -> Result<Vec<Query>, AgentError> {
         ConnectionKind::Firebird => firebird(subject, &name),
         ConnectionKind::Trino => trino(subject, &place, &name, &like),
         // N/A: CQL records no dependencies between tables, views and routines (a materialized view and an index are in the
-        // table's `describe_object`).
-        ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra => return Ok(Vec::new()),
+        // table's `describe_object`); neither do Elasticsearch and OpenSearch (an alias and a data stream are in the index's).
+        ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => return Ok(Vec::new()),
     };
     if let Some(column) = &column {
         out.push(optional(same_name(subject.kind, &place, &name, column), Gap::SameName));
@@ -452,7 +452,7 @@ fn same_name(kind: ConnectionKind, place: &str, name: &str, column: &str) -> Str
              JOIN RDB$RELATIONS r ON r.RDB$RELATION_NAME = f.RDB$RELATION_NAME WHERE f.RDB$FIELD_NAME = {column} AND f.RDB$RELATION_NAME <> {name} \
              AND COALESCE(r.RDB$SYSTEM_FLAG, 0) = 0 FETCH FIRST {LIMIT} ROWS ONLY"
         ),
-        ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra => String::new(),
+        ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => String::new(),
     }
 }
 

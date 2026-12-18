@@ -43,6 +43,7 @@ pub mod context;
 pub mod dependencies;
 pub mod driver_session;
 mod duckdb;
+mod elasticsearch;
 pub mod error;
 pub mod functions;
 pub mod history_mask;

@@ -65,7 +65,9 @@ pub(crate) fn is_production_write(
         return false;
     }
     let mut targets = Targets::default();
-    targets.add(current.or_else(|| endpoint_database(info.endpoint.as_deref())).or(listed));
+    // The endpoint of an Elasticsearch connection ends in a path prefix, not a database: the cluster is the database.
+    let own = if info.kind == ConnectionKind::Elasticsearch { None } else { endpoint_database(info.endpoint.as_deref()) };
+    targets.add(current.or(own).or(listed));
     if language == Language::Sql {
         for statement in statements {
             named_databases(statement, info.kind, lex, &mut targets);
@@ -138,6 +140,19 @@ fn identifier(sql: &str, token: &SqlToken) -> Option<String> {
 
 /// Adds the databases `sql` names. A text the lexer cannot read to the end names an unknown one.
 pub(crate) fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>, targets: &mut Targets) {
+    // A console request names the indices it writes to in its path and its body; a pattern, date math or an unreadable body names
+    // an unknown one.
+    if kind == ConnectionKind::Elasticsearch && crate::elasticsearch::is_console(sql) {
+        match crate::elasticsearch::Request::parse(sql) {
+            Ok(request) => {
+                let (names, unknown) = request.targets();
+                targets.unknown |= unknown;
+                names.into_iter().for_each(|name| targets.add(Some(name)));
+            }
+            Err(_) => targets.unknown = true,
+        }
+        return;
+    }
     let Some(lex) = lex.copied().or_else(|| kind.lex_options()) else {
         targets.unknown = true;
         return;
@@ -251,6 +266,33 @@ mod tests {
         assert!(!cql("INSERT INTO orders (id) VALUES ('shop.orders')"), "a string is not a name");
         // KEYSPACE names a database on Cassandra only.
         assert!(!production(ConnectionKind::MySql, Some("other"), "DROP KEYSPACE shop"));
+    }
+
+    #[test]
+    fn an_elasticsearch_index_is_a_target() {
+        let es = |listed: Option<&str>, text: &str| {
+            let mut info = connection("c1", ConnectionKind::Elasticsearch, None);
+            info.production_databases = vec!["Shop".into()];
+            // The endpoint ends in a path prefix, which is no database.
+            info.endpoint = Some("es.internal:9200/shop".into());
+            is_production_write(&info, Language::Sql, None, None, listed.map(str::to_owned), &[text])
+        };
+        let cluster = Some("cluster-one");
+        assert!(es(cluster, "POST shop/_doc {}"));
+        assert!(es(cluster, "PUT Shop/_doc/1 {}"));
+        assert!(es(cluster, "POST other,shop/_delete_by_query {\"query\":{}}"));
+        assert!(es(cluster, "DELETE shop"));
+        assert!(es(cluster, "POST _bulk\n{\"index\":{\"_index\":\"shop\"}}\n{}"));
+        assert!(es(cluster, "POST _reindex {\"source\":{\"index\":\"other\"},\"dest\":{\"index\":\"shop\"}}"));
+        assert!(!es(cluster, "POST other/_doc {}"));
+        assert!(!es(cluster, "PUT _cluster/settings {}"), "no index in it");
+        // A pattern or date math may reach a listed index; an unreadable body too.
+        assert!(es(cluster, "DELETE sho*"));
+        assert!(es(cluster, "POST _all/_delete_by_query {}"));
+        assert!(es(cluster, "POST _bulk\n{broken"));
+        // The cluster itself, when it is the listed database.
+        assert!(es(Some("shop"), "POST other/_doc {}"));
+        assert!(es(None, "POST other/_doc {}"), "no database to tell");
     }
 
     #[test]

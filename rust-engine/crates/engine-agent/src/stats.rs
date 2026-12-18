@@ -49,6 +49,9 @@ pub(crate) fn not_available(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Cassandra => Some(
             "Cassandra and ScyllaDB publish their counters through JMX and the metrics endpoint of each node, not through a CQL statement a single connection can read",
         ),
+        ConnectionKind::Elasticsearch => Some(
+            "Elasticsearch and OpenSearch report their load as nested JSON (`GET _cluster/stats`, `GET _nodes/stats`), not as rows a statistics table can show: send that request with execute_query",
+        ),
         _ => None,
     }
 }
