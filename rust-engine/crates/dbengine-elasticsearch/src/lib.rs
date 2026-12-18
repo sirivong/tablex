@@ -247,7 +247,9 @@ impl DriverBackend for Elasticsearch {
 
     fn connect(request: &ConnectRequest) -> Result<EsConnection, BackendError> {
         let config = Config::parse(&request.uri)?;
-        Ok(EsConnection::new(Client::connect(&config)?))
+        let mut client = Client::connect(&config)?;
+        client.info.sql_row_caps = sql::row_caps(&client);
+        Ok(EsConnection::new(client))
     }
 
     fn disconnect(connection: &EsConnection) {

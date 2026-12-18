@@ -74,6 +74,9 @@ pub(crate) struct ServerInfo {
     pub flavor: Flavor,
     pub version: String,
     pub cluster_name: String,
+    /// OpenSearch: the row counts at which its SQL plugin cuts a reply that has no cursor (see
+    /// `sql::row_caps`). Empty for Elasticsearch, and until it has been read.
+    pub sql_row_caps: Vec<u64>,
 }
 
 impl ServerInfo {
@@ -105,6 +108,7 @@ impl ServerInfo {
                 .filter(|name| !name.is_empty())
                 .unwrap_or("cluster")
                 .to_owned(),
+            sql_row_caps: Vec::new(),
         })
     }
 }
@@ -664,6 +668,7 @@ impl Client {
                 flavor: Flavor::Elasticsearch,
                 version: String::new(),
                 cluster_name: String::new(),
+                sql_row_caps: Vec::new(),
             },
             system_indices: config.system_indices,
             abandon,
@@ -884,6 +889,7 @@ pub(crate) fn test_client() -> Client {
             flavor: Flavor::Elasticsearch,
             version: "8.19.0".into(),
             cluster_name: "test".into(),
+            sql_row_caps: Vec::new(),
         },
         system_indices: false,
         abandon,

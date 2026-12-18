@@ -238,7 +238,7 @@ pub(crate) fn open_query(
             run_console(&connection.client, &opaque, request, *mode, &cancel_requested)
         }
     };
-    let (columns, rows, mode, source) = outcome.map_err(|error| {
+    let (columns, rows, mode, source, capped) = outcome.map_err(|error| {
         connection.abandoned(Area::Query).unwrap_or_else(|| {
             if active.cancel_requested() {
                 cancelled()
@@ -252,7 +252,7 @@ pub(crate) fn open_query(
     if active.cancel_requested() {
         return Err(cancelled());
     }
-    finish(columns, rows, mode, source)
+    finish(columns, rows, mode, source, capped)
 }
 
 fn finish(
@@ -260,6 +260,7 @@ fn finish(
     mut rows: Vec<Vec<Value>>,
     mode: Mode,
     source: Option<PageSource>,
+    capped: bool,
 ) -> Result<QueryOutput<Option<PageSource>>, BackendError> {
     if columns.is_empty() {
         return Ok(QueryOutput::command_complete(0, None));
@@ -267,7 +268,8 @@ fn finish(
     // The rows are the window already (skipped ones are gone): the lookahead row decides
     // `truncated` and goes too.
     let take = mode.take();
-    let truncated = mode.pageable() && rows.len() > take;
+    // `capped`: the server cut the reply at its size limit; the rows after it cannot be had.
+    let truncated = (mode.pageable() && rows.len() > take) || capped;
     rows.truncate(take);
     let (batch, columns) = build(columns, &rows)
         .map_err(|reason| BackendError::with_code("query.failed", reason))?;
@@ -294,7 +296,7 @@ fn finish(
     })
 }
 
-type Outcome = (Vec<Column>, Vec<Vec<Value>>, Mode, Option<PageSource>);
+type Outcome = (Vec<Column>, Vec<Vec<Value>>, Mode, Option<PageSource>, bool);
 
 fn run_sql(
     client: &Client,
@@ -303,8 +305,8 @@ fn run_sql(
     mode: Mode,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Outcome, HttpError> {
-    let (columns, rows, _more) = sql::rows(client, opaque, text, mode.skip(), mode.keep(), cancelled)?;
-    Ok((columns, rows, mode, None))
+    let (columns, rows, _more, capped) = sql::rows(client, opaque, text, mode.skip(), mode.keep(), cancelled)?;
+    Ok((columns, rows, mode, None, capped))
 }
 
 fn run_console(
@@ -358,7 +360,7 @@ fn run_console(
                 .collect(),
         }
     });
-    Ok((columns, table.rows, mode, source))
+    Ok((columns, table.rows, mode, source, false))
 }
 
 #[cfg(test)]
@@ -471,7 +473,7 @@ mod tests {
     fn the_lookahead_row_decides_truncated_and_is_not_shown() {
         let rows = |count: i64| -> Vec<Vec<Value>> { (1..=count).map(|n| vec![json!(n)]).collect() };
         let columns = vec![Column::new("n", "long")];
-        let page = |count, mode| finish(columns.clone(), rows(count), mode, None).unwrap();
+        let page = |count, mode| finish(columns.clone(), rows(count), mode, None, false).unwrap();
         let output = page(4, Mode::ClientPaged { skip: 2, take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (3, true));
         let output = page(3, Mode::ClientPaged { skip: 5, take: 3 });
@@ -481,7 +483,10 @@ mod tests {
         let output = page(3, Mode::Once { take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (3, false));
         assert_eq!(output.columns[0].data_type, "long");
-        assert_eq!(finish(Vec::new(), Vec::new(), Mode::Once { take: 3 }, None).unwrap().columns.len(), 0);
+        // A reply the server cut at its size limit is truncated, whatever the lookahead says.
+        let capped = finish(columns.clone(), rows(3), Mode::ClientPaged { skip: 0, take: 3 }, None, true).unwrap();
+        assert_eq!((capped.batch.num_rows(), capped.flags.truncated), (3, true));
+        assert_eq!(finish(Vec::new(), Vec::new(), Mode::Once { take: 3 }, None, false).unwrap().columns.len(), 0);
     }
 
     #[test]
@@ -492,7 +497,7 @@ mod tests {
         ]);
         let client = crate::http::test_client_at(&base);
         let console = Console::parse(r#"GET i/_search {"query":{"match_all":{}}}"#).unwrap();
-        let (columns, rows, mode, source) =
+        let (columns, rows, mode, source, _) =
             run_console(&client, "tablex-0-1", &console, Mode::ServerPaged { from: 20, take: 1 }, &|| false).unwrap();
         assert_eq!((columns.len(), rows.len(), mode.take()), (3, 2, 1));
         // `_id` and `_index` carry the identity; `n` is a scalar field of the mapping.

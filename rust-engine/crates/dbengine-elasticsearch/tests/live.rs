@@ -415,6 +415,33 @@ fn console_requests_page_flatten_and_classify() {
 
 #[test]
 #[ignore = "needs a live cluster (see the top of this file)"]
+fn a_reply_cut_at_the_size_limit_of_opensearch_is_reported() {
+    each(|label, ctx| {
+        let mut conn = ok(ctx.connect());
+        let index = Index::new(ctx, &mut conn, json!({"properties": {"n": {"type": "integer"}}}));
+        let docs: Vec<(String, Value)> = (1..=300).map(|n| (n.to_string(), json!({"n": n}))).collect();
+        let docs: Vec<(&str, Value)> = docs.iter().map(|(id, doc)| (id.as_str(), doc.clone())).collect();
+        index.fill(&mut conn, &docs);
+        let grouped = format!("SELECT n, COUNT(*) FROM {} GROUP BY n", index.name);
+        let (_, rows, truncated) = labelled(&mut conn, &grouped, 0, 1000, json!({}));
+        if label == "opensearch" {
+            // The plugin answers 200 of the 300 groups, with no cursor: the page says it is cut.
+            assert_eq!((rows.len(), truncated), (200, true), "{label}");
+            // Past the cut there is nothing the server can give.
+            let (_, rows, truncated) = labelled(&mut conn, &grouped, 1000, 1000, json!({}));
+            assert_eq!((rows.len(), truncated), (0, false), "{label}");
+            // A result under the limit is whole.
+            let (_, rows, truncated) = labelled(&mut conn, &format!("SELECT n, COUNT(*) FROM {} WHERE n <= 5 GROUP BY n", index.name), 0, 1000, json!({}));
+            assert_eq!((rows.len(), truncated), (5, false), "{label}");
+        } else {
+            // Elasticsearch pages the same statement with a cursor: all of it, never a cut.
+            assert_eq!((rows.len(), truncated), (300, false), "{label}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a live cluster (see the top of this file)"]
 fn a_read_only_connection_writes_nothing() {
     each(|label, ctx| {
         let mut conn = ok(ctx.connect());
