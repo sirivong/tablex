@@ -44,6 +44,10 @@ connection_form:
     en: "A MongoDB password with / or # must be percent-encoded (%2F, %23) in the URI"
     vi: "Mật khẩu MongoDB có / hoặc # phải được mã hoá phần trăm (%2F, %23) trong URI"
     zh-CN: "MongoDB 密码中的 / 或 # 必须在 URI 中进行百分号编码（%2F、%23）"
+  cassandra_password_encoding:
+    en: "A Cassandra password with /, ? or # must be percent-encoded (%2F, %3F, %23) in the URI"
+    vi: "Mật khẩu Cassandra có /, ? hoặc # phải được mã hoá phần trăm (%2F, %3F, %23) trong URI"
+    zh-CN: "Cassandra 密码中的 /、? 或 # 必须在 URI 中进行百分号编码（%2F、%3F、%23）"
   invalid_uri:
     en: "Invalid connection URI"
     vi: "URI kết nối không hợp lệ"

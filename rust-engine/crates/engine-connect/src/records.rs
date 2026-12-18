@@ -473,8 +473,8 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
         return Ok(format!("{scheme}{}", &uri[scheme.len()..]));
     }
     if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) {
-        if has_unencoded_mongodb_password(&uri) {
-            return Err(MONGODB_PASSWORD_ENCODING.to_string());
+        if let Some(error) = unencoded_password_error(&uri) {
+            return Err(error.to_string());
         }
         let (authority_start, authority_end) = mongodb_authority_bounds(&uri)?;
         let authority = &uri[authority_start..authority_end];
@@ -1039,6 +1039,9 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
     }
     // A list of contact points with ports (`h1:9042,h2:9042`) is no URL to the `url` crate: the authority is checked as text.
     if kind == ConnectionKind::Cassandra && is_cassandra_uri(uri) {
+        if has_unencoded_cassandra_password(uri) {
+            return Err(CASSANDRA_PASSWORD_ENCODING.to_string());
+        }
         return mongodb_authority_bounds(uri).map(|_| ());
     }
     if kind == ConnectionKind::Mongodb && is_mongodb_uri(uri) {
@@ -1123,15 +1126,38 @@ fn mongodb_authority_bounds(uri: &str) -> Result<(usize, usize), String> {
 pub const MONGODB_PASSWORD_ENCODING: &str =
     "The password has a / or # that must be percent-encoded (%2F, %23) in a MongoDB URI";
 
+/// What a Cassandra URI with an unencoded `/`, `?` or `#` in its password is refused with (the app
+/// shows its own translated text where it checks first).
+pub const CASSANDRA_PASSWORD_ENCODING: &str =
+    "The password has a / ? or # that must be percent-encoded (%2F, %3F, %23) in a Cassandra URI";
+
 /// A MongoDB URI whose password holds a `/` or `#` that ended the authority early: the authority
 /// has no `@`, and one follows before the query (`mongodb://admin:pa/ss@db/app`), so the rest of
 /// the password would be saved, shown and exported as part of the path. What came first has to
 /// read as `user:password`: not a host list (`h1:27017,h2:27017/my@db`), an IPv6 literal, or a
 /// `host:port` (`h:27017/my@db`, a database name with an `@`), which is a URI of its own.
 pub fn has_unencoded_mongodb_password(uri: &str) -> bool {
-    if !is_mongodb_uri(uri) {
-        return false;
+    is_mongodb_uri(uri) && password_ended_the_authority(uri, false)
+}
+
+/// The same for a `cassandra://` URI, where a `?` ends the authority too (`cassandra://app:pa?ss@h1/shop`): a numeric
+/// `host:port` before it is a URI of its own, so an `@` in an option value stays one.
+pub fn has_unencoded_cassandra_password(uri: &str) -> bool {
+    is_cassandra_uri(uri) && password_ended_the_authority(uri, true)
+}
+
+/// The refusal for a URI whose password ended its authority early, `None` for any other URI.
+pub fn unencoded_password_error(uri: &str) -> Option<&'static str> {
+    if has_unencoded_mongodb_password(uri) {
+        Some(MONGODB_PASSWORD_ENCODING)
+    } else if has_unencoded_cassandra_password(uri) {
+        Some(CASSANDRA_PASSWORD_ENCODING)
+    } else {
+        None
     }
+}
+
+fn password_ended_the_authority(uri: &str, query_counts: bool) -> bool {
     let Some(authority_start) = uri.find("://").map(|index| index + 3) else {
         return false;
     };
@@ -1147,10 +1173,12 @@ pub fn has_unencoded_mongodb_password(uri: &str) -> bool {
                 && !authority.contains(',')
                 && !password.bytes().all(|byte| byte.is_ascii_digit())
         });
-    userinfo
-        && !authority.contains('@')
-        && rest.starts_with(['/', '#'])
-        && rest.split('?').next().is_some_and(|path| path.contains('@'))
+    let after = if query_counts {
+        rest.starts_with(['/', '?', '#']) && rest.contains('@')
+    } else {
+        rest.starts_with(['/', '#']) && rest.split('?').next().is_some_and(|path| path.contains('@'))
+    };
+    userinfo && !authority.contains('@') && after
 }
 
 fn encode_mongodb_password(password: &str) -> Result<String, String> {
@@ -2813,6 +2841,39 @@ mod tests {
             assert!(!has_unencoded_mongodb_password(fine), "{fine}");
             assert!(validate_uri(ConnectionKind::Mongodb, fine).is_ok(), "{fine}");
         }
+    }
+
+    #[test]
+    fn a_cassandra_password_with_an_unencoded_slash_question_mark_or_hash_is_refused() {
+        for refused in [
+            "cassandra://app:pa/ss@h1:9042/shop",
+            "cassandra://app:pa?ss@h1:9042/shop",
+            "cassandra://app:pa#ss@h1:9042/shop",
+            "cassandra://app:pa/ss@h1:9042,h2:9042/shop?datacenter=dc1",
+            "cassandra://app:pa?ss@h1",
+        ] {
+            assert!(has_unencoded_cassandra_password(refused), "{refused}");
+            assert_eq!(sanitized_uri(refused), Err(CASSANDRA_PASSWORD_ENCODING.to_string()), "{refused}");
+            assert_eq!(validate_uri(ConnectionKind::Cassandra, refused), Err(CASSANDRA_PASSWORD_ENCODING.to_string()), "{refused}");
+            assert_eq!(unencoded_password_error(refused), Some(CASSANDRA_PASSWORD_ENCODING));
+        }
+        for fine in [
+            "cassandra://app:pa%2Fss%3F%23@h1:9042/shop",
+            "cassandra://app@h1:9042/shop",
+            "cassandra://h1:9042/shop",
+            "cassandra://h1:9042,h2:9042/my@ks",
+            "cassandra://h1:9042?note=a@b",
+            "cassandra://h1/my@ks",
+            "cassandra://[::1]:9042/my@ks",
+            "cassandra://app:pw@h1:9042/shop?datacenter=dc1&x=a@b",
+        ] {
+            assert!(!has_unencoded_cassandra_password(fine), "{fine}");
+            assert!(validate_uri(ConnectionKind::Cassandra, fine).is_ok(), "{fine}");
+            assert!(sanitized_uri(fine).is_ok(), "{fine}");
+        }
+        // A MongoDB URI keeps its own message.
+        assert_eq!(unencoded_password_error("mongodb://admin:pa/ss@db:27017/app"), Some(MONGODB_PASSWORD_ENCODING));
+        assert_eq!(unencoded_password_error("postgres://u:p@h/db"), None);
     }
 
     #[test]

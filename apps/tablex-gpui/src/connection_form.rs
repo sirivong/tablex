@@ -443,6 +443,9 @@ impl ConnectionFormState {
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
+        if self.kind == ConnectionKind::Cassandra && connections::has_unencoded_cassandra_password(&uri) {
+            return Err(t!("connection_form.cassandra_password_encoding").into_owned());
+        }
         connections::validate_uri(self.kind, &uri)?;
         TlsSettings::reject_passphrase(&uri).map_err(|error| error.to_string())?;
         if let Some((family, tls, _)) = self.tls_in_fields() {
@@ -2819,6 +2822,27 @@ mod tests {
         let error = form.validate().unwrap_err();
         assert_eq!(error, t!("connection_form.mongo_password_encoding"));
         assert!(!error.contains("pa/ss"));
+    }
+
+    #[test]
+    fn a_cassandra_password_with_an_unencoded_slash_question_mark_or_hash_is_refused_with_a_translated_message() {
+        for password in ["pa/ss", "pa?ss", "pa#ss"] {
+            let mut form = form(ConnectionKind::Cassandra, &format!("cassandra://app:{password}@h1:9042/shop"));
+            form.use_uri = true;
+            let error = form.validate().unwrap_err();
+            assert_eq!(error, t!("connection_form.cassandra_password_encoding"), "{password}");
+            assert!(!error.contains(password));
+            // The same password typed in the field is encoded into the URI, and saved without it.
+            let mut fields = ConnectionFormState::new(ConnectionKind::Cassandra);
+            fields.name = "c".into();
+            fields.host = "h1".into();
+            fields.username = "app".into();
+            fields.password = password.into();
+            assert!(fields.validate().is_ok(), "{password}");
+            let runtime = fields.runtime_uri().unwrap();
+            assert!(!runtime.contains(password) && runtime.contains("%"), "{runtime}");
+            assert_eq!(fields.persisted_uri().unwrap(), "cassandra://app@h1");
+        }
     }
 
     #[test]
