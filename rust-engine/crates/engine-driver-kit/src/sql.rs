@@ -196,8 +196,10 @@ impl SqlLexOptions {
     /// Elasticsearch SQL and OpenSearch SQL: `'…'` strings (`''` escapes), `"…"` identifiers (and
     /// OpenSearch's `` `…` `` ones), `--` comments that end at a line feed or a carriage return, and
     /// `/* */` comments. Elasticsearch nests block comments and OpenSearch does not; they are read as
-    /// not nested, so text that either server could read as code is never taken for a comment here
-    /// (the classifier may see more code than the server does, never less).
+    /// not nested. OpenSearch also reads `\'` as an escaped quote inside a string and `#` as a line
+    /// comment, which are not honoured here: a string the lexer ends early and a `#` comment it reads
+    /// as code only show it more code than the server sees, never less. Both servers refuse a request
+    /// of several statements, so the lexer's statement count is a refusal here, not a split.
     pub const fn elasticsearch() -> Self {
         let mut options = Self::trino();
         options.backtick_identifiers = true;
