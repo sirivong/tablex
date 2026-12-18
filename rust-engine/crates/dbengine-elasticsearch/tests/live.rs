@@ -216,6 +216,10 @@ fn password_of(uri: &str) -> String {
 #[ignore = "needs a live cluster (see the top of this file)"]
 fn a_connection_never_shows_its_secrets_and_tls_is_checked() {
     each(|label, ctx| {
+        // A cluster with no security (plain HTTP, no credentials) has nothing to check here.
+        if !ctx.uri.contains('@') {
+            return;
+        }
         let secret = password_of(&ctx.uri);
         // Wrong password: refused, naming the user and never a password.
         let wrong = with_password(&ctx.uri, "definitely-wrong-pw");

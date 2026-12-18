@@ -87,11 +87,9 @@ impl Mode {
         !matches!(self, Self::Once { .. })
     }
 
-    /// The rows to read before the page is complete: skipped, kept and the lookahead row.
-    pub(crate) fn need(self) -> usize {
-        self.skip()
-            .saturating_add(self.take())
-            .saturating_add(usize::from(self.pageable()))
+    /// The rows kept after the skipped ones: the page and the lookahead row of a pageable read.
+    pub(crate) fn keep(self) -> usize {
+        self.take().saturating_add(usize::from(self.pageable()))
     }
 }
 
@@ -266,9 +264,8 @@ fn finish(
     if columns.is_empty() {
         return Ok(QueryOutput::command_complete(0, None));
     }
-    // The window: skipped rows go, the lookahead row decides `truncated` and goes too.
-    let skip = mode.skip().min(rows.len());
-    rows.drain(..skip);
+    // The rows are the window already (skipped ones are gone): the lookahead row decides
+    // `truncated` and goes too.
     let take = mode.take();
     let truncated = mode.pageable() && rows.len() > take;
     rows.truncate(take);
@@ -306,7 +303,7 @@ fn run_sql(
     mode: Mode,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Outcome, HttpError> {
-    let (columns, rows, _more) = sql::rows(client, opaque, text, mode.need(), cancelled)?;
+    let (columns, rows, _more) = sql::rows(client, opaque, text, mode.skip(), mode.keep(), cancelled)?;
     Ok((columns, rows, mode, None))
 }
 
@@ -335,7 +332,10 @@ fn run_console(
     if cancelled() {
         return Err(HttpError::Cancelled);
     }
-    let table = table_of(&text);
+    let mut table = table_of(&text);
+    // A read the server did not cut is cut here: the skipped rows go, one page and its lookahead stay.
+    table.rows.drain(..mode.skip().min(table.rows.len()));
+    table.rows.truncate(mode.keep());
     let columns = infer(&table.names, &table.rows);
     // The rows of a `_search` carry their identity: `_id` and `_index` lead the columns.
     let source = (console.is_read()
@@ -410,11 +410,11 @@ mod tests {
     }
 
     #[test]
-    fn modes_know_how_many_rows_to_read() {
-        assert_eq!(Mode::ClientPaged { skip: 25, take: 10 }.need(), 36);
-        assert_eq!(Mode::ServerPaged { from: 25, take: 10 }.need(), 11);
-        assert_eq!(Mode::Once { take: 10 }.need(), 10);
-        assert_eq!(Mode::ClientPaged { skip: usize::MAX, take: 10 }.need(), usize::MAX);
+    fn modes_know_how_many_rows_to_keep() {
+        assert_eq!(Mode::ClientPaged { skip: 25, take: 10 }.keep(), 11);
+        assert_eq!(Mode::ServerPaged { from: 25, take: 10 }.keep(), 11);
+        assert_eq!(Mode::Once { take: 10 }.keep(), 10);
+        assert_eq!(Mode::ClientPaged { skip: 25, take: usize::MAX }.keep(), usize::MAX);
     }
 
     #[test]
@@ -468,17 +468,17 @@ mod tests {
     }
 
     #[test]
-    fn the_window_drops_the_skipped_rows_and_the_lookahead_row() {
-        let rows: Vec<Vec<Value>> = (1..=8).map(|n| vec![json!(n)]).collect();
+    fn the_lookahead_row_decides_truncated_and_is_not_shown() {
+        let rows = |count: i64| -> Vec<Vec<Value>> { (1..=count).map(|n| vec![json!(n)]).collect() };
         let columns = vec![Column::new("n", "long")];
-        let page = |mode| finish(columns.clone(), rows.clone(), mode, None).unwrap();
-        let output = page(Mode::ClientPaged { skip: 2, take: 3 });
+        let page = |count, mode| finish(columns.clone(), rows(count), mode, None).unwrap();
+        let output = page(4, Mode::ClientPaged { skip: 2, take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (3, true));
-        let output = page(Mode::ClientPaged { skip: 5, take: 3 });
+        let output = page(3, Mode::ClientPaged { skip: 5, take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (3, false));
-        let output = page(Mode::ClientPaged { skip: 20, take: 3 });
+        let output = page(0, Mode::ClientPaged { skip: 20, take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (0, false));
-        let output = page(Mode::Once { take: 3 });
+        let output = page(3, Mode::Once { take: 3 });
         assert_eq!((output.batch.num_rows(), output.flags.truncated), (3, false));
         assert_eq!(output.columns[0].data_type, "long");
         assert_eq!(finish(Vec::new(), Vec::new(), Mode::Once { take: 3 }, None).unwrap().columns.len(), 0);

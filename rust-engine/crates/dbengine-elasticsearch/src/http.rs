@@ -754,6 +754,21 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(50 * 2_u64.pow(tries)));
                 continue;
             }
+            // A redirect is never followed (it would take the credentials to another origin).
+            if (300..400).contains(&status) {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("another address");
+                return Err(HttpError::Server {
+                    status,
+                    kind: None,
+                    message: format!(
+                        "the server redirected the request (HTTP {status}) to {location}; redirects are not followed, connect to that address instead"
+                    ),
+                });
+            }
             let failed = status >= 400;
             let limit = if failed { MAX_ERROR_BYTES } else { MAX_REPLY_BYTES };
             let body = read_body(response.body_mut(), limit);
@@ -1052,6 +1067,16 @@ mod tests {
         assert!(head.starts_with("post /_sql?format=json"), "{head}");
         assert!(head.contains("authorization: apikey k") && head.contains("x-opaque-id: tablex-1-1"), "{head}");
         assert!(head.contains("content-type: application/json") && requests[0].ends_with("{\"query\":\"x\"}"), "{head}");
+    }
+
+    #[test]
+    fn a_redirect_is_an_error_and_is_never_followed() {
+        let (base, server) = serve(vec!["301:"]);
+        let client = test_client_at(&base);
+        let error = client.json(Plane::Meta, "GET", "/x", Req::default()).unwrap_err();
+        assert_eq!(error.status(), Some(301));
+        assert!(error.to_string().contains("not followed"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]

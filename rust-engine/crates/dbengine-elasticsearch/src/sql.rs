@@ -119,31 +119,54 @@ fn close(client: &Client, cursor: &str) {
     let _ = client.meta("POST", close_endpoint(client.info.flavor), Some(&json!({"cursor": cursor})));
 }
 
-/// The columns, the rows and whether the statement has more.
+/// The rows `skip..skip + keep` of those that have arrived.
+struct Window {
+    skip: usize,
+    keep: usize,
+    seen: usize,
+    kept: Vec<Vec<Value>>,
+}
+
+impl Window {
+    fn absorb(&mut self, rows: Vec<Vec<Value>>) {
+        for row in rows {
+            if self.seen >= self.skip && self.kept.len() < self.keep {
+                self.kept.push(row);
+            }
+            self.seen += 1;
+        }
+    }
+}
+
+/// The columns, the rows kept and whether the statement has more.
 pub(crate) type Rows = (Vec<Column>, Vec<Vec<Value>>, bool);
 
-/// The rows of `query` until `need` rows are in (or it ends): the columns, the rows (at least
-/// `need` when there are that many, possibly more) and whether the statement has more.
+/// The rows `skip..skip + keep` of `query` (`keep` rows after the first `skip`; fewer when the
+/// statement ends first) and whether the statement has more. A row before `skip` is dropped as it
+/// arrives, so a deep page holds one page of rows, however far it reaches.
 pub(crate) fn rows(
     client: &Client,
     opaque: &str,
     query: &str,
-    need: usize,
+    skip: usize,
+    keep: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Rows, HttpError> {
     let flavor = client.info.flavor;
+    let need = skip.saturating_add(keep);
     let fetch = need.clamp(1, MAX_FETCH);
     let first = parse_reply(flavor, &post(client, endpoint(flavor), &first_body(flavor, query, fetch), opaque)?)?;
     let columns = first
         .columns
         .ok_or_else(|| HttpError::Protocol("the reply names no columns".into()))?;
-    let mut rows = first.rows;
+    let mut window = Window { skip, keep, seen: 0, kept: Vec::new() };
+    window.absorb(first.rows);
     let mut cursor = first.cursor;
     let result = loop {
         let Some(next) = cursor.clone() else {
             break Ok(());
         };
-        if rows.len() >= need {
+        if window.seen >= need {
             break Ok(());
         }
         if cancelled() {
@@ -154,17 +177,17 @@ pub(crate) fn rows(
         {
             Ok(page) => {
                 cursor = page.cursor;
-                rows.extend(page.rows);
+                window.absorb(page.rows);
             }
             Err(error) => break Err(error),
         }
     };
-    let more = cursor.is_some();
+    let more = cursor.is_some() || window.seen > need;
     if let Some(cursor) = &cursor {
         close(client, cursor);
     }
     result?;
-    Ok((columns, rows, more))
+    Ok((columns, window.kept, more))
 }
 
 #[cfg(test)]
@@ -180,7 +203,7 @@ mod tests {
     #[test]
     fn a_page_is_read_with_the_fetch_size_of_the_rows_needed() {
         let (client, server) = es(vec![r#"{"columns":[{"name":"n","type":"integer"}],"rows":[[1],[2],[3]]}"#]);
-        let (columns, rows, more) = rows(&client, "tablex-0-1", "SELECT n FROM t", 3, &|| false).unwrap();
+        let (columns, rows, more) = rows(&client, "tablex-0-1", "SELECT n FROM t", 0, 3, &|| false).unwrap();
         assert_eq!((columns[0].name.as_str(), columns[0].ty.as_str(), rows.len(), more), ("n", "integer", 3, false));
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("POST /_sql?format=json"), "{}", requests[0]);
@@ -199,11 +222,23 @@ mod tests {
             r#"{"rows":[[3],[4]],"cursor":"c2"}"#,
             r#"{"succeeded":true}"#,
         ]);
-        let (_, rows, more) = rows(&client, "o", "SELECT n FROM t", 4, &|| false).unwrap();
+        let (_, rows, more) = rows(&client, "o", "SELECT n FROM t", 0, 4, &|| false).unwrap();
         assert_eq!((rows.len(), more), (4, true));
         let requests = server.join().unwrap();
         assert!(requests[1].ends_with(r#"{"cursor":"c1"}"#), "{}", requests[1]);
         assert!(requests[2].starts_with("POST /_sql/close") && requests[2].ends_with(r#"{"cursor":"c2"}"#), "{}", requests[2]);
+    }
+
+    #[test]
+    fn the_rows_before_the_offset_are_dropped_as_they_arrive() {
+        let (client, server) = es(vec![
+            r#"{"columns":[{"name":"n","type":"long"}],"rows":[[1],[2],[3]],"cursor":"c1"}"#,
+            r#"{"rows":[[4],[5],[6]],"cursor":"c2"}"#,
+            r#"{"succeeded":true}"#,
+        ]);
+        let (_, kept, more) = rows(&client, "o", "SELECT n FROM t", 4, 2, &|| false).unwrap();
+        assert_eq!((kept, more), (vec![vec![serde_json::json!(5)], vec![serde_json::json!(6)]], true));
+        assert!(server.join().unwrap()[2].starts_with("POST /_sql/close"));
     }
 
     #[test]
@@ -212,7 +247,7 @@ mod tests {
             r#"{"columns":[{"name":"n","type":"long"}],"rows":[[1]],"cursor":"c1"}"#,
             r#"{"succeeded":true}"#,
         ]);
-        let error = rows(&client, "o", "SELECT n FROM t", 100, &|| true).unwrap_err();
+        let error = rows(&client, "o", "SELECT n FROM t", 0, 100, &|| true).unwrap_err();
         assert!(matches!(error, HttpError::Cancelled));
         assert!(server.join().unwrap()[1].starts_with("POST /_sql/close"));
     }
@@ -223,7 +258,7 @@ mod tests {
             r#"{"schema":[{"name":"qty","type":"integer"}],"datarows":[[1],[2]],"total":2,"size":2,"status":200}"#,
         ]);
         client.info.flavor = Flavor::OpenSearch;
-        let (columns, rows, more) = rows(&client, "o", "SELECT qty FROM t", 10, &|| false).unwrap();
+        let (columns, rows, more) = rows(&client, "o", "SELECT qty FROM t", 0, 10, &|| false).unwrap();
         assert_eq!((columns[0].ty.as_str(), rows.len(), more), ("integer", 2, false));
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("POST /_plugins/_sql?format=jdbc"), "{}", requests[0]);
@@ -241,7 +276,7 @@ mod tests {
     #[test]
     fn a_reply_that_is_no_result_is_a_protocol_error() {
         let (client, server) = es(vec![r#"{"hello":"world"}"#]);
-        assert!(matches!(rows(&client, "o", "SELECT 1", 1, &|| false), Err(HttpError::Protocol(_))));
+        assert!(matches!(rows(&client, "o", "SELECT 1", 0, 1, &|| false), Err(HttpError::Protocol(_))));
         server.join().unwrap();
     }
 
@@ -249,7 +284,7 @@ mod tests {
     fn the_fetch_size_stays_within_the_result_window() {
         assert_eq!(first_body(Flavor::Elasticsearch, "q", 10_000)["fetch_size"], 10_000);
         let (client, server) = es(vec![r#"{"columns":[],"rows":[]}"#]);
-        rows(&client, "o", "SELECT 1", 100_001, &|| false).unwrap();
+        rows(&client, "o", "SELECT 1", 100_000, 1, &|| false).unwrap();
         let requests = server.join().unwrap();
         assert!(requests[0].contains(r#""fetch_size":10000"#), "{}", requests[0]);
     }
