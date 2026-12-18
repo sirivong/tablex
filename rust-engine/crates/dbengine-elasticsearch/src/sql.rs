@@ -183,7 +183,10 @@ pub(crate) fn rows(
         }
     };
     let more = cursor.is_some() || window.seen > need;
-    if let Some(cursor) = &cursor {
+    // A request that broke (or was abandoned) leaves a server that does not answer: a close on the
+    // catalog pool would wait for it as well, with the connection held. The cursor expires alone.
+    let reachable = !matches!(&result, Err(HttpError::Connect(_) | HttpError::Stream(_) | HttpError::TooLarge));
+    if let (Some(cursor), true) = (&cursor, reachable) {
         close(client, cursor);
     }
     result?;
@@ -194,6 +197,7 @@ pub(crate) fn rows(
 mod tests {
     use super::*;
     use crate::http::{serve, test_client_at};
+    use std::time::Duration;
 
     fn es(replies: Vec<&str>) -> (Client, std::thread::JoinHandle<Vec<String>>) {
         let (base, server) = serve(replies);
@@ -271,6 +275,57 @@ mod tests {
         let parsed = parse_reply(Flavor::OpenSearch, &reply).unwrap();
         let names: Vec<_> = parsed.columns.unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["a", "qty"]);
+    }
+
+    #[test]
+    fn a_cursor_is_not_closed_when_its_request_broke() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(1500) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                heads.push(head.lines().next().unwrap_or_default().to_owned());
+                // The first reply has a cursor; every later request is cut off without a reply.
+                if heads.len() == 1 {
+                    let body = r#"{"columns":[{"name":"n","type":"long"}],"rows":[[1]],"cursor":"c1"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+            heads
+        });
+        let client = test_client_at(&base);
+        let error = rows(&client, "o", "SELECT n FROM t", 0, 100, &|| false).unwrap_err();
+        assert!(matches!(error, HttpError::Connect(_) | HttpError::Stream(_)), "{error}");
+        let heads = server.join().unwrap();
+        // The statement and its follow-up were sent; no `_sql/close` after the failure.
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads.iter().all(|head| !head.contains("/close")), "{heads:?}");
     }
 
     #[test]
