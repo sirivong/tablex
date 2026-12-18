@@ -7,7 +7,8 @@
 //! * Authentication is HTTP Basic (`user:pass@`) or an API key (`api_key=<encoded>`, the `encoded`
 //!   value Elasticsearch returns, or `id:key`, which is encoded here), never both. A password or an
 //!   API key is sent only over TLS: a URI with one and no `secure=true` is refused instead of
-//!   putting the secret on the wire in clear.
+//!   putting the secret on the wire in clear. A password needs a user name (`:pw@host` is refused:
+//!   it would silently connect without credentials).
 //! * `ca_cert=<path>` trusts exactly the certificates of that PEM (or DER) file instead of the
 //!   bundled web roots (a development cluster's self-signed CA). `tls_verify=false` accepts any
 //!   certificate (no protection against an impostor: for a throw-away cluster only). Either one
@@ -68,6 +69,7 @@ pub(crate) enum ConfigError {
     Option(String),
     SecretWithoutTls,
     TwoCredentials,
+    PasswordWithoutUser,
     CaCertWithoutTls,
     VerifyWithoutTls,
     CaCertAndNoVerify,
@@ -93,6 +95,9 @@ impl fmt::Display for ConfigError {
             Self::TwoCredentials => {
                 f.write_str("use either a user and password or an API key, not both")
             }
+            Self::PasswordWithoutUser => f.write_str(
+                "the URI has a password but no user name: add the user before the colon, or drop the password",
+            ),
             Self::CaCertWithoutTls => {
                 f.write_str("ca_cert applies to TLS only: add secure=true, or drop ca_cert")
             }
@@ -191,6 +196,10 @@ impl Config {
             .filter(|password| !password.is_empty());
         if api_key.is_some() && (user.is_some() || password.is_some()) {
             return Err(ConfigError::TwoCredentials);
+        }
+        // A password with no user would send no credentials at all.
+        if password.is_some() && user.is_none() {
+            return Err(ConfigError::PasswordWithoutUser);
         }
         if (password.is_some() || api_key.is_some()) && !secure {
             return Err(ConfigError::SecretWithoutTls);
@@ -303,6 +312,19 @@ mod tests {
         assert!(Config::parse("elasticsearch://alice:pw@h?secure=true").is_ok());
         // No secret, no TLS: an open development cluster.
         assert!(Config::parse("elasticsearch://alice@h").is_ok());
+    }
+
+    #[test]
+    fn a_password_without_a_user_is_refused_without_echoing_it() {
+        let error = Config::parse("elasticsearch://:hunter2@h?secure=true").unwrap_err();
+        assert_eq!(error, ConfigError::PasswordWithoutUser);
+        assert!(!error.to_string().contains("hunter2"));
+        assert_eq!(
+            Config::parse("elasticsearch://:hunter2@h").unwrap_err(),
+            ConfigError::PasswordWithoutUser
+        );
+        // A user with no password stays an open-cluster URI.
+        assert!(Config::parse("elasticsearch://alice:@h").is_ok());
     }
 
     #[test]
