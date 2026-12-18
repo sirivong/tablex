@@ -439,7 +439,9 @@ fn finish(builder: Builder) -> ArrayRef {
 
 /// Columns for rows of JSON objects flattened by [`crate::console`]: the type of each column
 /// comes from its values (all booleans, all integers, all numbers, all strings; a column that
-/// mixes them, or holds arrays or objects, is the values' JSON text and read-only).
+/// mixes them, or holds arrays or objects, is the values' JSON text and read-only). Integers
+/// above `i64::MAX` are `unsigned_long`; mixed with any other number they make a JSON text
+/// column, so no digit is rounded.
 pub(crate) fn infer(names: &[String], rows: &[Vec<Value>]) -> Vec<Column> {
     names
         .iter()
@@ -452,6 +454,8 @@ pub(crate) fn infer(names: &[String], rows: &[Vec<Value>]) -> Vec<Column> {
                     Value::Null => continue,
                     Value::Bool(_) => "boolean",
                     Value::Number(number) if number.is_i64() => "long",
+                    // Above i64::MAX a double would lose digits.
+                    Value::Number(number) if number.is_u64() => "unsigned_long",
                     Value::Number(_) => "double",
                     Value::String(_) => "keyword",
                     Value::Array(_) | Value::Object(_) => {
@@ -630,5 +634,21 @@ mod tests {
         let columns = infer(&names, &rows);
         let types: Vec<&str> = columns.iter().map(|c| c.ty.as_str()).collect();
         assert_eq!(types, ["long", "double", "json", "boolean", "json", "keyword"]);
+    }
+
+    #[test]
+    fn a_big_unsigned_integer_keeps_every_digit() {
+        let names = ["u", "mixed", "float"].map(String::from).to_vec();
+        let rows = vec![
+            vec![json!(18_446_744_073_709_551_615_u64), json!(1), json!(18_446_744_073_709_551_615_u64)],
+            vec![json!(9_223_372_036_854_775_808_u64), json!(18_446_744_073_709_551_615_u64), json!(1.5)],
+        ];
+        let columns = infer(&names, &rows);
+        let types: Vec<&str> = columns.iter().map(|c| c.ty.as_str()).collect();
+        assert_eq!(types, ["unsigned_long", "json", "json"]);
+        let (batch, columns) = build(columns, &rows).unwrap();
+        assert_eq!(batch.column(0).as_primitive::<arrow_array::types::UInt64Type>().value(0), u64::MAX);
+        assert_eq!(batch.column(1).as_string::<i32>().value(1), "18446744073709551615");
+        assert_eq!(columns[1].label(), "json (read-only)");
     }
 }
