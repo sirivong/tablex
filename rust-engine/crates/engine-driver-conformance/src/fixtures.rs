@@ -2033,6 +2033,9 @@ macro_rules! search_engine_fixture {
     };
 }
 
+pub(crate) const OPENSEARCH_SKIPPED: &[(&str, &str)] =
+    &[("navigator_filter", "the server's own indices (`top_queries-...`) contain `_`: the filter scenario expects none")];
+
 search_engine_fixture!(
     ElasticsearchFixture,
     "elasticsearch",
@@ -2044,5 +2047,5 @@ search_engine_fixture!(
     OpenSearchFixture,
     "opensearch",
     "OpenSearch (2.x), served by the same driver. The server keeps indices of its own (`top_queries-*`) that the navigator lists.",
-    &[("navigator_filter", "the server's own indices (`top_queries-...`) contain `_`: the filter scenario expects none")]
+    OPENSEARCH_SKIPPED
 );
