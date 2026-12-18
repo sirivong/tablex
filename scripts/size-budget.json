@@ -123,6 +123,22 @@
         }
       }
     },
+    "dbengine-elasticsearch": {
+      "targets": {
+        "linux-x86_64": {
+          "binary_max_bytes": 4800000,
+          "compressed_max_bytes": 2090000
+        }
+      },
+      "baseline": {
+        "linux-x86_64": {
+          "date": "2026-12-18",
+          "binary_bytes": 4577496,
+          "compressed_bytes": 1989398,
+          "note": "release profile (CARGO_PROFILE_RELEASE_STRIP=none, then `strip --strip-unneeded` on the Linux .so, as rust-engine/scripts/build-driver.sh does), measured with `size_report.py --package dbengine-elasticsearch --binary <that file> --target linux-x86_64` (rustc 1.100, the Linux build box). The REST API of Elasticsearch and OpenSearch over `ureq` and rustls (the same stack as the ClickHouse and Trino drivers) plus the driver kit and Arrow. The budget is ~5% above. macOS (arm64) and Windows are not measured yet: the release job reports the macOS size on its first run (no budget, so it does not fail) and the entry is added from that report."
+        }
+      }
+    },
     "tablex-mcp": {
       "targets": {
         "macos-arm64": {

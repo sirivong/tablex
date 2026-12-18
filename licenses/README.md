@@ -23,6 +23,7 @@ with the client library of its database, which keeps its own licence:
 | Firebird | `rsfbclient`, `rsfbclient-core`, `rsfbclient-rust` (the pure-Rust Firebird client, vendored in `rust-engine/vendor`, changed; no `fbclient` library), and what it brings in (`encoding-next` MIT, with its `encoding-next-index-*` tables CC0-1.0; `num_enum` BSD-3-Clause OR MIT OR Apache-2.0; `lru-cache` MIT OR Apache-2.0) | MIT |
 | Trino | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
 | Cassandra, ScyllaDB | `scylla`, `scylla-cql`, `scylla-cql-core`, `scylla-macros` (ScyllaDB's Rust CQL driver; `scylla` is vendored in `rust-engine/vendor/scylla`, changed), and what it brings in (`dashmap` MIT, `darling` MIT, `rand_pcg` MIT OR Apache-2.0, `hashbrown` 0.14 MIT OR Apache-2.0) | MIT OR Apache-2.0 |
+| Elasticsearch, OpenSearch | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
 
 ## Vendored code
 
