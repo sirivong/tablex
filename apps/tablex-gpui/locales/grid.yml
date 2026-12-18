@@ -1,5 +1,9 @@
 _version: 2
 grid:
+  order_by_cql_hint:
+    en: "clustering column DESC (WHERE must fix the partition key with = or IN)"
+    vi: "cột clustering DESC (WHERE phải cố định partition key bằng = hoặc IN)"
+    zh-CN: "聚簇列 DESC（WHERE 须用 = 或 IN 固定分区键）"
   select_a_column:
     en: Select a column
     vi: Chọn một cột

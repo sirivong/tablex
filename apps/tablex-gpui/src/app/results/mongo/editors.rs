@@ -88,7 +88,7 @@ pub(in crate::app) fn inline_editor(
 /// a click on it reaches the editor under it. The parent must be `relative`.
 pub(in crate::app) fn empty_hint(
     editor: &gpui::Entity<EditorState>,
-    hint: &'static str,
+    hint: impl Into<gpui::SharedString>,
     selector: &'static str,
     cx: &gpui::App,
 ) -> Option<gpui::Div> {
@@ -108,7 +108,7 @@ pub(in crate::app) fn empty_hint(
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             .text_color(theme::text_faint())
-            .child(hint)
+            .child(hint.into())
     })
 }
 

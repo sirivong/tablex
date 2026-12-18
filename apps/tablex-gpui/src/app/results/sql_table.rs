@@ -33,10 +33,13 @@ impl SqlField {
         }
     }
 
-    fn placeholder(self) -> &'static str {
+    /// What the empty box suggests. CQL sorts by a clustering column only, and only within one partition: the hint says so (the
+    /// catalog marks key columns without telling the partition key from the clustering ones, so no column is named).
+    fn placeholder(self, cql: bool) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Where => "id > 10 AND status = 'active'",
-            Self::OrderBy => "created DESC",
+            Self::Where => "id > 10 AND status = 'active'".into(),
+            Self::OrderBy if cql => t!("grid.order_by_cql_hint"),
+            Self::OrderBy => "created DESC".into(),
         }
     }
 
@@ -850,6 +853,7 @@ impl AppRoot {
             .items_center()
             .child(preview);
 
+        let cql = self.sql_table_dialect(&tab).cql;
         let run_block_ref = run_block.as_ref();
         let mut field_element = |field: SqlField,
                                  expanded: bool,
@@ -944,7 +948,7 @@ impl AppRoot {
                                 cx,
                             )
                             .child(inline_editor(&input, expanded, cx))
-                            .children(empty_hint(&input, field.placeholder(), field.hint_selector(), cx)),
+                            .children(empty_hint(&input, field.placeholder(cql), field.hint_selector(), cx)),
                         )
                         .when(mark.is_some(), |this| {
                             this.child(
@@ -1106,5 +1110,18 @@ impl AppRoot {
             .child(capsule)
             .child(div().flex_shrink_0().child(columns_control));
         toolbar.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::SqlField;
+
+    #[test]
+    fn the_order_by_box_of_a_cql_table_says_the_partition_key_must_be_fixed() {
+        let cql = SqlField::OrderBy.placeholder(true);
+        assert!(cql.contains("clustering") && cql.contains("partition key") && cql.contains("WHERE"), "{cql}");
+        assert_eq!(SqlField::OrderBy.placeholder(false), "created DESC");
+        assert_eq!(SqlField::Where.placeholder(true), SqlField::Where.placeholder(false));
     }
 }
