@@ -118,9 +118,63 @@ fn cql_writes_uuids_bare_timestamps_with_their_zone_bytes_as_0x_and_refuses_what
     for data_type in ["list<text> (read-only)", "frozen<map<text, int>> (read-only)", "counter (read-only)", "duration (read-only)", "address (read-only)"] {
         assert!(literal("[1, 2]", data_type).is_err(), "{data_type}");
     }
+    // A table tab's catalog type has no label: the type decides, not the label.
+    assert_eq!(literal("2024-01-31 10:20:30.123", "timestamp").unwrap(), "'2024-01-31 10:20:30.123+0000'");
+    for data_type in [
+        "list<text>", "set<int>", "map<text, int>", "tuple<int, text>", "frozen<list<text>>", "frozen<address>", "vector<float, 3>", "counter",
+        "duration", "address", "Address",
+    ] {
+        assert!(literal("[a, b]", data_type).is_err(), "{data_type}");
+    }
+    for data_type in ["text", "varchar", "ascii", "int", "bigint", "date", "time", "inet", "blob", "decimal", "boolean", "smallint", "tinyint"] {
+        assert!(literal("1", data_type).is_ok(), "{data_type}");
+    }
     // Every other target writes the same text as a string, as it did before.
     assert_eq!(results::copy::sql_literal(Some("[1, 2]"), "list<text> (read-only)", copy_postgres()).unwrap(), "'[1, 2]'");
+    assert_eq!(results::copy::sql_literal(Some("[1, 2]"), "list<text>", copy_postgres()).unwrap(), "'[1, 2]'");
+    assert_eq!(results::copy::sql_literal(Some("2024-01-31 10:20:30"), "timestamp", copy_postgres()).unwrap(), "'2024-01-31 10:20:30'");
+    assert_eq!(results::copy::sql_literal(Some("x"), "custom_type", copy_postgres()).unwrap(), "'x'");
     assert_eq!(results::copy::sql_literal(Some("NaN"), "double precision", copy_postgres()).unwrap(), "'NaN'");
+}
+
+fn cql_copy() -> SqlTarget {
+    SqlTarget {
+        dialect: crate::sql_table::SqlDialect::CASSANDRA,
+        binary: crate::sql_table::BinaryLiteral::for_kind(crate::connections::ConnectionKind::Cassandra),
+    }
+}
+
+fn cql_rows(key_column: Option<&str>) -> CopyData {
+    let row = |id: &str, name: &str| vec![CopyCell::new(id, "int", false), CopyCell::new(name, "text", false)];
+    CopyData {
+        columns: vec!["id".into(), "name".into()],
+        rows: vec![row("1", "a"), row("2", "b")],
+        table: "t".into(),
+        schema: Some("ks".into()),
+        key_column: key_column.map(str::to_owned),
+        keys: key_column.map(|_| vec![CopyCell::new("1", "int", false), CopyCell::new("2", "int", false)]).unwrap_or_default(),
+        target: cql_copy(),
+    }
+}
+
+#[test]
+fn cql_copies_one_insert_per_row_and_updates_only_by_a_single_column_key() {
+    use results::copy::CopyFormat;
+    let cql = cql_rows(Some("id")).format(CopyFormat::SqlInsert).unwrap();
+    assert_eq!(cql.matches("INSERT INTO").count(), 2, "{cql}");
+    assert!(!cql.contains("),\n("), "{cql}");
+    // Another engine keeps its multi-row INSERT.
+    let mut postgres = cql_rows(Some("id"));
+    postgres.target = copy_postgres();
+    let text = postgres.format(CopyFormat::SqlInsert).unwrap();
+    assert_eq!(text.matches("INSERT INTO").count(), 1, "{text}");
+    // One key column: one UPDATE per row.
+    let update = cql_rows(Some("id")).format(CopyFormat::SqlUpdate).unwrap();
+    assert_eq!(update.lines().count(), 2, "{update}");
+    assert!(update.contains("WHERE \"id\" = 1;"), "{update}");
+    // A key of several columns (partition and clustering) is refused with a CQL message.
+    let error = cql_rows(None).format(CopyFormat::SqlUpdate).unwrap_err();
+    assert!(error.contains("whole key"), "{error}");
 }
 
 #[test]

@@ -309,8 +309,10 @@ impl CopyCell {
                 SqlForm::Number
             }
             ValueKind::Float if matches!(trimmed, "NaN" | "Infinity" | "-Infinity") => SqlForm::BareWord,
-            _ if data_type.trim_end().ends_with(" (read-only)") => SqlForm::ReadOnlyText,
-            _ if data_type.trim_end().eq_ignore_ascii_case("timestamp (utc)") => SqlForm::Timestamp,
+            _ if data_type.trim_end().ends_with(" (read-only)") || cql_unwritable_type(data_type) => SqlForm::ReadOnlyText,
+            _ if data_type.trim_end().eq_ignore_ascii_case("timestamp (utc)") || base_type_head(data_type) == "timestamp" => {
+                SqlForm::Timestamp
+            }
             ValueKind::Binary if super::editing::is_hex_bytes(trimmed) => SqlForm::Binary,
             // PostgreSQL shows bytea as `\x` + hex (`0x` + hex where it is read as bytes).
             _ if base_type_head(data_type) == "bytea"
@@ -325,6 +327,7 @@ impl CopyCell {
                 "json" => SqlForm::TypedText("JSON"),
                 "uuid" | "timeuuid" => SqlForm::TypedText("UUID"),
                 "ipaddress" => SqlForm::TypedText("IPADDRESS"),
+                head if cql_user_type(head) => SqlForm::ReadOnlyText,
                 _ => SqlForm::Text,
             },
         }
@@ -367,6 +370,25 @@ impl CopyCell {
             format!("{name} = {}", self.sql(target)?)
         })
     }
+}
+
+/// Whether CQL cannot write a value of the table's own type `data_type` back from text: a collection, tuple, vector, `frozen`,
+/// `counter` or `duration` column. The driver labels such a column `(read-only)` in a query result; the catalog type of a table
+/// tab has no label. Another engine writes the value as text.
+fn cql_unwritable_type(data_type: &str) -> bool {
+    let head = base_type_head(data_type);
+    ["list<", "set<", "map<", "tuple<", "frozen<", "vector<"].iter().any(|open| head.starts_with(open))
+        || matches!(head.as_str(), "counter" | "duration")
+}
+
+/// Whether `head` (see [`base_type_head`]) names a user-defined type of CQL: a name that is none of CQL's own types. Other engines
+/// write such a value as text, so a type of theirs that lands here changes nothing.
+fn cql_user_type(head: &str) -> bool {
+    const NATIVE: &[&str] = &[
+        "ascii", "bigint", "blob", "boolean", "date", "decimal", "double", "float", "inet", "int", "smallint", "text", "time", "timestamp",
+        "timeuuid", "tinyint", "uuid", "varchar", "varint",
+    ];
+    !head.is_empty() && !NATIVE.contains(&head)
 }
 
 /// The literal of a value in `form`.
@@ -806,8 +828,10 @@ impl CopyData {
                         .map(|index| row[*index].sql(target))
                         .collect::<Result<Vec<_>, _>>()?;
                     let literals = format!("({})", literals.join(", "));
+                    // CQL has no multi-row INSERT: one statement per row.
+                    let cql = target.binary == crate::sql_table::BinaryLiteral::Cql;
                     match statements.last_mut() {
-                        Some((columns, values)) if *columns == present => values.push(literals),
+                        Some((columns, values)) if *columns == present && !cql => values.push(literals),
                         _ => statements.push((present, vec![literals])),
                     }
                 }
@@ -826,10 +850,14 @@ impl CopyData {
                     .join("\n")
             }
             CopyFormat::SqlUpdate => {
-                let key = self
-                    .key_column
-                    .as_deref()
-                    .ok_or("SQL UPDATE requires a primary key")?;
+                let key = self.key_column.as_deref().ok_or(
+                    if target.binary == crate::sql_table::BinaryLiteral::Cql {
+                        // A CQL row is found by its whole primary key, partition and clustering columns.
+                        "SQL UPDATE needs a table whose primary key is one column (a CQL row is found by its whole key)"
+                    } else {
+                        "SQL UPDATE requires a primary key"
+                    },
+                )?;
                 if self.keys.len() != self.rows.len() {
                     return Err("Primary key values are unavailable".into());
                 }
