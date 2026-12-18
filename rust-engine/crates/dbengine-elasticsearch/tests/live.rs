@@ -393,6 +393,17 @@ fn console_requests_page_flatten_and_classify() {
         );
         assert_eq!(columns[0].0, "aggregations");
         assert!(rows[0][0].contains("25"), "{label}: {}", rows[0][0]);
+        // Hits and aggregations: the aggregations are one read-only cell on the first row.
+        let (columns, rows, _) = labelled(
+            &mut conn,
+            &format!("POST {}/_search {{\"size\":2,\"sort\":[{{\"n\":\"asc\"}}],\"aggs\":{{\"m\":{{\"max\":{{\"field\":\"n\"}}}}}}}}", index.name),
+            0, 10, json!({}),
+        );
+        let names: Vec<_> = columns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["_id", "_index", "n", "addr.city", "tags", "aggregations"], "{label}");
+        assert_eq!(columns[5].1, "json (read-only)");
+        assert_eq!(rows.len(), 2, "{label}");
+        assert!(rows[0][5].contains("25") && rows[1][5] == "NULL", "{label}: {:?}", rows);
         // A `+` in the query string is a space for the server.
         let (_, rows, _) = labelled(&mut conn, &format!("GET {}/_search?q=n:1+OR+n:2", index.name), 0, 10, json!({}));
         assert_eq!(rows.len(), 2, "{label}");

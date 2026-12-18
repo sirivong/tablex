@@ -27,7 +27,10 @@
 //! # The reply as rows
 //!
 //! A `_search` reply is one row per hit: `_id`, `_index`, then the fields of `_source` (or
-//! `fields`) flattened to `a.b.c`; a reply of aggregations only is one `aggregations` cell.
+//! `fields`) flattened to `a.b.c`; a reply of aggregations only is one `aggregations` cell. A reply
+//! with hits and aggregations keeps both: the aggregations are the JSON of the `aggregations`
+//! cell of the first row (one cell, not one copy per hit; `_aggregations` when a hit has a field
+//! of that name), which the app shows read-only.
 //! A JSON array of objects (`_cat/...?format=json`) is one row per object, any other object one
 //! row of its top-level keys, and text (a `_cat` table without `format=json`) one row per line.
 
@@ -343,7 +346,7 @@ fn hits_table(reply: &Value, hits: &[Value]) -> Table {
             };
         }
     }
-    let entries = hits
+    let mut entries: Vec<Vec<(String, Value)>> = hits
         .iter()
         .map(|hit| {
             let mut entry = vec![
@@ -368,6 +371,17 @@ fn hits_table(reply: &Value, hits: &[Value]) -> Table {
             entry
         })
         .collect();
+    // Hits and aggregations: the aggregations ride on the first row.
+    if let Some(aggregations) = reply.get("aggregations") {
+        let name = if entries.iter().flatten().any(|(existing, _)| existing == "aggregations") {
+            "_aggregations"
+        } else {
+            "aggregations"
+        };
+        if let Some(first) = entries.first_mut() {
+            first.push((name.to_owned(), aggregations.clone()));
+        }
+    }
     union(&["_id", "_index"], entries)
 }
 
@@ -629,6 +643,23 @@ mod tests {
         assert_eq!(aggs.rows[0][0], json!({"n": {"value": 3}}));
         let empty = table_of(r#"{"hits":{"hits":[]}}"#);
         assert_eq!((empty.names.as_slice(), empty.rows.len()), (["_id".to_owned(), "_index".to_owned()].as_slice(), 0));
+    }
+
+    #[test]
+    fn a_search_with_hits_and_aggregations_keeps_both() {
+        let table = table_of(
+            r#"{"hits":{"hits":[{"_id":"1","_index":"i","_source":{"a":1}},{"_id":"2","_index":"i","_source":{"a":2}}]},
+               "aggregations":{"n":{"value":3}}}"#,
+        );
+        assert_eq!(table.names, ["_id", "_index", "a", "aggregations"]);
+        assert_eq!(table.rows[0][3], json!({"n": {"value": 3}}));
+        assert_eq!(table.rows[1][3], Value::Null);
+        // A hit's own `aggregations` field is not overwritten.
+        let clash = table_of(
+            r#"{"hits":{"hits":[{"_id":"1","_index":"i","_source":{"aggregations":"mine"}}]},"aggregations":{"n":1}}"#,
+        );
+        assert_eq!(clash.names, ["_id", "_index", "aggregations", "_aggregations"]);
+        assert_eq!((&clash.rows[0][2], &clash.rows[0][3]), (&json!("mine"), &json!({"n": 1})));
     }
 
     #[test]
