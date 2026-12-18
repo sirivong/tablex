@@ -238,6 +238,11 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<(i64, u32)> {
     Some((seconds, nanos))
 }
 
+/// Nanoseconds since the epoch, when they fit an i64 (until 2262-04-11).
+fn epoch_nanos(seconds: i64, nanos: u32) -> Option<i64> {
+    seconds.checked_mul(1_000_000_000)?.checked_add(i64::from(nanos))
+}
+
 /// The number of fraction digits a timestamp text carries.
 fn fraction_digits(value: &str) -> usize {
     let Some((_, after)) = value.split_once('.') else {
@@ -293,7 +298,7 @@ pub(crate) fn build(
             // Nanoseconds since the epoch must fit an i64.
             fits = rows.iter().all(|row| match row.get(index) {
                 Some(Value::String(value)) => parse_timestamp(value)
-                    .is_some_and(|(seconds, _)| seconds.checked_mul(1_000_000_000).is_some()),
+                    .is_some_and(|(seconds, nanos)| epoch_nanos(seconds, nanos).is_some()),
                 _ => true,
             });
         }
@@ -396,7 +401,10 @@ fn push(builder: &mut Builder, column: &Column, cell: &Value) -> Result<(), Stri
         }
         Builder::Nanos(b) => {
             let (seconds, nanos) = timestamp_cell(column, cell)?;
-            b.append_value(seconds * 1_000_000_000 + i64::from(nanos));
+            b.append_value(
+                epoch_nanos(seconds, nanos)
+                    .ok_or_else(|| fail(column, "the date does not fit nanoseconds"))?,
+            );
         }
         Builder::Binary(b) => {
             let Value::String(encoded) = cell else {
@@ -599,6 +607,21 @@ mod tests {
         let (batch, columns) = one("datetime", &[json!("2020-01-02T03:04:05Z"), json!("soon")]);
         assert_eq!(batch.column(0).as_string::<i32>().value(1), "soon");
         assert_eq!(columns[0].kind, Kind::ServerText);
+    }
+
+    #[test]
+    fn nanoseconds_past_the_i64_range_turn_the_column_into_text() {
+        // 2262-04-11T23:47:16 is the last whole second an i64 of nanoseconds holds.
+        let (batch, columns) = one("date_nanos", &[json!("2262-04-11T23:47:16.854775807Z")]);
+        assert_eq!(batch.column(0).as_primitive::<TimestampNanosecondType>().value(0), i64::MAX);
+        assert_eq!(columns[0].kind, Kind::Timestamp);
+        // The same second with one more nanosecond overflows only in the addition.
+        let (batch, columns) = one("date_nanos", &[json!("2262-04-11T23:47:16.854775808Z")]);
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "2262-04-11T23:47:16.854775808Z");
+        assert_eq!(columns[0].label(), "date_nanos (read-only)");
+        assert_eq!(epoch_nanos(9_223_372_036, 854_775_808), None);
+        assert_eq!(epoch_nanos(9_223_372_037, 0), None);
+        assert_eq!(epoch_nanos(-1, 0), Some(-1_000_000_000));
     }
 
     #[test]
