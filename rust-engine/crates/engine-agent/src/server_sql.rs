@@ -198,9 +198,8 @@ const TRINO: &[&[&str]] = &[
 ];
 
 /// Cassandra and ScyllaDB: accounts, roles and privileges (`GRANT` and `REVOKE` too: the kit says so, this says why), server-side code
-/// (`CREATE FUNCTION` and `CREATE AGGREGATE` run Java or JavaScript on every node), and every `DELETE`: the agent cannot tell a
-/// `WHERE` that names the whole primary key from one that removes a partition or a range (the driver asks about that itself, and
-/// answers `query.confirmation_required` to a call that was not flagged).
+/// (`CREATE FUNCTION` and `CREATE AGGREGATE` run Java or JavaScript on every node), ScyllaDB's service levels (they set the
+/// workload limits of a role), and every `DELETE`, wherever it stands in a piece (see [`CASSANDRA_DELETE`]).
 const CASSANDRA: &[&[&str]] = &[
     &["GRANT"],
     &["REVOKE"],
@@ -212,11 +211,25 @@ const CASSANDRA: &[&[&str]] = &[
     &["DROP", "USER"],
     &["CREATE", "FUNCTION"],
     &["CREATE", "AGGREGATE"],
-    &["DELETE"],
+    // ScyllaDB spells it `SERVICE_LEVEL`; `DROP` is below.
+    &["CREATE", "SERVICE_LEVEL"],
+    &["ALTER", "SERVICE_LEVEL"],
+    &["ATTACH", "SERVICE_LEVEL"],
+    &["DETACH", "SERVICE_LEVEL"],
+    &["CREATE", "SERVICE", "LEVEL"],
+    &["ALTER", "SERVICE", "LEVEL"],
+    &["ATTACH", "SERVICE", "LEVEL"],
+    &["DETACH", "SERVICE", "LEVEL"],
     // The kit judges these at the start of a statement; the first statement of a batch starts with `BEGIN BATCH`.
     &["DROP"],
     &["TRUNCATE"],
 ];
+
+/// Why a `DELETE` is dangerous on Cassandra: the agent cannot tell a `WHERE` that names the whole primary key from one that removes
+/// a partition or a range (the driver asks about that itself, and answers `query.confirmation_required` to a call that was not
+/// flagged). Any `DELETE` word of a piece counts, not only the first one: `BEGIN BATCH USING TIMESTAMP 1 DELETE ...` starts with
+/// a number the lead words stop at. Comments and strings are no words.
+const CASSANDRA_DELETE: &str = "DELETE removes a row, or a whole partition or a range of rows when its WHERE does not name every primary key column; the agent cannot tell which";
 
 /// Words that, anywhere in a Firebird text, run code of the server's machine or reach beyond the database: `EXTERNAL` (an
 /// external function or table, `EXECUTE STATEMENT ... ON EXTERNAL DATA SOURCE`, a UDR's `EXTERNAL NAME`) and `ENGINE` (the
@@ -390,9 +403,6 @@ pub fn danger(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Optio
             words.drain(..skip.min(words.len()));
         }
         if let Some(pattern) = table.iter().find(|pattern| pattern_matches(pattern, &words)) {
-            if kind == ConnectionKind::Cassandra && pattern == &["DELETE"] {
-                return Some("DELETE removes a row, or a whole partition or a range of rows when its WHERE does not name every primary key column; the agent cannot tell which".to_owned());
-            }
             return Some(format!(
                 "`{}` administers the server, its files, its accounts or its security",
                 pattern.join(" ")
@@ -400,6 +410,11 @@ pub fn danger(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) -> Optio
         }
         if let Some(reason) = procedure_danger(kind, sql, statement, &words) {
             return Some(reason);
+        }
+        if kind == ConnectionKind::Cassandra
+            && statement.iter().any(|token| word_text(sql, token).as_deref() == Some("DELETE"))
+        {
+            return Some(CASSANDRA_DELETE.to_owned());
         }
     }
     if kind == ConnectionKind::Mssql {
@@ -525,10 +540,33 @@ mod tests {
             "INSERT INTO ks.t (id) VALUES (1); DELETE FROM ks.t WHERE id = 1",
             "BEGIN BATCH DELETE FROM ks.t WHERE id = 1; APPLY BATCH",
             "BEGIN UNLOGGED BATCH DELETE v FROM ks.t WHERE id = 1; APPLY BATCH",
+            "BEGIN BATCH USING TIMESTAMP 1 DELETE FROM t WHERE k = 1; APPLY BATCH",
+            "BEGIN UNLOGGED BATCH USING TIMESTAMP 1 DELETE FROM t WHERE k = 1; APPLY BATCH",
+            "BEGIN COUNTER BATCH USING TIMEOUT 5s DELETE FROM t WHERE k = 1; APPLY BATCH",
+            "BEGIN BATCH USING TIMESTAMP 1 UPDATE t SET a = 1 WHERE k = 1; DELETE FROM t WHERE k = 2; APPLY BATCH",
+            "begin batch using timestamp 1 delete from t where k = 1; apply batch",
+            "/* x */ DELETE /* y */ FROM t WHERE k = 1",
+            "CREATE SERVICE_LEVEL sl WITH shares = 100",
+            "ALTER SERVICE_LEVEL sl WITH shares = 200",
+            "ATTACH SERVICE_LEVEL sl TO bob",
+            "DETACH SERVICE_LEVEL FROM bob",
+            "create service level sl",
+            "ATTACH SERVICE LEVEL sl TO bob",
+            "DETACH SERVICE LEVEL FROM bob",
         ] {
             assert!(danger_of(ConnectionKind::Cassandra, sql).is_some(), "{sql}");
         }
-        for sql in ["SELECT 1 FROM t", "CREATE TABLE roles (id int PRIMARY KEY)", "UPDATE t SET deleted = true WHERE id = 1", "SELECT 'DELETE FROM t' FROM t"] {
+        for sql in ["SELECT 1 FROM t", "CREATE TABLE roles (id int PRIMARY KEY)", "UPDATE t SET deleted = true WHERE id = 1", "SELECT 'DELETE FROM t' FROM t",
+            "UPDATE t SET a = 'delete' WHERE id = 1",
+            "UPDATE t SET a = $$ delete $$ WHERE id = 1",
+            "-- delete\nSELECT * FROM t",
+            "// delete\nSELECT * FROM t",
+            "/* DELETE */ SELECT * FROM t",
+            "BEGIN BATCH USING TIMESTAMP 1 UPDATE t SET a = 1 WHERE k = 1; APPLY BATCH",
+            "SELECT \"delete\" FROM t",
+            "LIST SERVICE_LEVEL sl",
+            "LIST ALL SERVICE_LEVELS",
+        ] {
             assert_eq!(danger_of(ConnectionKind::Cassandra, sql), None, "{sql}");
         }
     }
