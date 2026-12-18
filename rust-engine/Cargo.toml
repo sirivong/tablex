@@ -33,6 +33,7 @@ members = [
     "crates/dbengine-firebird",
     "crates/dbengine-trino",
     "crates/dbengine-cassandra",
+    "crates/dbengine-elasticsearch",
     "crates/dbengine",
 ]
 

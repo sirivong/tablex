@@ -1607,6 +1607,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbengine-elasticsearch"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "base64 0.22.1",
+ "dirs",
+ "engine-driver-api",
+ "engine-driver-conformance",
+ "engine-driver-host",
+ "engine-driver-kit",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "dbengine-firebird"
 version = "0.1.1"
 dependencies = [
