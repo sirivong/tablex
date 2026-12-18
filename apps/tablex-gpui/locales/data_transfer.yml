@@ -224,6 +224,10 @@ data_transfer:
     en: "Data can be transferred out of the tables of SQL connections."
     vi: "Có thể chuyển dữ liệu ra khỏi các bảng của kết nối SQL."
     zh-CN: 可以从 SQL 连接的表中传输数据。
+  cql_cannot_be_transferred:
+    en: "Data cannot be transferred out of Cassandra and ScyllaDB tables: CQL has no sub-select or ORDER BY to read a table in pages and no multi-row INSERT to write one."
+    vi: "Không thể chuyển dữ liệu ra khỏi bảng Cassandra và ScyllaDB: CQL không có truy vấn con hay ORDER BY để đọc bảng theo trang, cũng không có INSERT nhiều dòng để ghi."
+    zh-CN: "无法传输 Cassandra 和 ScyllaDB 表中的数据：CQL 没有用于分页读取表的子查询或 ORDER BY，也没有用于写入的多行 INSERT。"
   transferring_is_off_for_an_in_memory:
     en: "Transferring is off for an in-memory database: the transfer would read on a second connection that sees a different, empty database."
     vi: "Chuyển dữ liệu bị tắt với cơ sở dữ liệu trong bộ nhớ: lần chuyển sẽ đọc trên kết nối thứ hai, nơi thấy một cơ sở dữ liệu khác, trống."

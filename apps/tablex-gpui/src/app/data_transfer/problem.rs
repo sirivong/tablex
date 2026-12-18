@@ -7,6 +7,8 @@ pub(in crate::app) enum Problem {
     /// The connection was deleted while the wizard was open.
     ConnectionGone,
     NotSql,
+    /// Cassandra and ScyllaDB: a SQL connection, but its dialect has none of what a transfer reads and writes with.
+    NotCql,
     InMemorySqlite,
     NotOpen,
     CannotPage,
@@ -27,6 +29,7 @@ impl fmt::Display for Problem {
         match self {
             Self::ConnectionGone => f.write_str(&t!("data_transfer.this_connection_no_longer_exists")),
             Self::NotSql => f.write_str(&t!("data_transfer.data_can_be_transferred_out_of_the")),
+            Self::NotCql => f.write_str(&t!("data_transfer.cql_cannot_be_transferred")),
             Self::InMemorySqlite => f.write_str(&t!("data_transfer.transferring_is_off_for_an_in_memory")),
             Self::NotOpen => f.write_str(&t!("data_transfer.the_connection_is_not_open")),
             Self::CannotPage => f.write_str(&t!("data_transfer.this_driver_cannot_page_the_result_of_a")),

@@ -10,7 +10,7 @@ pub(in crate::app) mod job;
 mod model;
 pub(in crate::app) mod order;
 mod panels;
-mod problem;
+pub(in crate::app) mod problem;
 pub(in crate::app) mod reader;
 pub(in crate::app) mod sink;
 mod tab;

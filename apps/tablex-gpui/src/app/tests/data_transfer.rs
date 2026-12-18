@@ -106,6 +106,37 @@ fn dt_rows(report: &DtReport) -> Vec<(u64, u64)> {
 }
 
 #[gpui::test]
+fn a_cassandra_table_is_refused_as_a_transfer_source_with_a_reason_of_its_own(cx: &mut TestAppContext) {
+    use crate::app::data_transfer::problem::Problem;
+    let (app, visual, ..) = oa_pg(cx);
+    let (cql, plain) = app.update(visual, |this, _| {
+        let saved = |kind: ConnectionKind, uri: &str| SavedConnection {
+            id: uuid::Uuid::new_v4(),
+            name: format!("{kind:?}"),
+            uri: uri.into(),
+            kind,
+            save_password: false,
+            is_pinned: false,
+            disabled: false,
+            ssh_tunnel: false,
+            preset: None,
+        };
+        let (cql, redis) = (saved(ConnectionKind::Cassandra, "cassandra://db.example.test/shop"), saved(ConnectionKind::Redis, "redis://db.example.test"));
+        let ids = (cql.id.to_string(), redis.id.to_string());
+        this.saved_connections.push(cql);
+        this.saved_connections.push(redis);
+        ids
+    });
+    app.read_with(visual, |this, _| {
+        assert_eq!(this.transfer_source_gate(&cql), Err(Problem::NotCql));
+        assert_eq!(this.transfer_source_gate(&plain), Err(Problem::NotSql));
+    });
+    let (cql_text, sql_text) = (Problem::NotCql.to_string(), Problem::NotSql.to_string());
+    assert_ne!(cql_text, sql_text);
+    assert!(cql_text.contains("sub-select") && cql_text.contains("multi-row"), "{cql_text}");
+}
+
+#[gpui::test]
 fn a_table_is_copied_into_a_new_table_of_the_same_connection_through_the_wizard(cx: &mut TestAppContext) {
     let db = SqliteDb::new(DT_SEED);
     let mut rig = oa_rig(cx, &db);

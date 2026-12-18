@@ -134,11 +134,14 @@ impl AppRoot {
     // ---- opening --------------------------------------------------------------------------------------
 
     /// Why nothing can be transferred out of `connection`, or its kind.
-    fn transfer_source_gate(&self, connection: &str) -> Result<ConnectionKind, Problem> {
+    pub(in crate::app) fn transfer_source_gate(&self, connection: &str) -> Result<ConnectionKind, Problem> {
         let saved = self.saved_connections.iter().find(|saved| saved.matches_id(connection)).ok_or(Problem::ConnectionGone)?;
-        // N/A for Cassandra: its pages are read through a sub-select and an ORDER BY, which CQL has neither of.
-        if crate::sql_ddl::dialect_for(saved.kind).is_none() || saved.kind == ConnectionKind::Cassandra {
+        if crate::sql_ddl::dialect_for(saved.kind).is_none() {
             return Err(Problem::NotSql);
+        }
+        // N/A for Cassandra: its pages are read through a sub-select and an ORDER BY, which CQL has neither of.
+        if saved.kind == ConnectionKind::Cassandra {
+            return Err(Problem::NotCql);
         }
         if saved.kind.is_file_database() && super::super::structure_edit::apply::sqlite_is_in_memory(&saved.uri) {
             return Err(Problem::InMemorySqlite);
