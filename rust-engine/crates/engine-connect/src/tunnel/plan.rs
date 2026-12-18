@@ -830,6 +830,12 @@ fn cassandra_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if tls && !matches!(parts.param("tls_verify").as_deref().map(str::to_ascii_lowercase).as_deref(), Some("ca" | "none")) {
         return Err(PlanError::TlsUnsupported(ConnectionKind::Cassandra));
     }
+    // `discovery=true` makes the driver connect to every node the cluster reports, by the address the cluster knows: outside the tunnel.
+    if parts.param("discovery").is_some_and(|value| is_truthy(&value)) {
+        return Err(PlanError::UnsafeUri(
+            "`discovery=true` connects to the other nodes of the cluster directly, outside the tunnel: remove it (the connection keeps to the one contact point)",
+        ));
+    }
     // The cluster is not discovered through one forwarded port: the driver pins a single loopback contact point.
     let entry = network_host(parts.single_host(ConnectionKind::Cassandra)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(CASSANDRA_PORT)))
@@ -1447,6 +1453,23 @@ mod tests {
         for mode in ["ca", "CA", "none"] {
             let uri = format!("cassandra://u@c.example.com/shop?tls=true&tls_verify={mode}");
             assert_eq!(target(ConnectionKind::Cassandra, &uri).1, 9042, "{uri}");
+        }
+    }
+
+    #[test]
+    fn cassandra_discovery_is_refused_through_a_tunnel() {
+        for uri in [
+            "cassandra://u@c.example.com/shop?discovery=true",
+            "cassandra://u@c.example.com/shop?discovery=1",
+            "cassandra://u@c.example.com/shop?discovery=false&discovery=ON",
+        ] {
+            let error = refusal(ConnectionKind::Cassandra, uri);
+            assert!(matches!(error, PlanError::UnsafeUri(_)), "{uri}");
+            assert!(error.explain(Route::Ssh).contains("outside the tunnel"), "{uri}");
+            assert!(error.explain(Route::Proxy).contains("outside the tunnel"), "{uri}");
+        }
+        for uri in ["cassandra://u@c.example.com/shop?discovery=false", "cassandra://u@c.example.com/shop?discovery=0&datacenter=dc1"] {
+            assert_eq!(target(ConnectionKind::Cassandra, uri).1, 9042, "{uri}");
         }
     }
 
