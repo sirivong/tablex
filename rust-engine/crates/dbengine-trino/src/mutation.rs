@@ -173,10 +173,18 @@ pub(crate) struct Stage {
     pub by_key: bool,
 }
 
-/// `"k1" = <literal> AND "k2" IS NULL`.
+/// The entries of `map` in name order: a JSON object has no order the driver can trust (its iteration order depends on the
+/// `serde_json` features a build unifies in), and the same change must give the same statement.
+fn by_name(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
+/// `"k1" = <literal> AND "k2" IS NULL`, the columns in name order.
 fn predicate(key: &Map<String, Value>, table: &Table) -> Result<String, BackendError> {
     let mut sql = String::new();
-    for (index, (name, value)) in key.iter().enumerate() {
+    for (index, (name, value)) in by_name(key).into_iter().enumerate() {
         if index > 0 {
             sql.push_str(" AND ");
         }
@@ -239,7 +247,7 @@ pub(crate) fn build_stages(
                 }
                 let mut columns = Vec::with_capacity(change.values.len());
                 let mut row = String::from("(");
-                for (index, (name, value)) in change.values.iter().enumerate() {
+                for (index, (name, value)) in by_name(&change.values).into_iter().enumerate() {
                     if index > 0 {
                         row.push_str(", ");
                     }
@@ -265,7 +273,7 @@ pub(crate) fn build_stages(
                 let key_sql = predicate(&change.key, table)?;
                 let sql = if change.op == SqlRowOp::Update {
                     let mut sql = format!("UPDATE {table_sql} SET ");
-                    for (index, (name, value)) in change.values.iter().enumerate() {
+                    for (index, (name, value)) in by_name(&change.values).into_iter().enumerate() {
                         if index > 0 {
                             sql.push_str(", ");
                         }
@@ -768,6 +776,22 @@ mod tests {
         assert!(stages[0].by_key && stages[1].by_key);
         assert_eq!(stages[1].sql, format!("DELETE FROM {T} WHERE \"name\" IS NULL AND \"tenant\" = CAST(1 AS integer)"));
         assert_eq!(stages[1].changes, [1]);
+    }
+
+    #[test]
+    fn a_statement_does_not_depend_on_the_order_of_the_json_members() {
+        let object = |members: &[(&str, Value)]| -> Map<String, Value> { members.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect() };
+        let make = |key: &[(&str, Value)], values: &[(&str, Value)]| {
+            let change = |op: &str| serde_json::from_value(json!({"op": op, "key": object(key), "values": object(values)})).unwrap();
+            build_stages(&[change("update"), change("insert")], T, &table()).unwrap().into_iter().map(|stage| stage.sql).collect::<Vec<_>>()
+        };
+        let key = [("tenant", json!(1)), ("id", json!(7))];
+        let values = [("price", json!("9.5")), ("name", json!("a"))];
+        let (reversed_key, reversed_values): (Vec<_>, Vec<_>) = (key.iter().rev().cloned().collect(), values.iter().rev().cloned().collect());
+        let sql = make(&key, &values);
+        assert_eq!(sql, make(&reversed_key, &reversed_values));
+        assert!(sql[0].contains("SET \"name\" = ") && sql[0].contains("WHERE \"id\" = "), "{}", sql[0]);
+        assert!(sql[1].contains("(\"name\", \"price\")"), "{}", sql[1]);
     }
 
     #[test]

@@ -156,6 +156,14 @@ impl Table {
             .ok_or_else(|| bad_request(format!("`{}` has no column `{name}`", self.name)))
     }
 
+    /// The columns `values` names, in the table's column order (never the order of the JSON object, which depends on the
+    /// `serde_json` features a build unifies in): the statement is the same for the same change.
+    fn named(&self, values: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<&Column>, BackendError> {
+        let mut named = values.keys().map(|name| self.column(name)).collect::<Result<Vec<_>, _>>()?;
+        named.sort_by_key(|column| self.columns.iter().position(|other| other.name == column.name));
+        Ok(named)
+    }
+
     fn key_columns(&self) -> impl Iterator<Item = &Column> {
         self.columns.iter().filter(|column| column.kind.is_key())
     }
@@ -268,14 +276,9 @@ pub(crate) fn build_stages(changes: &[SqlRowChange], table: &Table) -> Result<Ve
                 SqlRowOp::Insert => {
                     let mut names = String::new();
                     let mut literals = String::new();
-                    // The key columns first, in key order, then the others as the request has them.
+                    // The key columns first, in key order, then the others in the table's column order.
                     let mut ordered: Vec<&Column> = table.key_columns().collect();
-                    for name in change.values.keys() {
-                        let column = table.column(name)?;
-                        if !column.kind.is_key() {
-                            ordered.push(column);
-                        }
-                    }
+                    ordered.extend(table.named(&change.values)?.into_iter().filter(|column| !column.kind.is_key()));
                     for column in ordered {
                         let value = &change.values[&column.name];
                         let key = column.kind.is_key();
@@ -297,8 +300,8 @@ pub(crate) fn build_stages(changes: &[SqlRowChange], table: &Table) -> Result<Ve
                 }
                 SqlRowOp::Update => {
                     let mut set = String::new();
-                    for (name, value) in &change.values {
-                        let column = table.column(name)?;
+                    for column in table.named(&change.values)? {
+                        let (name, value) = (&column.name, &change.values[&column.name]);
                         if column.kind.is_key() {
                             return Err(BackendError::with_code(
                                 codes::MUTATION_INVALID_VALUE,
@@ -659,6 +662,34 @@ mod tests {
         assert_eq!(stages[0].key, "1\u{1}7");
         let stages = built(vec![change("insert", json!({}), json!({"tenant": 1, "id": 2, "name": null}))]).unwrap();
         assert_eq!(stages[0].sql, "INSERT INTO \"My \"\"Shop\"\"\".\"items\" (\"tenant\", \"id\") VALUES (1, 2)");
+    }
+
+    /// The statement follows the table's column order, not the order the JSON object holds its members in (which a build with
+    /// `serde_json/preserve_order` unified in keeps as written).
+    #[test]
+    fn a_statement_does_not_depend_on_the_order_of_the_json_members() {
+        let object = |members: &[(&str, Value)]| -> serde_json::Map<String, Value> {
+            members.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect()
+        };
+        let change = |op: &str, values: serde_json::Map<String, Value>| -> SqlRowChange {
+            serde_json::from_value(json!({"op": op, "key": {"id": 7, "tenant": 1}, "values": values})).unwrap()
+        };
+        let forward = [("tenant", json!(1)), ("id", json!(7)), ("name", json!("a")), ("qty", json!(3))];
+        let backward: Vec<_> = forward.iter().rev().cloned().collect();
+        for op in ["insert", "update"] {
+            let (values, reversed) = match op {
+                "insert" => (object(&forward), object(&backward)),
+                _ => (object(&forward[2..]), object(&backward[..2])),
+            };
+            let (one, other) = (built(vec![change(op, values)]).unwrap(), built(vec![change(op, reversed)]).unwrap());
+            assert_eq!(one[0].sql, other[0].sql, "{op}");
+            assert_eq!(one[0].check, other[0].check, "{op}");
+        }
+        let update = built(vec![change("update", object(&[("qty", json!(3)), ("name", json!("a"))]))]).unwrap();
+        assert_eq!(
+            update[0].sql,
+            "UPDATE \"My \"\"Shop\"\"\".\"items\" SET \"name\" = 'a', \"qty\" = 3 WHERE \"tenant\" = 1 AND \"id\" = 7"
+        );
     }
 
     #[test]
