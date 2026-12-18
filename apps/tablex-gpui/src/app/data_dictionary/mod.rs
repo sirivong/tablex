@@ -155,7 +155,7 @@ impl AppRoot {
 
     /// What a navigator row can be a dictionary of: a schema, a database (of an engine with schemas: its default one), a MongoDB database.
     pub(in crate::app) fn data_dictionary_scope_of(&self, id: &NavigatorNodeId) -> Option<Scope> {
-        if let Some(namespace) = self.schema_compare_namespace_of(id) {
+        if let Some(namespace) = self.sql_describe_namespace_of(id) {
             return Some(Scope::Sql(namespace));
         }
         // A connection with one database to speak of (the one it connects to): its default schema.
@@ -167,12 +167,12 @@ impl AppRoot {
                 databases.next().is_none().then(|| only.to_owned())
             })?;
             return self
-                .schema_compare_supported(connection)
+                .sql_describe_supported(connection)
                 .then(|| Scope::Sql(Namespace { connection: connection.clone(), database: database.clone(), schema: self.default_schema_of_database(connection, &database) }));
         }
         if let NavigatorNodeId::Database { connection, database } = id {
             return self
-                .schema_compare_supported(connection)
+                .sql_describe_supported(connection)
                 .then(|| Scope::Sql(Namespace { connection: connection.clone(), database: database.clone(), schema: self.default_schema_of_database(connection, database) }));
         }
         let target = self.mongo_node_target(id).filter(|target| target.collection.is_none())?;
@@ -194,7 +194,7 @@ impl AppRoot {
             let tab = self.workspace.active_tab().filter(|tab| !tab.connection_id.is_empty() && !tab.database.is_empty())?;
             let schema = tab.schema.clone().unwrap_or_else(|| self.default_schema_of_database(&tab.connection_id, &tab.database));
             let namespace = Namespace { connection: tab.connection_id.clone(), database: tab.database.clone(), schema };
-            self.schema_compare_supported(&namespace.connection).then_some(Scope::Sql(namespace))
+            self.sql_describe_supported(&namespace.connection).then_some(Scope::Sql(namespace))
         };
         match from_tree.or_else(from_tab) {
             Some(scope) => self.open_data_dictionary(scope, window, cx),
@@ -223,7 +223,7 @@ impl AppRoot {
                 }
             },
             Scope::Sql(namespace) => {
-                if !self.schema_compare_supported(&namespace.connection) {
+                if !self.sql_describe_supported(&namespace.connection) {
                     self.sidebar.notice = Some(t!("data_dictionary.not_supported").into_owned());
                     return cx.notify();
                 }

@@ -53,15 +53,21 @@ impl AppRoot {
         self.saved_connections.iter().find(|saved| saved.matches_id(connection)).map(|saved| saved.kind)
     }
 
-    /// The connection has a SQL dialect and its driver describes tables.
-    pub(in crate::app) fn schema_compare_supported(&self, connection: &str) -> bool {
+    /// The connection has a SQL dialect and its driver describes tables: all Quick Preview and the Data Dictionary need.
+    pub(in crate::app) fn sql_describe_supported(&self, connection: &str) -> bool {
         let Some(saved) = self.saved_connections.iter().find(|saved| saved.matches_id(connection)) else { return false };
+        crate::sql_ddl::dialect_for(saved.kind).is_some()
+            && self.driver_capabilities(connection, saved.kind.driver_id()).is_none_or(|capabilities| capabilities.has(engine_driver_api::Capability::MetadataTableProperties))
+    }
+
+    /// [`Self::sql_describe_supported`], and the engine's schema can be compared and its tables found, joined and profiled.
+    pub(in crate::app) fn schema_compare_supported(&self, connection: &str) -> bool {
         // N/A on Cassandra and ScyllaDB (and so the finders, the profile, the dependencies and the query builder that rest on it): CQL cannot
         // change a column's type, rename a column that is not a key or change a table's key, so a comparison would show differences that
-        // cannot be applied, and it has no join, no `OR`, no `LIKE` over a column without an index and no aggregate over groups.
-        saved.kind != ConnectionKind::Cassandra
-            && crate::sql_ddl::dialect_for(saved.kind).is_some()
-            && self.driver_capabilities(connection, saved.kind.driver_id()).is_none_or(|capabilities| capabilities.has(engine_driver_api::Capability::MetadataTableProperties))
+        // cannot be applied, and it has no join, no `OR`, no `LIKE` over a column without an index and no aggregate over groups. Quick
+        // Preview and the Data Dictionary only describe tables, and stay.
+        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| saved.kind != ConnectionKind::Cassandra)
+            && self.sql_describe_supported(connection)
     }
 
     fn schema_compare_connected(&self, connection: &str) -> bool {
@@ -88,19 +94,27 @@ impl AppRoot {
 
     /// The schema (or database) a navigator row stands for; `None` for a row that is not one, or a connection that cannot compare.
     pub(in crate::app) fn schema_compare_namespace_of(&self, id: &NavigatorNodeId) -> Option<Namespace> {
-        let namespace = match id {
-            NavigatorNodeId::Schema { connection, database, schema } => Namespace { connection: connection.clone(), database: database.clone(), schema: schema.clone() },
-            // A database is a schema of its own where the engine has no schema level.
+        self.sql_namespace_of(id).filter(|namespace| self.schema_compare_supported(&namespace.connection))
+    }
+
+    /// [`Self::schema_compare_namespace_of`] for what only describes tables (the Data Dictionary): the connections of a driver that does.
+    pub(in crate::app) fn sql_describe_namespace_of(&self, id: &NavigatorNodeId) -> Option<Namespace> {
+        self.sql_namespace_of(id).filter(|namespace| self.sql_describe_supported(&namespace.connection))
+    }
+
+    fn sql_namespace_of(&self, id: &NavigatorNodeId) -> Option<Namespace> {
+        match id {
+            NavigatorNodeId::Schema { connection, database, schema } => Some(Namespace { connection: connection.clone(), database: database.clone(), schema: schema.clone() }),
+            // A database is a schema of its own where the engine has no schema level (a keyspace on Cassandra).
             NavigatorNodeId::Database { connection, database } => {
                 let kind = self.schema_compare_kind(connection)?;
-                if !matches!(kind, ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Sqlite) {
+                if !matches!(kind, ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Sqlite | ConnectionKind::Cassandra) {
                     return None;
                 }
-                Namespace { connection: connection.clone(), database: database.clone(), schema: self.default_schema_of_database(connection, database) }
+                Some(Namespace { connection: connection.clone(), database: database.clone(), schema: self.default_schema_of_database(connection, database) })
             }
-            _ => return None,
-        };
-        self.schema_compare_supported(&namespace.connection).then_some(namespace)
+            _ => None,
+        }
     }
 
     /// The two schemas "Compare Schemas" compares: `id` and the other one of exactly two selected schemas.

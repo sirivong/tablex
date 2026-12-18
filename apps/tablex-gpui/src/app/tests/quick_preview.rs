@@ -620,6 +620,38 @@ fn every_connection_kind_and_preset_has_a_connection_card_and_a_card_for_its_obj
     }
 }
 
+/// Schema Compare, the finders and the query builder are N/A on Cassandra and ScyllaDB (see `schema_compare_supported`), but Quick Preview
+/// and the Data Dictionary only describe tables: they stay.
+#[gpui::test]
+fn cassandra_keeps_the_quick_preview_and_the_data_dictionary_without_the_schema_compare(cx: &mut TestAppContext) {
+    let (app, visual, ..) = oa_pg(cx);
+    let id = app.update(visual, |this, _| {
+        let saved = SavedConnection {
+            id: uuid::Uuid::new_v4(),
+            name: "cql".into(),
+            uri: "cassandra://db.example.test/shop".into(),
+            kind: ConnectionKind::Cassandra,
+            save_password: false,
+            is_pinned: false,
+            disabled: false,
+            ssh_tunnel: false,
+            preset: None,
+        };
+        let id = saved.id.to_string();
+        this.saved_connections.push(saved);
+        id
+    });
+    app.read_with(visual, |this, _| {
+        assert!(this.sql_describe_supported(&id));
+        assert!(!this.schema_compare_supported(&id));
+        let keyspace = NavigatorNodeId::Database { connection: id.clone(), database: "shop".into() };
+        assert!(this.schema_compare_namespace_of(&keyspace).is_none(), "no schema compare of a keyspace");
+        let namespace = this.sql_describe_namespace_of(&keyspace).expect("a keyspace is a scope of the dictionary");
+        assert_eq!((namespace.database.as_str(), namespace.schema.as_str()), ("shop", "shop"));
+        assert!(matches!(this.data_dictionary_scope_of(&keyspace), Some(crate::app::data_dictionary::Scope::Sql(_))));
+    });
+}
+
 // ---- live: the real MongoDB driver against a private server ------------------------------------------------------------------------------
 //
 //   TABLEX_TEST_MONGO_URI=mongodb://127.0.0.1:<port> cargo nextest run -p tablex-gpui live_mongodb_the_collection_card --run-ignored all

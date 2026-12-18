@@ -366,7 +366,7 @@ impl AppRoot {
     /// [`Self::quick_preview_row`] on a connection whose driver describes tables: what Space (and a test) asks.
     pub(in crate::app) fn quick_preview_supported(&self, id: &NavigatorNodeId) -> bool {
         match id {
-            NavigatorNodeId::Object { connection, .. } => self.quick_preview_row(id) && self.schema_compare_supported(connection),
+            NavigatorNodeId::Object { connection, .. } => self.quick_preview_row(id) && self.sql_describe_supported(connection),
             _ => self.quick_preview_row(id),
         }
     }
