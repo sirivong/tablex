@@ -496,6 +496,20 @@ fn keywords_follow_the_dialect() {
     assert!(run(&cql, "select a // sel|", &EmptyCatalog).items.is_empty());
     assert!(run(&cql, "select $$ sel| $$", &EmptyCatalog).items.is_empty());
     assert!(!run(&sql_editor(SqlFlavor::Postgres), "begin b|", &EmptyCatalog).has("BEGIN BATCH"));
+    // Elasticsearch and OpenSearch: a read-only SELECT, SHOW and DESCRIBE, their own functions, and the console requests as snippets.
+    let es = sql_editor(SqlFlavor::Elasticsearch);
+    assert!(run(&es, "select * from t whe|", &EmptyCatalog).has("WHERE"));
+    assert!(run(&es, "select * from t group|", &EmptyCatalog).has("GROUP BY"));
+    assert!(run(&es, "show t|", &EmptyCatalog).has("SHOW TABLES"));
+    assert!(run(&es, "select mat|", &EmptyCatalog).has("MATCH"));
+    assert!(run(&es, "select date_tr|", &EmptyCatalog).has("DATE_TRUNC"));
+    assert!(!run(&es, "select * from t j|", &EmptyCatalog).has("JOIN"));
+    assert!(!run(&es, "ins|", &EmptyCatalog).has("INSERT INTO"));
+    let console = run(&es, "get|", &EmptyCatalog);
+    assert_eq!(console.kind_of("GET index/_search"), Kind::Snippet);
+    assert_eq!(console.insert_of("GET index/_search"), "GET index/_search\n{\n  \"query\": {\"match_all\": {}}\n}", "the method keeps its case");
+    assert!(run(&es, "dele|", &EmptyCatalog).has("DELETE index/_doc/id"));
+    assert!(!run(&sql_editor(SqlFlavor::Postgres), "get|", &EmptyCatalog).has("GET index/_search"));
     // What DuckDB does not have is not offered from PostgreSQL's list, and none of it leaks the other way.
     assert!(!run(&duckdb, "create table t (a jsonb|", &EmptyCatalog).has("JSONB"));
     assert!(!run(&duckdb, "create table t (a bigser|", &EmptyCatalog).has("BIGSERIAL"));

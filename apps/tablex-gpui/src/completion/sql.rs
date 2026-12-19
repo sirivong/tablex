@@ -9,7 +9,7 @@ use crate::settings::KeywordCase;
 
 use super::rank::{match_tier, prefix_bytes, Candidate, Ranker, Tier};
 use super::sql_data_clickhouse;
-use super::sql_data::{self, is_reserved, Place, SNIPPETS};
+use super::sql_data::{self, is_reserved, Place, Snippet, SNIPPETS};
 use super::sql_lex::{lex, statement_bounds, Tok, Token};
 use super::{
     render, Catalog, Column, Completions, ForeignKey, Fragment, Item, Kind, PropertyStyle, Relation,
@@ -1098,7 +1098,8 @@ impl<'a> Query<'a, '_> {
     }
 
     fn snippet_items(&self, ranker: &mut Ranker<'a, '_>) {
-        for snippet in SNIPPETS {
+        let console: &[Snippet] = if self.editor.flavor == SqlFlavor::Elasticsearch { super::sql_data_elasticsearch::CONSOLE } else { &[] };
+        for snippet in SNIPPETS.iter().chain(console) {
             let mut candidate =
                 Candidate::text(snippet.label, Kind::Snippet, snippet.summary, snippet.body);
             candidate.alias = Some(snippet.trigger);

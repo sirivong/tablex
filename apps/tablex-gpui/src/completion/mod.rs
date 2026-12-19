@@ -22,6 +22,7 @@ mod sql_data_firebird;
 mod sql_data_mssql;
 mod sql_data_trino;
 mod sql_data_cassandra;
+mod sql_data_elasticsearch;
 pub(crate) mod sql_lex;
 pub mod diagnose;
 #[cfg(test)]
@@ -59,6 +60,9 @@ pub enum SqlFlavor {
     /// Cassandra and ScyllaDB (CQL): no join, subquery, `OFFSET` or `OR`; `ALLOW FILTERING`, `USING TTL`, `IF NOT EXISTS`, `BEGIN BATCH`;
     /// `keyspace.table` names that fold to lower case, `//` comments and `$$` strings.
     Cassandra,
+    /// Elasticsearch and OpenSearch: a read-only `SELECT` over one index, `SHOW` and `DESCRIBE`, and console requests (`GET index/_search {...}`);
+    /// names that keep their case.
+    Elasticsearch,
 }
 
 /// What a candidate is, for the icon / ordering the menu shows.

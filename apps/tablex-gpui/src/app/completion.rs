@@ -384,6 +384,7 @@ pub(super) fn flavor_of(kind: Option<ConnectionKind>) -> SqlFlavor {
         Some(ConnectionKind::Firebird) => SqlFlavor::Firebird,
         Some(ConnectionKind::Trino) => SqlFlavor::Trino,
         Some(ConnectionKind::Cassandra) => SqlFlavor::Cassandra,
+        Some(ConnectionKind::Elasticsearch) => SqlFlavor::Elasticsearch,
         _ => SqlFlavor::Postgres,
     }
 }
