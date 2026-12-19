@@ -289,71 +289,121 @@ impl Request {
         matches!(self.api(), Some("_doc" | "_create" | "_update" | "_bulk" | "_delete_by_query" | "_update_by_query"))
     }
 
-    /// The indices the request writes to, as the text says them, and whether some target cannot be told (a pattern,
-    /// date math, a body that cannot be read).
-    pub(crate) fn targets(&self) -> (Vec<String>, bool) {
-        let mut names = Vec::new();
-        let mut unknown = false;
-        let mut add = |expression: &str| {
-            for name in expression.split(',').map(str::trim).filter(|name| !name.is_empty()) {
-                if name.contains(['*', '<', '?']) || name == "_all" {
-                    unknown = true;
-                } else {
-                    names.push(name.to_owned());
-                }
+    /// The index expressions the request writes to, as the text says them (a name, a comma list, a pattern, date math), and
+    /// whether something it names cannot be read (a body that is no JSON, a path of a shape the agent does not know). **Fails
+    /// closed**: only the shapes below name their targets, and only the cluster-only APIs of the last arm name none.
+    fn named(&self) -> (Vec<String>, bool) {
+        let (scoped, rest) = self.split();
+        let mut names: Vec<String> = scoped.map(str::to_owned).into_iter().collect();
+        let expressions = |value: Option<&Value>| -> Option<Vec<String>> {
+            match value? {
+                Value::String(text) => Some(vec![text.clone()]),
+                Value::Array(items) => items.iter().map(|item| item.as_str().map(str::to_owned)).collect(),
+                _ => None,
             }
         };
-        if let Some(expression) = self.split().0 {
-            add(expression);
-        }
-        let strings = |value: Option<&Value>| -> Vec<String> {
-            match value {
-                Some(Value::String(text)) => vec![text.clone()],
-                Some(Value::Array(items)) => items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
-                _ => Vec::new(),
-            }
-        };
-        match self.api() {
-            Some("_bulk") => match self.bulk_actions() {
+        let mut readable = true;
+        match (scoped.is_some(), rest.as_slice()) {
+            (true, [] | ["_doc"] | ["_mapping" | "_mappings" | "_settings" | "_close" | "_open" | "_refresh" | "_flush" | "_rollover" | "_delete_by_query" | "_update_by_query"]) => {}
+            // The last segment is an id or a name; one that starts with `_` is an API (`idx/_doc/_bulk` is a bulk on a 7.x server).
+            (true, ["_doc" | "_create" | "_update", id]) if !id.starts_with('_') => {}
+            // The new index of a clone, a shrink, a split or a rollover, and the alias a path adds.
+            (true, ["_clone" | "_shrink" | "_split" | "_rollover" | "_alias" | "_aliases", target]) if !target.starts_with('_') => names.push((*target).to_owned()),
+            (_, ["_bulk"]) => match self.bulk_actions() {
                 Some(actions) => {
                     for action in &actions {
                         let meta = action.as_object().and_then(|map| map.values().next());
-                        if let Some(index) = meta.and_then(|meta| meta.get("_index")).and_then(Value::as_str) {
-                            add(index);
+                        match meta.and_then(Value::as_object).map(|meta| meta.get("_index")) {
+                            Some(None) => {}
+                            Some(Some(Value::String(index))) => names.push(index.clone()),
+                            _ => readable = false,
                         }
                     }
                 }
-                None => add("*"),
+                None => readable = false,
             },
-            Some("_reindex") => match self.json() {
+            (false, ["_reindex"]) => match self.json() {
                 Some(body) => {
-                    for expression in strings(body.get("source").and_then(|source| source.get("index"))) {
-                        add(&expression);
-                    }
-                    for expression in strings(body.get("dest").and_then(|dest| dest.get("index"))) {
-                        add(&expression);
+                    for part in ["source", "dest"] {
+                        match expressions(body.get(part).and_then(|part| part.get("index"))) {
+                            Some(found) => names.extend(found),
+                            None => readable = false,
+                        }
                     }
                 }
-                None => add("*"),
+                None => readable = false,
             },
-            Some("_aliases") => match self.json() {
-                Some(body) => {
-                    for action in body.get("actions").and_then(Value::as_array).into_iter().flatten() {
-                        let meta = action.as_object().and_then(|map| map.values().next());
-                        for key in ["index", "indices"] {
-                            for expression in strings(meta.and_then(|meta| meta.get(key))) {
-                                add(&expression);
+            (false, ["_aliases"]) => {
+                let actions = self.json().and_then(|body| body.get("actions").and_then(Value::as_array).cloned());
+                match actions {
+                    Some(actions) => {
+                        for action in &actions {
+                            let Some(action) = action.as_object() else {
+                                readable = false;
+                                continue;
+                            };
+                            for meta in action.values() {
+                                let Some(meta) = meta.as_object() else {
+                                    readable = false;
+                                    continue;
+                                };
+                                let mut indices = false;
+                                for key in ["index", "indices", "alias", "aliases"] {
+                                    if meta.contains_key(key) {
+                                        indices |= key.starts_with("ind");
+                                        match expressions(meta.get(key)) {
+                                            Some(found) => names.extend(found),
+                                            None => readable = false,
+                                        }
+                                    }
+                                }
+                                readable &= indices;
                             }
                         }
                     }
+                    None => readable = false,
                 }
-                None => add("*"),
-            },
-            _ => {}
+            }
+            (false, ["_data_stream", name]) => names.push((*name).to_owned()),
+            (false, ["_snapshot", _, _, "_restore"]) => {
+                // What a restore writes is what it lists; with no list, or a rename, it is every index or one nobody can tell.
+                let body = self.json();
+                let listed = expressions(body.as_ref().and_then(|body| body.get("indices")));
+                let renamed = body.as_ref().is_some_and(|body| body.get("rename_pattern").is_some() || body.get("rename_replacement").is_some());
+                match listed {
+                    Some(found) if !renamed => names.extend(found),
+                    _ => readable = false,
+                }
+            }
+            // The APIs that name no index at all.
+            (false, [first, ..]) if CLUSTER_ONLY.contains(first) => {}
+            (false, ["_plugins" | "_opendistro", "_security", ..] | ["_snapshot", ..]) => {}
+            _ => readable = false,
+        }
+        (names, !readable)
+    }
+
+    /// The indices the request writes to, as the text says them, and whether some target cannot be told (a pattern, date
+    /// math, an alias list, a body or a path that cannot be read). An alias that points at a listed index is not recognised.
+    pub(crate) fn targets(&self) -> (Vec<String>, bool) {
+        let (expressions, mut unknown) = self.named();
+        let mut names = Vec::new();
+        for name in expressions.iter().flat_map(|expression| expression.split(',')).map(str::trim).filter(|name| !name.is_empty()) {
+            // An index name has none of these: they are a pattern, date math, an exclusion, a cross-cluster name or a selector.
+            if name.contains(['*', '<', '?', ':']) || name.starts_with(['+', '-']) || name == "_all" {
+                unknown = true;
+            } else {
+                names.push(name.to_owned());
+            }
         }
         (names, unknown)
     }
 }
+
+/// The APIs that write no index: they change the cluster, a template, a pipeline or a script. Short on purpose: any other
+/// write that is not scoped to an index counts as one whose target cannot be told.
+const CLUSTER_ONLY: [&str; 10] =
+    ["_cluster", "_nodes", "_tasks", "_license", "_security", "_shutdown", "_scripts", "_ingest", "_index_template", "_template"];
 
 /// Whether `key` is a key of `value` or of any object inside it.
 fn has_key(value: &Value, key: &str) -> bool {
@@ -558,11 +608,61 @@ mod tests {
         assert_eq!(targets("DELETE a,b"), (vec!["a".to_owned(), "b".to_owned()], false));
         assert_eq!(targets("POST _bulk\n{\"index\":{\"_index\":\"x\"}}\n{}"), (vec!["x".to_owned()], false));
         assert_eq!(targets("POST _reindex {\"source\":{\"index\":[\"a\",\"b\"]},\"dest\":{\"index\":\"c\"}}").0, ["a", "b", "c"]);
-        assert_eq!(targets("POST _aliases {\"actions\":[{\"add\":{\"index\":\"i\",\"alias\":\"a\"}}]}").0, ["i"]);
+        assert_eq!(targets("POST _aliases {\"actions\":[{\"add\":{\"index\":\"i\",\"alias\":\"a\"}}]}").0, ["i", "a"]);
         for text in ["DELETE logs-*", "POST _all/_delete_by_query {}", "DELETE <logs-{now/d}>", "POST _bulk\n{broken"] {
             assert!(targets(text).1, "{text}");
         }
         assert_eq!(targets("PUT _cluster/settings {}"), (Vec::<String>::new(), false));
+    }
+
+    /// A write whose target the agent cannot tell is refused when production databases are set: only the shapes it understands name
+    /// their targets, and a short list of cluster-only APIs names none.
+    #[test]
+    fn a_write_that_names_its_target_outside_the_leading_segment_still_names_it() {
+        let targets = |text: &str| Request::parse(text).unwrap().targets();
+        let named = |text: &str| {
+            let (names, unknown) = targets(text);
+            assert!(!unknown, "{text}");
+            names
+        };
+        assert_eq!(named("DELETE _data_stream/shop"), ["shop"]);
+        assert_eq!(named("PUT _data_stream/shop"), ["shop"]);
+        assert_eq!(named("POST _snapshot/r/s/_restore {\"indices\":\"shop,other\"}"), ["shop", "other"]);
+        assert_eq!(named("POST _snapshot/r/s/_restore {\"indices\":[\"shop\"]}"), ["shop"]);
+        assert_eq!(named("POST other/_clone/shop"), ["other", "shop"]);
+        assert_eq!(named("POST other/_shrink/shop"), ["other", "shop"]);
+        assert_eq!(named("POST other/_split/shop"), ["other", "shop"]);
+        assert_eq!(named("POST a/_rollover/shop"), ["a", "shop"]);
+        assert_eq!(named("PUT x/_alias/shop"), ["x", "shop"]);
+        assert_eq!(named("POST _aliases {\"actions\":[{\"add\":{\"index\":\"x\",\"alias\":\"shop\"}}]}"), ["x", "shop"]);
+        assert_eq!(named("POST _bulk\n{\"create\":{\"_index\":\"shop\"}}\n{}"), ["shop"]);
+        // What cannot be told: a path the agent does not know, a body it cannot read, a list that says "everything".
+        for text in [
+            "DELETE _data_stream/*",
+            "POST _snapshot/r/s/_restore",
+            "POST _snapshot/r/s/_restore {\"indices\":\"shop\",\"rename_pattern\":\"(.+)\",\"rename_replacement\":\"$1\"}",
+            "POST _snapshot/r/s/_restore {\"indices\":\"*\"}",
+            "PUT _transform/t {\"dest\":{\"index\":\"shop\"}}",
+            "POST _plugins/_sql {\"query\":\"DELETE FROM shop\"}",
+            "POST _sql {}",
+            "POST shop/orders/_doc {}",
+            "POST x/_doc/_bulk\n{\"index\":{\"_index\":\"shop\"}}\n{}",
+            "POST _bulk\n{\"index\":{}}\n\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}\n{\"index\":{}}\n{\"a\":1}",
+            "POST _bulk\n{\"index\":{\"_index\":5}}\n{}",
+            "POST _reindex {\"source\":{\"index\":\"a\"}}",
+            "POST _aliases {\"actions\":[{\"add\":{\"alias\":\"a\"}}]}",
+            "POST _aliases {}",
+            "POST _ilm/move/shop {}",
+            "POST shop::failures/_doc {}",
+            "POST -shop/_doc {}",
+            "POST shop/_forcemerge",
+        ] {
+            assert!(targets(text).1, "{text}");
+        }
+        // The cluster-only APIs name no index.
+        for text in ["PUT _cluster/settings {}", "PUT _index_template/t {}", "PUT _ingest/pipeline/p {}", "PUT _snapshot/r {}", "PUT _security/user/x {}", "POST _plugins/_security/api/x {}"] {
+            assert_eq!(targets(text), (Vec::new(), false), "{text}");
+        }
     }
 
     /// An ordinary write reaches the driver confirmed: it asks for `confirmed` on every request that is not a read.

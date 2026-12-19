@@ -290,6 +290,35 @@ mod tests {
         assert!(es(cluster, "DELETE sho*"));
         assert!(es(cluster, "POST _all/_delete_by_query {}"));
         assert!(es(cluster, "POST _bulk\n{broken"));
+        // The index named outside the leading segment of the path, or only in the body.
+        for text in [
+            "DELETE _data_stream/shop",
+            "POST _snapshot/r/s/_restore {\"indices\":\"shop\"}",
+            "POST other/_clone/shop",
+            "POST other/_shrink/shop",
+            "POST other/_split/shop",
+            "POST a/_rollover/shop",
+            "PUT x/_alias/shop",
+            "POST _aliases {\"actions\":[{\"add\":{\"index\":\"x\",\"alias\":\"shop\"}}]}",
+        ] {
+            assert!(es(cluster, text), "{text}");
+        }
+        // What the agent cannot read counts as production: a path of no known shape, a restore of everything.
+        for text in [
+            "DELETE _data_stream/*",
+            "POST _snapshot/r/s/_restore",
+            "PUT _transform/t {\"dest\":{\"index\":\"shop\"}}",
+            "POST _plugins/_sql {\"query\":\"DELETE FROM shop\"}",
+            "POST other/_doc/_bulk\n{\"index\":{\"_index\":\"shop\"}}\n{}",
+            "POST other/orders/_doc {}",
+            "POST other/_bulk\n{\"index\":{}}\n\n{\"delete\":{\"_index\":\"shop\"}}\n{\"index\":{}}\n{}",
+        ] {
+            assert!(es(cluster, text), "{text}");
+        }
+        // Only the cluster-only APIs name no index.
+        for text in ["PUT _index_template/t {}", "PUT _ingest/pipeline/p {}", "PUT _snapshot/r {}", "PUT _security/user/x {}", "POST other/_doc {}"] {
+            assert!(!es(cluster, text), "{text}");
+        }
         // The cluster itself, when it is the listed database.
         assert!(es(Some("shop"), "POST other/_doc {}"));
         assert!(es(None, "POST other/_doc {}"), "no database to tell");
