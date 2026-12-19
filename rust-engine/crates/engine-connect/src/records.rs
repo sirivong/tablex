@@ -1601,16 +1601,35 @@ fn redact_password_pairs(message: &str) -> String {
             continue;
         };
         let mut cursor = at + key.len();
-        while bytes.get(cursor).is_some_and(|b| *b == b' ' || *b == b'\t') {
+        // A JSON member (`"password": "x"`, `"password_hash": "x"`: the name goes on after the key, and a server may echo a request
+        // body in its error text) has `:` for its separator, and its value may start on the next line.
+        let name_start = bytes[..at].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |found| found + 1);
+        let json = name_start > 0 && bytes[name_start - 1] == b'"' && {
+            let mut end = cursor;
+            while bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                end += 1;
+            }
+            let mut colon = end + 1;
+            while bytes.get(colon).is_some_and(u8::is_ascii_whitespace) {
+                colon += 1;
+            }
+            let found = bytes.get(end) == Some(&b'"') && bytes.get(colon) == Some(&b':');
+            if found {
+                cursor = colon;
+            }
+            found
+        };
+        let blank = |b: &u8| if json { b.is_ascii_whitespace() } else { *b == b' ' || *b == b'\t' };
+        while bytes.get(cursor).is_some_and(|b| blank(b) && !json) {
             cursor += 1;
         }
-        if bytes.get(cursor) != Some(&b'=') {
+        if bytes.get(cursor) != Some(&if json { b':' } else { b'=' }) {
             out.push_str(&message[at..at + key.len()]);
             at += key.len();
             continue;
         }
         cursor += 1;
-        while bytes.get(cursor).is_some_and(|b| *b == b' ' || *b == b'\t') {
+        while bytes.get(cursor).is_some_and(blank) {
             cursor += 1;
         }
         let value_end = match bytes.get(cursor) {
@@ -2460,6 +2479,22 @@ mod tests {
         for text in ["failed elasticsearch://u:hunter2@h:9200 now", "failed opensearch://h:9200?api_key=hunter2 now"] {
             let redacted = redact_secrets(text);
             assert!(!redacted.contains("hunter2"), "{redacted}");
+        }
+    }
+
+    /// A server echoes the request body in some errors (a duplicate key): the JSON members that hold a password keep their name and
+    /// lose their value.
+    #[test]
+    fn the_password_of_a_json_member_in_an_error_text_is_hidden() {
+        for (text, expected) in [
+            ("duplicate field at [Source: {\"password\":\"hunter2\",\"password\":\"x\"}]", "duplicate field at [Source: {\"password\":\"***\",\"password\":\"***\"}]"),
+            ("{\"password_hash\" :\n \"$2a$hunter2\"}", "{\"password_hash\" :\n \"***\"}"),
+            ("{\"current_password\":\"hun\\\"ter2\",\"a\":\"b\"}", "{\"current_password\":\"***\",\"a\":\"b\"}"),
+            // `password=` pairs and a word that is no member name read as before.
+            ("failed password=hunter2 now", "failed password=*** now"),
+            ("the password field is empty", "the password field is empty"),
+        ] {
+            assert_eq!(redact_secrets(text), expected);
         }
     }
 
