@@ -1728,13 +1728,11 @@ impl AppRoot {
                 if !selection.trim().is_empty() {
                     return selection;
                 }
-                return crate::sql_script::statement_at(&script, cursor, &self.sql_lex(tab_id))
-                    .map_or(script.clone(), |range| script[range].to_string());
+                return self.statement_at_in(tab_id, &script, cursor).map_or(script.clone(), |range| script[range].to_string());
             }
             Some(RunSpan::FromCursor) => {
                 let cursor = self.query_editors.by_tab.get(&tab_id).map_or(0, |editor| editor.read(cx).cursor());
-                return crate::sql_script::statement_at(&script, cursor, &self.sql_lex(tab_id))
-                    .map_or(script.clone(), |range| script[range.start..].to_string());
+                return self.statement_at_in(tab_id, &script, cursor).map_or(script.clone(), |range| script[range.start..].to_string());
             }
             None => {}
         }
@@ -1761,8 +1759,7 @@ impl AppRoot {
             return crate::redis::line_at(&script, cursor).unwrap_or(script);
         }
         match scope {
-            RunScope::Current => crate::sql_script::statement_at(&script, cursor, &self.sql_lex(tab_id))
-                .map_or(script.clone(), |range| script[range].to_string()),
+            RunScope::Current => self.statement_at_in(tab_id, &script, cursor).map_or(script.clone(), |range| script[range].to_string()),
             RunScope::Selection | RunScope::All => script,
         }
     }

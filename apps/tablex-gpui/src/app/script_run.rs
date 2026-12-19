@@ -35,7 +35,7 @@ impl AppRoot {
             .workspace
             .tab(tab_id)
             .is_some_and(|tab| RunKind::of_tab(tab) == RunKind::Sql && !tab.query_mode.is_mongo());
-        let ranges = if splits {
+        let ranges = if splits && !self.is_search_console(tab_id, &sql) {
             crate::sql_script::statement_ranges(&sql, &self.sql_lex(tab_id))
         } else {
             Vec::new()

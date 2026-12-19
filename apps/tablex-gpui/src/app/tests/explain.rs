@@ -2364,3 +2364,26 @@ fn db2_explain_asks_before_it_creates_the_tables_and_does_nothing_when_told_no(c
     );
     assert_eq!(rig.failed_sql(tab).as_deref(), Some(db2_script(select, "APP").as_str()));
 }
+
+/// An Elasticsearch or OpenSearch editor reads its text as the servers do (`''` strings, backtick names, no `\` escapes), and a console
+/// request is never cut into statements: a `;` in a script string, even behind an escaped quote, is no end of one.
+#[gpui::test]
+fn a_search_editor_reads_sql_as_the_server_does_and_never_splits_a_console_request(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    let request = "POST shop/_search {\"query\":{\"script\":{\"script\":\"a\\\"; b\"}}}";
+    let tab = rig.tab(ConnectionKind::Elasticsearch, request);
+    let (lex, whole, other) = rig.app.read_with(rig.visual, |this, _| {
+        (this.sql_lex(tab), this.statement_at_in(tab, request, 10), this.is_search_console(tab, "SELECT 1; SELECT 2"))
+    });
+    assert_eq!(lex, engine_driver_kit::sql::SqlLexOptions::elasticsearch());
+    assert_eq!(whole, Some(0..request.len()));
+    assert!(!other, "SQL keeps its own splitting");
+    assert!(rig.app.read_with(rig.visual, |this, _| this.is_search_console(tab, request)));
+    // The same text on another engine is cut where its lexer says, and the SQL of the search editor still is.
+    let postgres = rig.tab(ConnectionKind::Postgres, request);
+    assert!(!rig.app.read_with(rig.visual, |this, _| this.is_search_console(postgres, request)));
+    let sql = "SELECT 1; SELECT 2";
+    let ranges = rig.app.read_with(rig.visual, |this, _| (this.statement_at_in(tab, sql, 0), this.statement_at_in(tab, sql, 12)));
+    assert_eq!((ranges.0.map(|range| &sql[range]), ranges.1.map(|range| &sql[range])), (Some("SELECT 1"), Some("SELECT 2")));
+    assert_eq!(crate::app::data_transfer::order::lex_options(ConnectionKind::Elasticsearch), engine_driver_kit::sql::SqlLexOptions::elasticsearch());
+}

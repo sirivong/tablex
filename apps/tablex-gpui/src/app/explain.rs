@@ -158,8 +158,25 @@ impl AppRoot {
                 Some(dialect) => self.lex_for(tab_id, dialect),
                 // CQL: `//` comments and `$$` strings.
                 None if saved.kind == ConnectionKind::Cassandra => SqlLexOptions::cassandra(),
+                // `"…"` and `` `…` `` names, `''` strings, no `\` escapes.
+                None if saved.kind == ConnectionKind::Elasticsearch => SqlLexOptions::elasticsearch(),
                 None => SqlLexOptions::postgres(),
             })
+    }
+
+    /// Whether `text`, run from `tab_id`, is one console request (`POST idx/_search {...}`) of an Elasticsearch or OpenSearch
+    /// connection. Its JSON body is no SQL: a `;` in a script string, or a `\"` in one, would cut it into statements, so it is
+    /// never split.
+    pub(super) fn is_search_console(&self, tab_id: u64, text: &str) -> bool {
+        self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch) && engine_agent::elasticsearch::is_console(text)
+    }
+
+    /// [`crate::sql_script::statement_at`] for the text of the tab's editor: a console request is one statement, whole.
+    pub(super) fn statement_at_in(&self, tab_id: u64, script: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+        if self.is_search_console(tab_id, script) {
+            return Some(0..script.len());
+        }
+        crate::sql_script::statement_at(script, cursor, &self.sql_lex(tab_id))
     }
 
     fn lex_for(&self, tab_id: u64, dialect: ExplainDialect) -> SqlLexOptions {
