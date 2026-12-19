@@ -1652,6 +1652,10 @@ fn redact_password_pairs(message: &str) -> String {
                 }
                 end.min(bytes.len())
             }
+            // A JSON value that is null, a number or a boolean ends at the next `,`, `}` or `]`.
+            _ if json => message[cursor..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+                .map_or(bytes.len(), |end| cursor + end),
             Some(b'{') => message[cursor..].find('}').map_or(bytes.len(), |close| cursor + close + 1),
             _ => message[cursor..]
                 .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
@@ -2490,6 +2494,9 @@ mod tests {
             ("duplicate field at [Source: {\"password\":\"hunter2\",\"password\":\"x\"}]", "duplicate field at [Source: {\"password\":\"***\",\"password\":\"***\"}]"),
             ("{\"password_hash\" :\n \"$2a$hunter2\"}", "{\"password_hash\" :\n \"***\"}"),
             ("{\"current_password\":\"hun\\\"ter2\",\"a\":\"b\"}", "{\"current_password\":\"***\",\"a\":\"b\"}"),
+            // A value that is null, a number or a boolean: only it is hidden, not what follows.
+            ("{\"password\":null,\"user\":\"bob\"}", "{\"password\":***,\"user\":\"bob\"}"),
+            ("{\"password\": 12345 , \"user\":\"bob\"}", "{\"password\": *** , \"user\":\"bob\"}"),
             // `password=` pairs and a word that is no member name read as before.
             ("failed password=hunter2 now", "failed password=*** now"),
             ("the password field is empty", "the password field is empty"),
