@@ -8,6 +8,22 @@ grid:
     en: "Lucene query: status:active AND price:>10"
     vi: "Truy vấn Lucene: status:active AND price:>10"
     zh-CN: "Lucene 查询：status:active AND price:>10"
+  search_query_label:
+    en: "QUERY"
+    vi: "TRUY VẤN"
+    zh-CN: "查询"
+  search_sort_label:
+    en: "SORT"
+    vi: "SẮP XẾP"
+    zh-CN: "排序"
+  search_query_title:
+    en: "Query String"
+    vi: "Chuỗi truy vấn"
+    zh-CN: "查询字符串"
+  search_sort_title:
+    en: "Sort Terms"
+    vi: "Điều kiện sắp xếp"
+    zh-CN: "排序项"
   search_sort_hint:
     en: "created DESC (a keyword, number or date field)"
     vi: "created DESC (trường keyword, số hoặc ngày)"

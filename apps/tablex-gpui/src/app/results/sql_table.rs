@@ -26,12 +26,12 @@ pub(in crate::app) enum SqlField {
 }
 
 impl SqlField {
-    fn label(self, search: bool) -> &'static str {
+    fn label(self, search: bool) -> std::borrow::Cow<'static, str> {
         match (self, search) {
-            (Self::Where, false) => "WHERE",
-            (Self::OrderBy, false) => "ORDER BY",
-            (Self::Where, true) => "QUERY",
-            (Self::OrderBy, true) => "SORT",
+            (Self::Where, false) => "WHERE".into(),
+            (Self::OrderBy, false) => "ORDER BY".into(),
+            (Self::Where, true) => t!("grid.search_query_label"),
+            (Self::OrderBy, true) => t!("grid.search_sort_label"),
         }
     }
 
@@ -47,12 +47,12 @@ impl SqlField {
         }
     }
 
-    fn title(self, search: bool) -> &'static str {
+    fn title(self, search: bool) -> std::borrow::Cow<'static, str> {
         match (self, search) {
-            (Self::Where, false) => "WHERE Condition",
-            (Self::OrderBy, false) => "ORDER BY Terms",
-            (Self::Where, true) => "Query String",
-            (Self::OrderBy, true) => "Sort Terms",
+            (Self::Where, false) => "WHERE Condition".into(),
+            (Self::OrderBy, false) => "ORDER BY Terms".into(),
+            (Self::Where, true) => t!("grid.search_query_title"),
+            (Self::OrderBy, true) => t!("grid.search_sort_title"),
         }
     }
 
@@ -1128,6 +1128,14 @@ impl AppRoot {
 #[cfg(test)]
 mod placeholder_tests {
     use super::SqlField;
+
+    #[test]
+    fn the_boxes_of_a_search_table_are_named_from_the_locale_files_and_the_sql_ones_by_their_keywords() {
+        let texts = |a: std::borrow::Cow<'static, str>, b: std::borrow::Cow<'static, str>| (a.into_owned(), b.into_owned());
+        assert_eq!(texts(SqlField::Where.label(true), SqlField::OrderBy.label(true)), ("QUERY".to_owned(), "SORT".to_owned()));
+        assert_eq!(texts(SqlField::Where.title(true), SqlField::OrderBy.title(true)), ("Query String".to_owned(), "Sort Terms".to_owned()));
+        assert_eq!(texts(SqlField::Where.label(false), SqlField::OrderBy.title(false)), ("WHERE".to_owned(), "ORDER BY Terms".to_owned()));
+    }
 
     #[test]
     fn the_order_by_box_of_a_cql_table_says_the_partition_key_must_be_fixed() {
