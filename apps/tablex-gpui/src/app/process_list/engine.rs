@@ -308,7 +308,9 @@ impl ProcessEngine {
             ConnectionKind::Trino => Some(&TRINO),
             // N/A: no list of running statements that CQL reads on every version (`system_views.clients` is Cassandra 4 and later and lists
             // connections, not statements), and no statement that stops one.
-            ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Cassandra => None,
+            // N/A: Elasticsearch and OpenSearch list their running tasks as nested JSON (`GET _tasks`), not as rows of sessions, and a task
+            // is stopped by a request of its own (`POST _tasks/<id>/_cancel`).
+            ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => None,
         }
     }
 

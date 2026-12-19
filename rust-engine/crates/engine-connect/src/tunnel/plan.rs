@@ -91,6 +91,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
+        ConnectionKind::Elasticsearch => "Elasticsearch",
     }
 }
 
@@ -211,6 +212,7 @@ impl TunnelPlan {
             ConnectionKind::Firebird => firebird_target(&parts)?,
             ConnectionKind::Trino => trino_target(&parts)?,
             ConnectionKind::Cassandra => cassandra_target(&parts)?,
+            ConnectionKind::Elasticsearch => elasticsearch_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
         };
         Ok(Self {
@@ -241,7 +243,7 @@ impl TunnelPlan {
                 .build(),
             ConnectionKind::Mongodb => rewrite_mongodb(&parts, *address),
             ConnectionKind::Mssql => rewrite_mssql(&parts, *address),
-            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra => parts
+            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => parts
                 .with_endpoint(&address.ip().to_string(), address.port())
                 .build(),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
@@ -744,6 +746,7 @@ const DB2_PORT: u16 = 50000;
 const FIREBIRD_PORT: u16 = 3050;
 const TRINO_PORT: u16 = 8080;
 const CASSANDRA_PORT: u16 = 9042;
+const ELASTICSEARCH_PORT: u16 = 9200;
 
 fn mssql_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if !matches!(parts.scheme, "sqlserver" | "mssql") {
@@ -839,6 +842,21 @@ fn cassandra_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     // The cluster is not discovered through one forwarded port: the driver pins a single loopback contact point.
     let entry = network_host(parts.single_host(ConnectionKind::Cassandra)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(CASSANDRA_PORT)))
+}
+
+fn elasticsearch_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
+    if !matches!(parts.scheme, "elasticsearch" | "opensearch") {
+        return Err(PlanError::InvalidUri("the scheme is not elasticsearch:// or opensearch://"));
+    }
+    // The driver checks the certificate against the name in the URI, which a tunnel makes `127.0.0.1`: HTTPS goes through one only
+    // when the user turned the check off (`tls_verify=false`).
+    let tls = parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "ssl") && is_truthy(&pair.value));
+    let verified = !parts.pairs().iter().any(|pair| pair.key == "tls_verify" && !is_truthy(&pair.value));
+    if tls && verified {
+        return Err(PlanError::TlsUnsupported(ConnectionKind::Elasticsearch));
+    }
+    let entry = network_host(parts.single_host(ConnectionKind::Elasticsearch)?)?;
+    Ok(Endpoint::new(entry.name, entry.port.unwrap_or(ELASTICSEARCH_PORT)))
 }
 
 fn rewrite_mssql(parts: &Parts<'_>, local: SocketAddr) -> String {
@@ -1471,6 +1489,23 @@ mod tests {
         for uri in ["cassandra://u@c.example.com/shop?discovery=false", "cassandra://u@c.example.com/shop?discovery=0&datacenter=dc1"] {
             assert_eq!(target(ConnectionKind::Cassandra, uri).1, 9042, "{uri}");
         }
+    }
+
+    // --- Elasticsearch ----------------------------------------------------------------------
+
+    #[test]
+    fn elasticsearch_goes_through_a_tunnel_with_its_path_and_with_tls_only_unverified() {
+        assert_eq!(target(ConnectionKind::Elasticsearch, "elasticsearch://u@es.example.com/search"), ("es.example.com".into(), 9200));
+        assert_eq!(target(ConnectionKind::Elasticsearch, "opensearch://u@es.example.com:9201").1, 9201);
+        assert_eq!(
+            rewritten(ConnectionKind::Elasticsearch, "elasticsearch://u:p@es.example.com/search?system_indices=true"),
+            "elasticsearch://u:p@127.0.0.1:40001/search?system_indices=true"
+        );
+        assert!(matches!(refusal(ConnectionKind::Elasticsearch, "db2://u@h/SAMPLE"), PlanError::InvalidUri(_)));
+        for uri in ["elasticsearch://u@es.example.com?secure=true", "opensearch://u@es.example.com?ssl=1&ca_cert=%2Fca.pem", "elasticsearch://u@es.example.com?secure=true&tls_verify=true"] {
+            assert_eq!(refusal(ConnectionKind::Elasticsearch, uri), PlanError::TlsUnsupported(ConnectionKind::Elasticsearch), "{uri}");
+        }
+        assert_eq!(target(ConnectionKind::Elasticsearch, "elasticsearch://u@es.example.com?secure=true&tls_verify=false").1, 9200);
     }
 
     // --- Db2 --------------------------------------------------------------------------------

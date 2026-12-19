@@ -96,6 +96,8 @@ impl AssetSource for Assets {
                 "trino.svg",
                 "cassandra.svg",
                 "scylladb.svg",
+                "elasticsearch.svg",
+                "opensearch.svg",
                 "cockroachlabs.svg",
                 "cloud-spanner.svg",
                 "database.svg",
@@ -256,6 +258,8 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
         "icons/trino.svg" => Some(include_bytes!("../assets/icons/trino.svg")),
         "icons/cassandra.svg" => Some(include_bytes!("../assets/icons/cassandra.svg")),
         "icons/scylladb.svg" => Some(include_bytes!("../assets/icons/scylladb.svg")),
+        "icons/elasticsearch.svg" => Some(include_bytes!("../assets/icons/elasticsearch.svg")),
+        "icons/opensearch.svg" => Some(include_bytes!("../assets/icons/opensearch.svg")),
         "icons/cockroachlabs.svg" => Some(include_bytes!("../assets/icons/cockroachlabs.svg")),
         "icons/cloud-spanner.svg" => Some(include_bytes!("../assets/icons/cloud-spanner.svg")),
         "icons/database.svg" => Some(include_bytes!("../assets/icons/database.svg")),
@@ -472,6 +476,8 @@ mod tests {
         assert!(super::asset("icons/trino.svg").is_some());
         assert!(super::asset("icons/cassandra.svg").is_some());
         assert!(super::asset("icons/scylladb.svg").is_some());
+        assert!(super::asset("icons/elasticsearch.svg").is_some());
+        assert!(super::asset("icons/opensearch.svg").is_some());
         assert!(super::asset("icons/cockroachlabs.svg").is_some());
         assert!(super::asset("icons/cloud-spanner.svg").is_some());
         assert!(super::asset("icons/database.svg").is_some());
@@ -646,6 +652,8 @@ mod tests {
         assert!(names.iter().any(|name| name == "trino.svg"));
         assert!(names.iter().any(|name| name == "cassandra.svg"));
         assert!(names.iter().any(|name| name == "scylladb.svg"));
+        assert!(names.iter().any(|name| name == "elasticsearch.svg"));
+        assert!(names.iter().any(|name| name == "opensearch.svg"));
         assert!(names.iter().any(|name| name == "cockroachlabs.svg"));
         assert!(names.iter().any(|name| name == "cloud-spanner.svg"));
         assert!(names.iter().any(|name| name == "database.svg"));

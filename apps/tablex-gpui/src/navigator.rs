@@ -324,7 +324,8 @@ impl TableFolder {
                 | ConnectionKind::Db2
                 | ConnectionKind::Firebird
                 | ConnectionKind::Trino
-                | ConnectionKind::Cassandra,
+                | ConnectionKind::Cassandra
+                | ConnectionKind::Elasticsearch,
             ) => &[Columns],
             _ => &[],
         }
@@ -2847,11 +2848,12 @@ pub fn driver_title(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
+        ConnectionKind::Elasticsearch => "Elasticsearch",
     }
 }
 
 /// The order of the database-type sections.
-const DRIVER_SECTIONS: [ConnectionKind; 14] = [
+const DRIVER_SECTIONS: [ConnectionKind; 15] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -2866,6 +2868,7 @@ const DRIVER_SECTIONS: [ConnectionKind; 14] = [
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
+    ConnectionKind::Elasticsearch,
 ];
 
 pub fn quote_identifier(value: &str) -> String {

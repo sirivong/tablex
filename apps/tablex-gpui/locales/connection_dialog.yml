@@ -820,3 +820,43 @@ connection_dialog:
     en: "Optional: seconds, default 30"
     vi: "Tuỳ chọn: số giây, mặc định 30"
     zh-CN: 可选：秒数，默认 30
+  search_prefix:
+    en: Path prefix
+    vi: Tiền tố đường dẫn
+    zh-CN: 路径前缀
+  search_prefix_placeholder:
+    en: "Optional: the path a proxy serves the cluster under"
+    vi: "Tuỳ chọn: đường dẫn mà proxy phục vụ cụm máy chủ"
+    zh-CN: 可选：代理提供集群服务所在的路径
+  search_use_https:
+    en: Use HTTPS
+    vi: Dùng HTTPS
+    zh-CN: 使用 HTTPS
+  search_certificate:
+    en: Certificate
+    vi: Chứng chỉ
+    zh-CN: 证书
+  search_check_certificate:
+    en: Check the server certificate
+    vi: Kiểm tra chứng chỉ của máy chủ
+    zh-CN: 检查服务器证书
+  search_login:
+    en: Login
+    vi: Đăng nhập
+    zh-CN: 登录方式
+  search_use_api_key:
+    en: Use an API key instead of a user and password
+    vi: Dùng khóa API thay cho người dùng và mật khẩu
+    zh-CN: 使用 API 密钥代替用户名和密码
+  search_api_key:
+    en: API key
+    vi: Khóa API
+    zh-CN: API 密钥
+  search_system_indices:
+    en: System indices
+    vi: Chỉ mục hệ thống
+    zh-CN: 系统索引
+  search_show_system_indices:
+    en: List the indices whose name starts with a dot
+    vi: Liệt kê các chỉ mục có tên bắt đầu bằng dấu chấm
+    zh-CN: 列出名称以点开头的索引

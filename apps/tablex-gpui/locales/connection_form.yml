@@ -108,3 +108,19 @@ connection_form:
     en: "A CA certificate needs TLS: turn on Use TLS, or clear the file"
     vi: "Chứng chỉ CA cần TLS: bật Dùng TLS, hoặc xóa tệp"
     zh-CN: CA 证书需要启用 TLS：请开启“使用 TLS”，或清除该文件
+  search_secret_needs_tls:
+    en: "A password or an API key is sent only over HTTPS: turn on Use HTTPS, or clear it"
+    vi: "Mật khẩu hoặc khóa API chỉ được gửi qua HTTPS: bật Dùng HTTPS, hoặc xóa nó"
+    zh-CN: 密码或 API 密钥只通过 HTTPS 发送：请开启“使用 HTTPS”，或清除它
+  search_password_needs_user:
+    en: "A password needs a user name: fill in the user, or use an API key"
+    vi: "Mật khẩu cần tên người dùng: hãy điền người dùng, hoặc dùng khóa API"
+    zh-CN: 密码需要用户名：请填写用户，或使用 API 密钥
+  search_ca_needs_tls:
+    en: "A CA certificate needs HTTPS: turn on Use HTTPS, or clear the file"
+    vi: "Chứng chỉ CA cần HTTPS: bật Dùng HTTPS, hoặc xóa tệp"
+    zh-CN: CA 证书需要启用 HTTPS：请开启“使用 HTTPS”，或清除该文件
+  search_ca_and_unverified:
+    en: "A CA certificate is not used when the certificate is not checked: turn the check on, or clear the file"
+    vi: "Chứng chỉ CA không được dùng khi không kiểm tra chứng chỉ: bật kiểm tra, hoặc xóa tệp"
+    zh-CN: 不检查证书时不会使用 CA 证书：请开启检查，或清除该文件

@@ -1855,6 +1855,7 @@ mod sql_sort_tests {
         double_quote_identifiers: false,
         bracket_identifiers: false,
         cql: false,
+        search: false,
     };
     /// MySQL with `sql_mode = ANSI_QUOTES`: `"` quotes identifiers, `\` still escapes.
     const MYSQL_ANSI: SqlDialect = SqlDialect {
@@ -1865,6 +1866,7 @@ mod sql_sort_tests {
         double_quote_identifiers: false,
         bracket_identifiers: false,
         cql: false,
+        search: false,
     };
     /// MySQL with `sql_mode = NO_BACKSLASH_ESCAPES`.
     const MYSQL_NO_BACKSLASH: SqlDialect = SqlDialect {

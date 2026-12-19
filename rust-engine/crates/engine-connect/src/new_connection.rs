@@ -174,6 +174,7 @@ pub fn address_key(uri: &str) -> String {
         "trino" if trino_tls => 443,
         "trino" => 8080,
         "cassandra" => 9042,
+        "elasticsearch" | "opensearch" => 9200,
         _ => 0,
     });
     format!("{host}:{port}")
@@ -370,6 +371,14 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
                 url.query_pairs_mut().append_pair("tls", "true");
                 Some(("tls_verify", "ca"))
             }
+            // `verify_full` is HTTPS checked against the web roots (and `ca_cert`); `require` is HTTPS that accepts any certificate (the
+            // driver's `tls_verify=false`). A password or an API key is sent only over either.
+            (ConnectionKind::Elasticsearch, Tls::Disable) => None,
+            (ConnectionKind::Elasticsearch, Tls::VerifyFull) => Some(("secure", "true")),
+            (ConnectionKind::Elasticsearch, Tls::Require) => {
+                url.query_pairs_mut().append_pair("secure", "true");
+                Some(("tls_verify", "false"))
+            }
             (ConnectionKind::Mssql, Tls::Disable) => Some(("encrypt", "false")),
             // `require` encrypts without checking the certificate (SQL Server's own default
             // certificate is self-signed); `verify_full` checks it against the OS trust store.
@@ -535,6 +544,7 @@ mod tests {
             (ConnectionKind::Firebird, "firebird"),
             (ConnectionKind::Trino, "trino"),
             (ConnectionKind::Cassandra, "cassandra"),
+            (ConnectionKind::Elasticsearch, "elasticsearch"),
         ] {
             let record = build_record(&fields(kind), ID, 0.0).unwrap();
             assert!(record.uri.starts_with(&format!("{scheme}://app@db.local:5432/shop")), "{}", record.uri);
@@ -562,6 +572,9 @@ mod tests {
         assert!(with(ConnectionKind::Cassandra, Tls::VerifyFull).unwrap().ends_with("?tls=true"));
         assert!(with(ConnectionKind::Cassandra, Tls::Require).unwrap().ends_with("?tls=true&tls_verify=ca"));
         assert!(!with(ConnectionKind::Cassandra, Tls::Disable).unwrap().contains("tls"));
+        assert!(with(ConnectionKind::Elasticsearch, Tls::VerifyFull).unwrap().ends_with("?secure=true"));
+        assert!(with(ConnectionKind::Elasticsearch, Tls::Require).unwrap().ends_with("?secure=true&tls_verify=false"));
+        assert!(!with(ConnectionKind::Elasticsearch, Tls::Disable).unwrap().contains("secure"));
         assert!(with(ConnectionKind::Mssql, Tls::Disable).unwrap().ends_with("?encrypt=false"));
         assert!(with(ConnectionKind::Mssql, Tls::Require).unwrap().ends_with("?encrypt=true&trustServerCertificate=true"));
         assert!(with(ConnectionKind::Mssql, Tls::VerifyFull).unwrap().ends_with("?encrypt=true"));
@@ -757,6 +770,10 @@ mod tests {
         assert_eq!(address_key("cassandra://u@cass.example.com/shop"), address_key("cassandra://v@CASS.example.com:9042/other?consistency=one"));
         assert_ne!(address_key("cassandra://u@cass.example.com/shop"), address_key("cassandra://u@cass.example.com:9043/shop"));
         assert_eq!(address_key("cassandra://u@a:9042,b:9042/shop"), address_key("cassandra://V@A:9042,b:9042/shop"));
+        // Elasticsearch and OpenSearch: 9200, whichever scheme and whatever the path prefix.
+        assert_eq!(address_key("elasticsearch://u@es.example.com/search"), address_key("elasticsearch://v@ES.example.com:9200?secure=true"));
+        assert_ne!(address_key("elasticsearch://u@es.example.com"), address_key("elasticsearch://u@es.example.com:9201"));
+        assert_eq!(address_key("opensearch://u@es.example.com"), "es.example.com:9200");
         assert_eq!(address_key("postgresql://u@localhost/x"), address_key("postgresql://u@127.0.0.1:5432/y"));
         // A trailing root dot and the letter case are the same name.
         assert_eq!(key, address_key("postgresql://app@db.example.com.:5432/shop"));

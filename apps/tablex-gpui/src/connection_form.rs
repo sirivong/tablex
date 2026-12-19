@@ -255,6 +255,12 @@ pub struct ConnectionFormState {
     pub cassandra_consistency: CassandraConsistency,
     pub cassandra_verify: CassandraVerify,
     pub cassandra_request_timeout: String,
+    /// Elasticsearch and OpenSearch: the secret is an API key (`api_key=`, kept in the credential store like a password) and not a
+    /// password, the certificate is not checked (`tls_verify=false`), and the dot indices are listed (`system_indices=true`). The
+    /// path prefix the cluster is served under is `database`.
+    pub search_api_key: bool,
+    pub search_skip_verify: bool,
+    pub search_system_indices: bool,
 }
 
 impl Default for ConnectionFormState {
@@ -298,6 +304,9 @@ impl Default for ConnectionFormState {
             cassandra_consistency: CassandraConsistency::default(),
             cassandra_verify: CassandraVerify::default(),
             cassandra_request_timeout: String::new(),
+            search_api_key: false,
+            search_skip_verify: false,
+            search_system_indices: false,
         }
     }
 }
@@ -335,7 +344,7 @@ impl ConnectionFormState {
 
     /// Whether the kind speaks HTTP(S) and so has the Secure switch and the CA file on its Connection tab.
     pub(crate) fn has_secure_switch(kind: ConnectionKind) -> bool {
-        matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino)
+        matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Elasticsearch)
     }
 
     pub fn from_saved(saved: &SavedConnection) -> Self {
@@ -440,6 +449,7 @@ impl ConnectionFormState {
         self.validate_firebird()?;
         self.validate_trino(&uri)?;
         self.validate_cassandra()?;
+        self.validate_search(&uri)?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
@@ -583,6 +593,7 @@ impl ConnectionFormState {
             ConnectionKind::Firebird => connections::DB_TYPE_FIREBIRD.to_string(),
             ConnectionKind::Trino => connections::DB_TYPE_TRINO.to_string(),
             ConnectionKind::Cassandra => connections::DB_TYPE_CASSANDRA.to_string(),
+            ConnectionKind::Elasticsearch => connections::DB_TYPE_ELASTICSEARCH.to_string(),
         };
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
@@ -695,6 +706,7 @@ impl ConnectionFormState {
         if Self::has_secure_switch(self.kind) {
             self.extract_clickhouse_options(&url);
         }
+        self.extract_search_options();
         if self.kind == ConnectionKind::Mongodb {
             if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "authSource") {
                 self.auth_database = value.into_owned();
@@ -1113,6 +1125,93 @@ impl ConnectionFormState {
         Ok(())
     }
 
+    /// Elasticsearch and OpenSearch with the secret as an API key.
+    fn search_api_key_mode(&self) -> bool {
+        self.kind == ConnectionKind::Elasticsearch && self.search_api_key
+    }
+
+    /// The options of the URI an Elasticsearch or OpenSearch form has fields for, as `key=value` text ready for the query: the API
+    /// key (the option is there without a value when none is typed, which says the connection's secret is a key), a certificate that
+    /// is not checked, and the system indices.
+    fn search_option_pairs(&self) -> Vec<(&'static str, String)> {
+        if self.kind != ConnectionKind::Elasticsearch {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        if self.search_api_key {
+            pairs.push(("api_key", url::form_urlencoded::byte_serialize(self.password.as_bytes()).collect::<String>()));
+        }
+        if self.search_skip_verify && self.clickhouse_secure() {
+            pairs.push(("tls_verify", "false".to_owned()));
+        }
+        if self.search_system_indices {
+            pairs.push(("system_indices", "true".to_owned()));
+        }
+        pairs
+    }
+
+    /// Takes the options of `search_option_pairs` out of the URL params into their fields.
+    fn extract_search_options(&mut self) {
+        if self.kind != ConnectionKind::Elasticsearch {
+            return;
+        }
+        self.search_api_key = false;
+        self.search_skip_verify = false;
+        self.search_system_indices = false;
+        let mut kept = Vec::new();
+        for part in self.uri_options.split('&').filter(|part| !part.is_empty()) {
+            let (key, value) = url::form_urlencoded::parse(part.as_bytes())
+                .next()
+                .map_or((String::new(), String::new()), |(key, value)| (key.into_owned(), value.into_owned()));
+            match key.as_str() {
+                "api_key" => {
+                    self.search_api_key = true;
+                    // The key typed into a URL is the form's secret.
+                    if !value.is_empty() {
+                        self.password = value;
+                    }
+                }
+                "tls_verify" => self.search_skip_verify = matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
+                "system_indices" => self.search_system_indices = matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                _ => kept.push(part),
+            }
+        }
+        self.uri_options = kept.join("&");
+    }
+
+    /// What the driver refuses, said before the connection is saved: a password or an API key is sent only over TLS (and not through an
+    /// SSH tunnel, which TLS with a checked certificate cannot go through), a password needs a user, a CA file needs TLS, and a CA file
+    /// and an unchecked certificate contradict each other.
+    fn validate_search(&self, uri: &str) -> Result<(), String> {
+        if self.kind != ConnectionKind::Elasticsearch {
+            return Ok(());
+        }
+        let Ok(url) = url::Url::parse(uri) else {
+            return Ok(());
+        };
+        let flag = |names: &[&str]| {
+            url.query_pairs().find(|(key, _)| names.contains(&key.as_ref())).map(|(_, value)| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+        };
+        let secure = flag(&["secure", "ssl"]).unwrap_or(false);
+        let unverified = url.query_pairs().any(|(key, value)| key == "tls_verify" && matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+        let has_ca = url.query_pairs().any(|(key, value)| key == "ca_cert" && !value.is_empty());
+        let has_key = url.query_pairs().any(|(key, value)| key == "api_key" && !value.is_empty()) || self.search_api_key_mode() && !self.password.is_empty();
+        let has_password = url.password().is_some_and(|password| !password.is_empty());
+        if (has_key || has_password) && !secure {
+            return Err(t!("connection_form.search_secret_needs_tls").into_owned());
+        }
+        if has_password && url.username().is_empty() {
+            return Err(t!("connection_form.search_password_needs_user").into_owned());
+        }
+        if has_ca && !secure {
+            return Err(t!("connection_form.search_ca_needs_tls").into_owned());
+        }
+        if has_ca && unverified {
+            return Err(t!("connection_form.search_ca_and_unverified").into_owned());
+        }
+        Ok(())
+    }
+
     /// A Trino password is sent only over TLS: the driver refuses a connection with one and no `secure=true`, and the form says
     /// so before it is saved. An SSH tunnel refuses TLS, so a password and a tunnel cannot go together.
     fn validate_trino(&self, uri: &str) -> Result<(), String> {
@@ -1201,6 +1300,7 @@ impl ConnectionFormState {
         let scheme = match self.kind {
             ConnectionKind::Postgres => "postgresql",
             ConnectionKind::Redis if self.secure => "rediss",
+            ConnectionKind::Elasticsearch if self.preset.is_some_and(|preset| preset.id == "opensearch") => "opensearch",
             _ => self.kind.expected_scheme(),
         };
         let mut url = url::Url::parse(&format!("{scheme}://{host}"))
@@ -1209,7 +1309,8 @@ impl ConnectionFormState {
             url.set_username(&connections::url_userinfo(self.username.trim()))
                 .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         }
-        if !self.password.is_empty() {
+        // An API key is not a password: it is the `api_key` option below.
+        if !self.password.is_empty() && !self.search_api_key_mode() {
             url.set_password(Some(&connections::url_userinfo(&self.password)))
                 .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         }
@@ -1248,7 +1349,7 @@ impl ConnectionFormState {
         if let Some((family, tls, _)) = &tls {
             tls.append_to(*family, &mut options);
         }
-        for (key, value) in self.redis_option_pairs().into_iter().chain(self.firebird_option_pairs()) {
+        for (key, value) in self.redis_option_pairs().into_iter().chain(self.firebird_option_pairs()).chain(self.search_option_pairs()) {
             if !options.is_empty() {
                 options.push('&');
             }
@@ -2877,13 +2978,14 @@ mod tests {
         for preset in PRESETS.iter().filter(|preset| preset.tls) {
             let mut form = remote(preset.kind, "db.example.com");
             form.preset = Some(preset);
-            form.secure = preset.kind == ConnectionKind::Redis;
+            form.secure = matches!(preset.kind, ConnectionKind::Redis | ConnectionKind::Elasticsearch);
             let uri = form.persisted_uri().unwrap();
             match preset.kind {
                 ConnectionKind::Postgres => assert!(uri.ends_with("sslmode=require"), "{}: {uri}", preset.id),
                 ConnectionKind::Mysql => assert!(uri.ends_with("ssl-mode=REQUIRED"), "{}: {uri}", preset.id),
                 ConnectionKind::Redis => assert!(uri.starts_with("rediss://"), "{}: {uri}", preset.id),
                 ConnectionKind::Mssql => assert!(!uri.contains("encrypt=false") && !uri.contains("trustServerCertificate"), "{}: {uri}", preset.id),
+                ConnectionKind::Elasticsearch => assert!(uri.starts_with("opensearch://") && uri.contains("secure=true"), "{}: {uri}", preset.id),
                 other => panic!("{}: {other:?} has no TLS default", preset.id),
             }
         }

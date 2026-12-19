@@ -412,6 +412,17 @@ pub const PRESETS: &[Preset] = &[
         tls: false,
         quirks: &[],
     },
+    // Speaks the REST API of Elasticsearch: the same driver, which tells the server by what it answers, and its SQL (`_plugins/_sql`).
+    Preset {
+        id: "opensearch",
+        label: "OpenSearch",
+        kind: ConnectionKind::Elasticsearch,
+        port: 9200,
+        user: "admin",
+        database: "",
+        tls: true,
+        quirks: &[],
+    },
 ];
 
 /// The connect request a driver gets: the URI, and the preset's quirks the driver works around (`quirks`). A
@@ -493,7 +504,7 @@ mod tests {
 
     #[test]
     fn a_service_preset_names_its_driver_and_what_a_new_connection_starts_with() {
-        use ConnectionKind::{Cassandra, Mssql, Mysql, Postgres, Redis};
+        use ConnectionKind::{Cassandra, Elasticsearch, Mssql, Mysql, Postgres, Redis};
         for (id, kind, port, user, database, tls) in [
             ("redshift", Postgres, 5439, "awsuser", "dev", true),
             ("neon", Postgres, 5432, "neondb_owner", "neondb", true),
@@ -514,6 +525,7 @@ mod tests {
             ("elasticache", Redis, 6379, "", "", true),
             ("memorydb", Redis, 6379, "", "", true),
             ("scylladb", Cassandra, 9042, "", "", false),
+            ("opensearch", Elasticsearch, 9200, "admin", "", true),
         ] {
             let preset = by_id(id).unwrap_or_else(|| panic!("{id} is a preset"));
             assert_eq!((preset.kind, preset.port, preset.user, preset.database, preset.tls), (kind, port, user, database, tls), "{id}");
@@ -554,6 +566,7 @@ mod tests {
             ("elasticache", &[]),
             ("memorydb", &[]),
             ("scylladb", &[]),
+            ("opensearch", &[]),
         ] {
             assert_eq!(by_id(id).unwrap().quirks, quirks, "{id}");
         }

@@ -169,6 +169,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
+        ConnectionKind::Elasticsearch => "Elasticsearch",
     }
 }
 
@@ -514,7 +515,7 @@ impl ImportedConnection {
                         ConnectionKind::Mysql | ConnectionKind::Mariadb => {
                             form.uri_options = "ssl-mode=REQUIRED".into()
                         }
-                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra => form.secure = true,
+                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => form.secure = true,
                         ConnectionKind::Mssql => {
                             form.uri_options = if self.trust_certificate { "encrypt=true&trustServerCertificate=true" } else { "encrypt=true" }.into()
                         }
@@ -844,7 +845,8 @@ const PRODUCTS: &[Product] = &[
     product("cassandra", "Cassandra", Some(ConnectionKind::Cassandra)),
     product("scylla", "ScyllaDB", Some(ConnectionKind::Cassandra)),
     product("bigquery", "BigQuery", None),
-    product("elasticsearch", "Elasticsearch", None),
+    product("elasticsearch", "Elasticsearch", Some(ConnectionKind::Elasticsearch)),
+    product("opensearch", "OpenSearch", Some(ConnectionKind::Elasticsearch)),
     product("easysearch", "Easysearch", None),
     product("questdb", "QuestDB", None),
     product("influxdb", "InfluxDB", None),

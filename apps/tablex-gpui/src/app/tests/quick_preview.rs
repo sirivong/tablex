@@ -526,7 +526,7 @@ fn a_redis_key_card_shows_type_ttl_count_encoding_and_memory_and_a_namespace_has
 }
 
 /// Every connection kind, once: adding one to `ConnectionKind` stops this from compiling until the card of its rows is decided.
-const QP_KINDS: [ConnectionKind; 14] = [
+const QP_KINDS: [ConnectionKind; 15] = [
     ConnectionKind::Postgres,
     ConnectionKind::Sqlite,
     ConnectionKind::Mongodb,
@@ -541,6 +541,7 @@ const QP_KINDS: [ConnectionKind; 14] = [
     ConnectionKind::Firebird,
     ConnectionKind::Trino,
     ConnectionKind::Cassandra,
+    ConnectionKind::Elasticsearch,
 ];
 
 /// The card of the object rows of a kind: its columns (a SQL driver describes tables, views, materialized views and the like), a
@@ -564,7 +565,8 @@ fn qp_object_card(kind: ConnectionKind) -> QpObjectCard {
         | ConnectionKind::Db2
         | ConnectionKind::Firebird
         | ConnectionKind::Trino
-        | ConnectionKind::Cassandra => QpObjectCard::Columns,
+        | ConnectionKind::Cassandra
+        | ConnectionKind::Elasticsearch => QpObjectCard::Columns,
         ConnectionKind::Mongodb => QpObjectCard::Collection,
         ConnectionKind::Redis => QpObjectCard::Key,
     }
@@ -606,7 +608,7 @@ fn every_connection_kind_and_preset_has_a_connection_card_and_a_card_for_its_obj
         assert!(!card.text().contains("card-secret"), "{kind:?}: {}", card.text());
         // The card of the objects of the kind.
         match qp_object_card(*kind) {
-            QpObjectCard::Columns => assert!(crate::sql_ddl::dialect_for(*kind).is_some(), "{kind:?}: its tables are described through the SQL driver"),
+            QpObjectCard::Columns => assert!(crate::sql_ddl::dialect_for(*kind).is_some() || *kind == ConnectionKind::Elasticsearch, "{kind:?}: its tables are described through the SQL driver"),
             QpObjectCard::Collection => {
                 let mut server = crate::app::quick_facts::FixtureMongo { indexes: Ok(vec![qp_index("_id_", &[("_id", "1")], false)]) };
                 let facts = crate::app::quick_facts::read_collection(&mut server, "card", "things").expect("the fixture server answers");

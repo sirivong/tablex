@@ -79,7 +79,9 @@ pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
         ConnectionKind::Trino => Some(ExplainDialect::Trino),
         // N/A: CQL has no EXPLAIN statement (Cassandra can trace a request, which is not a plan), so there is no plan to draw.
         // SHOWPLAN_XML is not parsed into a plan tree yet: no Explain for SQL Server.
-        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
+        // N/A: Elasticsearch and OpenSearch have no plan to draw: `_sql/translate` answers the Query DSL the SQL becomes, and a search's `profile`
+        // is a timing tree of Lucene queries, neither of which is a plan of tables and joins.
+        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }
 

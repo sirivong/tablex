@@ -49,6 +49,10 @@ pub struct SqlDialect {
     /// CQL (Cassandra, ScyllaDB): `$$…$$` is a string and `//` starts a line comment. The driver cannot advertise it, so only
     /// [`Self::for_kind`] and a connection's own kind set it.
     pub cql: bool,
+    /// Elasticsearch and OpenSearch: the WHERE box takes a Lucene query string (`status:active AND age:>30`) and the ORDER BY box
+    /// `field [ASC|DESC]` terms, and a table tab runs a `GET <index>/_search` request that carries them (which returns the `_id` of each
+    /// document, the key an edit addresses; the SQL of both servers cannot select it). Set by a connection's own kind, like `cql`.
+    pub search: bool,
 }
 
 impl SqlDialect {
@@ -60,6 +64,7 @@ impl SqlDialect {
         double_quote_identifiers: true,
         bracket_identifiers: false,
         cql: false,
+        search: false,
     };
     pub const SQLITE: Self = Self {
         identifier_quote: '"',
@@ -69,6 +74,7 @@ impl SqlDialect {
         double_quote_identifiers: true,
         bracket_identifiers: true,
         cql: false,
+        search: false,
     };
     pub const MYSQL: Self = Self {
         identifier_quote: '`',
@@ -78,6 +84,7 @@ impl SqlDialect {
         double_quote_identifiers: false,
         bracket_identifiers: false,
         cql: false,
+        search: false,
     };
     /// What the SQL Server driver advertises: `"…"` and `[…]` both name things (the session sets
     /// `QUOTED_IDENTIFIER ON`), a backslash is an ordinary character. Statements the app writes for it
@@ -90,6 +97,7 @@ impl SqlDialect {
         double_quote_identifiers: true,
         bracket_identifiers: true,
         cql: false,
+        search: false,
     };
     /// What the Oracle driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes any operand.
     pub const ORACLE: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
@@ -103,6 +111,8 @@ impl SqlDialect {
     /// What the Cassandra driver advertises: `"…"` names, no schemas (a keyspace and a table), a backslash is an ordinary character, and
     /// `LIKE` (an index of a text column) takes no cast, `$$…$$` is a string and `//` a comment.
     pub const CASSANDRA: Self = Self { like_requires_text_cast: false, cql: true, ..Self::POSTGRES };
+    /// What the Elasticsearch driver advertises: `"…"` names, no schemas, `LIKE` takes text only; the fragments of a table tab are not SQL.
+    pub const ELASTICSEARCH: Self = Self { search: true, ..Self::POSTGRES };
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -118,6 +128,7 @@ impl SqlDialect {
             ConnectionKind::Firebird => Self::FIREBIRD,
             ConnectionKind::Trino => Self::TRINO,
             ConnectionKind::Cassandra => Self::CASSANDRA,
+            ConnectionKind::Elasticsearch => Self::ELASTICSEARCH,
             _ => Self::POSTGRES,
         }
     }
@@ -142,6 +153,7 @@ impl SqlDialect {
             double_quote_identifiers: info.double_quote_identifiers,
             bracket_identifiers: info.bracket_identifiers,
             cql: false,
+        search: false,
         }
     }
 
@@ -485,11 +497,18 @@ pub fn normalized_fragments(where_clause: &str, order_by: &str) -> (String, Stri
 /// What is wrong with the text of the WHERE box, as far as can be told without a server: a leading
 /// `WHERE` is not part of it (see [`validate_fragment`]). `None` when it is fine, empty included.
 pub fn where_error(dialect: SqlDialect, text: &str) -> Option<String> {
+    if dialect.search {
+        // A Lucene query string: the server reads it, and says what is wrong with it.
+        return None;
+    }
     validate_fragment(dialect, "WHERE", strip_keyword(text, "WHERE")).err()
 }
 
 /// [`where_error`] for the text of the ORDER BY box.
 pub fn order_by_error(dialect: SqlDialect, text: &str) -> Option<String> {
+    if dialect.search {
+        return search_sort(strip_order_by(text)).err();
+    }
     validate_fragment(dialect, "ORDER BY", strip_order_by(text)).err()
 }
 
@@ -535,6 +554,10 @@ pub fn build_table_sql(
     if table.is_empty() {
         return Err("No table selected".into());
     }
+    if dialect.search {
+        let (where_clause, order_by) = normalized_fragments(where_clause, order_by);
+        return search_request(table, &where_clause, &order_by);
+    }
     let mut sql = base_select(dialect, schema, table).map_err(|error| error.to_string())?;
     let (where_clause, order_by) = normalized_fragments(where_clause, order_by);
     let (where_clause, order_by) = (where_clause.as_str(), order_by.as_str());
@@ -549,6 +572,100 @@ pub fn build_table_sql(
         sql.push_str(order_by);
     }
     Ok(sql)
+}
+
+/// The sort terms of an ORDER BY box of an Elasticsearch or OpenSearch table tab: `field [ASC|DESC]`, a name between `"…"` or `` `…` ``
+/// when it has a space or a comma, separated by commas. `(field, descending)` each.
+pub fn search_sort(order_by: &str) -> Result<Vec<(String, bool)>, String> {
+    let mut terms = Vec::new();
+    let (mut term, mut quote) = (String::new(), None::<char>);
+    let mut parts = Vec::new();
+    for ch in order_by.chars() {
+        match quote {
+            Some(open) => {
+                term.push(ch);
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '`' => {
+                    quote = Some(ch);
+                    term.push(ch);
+                }
+                ',' => parts.push(std::mem::take(&mut term)),
+                _ => term.push(ch),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("ORDER BY: a quote is not closed".into());
+    }
+    parts.push(term);
+    for part in parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty()) {
+        let (name, rest) = match part.chars().next() {
+            Some(open @ ('"' | '`')) => match part[1..].find(open) {
+                Some(end) => (part[1..1 + end].to_owned(), part[end + 2..].trim()),
+                None => return Err("ORDER BY: a quote is not closed".into()),
+            },
+            _ => match part.split_once(char::is_whitespace) {
+                Some((name, rest)) => (name.to_owned(), rest.trim()),
+                None => (part.to_owned(), ""),
+            },
+        };
+        let descending = match rest.to_ascii_uppercase().as_str() {
+            "" | "ASC" => false,
+            "DESC" => true,
+            _ => return Err(format!("ORDER BY: `{part}` is not `field [ASC|DESC]`")),
+        };
+        if name.is_empty() {
+            return Err("ORDER BY: a field has no name".into());
+        }
+        terms.push((name, descending));
+    }
+    Ok(terms)
+}
+
+/// The request a table tab of Elasticsearch or OpenSearch runs: `GET <index>/_search` with the Lucene query of the WHERE box and the
+/// sort of the ORDER BY box. Its rows start with `_id` and `_index`, which the SQL of both servers cannot select, and the driver pages it.
+pub fn search_request(index: &str, query: &str, order_by: &str) -> Result<String, String> {
+    let sort = search_sort(order_by)?;
+    let mut path = String::new();
+    for byte in index.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => path.push(byte as char),
+            _ => path.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    let mut body = serde_json::Map::new();
+    if !query.trim().is_empty() {
+        body.insert("query".into(), serde_json::json!({"query_string": {"query": query.trim()}}));
+    }
+    if !sort.is_empty() {
+        let terms: Vec<serde_json::Value> = sort
+            .iter()
+            .map(|(field, descending)| serde_json::json!({ (field.clone()): {"order": if *descending { "desc" } else { "asc" }} }))
+            .collect();
+        body.insert("sort".into(), terms.into());
+    }
+    Ok(if body.is_empty() {
+        format!("GET {path}/_search")
+    } else {
+        format!("GET {path}/_search\n{}", serde_json::Value::Object(body))
+    })
+}
+
+/// The `_id` of a document as a column of its table: the primary key an edit addresses, filled by the server on an insert.
+pub fn search_id_column() -> crate::catalog::CatalogColumn {
+    crate::catalog::CatalogColumn {
+        name: "_id".into(),
+        data_type: "keyword".into(),
+        nullable: false,
+        primary_key: true,
+        auto_increment: Some(true),
+        comment: Some("the id of the document".into()),
+        ..Default::default()
+    }
 }
 
 /// First sort term of an ORDER BY fragment: `(column, descending)`.

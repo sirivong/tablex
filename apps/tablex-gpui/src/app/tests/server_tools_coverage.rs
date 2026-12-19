@@ -13,7 +13,7 @@ enum Cover {
     NotApplicable(&'static str),
 }
 
-const EVERY_KIND: [ConnectionKind; 14] = [
+const EVERY_KIND: [ConnectionKind; 15] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -25,6 +25,7 @@ const EVERY_KIND: [ConnectionKind; 14] = [
     ConnectionKind::Firebird,
     ConnectionKind::Trino,
     ConnectionKind::Cassandra,
+    ConnectionKind::Elasticsearch,
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
@@ -45,6 +46,7 @@ fn dashboard_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("an embedded file: nothing it could chart moves unless this app writes"),
         ConnectionKind::Trino => Cover::NotApplicable("a coordinator keeps a bounded history of queries and no counter that grows: no rate to chart (the Process List has the queries)"),
         ConnectionKind::Cassandra => Cover::NotApplicable("the counters are JMX and metrics-endpoint values of each node, not a CQL statement a connection can read"),
+        ConnectionKind::Elasticsearch => Cover::NotApplicable("the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads"),
     }
 }
 
@@ -63,6 +65,7 @@ fn process_list_cover(kind: ConnectionKind) -> Cover {
         | ConnectionKind::Trino => Cover::Has,
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("runs inside this app: no other session to list or end"),
         ConnectionKind::Cassandra => Cover::NotApplicable("no list of running statements that CQL reads on every version, and no statement that stops one"),
+        ConnectionKind::Elasticsearch => Cover::NotApplicable("the running tasks are nested JSON (`GET _tasks`), not rows of sessions, and a task is stopped by a request of its own"),
     }
 }
 

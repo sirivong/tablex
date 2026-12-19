@@ -154,7 +154,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 49] = [
+const CATALOG: [PickerEntry; 51] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -464,6 +464,20 @@ const CATALOG: [PickerEntry; 49] = [
         monogram: "SC",
     },
     PickerEntry {
+        id: "elasticsearch",
+        label: "Elasticsearch",
+        category: PickerCategory::DocsCacheSearch,
+        kind: Some(ConnectionKind::Elasticsearch),
+        monogram: "ES",
+    },
+    PickerEntry {
+        id: "opensearch",
+        label: "OpenSearch",
+        category: PickerCategory::DocsCacheSearch,
+        kind: Some(ConnectionKind::Elasticsearch),
+        monogram: "OS",
+    },
+    PickerEntry {
         id: "ferretdb",
         label: "FerretDB",
         category: PickerCategory::DocsCacheSearch,
@@ -531,6 +545,8 @@ pub(crate) fn logo_asset(id: &str) -> Option<&'static str> {
         "trino" => Some("icons/trino.svg"),
         "cassandra" => Some("icons/cassandra.svg"),
         "scylladb" => Some("icons/scylladb.svg"),
+        "elasticsearch" => Some("icons/elasticsearch.svg"),
+        "opensearch" => Some("icons/opensearch.svg"),
         "cockroachdb" => Some("icons/cockroachlabs.svg"),
         "cloud-spanner" => Some("icons/cloud-spanner.svg"),
         "db2" => Some("icons/db2.svg"),
@@ -656,6 +672,8 @@ mod tests {
             ("memorydb", PickerCategory::DocsCacheSearch),
             ("scylladb", PickerCategory::DocsCacheSearch),
             ("cassandra", PickerCategory::DocsCacheSearch),
+            ("elasticsearch", PickerCategory::DocsCacheSearch),
+            ("opensearch", PickerCategory::DocsCacheSearch),
         ] {
             assert!(entries(category).any(|entry| entry.id == id), "{id} in {category:?}");
         }

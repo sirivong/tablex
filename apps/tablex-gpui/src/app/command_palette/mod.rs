@@ -554,6 +554,7 @@ fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
+        ConnectionKind::Elasticsearch => "Elasticsearch",
     }
 }
 

@@ -23,6 +23,7 @@ pub const DB_TYPE_DB2: &str = "db2";
 pub const DB_TYPE_FIREBIRD: &str = "firebird";
 pub const DB_TYPE_TRINO: &str = "trino";
 pub const DB_TYPE_CASSANDRA: &str = "cassandra";
+pub const DB_TYPE_ELASTICSEARCH: &str = "elasticsearch";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -65,12 +66,13 @@ pub enum ConnectionKind {
     Firebird,
     Trino,
     Cassandra,
+    Elasticsearch,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -85,6 +87,7 @@ impl ConnectionKind {
         Self::Firebird,
         Self::Trino,
         Self::Cassandra,
+        Self::Elasticsearch,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -103,6 +106,7 @@ impl ConnectionKind {
             DB_TYPE_FIREBIRD => Some(Self::Firebird),
             DB_TYPE_TRINO => Some(Self::Trino),
             DB_TYPE_CASSANDRA => Some(Self::Cassandra),
+            DB_TYPE_ELASTICSEARCH => Some(Self::Elasticsearch),
             _ => None,
         }
     }
@@ -124,6 +128,7 @@ impl ConnectionKind {
             Self::Firebird => "firebird",
             Self::Trino => "trino",
             Self::Cassandra => "cassandra",
+            Self::Elasticsearch => "elasticsearch",
         }
     }
 
@@ -146,6 +151,7 @@ impl ConnectionKind {
             Self::Firebird => DB_TYPE_FIREBIRD,
             Self::Trino => DB_TYPE_TRINO,
             Self::Cassandra => DB_TYPE_CASSANDRA,
+            Self::Elasticsearch => DB_TYPE_ELASTICSEARCH,
         }
     }
 
@@ -166,6 +172,7 @@ impl ConnectionKind {
                 | Self::Firebird
                 | Self::Trino
                 | Self::Cassandra
+                | Self::Elasticsearch
         )
     }
 
@@ -177,10 +184,10 @@ impl ConnectionKind {
 
     /// `false` when a staged batch can be left half-applied after a failure
     /// (ClickHouse has no transactions, Trino has none a driver can count on across connectors,
-    /// a Cassandra batch is a series of writes that stops at the first failure), which the Apply
-    /// dialog must say.
+    /// a Cassandra batch is a series of writes that stops at the first failure, a `_bulk` request of Elasticsearch is validated
+    /// and not atomic), which the Apply dialog must say.
     pub fn applies_batches_atomically(&self) -> bool {
-        !matches!(self, Self::Clickhouse | Self::Trino | Self::Cassandra)
+        !matches!(self, Self::Clickhouse | Self::Trino | Self::Cassandra | Self::Elasticsearch)
     }
 }
 
@@ -432,10 +439,32 @@ fn split_password_option(query: &str) -> (String, Option<String>) {
     (kept.join("&"), password)
 }
 
-/// The password a URI carries as a query option (`postgres://u@h/db?password=x`), if any.
+/// The password a URI carries as a query option (`postgres://u@h/db?password=x`), if any. An Elasticsearch or OpenSearch URI's is its
+/// API key (`?api_key=...`): the one secret such a connection has besides a password.
 pub fn password_option_of_uri(uri: &str) -> Option<String> {
     let query = uri.split('#').next()?.split_once('?')?.1;
-    split_password_option(query).1
+    split_password_option(query).1.or_else(|| if is_search_uri(uri) { uri_option(uri, API_KEY_OPTION) } else { None })
+}
+
+/// The query option of an Elasticsearch or OpenSearch API key.
+const API_KEY_OPTION: &str = "api_key";
+
+fn is_api_key_option(key: &str) -> bool {
+    key.eq_ignore_ascii_case(API_KEY_OPTION)
+}
+
+/// `elasticsearch://` and `opensearch://`.
+fn is_search_uri(uri: &str) -> bool {
+    uri.get(..16).is_some_and(|scheme| scheme.eq_ignore_ascii_case("elasticsearch://"))
+        || uri.get(..13).is_some_and(|scheme| scheme.eq_ignore_ascii_case("opensearch://"))
+}
+
+/// Whether the saved URI of an Elasticsearch or OpenSearch connection says that its secret is an API key (`api_key=` without a value).
+pub fn uri_uses_api_key(uri: &str) -> bool {
+    is_search_uri(uri)
+        && uri.split('#').next().and_then(|text| text.split_once('?')).is_some_and(|(_, query)| {
+            query.split('&').any(|pair| is_api_key_option(pair.split_once('=').map_or(pair, |(key, _)| key)))
+        })
 }
 
 /// `uri` without a password query option (the text is otherwise kept as it is).
@@ -444,11 +473,24 @@ fn without_password_option(uri: &str) -> String {
     let Some((base, query)) = before_fragment.split_once('?') else {
         return uri.to_owned();
     };
-    let (kept, password) = split_password_option(query);
+    let (mut kept, password) = split_password_option(query);
+    // Elasticsearch and OpenSearch: an API key is the secret of the connection (it is in the credential store, as a password
+    // is); the saved URI keeps the option without its value, which says that the secret is a key and not a password.
+    let search = is_search_uri(uri);
+    let api_key = search && query.split('&').any(|pair| is_api_key_option(pair.split_once('=').map_or(pair, |(key, _)| key)));
+    let api_key_with_value = search && query.split('&').any(|pair| pair.split_once('=').is_some_and(|(key, value)| is_api_key_option(key) && !value.is_empty()));
+    if api_key {
+        kept = kept.split('&').filter(|pair| !is_api_key_option(pair.split_once('=').map_or(pair, |(key, _)| key))).collect::<Vec<_>>().join("&");
+        if !kept.is_empty() {
+            kept.push('&');
+        }
+        kept.push_str(API_KEY_OPTION);
+        kept.push('=');
+    }
     let any_option = query.split('&').any(|pair| {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
         PASSWORD_OPTIONS.iter().any(|option| key.eq_ignore_ascii_case(option)) || is_extra_password_key(key)
-    });
+    }) || api_key_with_value;
     if password.is_none() && !any_option {
         return uri.to_owned();
     }
@@ -505,7 +547,7 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
 
 /// The URI options (lowercase) that [`public_connection_uri`] keeps: routing and TLS choices, never
 /// a secret.
-pub const SHAREABLE_OPTIONS: [&str; 34] = [
+pub const SHAREABLE_OPTIONS: [&str; 35] = [
     "authsource",
     "authmechanism",
     "replicaset",
@@ -545,6 +587,9 @@ pub const SHAREABLE_OPTIONS: [&str; 34] = [
     "page_size",
     "request_timeout",
     "discovery",
+    // Elasticsearch and OpenSearch: whether the system indices are listed; the API key is not here (see
+    // `public_connection_uri_keeping`).
+    "system_indices",
 ];
 
 /// A shareable URI: no userinfo password, secret-valued query option, or fragment.
@@ -555,6 +600,9 @@ pub fn public_connection_uri(uri: &str) -> Result<String, String> {
 /// [`public_connection_uri`] with `keep` saying which query options (lowercase name) stay.
 pub fn public_connection_uri_keeping(uri: &str, keep: impl Fn(&str) -> bool) -> Result<String, String> {
     let sanitized = sanitized_uri(uri)?;
+    // The API key of an Elasticsearch or OpenSearch URI has no value left in a sanitized one: the option is kept as the sign of it.
+    let search = is_search_uri(&sanitized);
+    let keep = |key: &str| keep(key) || (search && key == API_KEY_OPTION);
     if sanitized.starts_with("sqlite://") {
         // SQLite's engine treats `#` as a filename byte, not a URL fragment.
         return Ok(sanitized
@@ -1026,6 +1074,25 @@ pub fn runtime_uri(uri: &str, password: &str) -> Result<String, String> {
         runtime.push_str(&uri[authority_end..]);
         return Ok(runtime);
     }
+    // The secret of an Elasticsearch or OpenSearch connection that says it is an API key is the key, in its option.
+    if uri_uses_api_key(&uri) {
+        let (before_fragment, fragment) = uri.split_once('#').map_or((uri.as_str(), None), |(a, b)| (a, Some(b)));
+        let (base, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
+        let mut out = base.to_owned();
+        out.push('?');
+        for pair in query.split('&').filter(|pair| !pair.is_empty() && !is_api_key_option(pair.split_once('=').map_or(pair, |(key, _)| key))) {
+            out.push_str(pair);
+            out.push('&');
+        }
+        out.push_str(API_KEY_OPTION);
+        out.push('=');
+        out.extend(url::form_urlencoded::byte_serialize(password.as_bytes()));
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(fragment);
+        }
+        return Ok(out);
+    }
     let mut url = url::Url::parse(&uri).map_err(|_| "Invalid connection URI".to_string())?;
     url.set_password(Some(&url_userinfo(password)))
         .map_err(|_| "Invalid connection URI".to_string())?;
@@ -1070,6 +1137,7 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Firebird => scheme == "firebird",
         ConnectionKind::Trino => scheme == "trino",
         ConnectionKind::Cassandra => scheme == "cassandra",
+        ConnectionKind::Elasticsearch => matches!(scheme, "elasticsearch" | "opensearch"),
     };
     if !scheme_ok {
         return Err(format!(
@@ -1428,7 +1496,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 20] = [
+const URI_MARKERS: [&str; 22] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1447,6 +1515,8 @@ const URI_MARKERS: [&str; 20] = [
     "firebird://",
     "trino://",
     "cassandra://",
+    "elasticsearch://",
+    "opensearch://",
     "http://",
     "https://",
 ];
@@ -2338,6 +2408,52 @@ mod tests {
         assert!(ConnectionKind::Cassandra.is_supported() && !ConnectionKind::Cassandra.applies_batches_atomically());
         let redacted = redact_secrets("failed cassandra://u:hunter2@h:9042,h2/ks now");
         assert!(!redacted.contains("hunter2"), "{redacted}");
+    }
+
+    #[test]
+    fn an_elasticsearch_uri_loses_its_password_or_api_key_and_keeps_its_routing() {
+        let uri = "elasticsearch://elastic:s%2Fcr%40t@es.internal:9200/search?secure=true&ca_cert=%2Fetc%2Fca.pem&system_indices=true";
+        assert_eq!(
+            sanitized_uri(uri).unwrap(),
+            "elasticsearch://elastic@es.internal:9200/search?secure=true&ca_cert=%2Fetc%2Fca.pem&system_indices=true"
+        );
+        assert!(validate_uri(ConnectionKind::Elasticsearch, uri).is_ok());
+        assert!(validate_uri(ConnectionKind::Elasticsearch, "opensearch://admin@h?secure=true").is_ok());
+        assert!(validate_uri(ConnectionKind::Elasticsearch, "trino://h/x").is_err());
+        assert!(validate_uri(ConnectionKind::Trino, "elasticsearch://h").is_err());
+        // The password goes back, encoded, after the user.
+        let runtime = runtime_uri("elasticsearch://elastic@es.internal:9200?secure=true", "p/w@:#").unwrap();
+        assert!(runtime.starts_with("elasticsearch://elastic:") && runtime.contains("@es.internal:9200"), "{runtime}");
+        assert!(!runtime.contains("p/w@") && !uri_uses_api_key(&runtime), "{runtime}");
+        // An API key is the secret of a connection whose saved URI says so (`api_key=` without a value): it is kept out of the saved
+        // URI, in the store, and put back as the option, encoded the way the driver reads it.
+        let keyed = "opensearch://es.internal:9200/search?secure=true&api_key=VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw%3D%3D&ca_cert=%2Fca.pem";
+        assert_eq!(password_option_of_uri(keyed).as_deref(), Some("VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw=="));
+        let saved = sanitized_uri(keyed).unwrap();
+        assert_eq!(saved, "opensearch://es.internal:9200/search?secure=true&ca_cert=%2Fca.pem&api_key=");
+        assert!(uri_uses_api_key(&saved) && password_option_of_uri(&saved).is_none());
+        assert_eq!(sanitized_uri(&saved).unwrap(), saved, "saving it again changes nothing");
+        let runtime = runtime_uri(&saved, "a+b/c==:d").unwrap();
+        assert_eq!(runtime, "opensearch://es.internal:9200/search?secure=true&ca_cert=%2Fca.pem&api_key=a%2Bb%2Fc%3D%3D%3Ad");
+        assert_eq!(runtime_uri(&saved, "").unwrap(), saved);
+        // A shared copy keeps the routing options and the sign of the key, never its value.
+        assert_eq!(
+            public_connection_uri("elasticsearch://u:pw@es.internal:9200?secure=true&api_key=abc&system_indices=true&secret=x").unwrap(),
+            "elasticsearch://u@es.internal:9200?secure=true&system_indices=true&api_key="
+        );
+        // Another kind's `api_key` option is not this one.
+        assert_eq!(password_option_of_uri("postgresql://u@h/db?api_key=abc"), None);
+        assert!(!public_connection_uri("postgresql://u@h/db?api_key=abc").unwrap().contains("api_key"));
+        assert_eq!(ConnectionKind::from_persisted("elasticsearch"), Some(ConnectionKind::Elasticsearch));
+        assert_eq!(
+            (ConnectionKind::Elasticsearch.driver_id(), ConnectionKind::Elasticsearch.expected_scheme()),
+            ("elasticsearch", "elasticsearch")
+        );
+        assert!(ConnectionKind::Elasticsearch.is_supported() && !ConnectionKind::Elasticsearch.applies_batches_atomically());
+        for text in ["failed elasticsearch://u:hunter2@h:9200 now", "failed opensearch://h:9200?api_key=hunter2 now"] {
+            let redacted = redact_secrets(text);
+            assert!(!redacted.contains("hunter2"), "{redacted}");
+        }
     }
 
     #[test]

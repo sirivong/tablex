@@ -291,6 +291,7 @@ pub(super) fn connection_brand_asset(
         crate::connections::ConnectionKind::Firebird => Some("icons/firebird.svg"),
         crate::connections::ConnectionKind::Trino => Some("icons/trino.svg"),
         crate::connections::ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
+        crate::connections::ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
     }
 }
 
@@ -1014,6 +1015,10 @@ impl AppRoot {
         let Some(session) = self.driver_runtime.sessions.get(&connection).cloned() else {
             return;
         };
+        let search = self
+            .saved_connections
+            .iter()
+            .any(|saved| saved.matches_id(&connection) && saved.kind == crate::connections::ConnectionKind::Elasticsearch);
         let load = LoadRequest::Columns {
             connection: connection.clone(),
             database,
@@ -1055,6 +1060,11 @@ impl AppRoot {
                 }
                 // A table without a real key is edited by the virtual one the user declared, when there is one.
                 let result = result.map(|mut columns| {
+                    // A document is addressed by its `_id`, which is no field of the mapping and no column of a SQL reply, but the
+                    // first column of the search request a table tab runs.
+                    if search {
+                        columns.insert(0, crate::sql_table::search_id_column());
+                    }
                     let virtual_key = this.apply_virtual_row_key(tab_id, &mut columns);
                     (columns, virtual_key)
                 });

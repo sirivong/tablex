@@ -68,6 +68,8 @@ impl Family {
             // N/A: Cassandra and ScyllaDB publish their counters through JMX and each node's metrics endpoint, not through a CQL statement a
             // connection can read, so there is nothing to chart.
             ConnectionKind::Cassandra => None,
+            // N/A: the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads.
+            ConnectionKind::Elasticsearch => None,
         }
     }
 

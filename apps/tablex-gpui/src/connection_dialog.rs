@@ -98,7 +98,7 @@ impl ConfigTab {
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
         if kind.is_file_database() {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
-        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra) {
+        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch) {
             // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
             // these drivers reads a mode or a client certificate.
             vec![Self::Connection, Self::Tunnel, Self::Advanced, Self::Overrides]
@@ -185,6 +185,11 @@ pub struct ConnectionDialogInputs {
     cassandra_consistency_select: Entity<SelectState<Vec<gpui::SharedString>>>,
     pub cassandra_verify: Rc<Cell<CassandraVerify>>,
     cassandra_verify_select: Entity<SelectState<Vec<gpui::SharedString>>>,
+    /// Elasticsearch and OpenSearch: the secret is an API key, the certificate is not checked, the system indices are listed. TLS is
+    /// `secure`, the CA file `ca_cert`, the path prefix `database`.
+    pub search_api_key: Rc<Cell<bool>>,
+    pub search_skip_verify: Rc<Cell<bool>>,
+    pub search_system_indices: Rc<Cell<bool>>,
     /// DuckDB: open the file read-only (`?mode=ro`).
     pub read_only: Rc<Cell<bool>>,
     /// The TLS/SSL tab (PostgreSQL, MySQL / MariaDB, MongoDB).
@@ -561,6 +566,9 @@ impl ConnectionDialogInputs {
             cassandra_consistency_select,
             cassandra_verify: Rc::new(Cell::new(form.cassandra_verify)),
             cassandra_verify_select,
+            search_api_key: Rc::new(Cell::new(form.search_api_key)),
+            search_skip_verify: Rc::new(Cell::new(form.search_skip_verify)),
+            search_system_indices: Rc::new(Cell::new(form.search_system_indices)),
             firebird_wire_crypt: Rc::new(Cell::new(form.firebird_wire_crypt)),
             firebird_wire_crypt_select,
             firebird_charset,
@@ -907,6 +915,9 @@ impl ConnectionDialogInputs {
         form.cassandra_request_timeout = self.cassandra_request_timeout.read(cx).value().trim().to_string();
         form.cassandra_consistency = self.cassandra_consistency.get();
         form.cassandra_verify = self.cassandra_verify.get();
+        form.search_api_key = self.search_api_key.get();
+        form.search_skip_verify = self.search_skip_verify.get();
+        form.search_system_indices = self.search_system_indices.get();
         form.read_only = self.read_only.get();
         form.tls = self.tls.read(cx);
         form.color_hex = self.color.borrow().clone();
@@ -1030,6 +1041,10 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Redis {
             self.secure.set(chosen.is_some_and(|preset| preset.tls));
         }
+        // Elasticsearch 8 and OpenSearch answer over HTTPS and ask for a login out of the box: a new connection starts with Secure on.
+        if kind == ConnectionKind::Elasticsearch {
+            self.secure.set(chosen.map_or(true, |preset| preset.tls));
+        }
     }
 
     /// Capture: chooses the tile `id` the way a click on it does.
@@ -1099,6 +1114,12 @@ impl ConnectionDialogInputs {
                 "9042",
                 "host1, host2",
             ),
+            ConnectionKind::Elasticsearch => (
+                "elasticsearch://user:password@host:9200/prefix?secure=true",
+                t!("connection_dialog.search_prefix_placeholder"),
+                "9200",
+                "localhost",
+            ),
             ConnectionKind::Redis => (
                 "redis://user:password@host:6379/0",
                 t!("connection_dialog.database_index_defaults_to_0"),
@@ -1123,6 +1144,7 @@ impl ConnectionDialogInputs {
                 ConnectionKind::Clickhouse => "max_execution_time=30&async_insert=1",
                 ConnectionKind::Trino => "query_max_run_time=5m",
                 ConnectionKind::Cassandra => "page_size=500",
+                ConnectionKind::Elasticsearch => "system_indices=true",
                 _ => "",
             }
             .into(),
@@ -1381,7 +1403,9 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Redis && self.redis_mode.get() != RedisMode::Standalone {
             fields = fields.child(self.redis_node_rows());
         }
-        if ConnectionFormState::has_secure_switch(kind) {
+        if kind == ConnectionKind::Elasticsearch {
+            fields = fields.child(self.search_rows());
+        } else if ConnectionFormState::has_secure_switch(kind) {
             fields = fields.child(self.clickhouse_tls_rows(kind));
         }
         if kind == ConnectionKind::Cassandra {
@@ -1390,16 +1414,20 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Redis {
             fields = fields.child(self.redis_tls_rows());
         }
-        fields = fields.child(config_row(
-            t!("connection_dialog.user"),
-            "connection-config-username",
-            Input::new(&self.username).appearance(true),
-        ));
+        // An API key is the whole login: no user.
+        if !(kind == ConnectionKind::Elasticsearch && self.search_api_key.get()) {
+            fields = fields.child(config_row(
+                t!("connection_dialog.user"),
+                "connection-config-username",
+                Input::new(&self.username).appearance(true),
+            ));
+        }
         fields = fields.child(self.password_rows());
         fields = fields.child(config_row(
             match kind {
                 ConnectionKind::Trino => t!("connection_dialog.trino_catalog"),
                 ConnectionKind::Cassandra => t!("connection_dialog.cassandra_keyspace"),
+                ConnectionKind::Elasticsearch => t!("connection_dialog.search_prefix"),
                 _ => t!("connection_dialog.database"),
             },
             "connection-config-database",
@@ -1494,6 +1522,56 @@ impl ConnectionDialogInputs {
                 Input::new(&self.ca_cert).appearance(true),
             ))
             .into_any_element()
+    }
+
+    /// Elasticsearch and OpenSearch: HTTPS (a switch, whether the certificate is checked, an optional CA file), how the connection logs in
+    /// (a user and password, or an API key) and whether the system indices are listed.
+    fn search_rows(&self) -> AnyElement {
+        let toggle = |id: &'static str, label: gpui::SharedString, cell: Rc<Cell<bool>>| {
+            let inputs = self.clone();
+            Checkbox::new(id).label(label).checked(cell.get()).on_click(move |checked, window, cx| {
+                cell.set(*checked);
+                inputs.sync_url_from_fields(window, cx);
+                cx.refresh_windows();
+            })
+        };
+        let secure = toggle("search-secure", ts!("connection_dialog.search_use_https"), self.secure.clone());
+        let mut rows = div().flex().flex_col().gap(px(14.0)).child(config_row(t!("connection_dialog.secure"), "connection-config-secure", secure));
+        if self.secure.get() {
+            let verify = Checkbox::new("search-verify")
+                .label(ts!("connection_dialog.search_check_certificate"))
+                .checked(!self.search_skip_verify.get())
+                .on_click({
+                    let inputs = self.clone();
+                    move |checked, window, cx| {
+                        inputs.search_skip_verify.set(!*checked);
+                        inputs.sync_url_from_fields(window, cx);
+                        cx.refresh_windows();
+                    }
+                });
+            rows = rows.child(config_row(t!("connection_dialog.search_certificate"), "connection-config-search-verify", verify));
+            if !self.search_skip_verify.get() {
+                rows = rows.child(config_row(t!("connection_dialog.ca_cert"), "connection-config-ca-cert", Input::new(&self.ca_cert).appearance(true)));
+            }
+        }
+        let login = Checkbox::new("search-api-key")
+            .label(ts!("connection_dialog.search_use_api_key"))
+            .checked(self.search_api_key.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.search_api_key.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        rows = rows.child(config_row(t!("connection_dialog.search_login"), "connection-config-search-api-key", login));
+        rows.child(config_row(
+            t!("connection_dialog.search_system_indices"),
+            "connection-config-search-system-indices",
+            toggle("search-system-indices", ts!("connection_dialog.search_show_system_indices"), self.search_system_indices.clone()),
+        ))
+        .into_any_element()
     }
 
     /// Cassandra and ScyllaDB: the local datacenter, the consistency level, TLS (a switch, how far the certificate is checked and an
@@ -1676,7 +1754,11 @@ impl ConnectionDialogInputs {
             .flex_col()
             .gap(px(8.0))
             .child(config_row(
-                t!("connection_dialog.password"),
+                if self.kind.get() == ConnectionKind::Elasticsearch && self.search_api_key.get() {
+                    t!("connection_dialog.search_api_key")
+                } else {
+                    t!("connection_dialog.password")
+                },
                 "connection-config-password",
                 Input::new(&self.password).mask_toggle().appearance(true),
             ))
@@ -2672,6 +2754,9 @@ impl ConnectionDialogInputs {
             cassandra_request_timeout: self.cassandra_request_timeout.read(cx).value().trim().to_string(),
             cassandra_consistency: self.cassandra_consistency.get(),
             cassandra_verify: self.cassandra_verify.get(),
+            search_api_key: self.search_api_key.get(),
+            search_skip_verify: self.search_skip_verify.get(),
+            search_system_indices: self.search_system_indices.get(),
             tls: self.tls.read(cx),
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
@@ -2874,6 +2959,9 @@ impl ConnectionDialogInputs {
                 self.set_redis_mode(&form, window, cx);
                 self.set_firebird_options(&form, window, cx);
                 self.set_cassandra_options(&form, window, cx);
+                self.search_api_key.set(form.search_api_key);
+                self.search_skip_verify.set(form.search_skip_verify);
+                self.search_system_indices.set(form.search_system_indices);
                 self.read_only.set(form.read_only);
                 self.tls.fill(&form.tls, window, cx);
                 replace_input(&self.file_path, &form.file_path, window, cx);
@@ -3879,6 +3967,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Firebird => Some("icons/firebird.svg"),
         ConnectionKind::Trino => Some("icons/trino.svg"),
         ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
+        ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
     }
 }
 
@@ -3965,7 +4054,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         | ConnectionKind::Firebird => PickerCategory::Relational,
         ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Trino => PickerCategory::Analytics,
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
-        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra => PickerCategory::DocsCacheSearch,
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => PickerCategory::DocsCacheSearch,
     }
 }
 
@@ -4006,6 +4095,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Firebird => "Firebird",
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
+        ConnectionKind::Elasticsearch => "Elasticsearch",
     }
 }
 

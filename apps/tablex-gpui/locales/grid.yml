@@ -4,6 +4,14 @@ grid:
     en: "clustering column DESC (WHERE must fix the partition key with = or IN)"
     vi: "cột clustering DESC (WHERE phải cố định partition key bằng = hoặc IN)"
     zh-CN: "聚簇列 DESC（WHERE 须用 = 或 IN 固定分区键）"
+  search_query_hint:
+    en: "Lucene query: status:active AND price:>10"
+    vi: "Truy vấn Lucene: status:active AND price:>10"
+    zh-CN: "Lucene 查询：status:active AND price:>10"
+  search_sort_hint:
+    en: "created DESC (a keyword, number or date field)"
+    vi: "created DESC (trường keyword, số hoặc ngày)"
+    zh-CN: "created DESC（keyword、数字或日期字段）"
   select_a_column:
     en: Select a column
     vi: Chọn một cột
