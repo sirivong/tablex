@@ -27,7 +27,11 @@ pub fn statement_ranges(text: &str, lex: &SqlLexOptions) -> Vec<Range<usize>> {
 /// The statement the cursor is in (or the closest one before it, else the
 /// first one).
 pub fn statement_at(text: &str, cursor: usize, lex: &SqlLexOptions) -> Option<Range<usize>> {
-    let ranges = statement_ranges(text, lex);
+    range_at(&statement_ranges(text, lex), cursor)
+}
+
+/// The one of `ranges` the cursor is in (or the closest one before it, else the first one).
+pub fn range_at(ranges: &[Range<usize>], cursor: usize) -> Option<Range<usize>> {
     ranges
         .iter()
         .find(|range| range.start <= cursor && cursor <= range.end)

@@ -2409,3 +2409,37 @@ fn a_search_request_that_changes_an_index_refreshes_the_navigator_like_a_ddl(cx:
     assert_eq!(pending(&mut rig, "POST idx/_doc {}"), 0);
     assert_eq!(pending(&mut rig, "GET idx/_search"), 0);
 }
+
+/// A `;` after a console request is no part of it, two requests split by `;` are still two, and the JSON of a request is never read
+/// for parameters.
+#[gpui::test]
+fn a_search_console_request_loses_its_closing_semicolon_and_asks_for_no_parameter(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    let tab = rig.tab(ConnectionKind::Elasticsearch, "GET _cat/indices;");
+    let ranges = |rig: &ExplainRig, text: &str| rig.app.read_with(rig.visual, |this, _| this.search_console_ranges(tab, text));
+    assert_eq!(ranges(&rig, "GET _cat/indices;"), Some(vec![0..16]));
+    let search = "GET shop/_search {\"query\":{\"term\":{\"a\":\"x;y\"}}} ;\n";
+    assert_eq!(ranges(&rig, search), Some(vec![0..search.trim_end_matches([';', ' ', '\n']).len()]));
+    // An escaped quote and a `;` in a script string are one request.
+    let script = "POST shop/_search {\"query\":{\"script\":{\"script\":\"a\\\"; b\"}}}";
+    assert_eq!(ranges(&rig, script), Some(vec![0..script.len()]));
+    // Two requests are the two statements they were.
+    let two = "GET a/_count;\nGET b/_count";
+    assert_eq!(ranges(&rig, two), Some(vec![0..12, 14..26]));
+    let at = |rig: &ExplainRig, cursor| rig.app.read_with(rig.visual, |this, _| this.statement_at_in(tab, two, cursor));
+    assert_eq!((at(&rig, 3), at(&rig, 20)), (Some(0..12), Some(14..26)));
+    // SQL and other tabs are not console text.
+    assert_eq!(ranges(&rig, "SELECT 1;"), None);
+    let postgres = rig.tab(ConnectionKind::Postgres, "GET _cat/indices;");
+    assert_eq!(rig.app.read_with(rig.visual, |this, _| this.search_console_ranges(postgres, "GET a;")), None);
+
+    // No prompt for what looks like a parameter in the JSON of a request; SQL on the same tab still has them.
+    let asks = |rig: &mut ExplainRig, text: &str| {
+        rig.app.update(rig.visual, |this, cx| {
+            std::sync::Arc::make_mut(&mut this.settings).editor.parameters = true;
+            this.prompt_parameters(tab, text, AfterParams::Run, cx)
+        })
+    };
+    assert!(!asks(&mut rig, "GET shop/_search {\"a\" :true,\"q\":\"say \\\"hi :name\"}"));
+    assert!(asks(&mut rig, "SELECT * FROM shop WHERE a = :a"));
+}

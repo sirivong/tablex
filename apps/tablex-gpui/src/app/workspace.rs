@@ -1697,6 +1697,11 @@ impl AppRoot {
     pub(super) fn run_typed_sql(&mut self, tab_id: u64, sql: String, typed_in_editor: bool, cx: &mut Context<Self>) {
         // Another run: nothing the last confirmation read is handed on.
         self.drop_preview_handoff();
+        // One console request is judged and run without the `;` that ended it.
+        let sql = match self.search_console_ranges(tab_id, &sql) {
+            Some(ranges) if typed_in_editor && ranges.len() == 1 => sql[ranges[0].clone()].to_owned(),
+            _ => sql,
+        };
         if typed_in_editor && self.gate_editor_statement(tab_id, &sql, cx) {
             return;
         }

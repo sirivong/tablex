@@ -156,6 +156,10 @@ impl AppRoot {
         {
             return false;
         }
+        // The JSON of a console request is no SQL: `{"a" :true}` has no parameter.
+        if self.is_search_console(tab_id, sql) {
+            return false;
+        }
         let parameters = sql_params::find(sql, &self.sql_lex(tab_id));
         if parameters.is_empty() {
             return false;

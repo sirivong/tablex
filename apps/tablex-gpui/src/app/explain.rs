@@ -172,12 +172,26 @@ impl AppRoot {
         self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch) && engine_agent::elasticsearch::is_console(text)
     }
 
+    /// The statements of console text on a search tab: several requests the lexer splits at `;` when every piece is one (a script of
+    /// requests, as before), else the whole text without the `;` that may end it (a `;` inside a string of the body is no end). `None`
+    /// when the text is no console request of this tab.
+    pub(super) fn search_console_ranges(&self, tab_id: u64, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+        if !self.is_search_console(tab_id, text) {
+            return None;
+        }
+        let ranges = crate::sql_script::statement_ranges(text, &self.sql_lex(tab_id));
+        if ranges.len() > 1 && ranges.iter().all(|range| engine_agent::elasticsearch::is_console(&text[range.clone()])) {
+            return Some(ranges);
+        }
+        Some(vec![0..text.trim_end_matches(|ch: char| ch == ';' || ch.is_whitespace()).len()])
+    }
+
     /// [`crate::sql_script::statement_at`] for the text of the tab's editor: a console request is one statement, whole.
     pub(super) fn statement_at_in(&self, tab_id: u64, script: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
-        if self.is_search_console(tab_id, script) {
-            return Some(0..script.len());
+        match self.search_console_ranges(tab_id, script) {
+            Some(ranges) => crate::sql_script::range_at(&ranges, cursor),
+            None => crate::sql_script::statement_at(script, cursor, &self.sql_lex(tab_id)),
         }
-        crate::sql_script::statement_at(script, cursor, &self.sql_lex(tab_id))
     }
 
     fn lex_for(&self, tab_id: u64, dialect: ExplainDialect) -> SqlLexOptions {

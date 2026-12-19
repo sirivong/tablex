@@ -35,12 +35,18 @@ impl AppRoot {
             .workspace
             .tab(tab_id)
             .is_some_and(|tab| RunKind::of_tab(tab) == RunKind::Sql && !tab.query_mode.is_mongo());
-        let ranges = if splits && !self.is_search_console(tab_id, &sql) {
-            crate::sql_script::statement_ranges(&sql, &self.sql_lex(tab_id))
-        } else {
-            Vec::new()
+        let console = self.search_console_ranges(tab_id, &sql);
+        let ranges = match &console {
+            Some(ranges) => ranges.clone(),
+            None if splits => crate::sql_script::statement_ranges(&sql, &self.sql_lex(tab_id)),
+            None => Vec::new(),
         };
         if ranges.len() < 2 {
+            // One console request runs without the `;` that ended it.
+            let sql = match &console {
+                Some(ranges) => sql[ranges[0].clone()].to_owned(),
+                None => sql,
+            };
             // The run it replaces ends first: ending a run forgets that the editor started the next one.
             self.supersede_live_run(tab_id, cx);
             // A new result of its own: it replaces the script's tabs when it lands.
