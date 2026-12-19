@@ -467,6 +467,14 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v024-cassandra-sidebar", "connection-tree", "sample", sweep_v024_cassandra_sidebar),
     ("v024-cassandra-grid", "result-grid", "populated", sweep_v024_cassandra_grid),
     ("v024-cassandra-editing", "result-grid", "pending-edits", sweep_v024_cassandra_editing),
+    ("v024-elasticsearch-picker", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "elasticsearch", false)),
+    ("v024-opensearch-picker", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "opensearch", false)),
+    ("v024-elasticsearch-form", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "elasticsearch", true)),
+    ("v024-opensearch-form", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "opensearch", true)),
+    ("v024-elasticsearch-sidebar", "connection-tree", "sample", sweep_v024_search_sidebar),
+    ("v024-elasticsearch-grid", "result-grid", "populated", sweep_v024_search_grid),
+    ("v024-elasticsearch-editing", "result-grid", "pending-edits", sweep_v024_search_editing),
+    ("v024-elasticsearch-console", "result-grid", "populated", sweep_v024_search_console),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -5815,6 +5823,194 @@ fn sweep_v024_cassandra_editing(c: &mut SweepCapture) -> Result<(), String> {
         let tab = this.active_id();
         this.confirm_apply_sql_changes(tab, window, cx);
     });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+// ---- 0.1.24: Elasticsearch and OpenSearch ----
+
+/// The New Connection picker with the Elasticsearch or the OpenSearch tile chosen (Docs/Cache/Search), or the form of one with a URL pasted
+/// (HTTPS, the certificate check or the CA file, the login, the path prefix, the system indices).
+fn sweep_v024_search_dialog(c: &mut SweepCapture, tile: &str, form: bool) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile(tile, window, cx));
+    c.settle();
+    let name = c.name.clone();
+    if !form {
+        return c.shot_all(&name);
+    }
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    if tile == "elasticsearch" {
+        c.type_text("elasticsearch://elastic:s3cret@es1.example.com:9200/search?secure=true&ca_cert=%2Fetc%2Fssl%2Fes-ca.pem&system_indices=true");
+    } else {
+        c.type_text("opensearch://admin:s3cret@os1.example.com:9200?secure=true&tls_verify=false");
+    }
+    c.shot_all(&name)
+}
+
+/// An Elasticsearch cluster in the sidebar: the cluster is the one database, its groups are the indices (data streams too) and the aliases,
+/// and an index shows its fields.
+fn sweep_v024_search_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{database_child, object_child, object_group_id, schema_child, KindOfObject, LoadedChild, NavigatorState};
+    c.settle();
+    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "docker-cluster");
+    c.with_app(|this, _, cx| {
+        let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
+        this.saved_connections.insert(
+            0,
+            SavedConnection { id, name: "Elasticsearch shop".into(), uri: "elasticsearch://elastic@es1.example.com:9200?secure=true".into(), kind: ConnectionKind::Elasticsearch, save_password: false, is_pinned: false, disabled: false, ssh_tunnel: false, preset: None },
+        );
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.sync_sidebar_connections(cx);
+        let load = |navigator: &mut NavigatorState, id: &NavigatorNodeId, children: Vec<LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: connection.clone() };
+        load(&mut this.navigator, &root, vec![database_child(&connection, database)]);
+        let database_id = NavigatorNodeId::Database { connection: connection.clone(), database: database.into() };
+        load(&mut this.navigator, &database_id, vec![schema_child(&connection, database, database)]);
+        let schema = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: database.into() };
+        this.navigator.toggle_expansion(&schema);
+        let objects = |names: &[&str], kind| names.iter().map(|name| object_child(&connection, database, database, name, kind)).collect::<Vec<_>>();
+        for (group, children) in [
+            (ObjectGroup::Tables, objects(&["customers", "logs-app", "orders", "products"], KindOfObject::Table)),
+            (ObjectGroup::Views, objects(&["orders-current"], KindOfObject::View)),
+        ] {
+            load(&mut this.navigator, &object_group_id(&connection, database, database, group), children);
+        }
+        let orders = NavigatorNodeId::Object { connection: connection.clone(), database: database.into(), schema: database.into(), object: "orders".into() };
+        this.navigator.toggle_expansion(&orders);
+        this.navigator.select_visible(&orders, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The fixture's PostgreSQL connection made an Elasticsearch one (the kind decides what the grid, the editing and the menus do).
+fn sweep_make_search(c: &mut SweepCapture) {
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Elasticsearch;
+        saved.name = "Elasticsearch shop".into();
+        saved.uri = "elasticsearch://elastic@es1.example.com:9200?secure=true".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    c.settle();
+}
+
+/// The hits of a search as the driver delivers them: `_id` and `_index` first, then the flattened fields of `_source`; a geo point and a
+/// nested field are the server's text, a date is the UTC time.
+fn sweep_v024_search_batch() -> arrow_array::RecordBatch {
+    use arrow_array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    let native = |text: &str| std::collections::HashMap::from([(crate::grid_arrow::NATIVE_TYPE_METADATA_KEY.to_owned(), text.to_owned())]);
+    let field = |name: &str, data_type: DataType, label: &str| Field::new(name, data_type, true).with_metadata(native(label));
+    let schema = Schema::new(vec![
+        field("_id", DataType::Utf8, "keyword"),
+        field("_index", DataType::Utf8, "keyword"),
+        field("name", DataType::Utf8, "keyword"),
+        field("qty", DataType::Int32, "integer"),
+        field("price", DataType::Float64, "double"),
+        field("seen", DataType::Timestamp(TimeUnit::Millisecond, None), "date (utc)"),
+        field("loc", DataType::Utf8, "geo_point (read-only)"),
+        field("parts", DataType::Utf8, "nested (read-only)"),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec!["d1", "d2", "d3", "d4", "d5", "d6"])),
+        Arc::new(StringArray::from(vec!["orders"; 6])),
+        Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "Zoë Ünï", "epsilon", "zeta"])),
+        Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+        Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5, 4.5, 5.5, 6.5])),
+        Arc::new(TimestampMillisecondArray::from(vec![1_704_103_200_123, 1_704_189_600_000, 1_704_276_000_500, 1_704_362_400_000, 1_704_448_800_000, 1_704_535_200_000])),
+        Arc::new(StringArray::from(vec![Some("{\"lat\":41.12,\"lon\":-71.34}"), Some("{\"lat\":40.7,\"lon\":-74.0}"), None, Some("{\"lat\":48.85,\"lon\":2.35}"), None, None])),
+        Arc::new(StringArray::from(vec![Some("[{\"a\":1}]"), Some("[]"), None, Some("[{\"a\":4},{\"a\":5}]"), None, None])),
+    ];
+    RecordBatch::try_new(Arc::new(schema), columns).expect("a valid batch")
+}
+
+/// The structure of the table, as the app reads it: `_id` first and the key, the mapping's types after it.
+fn sweep_v024_search_structure() -> Vec<engine_driver_api::sql::TableColumn> {
+    let column = |name: &str, data_type: &str, primary_key: bool| engine_driver_api::sql::TableColumn { name: name.into(), data_type: data_type.into(), nullable: !primary_key, primary_key, ..Default::default() };
+    vec![
+        column("_id", "keyword", true),
+        column("name", "keyword", false),
+        column("qty", "integer", false),
+        column("price", "double", false),
+        column("seen", "date", false),
+        column("loc", "geo_point", false),
+        column("parts", "nested", false),
+    ]
+}
+
+/// The documents of an index in a grid: the `_id` is the key, a geo point and a nested field are read-only text, a date is the UTC time.
+fn sweep_v024_search_grid(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_search(c);
+    c.with_app(|this, _, cx| {
+        let columns = sweep_v024_search_structure();
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "docker-cluster".into();
+            target.schema = Some("docker-cluster".into());
+            target.collection = "orders".into();
+            target.title = "orders".into();
+            target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
+            target.sql = "SELECT * FROM \"orders\"".into();
+            target.table_where = "qty:>1".into();
+            target.applied_where = "qty:>1".into();
+        }
+        if let Some(runtime) = this.workspace.runtime_mut(tab) {
+            runtime.structure_columns = columns;
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_search_batch())]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The Apply dialog of an index with staged changes: the changes are checked first and written by one `_bulk` request, which is not atomic.
+fn sweep_v024_search_editing(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_search(c);
+    c.settle();
+    c.with_app(|this, window, cx| {
+        let tab = this.active_id();
+        this.confirm_apply_sql_changes(tab, window, cx);
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// A console request in the editor and its result: a search whose hits are rows (`_id` and `_index` first).
+fn sweep_v024_search_console(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_search(c);
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "docker-cluster".into();
+            target.sql = "GET orders/_search\n{\n  \"query\": {\"query_string\": {\"query\": \"qty:>1\"}},\n  \"sort\": [{\"qty\": {\"order\": \"desc\"}}]\n}".into();
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_search_batch())]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    let editor = sweep_v018_query_editor(c)?;
+    c.with_app(|_, window, cx| editor.update(cx, |state, cx| state.set_value("GET orders/_search\n{\n  \"query\": {\"query_string\": {\"query\": \"qty:>1\"}},\n  \"sort\": [{\"qty\": {\"order\": \"desc\"}}]\n}", window, cx)));
     c.settle();
     let name = c.name.clone();
     c.shot(&name, c.handle)
