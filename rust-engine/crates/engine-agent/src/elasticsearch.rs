@@ -220,7 +220,7 @@ impl Request {
         let (scoped, rest) = self.split();
         let api = rest.first().copied().unwrap_or_default();
         const SYSTEM_INDEX: &str = "it writes to a system index (a name that starts with a dot)";
-        if scoped.is_some_and(|names| names.split(',').any(|name| name.trim().starts_with('.'))) {
+        if self.named().0.iter().any(|expression| expression.split(',').any(is_system)) {
             return Some(SYSTEM_INDEX.into());
         }
         if api == "_bulk" {
@@ -229,10 +229,6 @@ impl Request {
             };
             if actions.iter().any(|action| action.get("delete").is_some()) {
                 return Some("the _bulk request deletes documents".into());
-            }
-            let indices = actions.iter().filter_map(|action| action.as_object()?.values().next()?.get("_index")?.as_str());
-            if indices.into_iter().any(|index| index.starts_with('.')) {
-                return Some(SYSTEM_INDEX.into());
             }
         }
         match api {
@@ -405,6 +401,11 @@ impl Request {
 const CLUSTER_ONLY: [&str; 10] =
     ["_cluster", "_nodes", "_tasks", "_license", "_security", "_shutdown", "_scripts", "_ingest", "_index_template", "_template"];
 
+/// Whether `name` is a system index: it starts with a dot, also behind the `<` of date math or the sign of an expression list.
+fn is_system(name: &str) -> bool {
+    name.trim().trim_start_matches(['<', '+', '-']).starts_with('.')
+}
+
 /// Whether `key` is a key of `value` or of any object inside it.
 fn has_key(value: &Value, key: &str) -> bool {
     match value {
@@ -562,6 +563,9 @@ mod tests {
             "POST .tasks/_doc {}",
             "POST _bulk\n{\"index\":{\"_index\":\".security\"}}\n{\"a\":1}",
             "POST idx,.hidden/_doc {}",
+            // A system index behind date math, or named by an alias action.
+            "PUT <.kibana-{now/d}>/_doc/1 {}",
+            "POST _aliases {\"actions\":[{\"add\":{\"index\":\".kibana\",\"alias\":\"k\"}}]}",
             // Typed paths of a 7.x server, and a `_bulk` under one: an API name in any segment counts.
             "POST shop/orders/_delete_by_query {\"query\":{\"term\":{\"a\":1}}}",
             "POST x/_doc/_bulk\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}",
