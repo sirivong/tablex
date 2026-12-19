@@ -318,7 +318,6 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("connection-url", "new-connection", "sample", sweep_connection_url),
     ("connection-presets", "new-connection", "sample", sweep_connection_presets),
     ("connection-driver-missing", "driver-manager", "sample", sweep_connection_driver_missing),
-    ("sponsor-links", "connection-tree", "sample", sweep_sponsor_links),
     ("process-list-blocking-tree", "connection-tree", "sample", |c| sweep_process_list(c, "tree")),
     ("process-list-locks", "connection-tree", "sample", |c| sweep_process_list(c, "locks")),
     ("dashboards-view", "connection-tree", "sample", |c| sweep_dashboards(c, "view")),
@@ -1396,30 +1395,6 @@ fn sweep_connection_driver_missing(c: &mut SweepCapture) -> Result<(), String> {
     });
     c.settle();
     c.shot_all(&format!("{name}-form"))
-}
-
-/// The Sponsor links: the Welcome page's links, the About dialog and the Settings About page.
-fn sweep_sponsor_links(c: &mut SweepCapture) -> Result<(), String> {
-    let name = c.name.clone();
-    c.with_app(|this, _, cx| {
-        let welcome = this.workspace.tabs().iter().find(|tab| tab.kind == TabKind::Welcome).map(|tab| tab.id);
-        let welcome = welcome.unwrap_or_else(|| this.workspace.open_welcome_tab());
-        this.workspace.activate_tab(welcome);
-        cx.notify();
-    });
-    c.settle();
-    c.shot_all(&format!("{name}-welcome"))?;
-    c.with_app(|this, window, cx| this.open_about(window, cx));
-    c.settle();
-    c.shot_all(&format!("{name}-about"))?;
-    c.key("escape");
-    c.settle();
-    c.with_app(|this, window, cx| {
-        this.open_settings(window, cx);
-        this.settings_go_to_page(super::super::settings_view::Page::About, cx);
-    });
-    c.settle();
-    c.shot_all(&format!("{name}-settings-about"))
 }
 
 fn sweep_connection_presets(c: &mut SweepCapture) -> Result<(), String> {

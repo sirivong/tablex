@@ -188,10 +188,6 @@ fn a_newer_release_shows_the_notice_and_download_opens_its_page(cx: &mut TestApp
         assert!(rig.visual.debug_bounds(button).is_some(), "{button}");
     }
     assert!(rig.opened.borrow().is_empty(), "nothing opens by itself");
-    assert!(rig.shows("update-sponsor-link"), "the notice carries the small sponsor line");
-    rig.click("update-sponsor-link");
-    assert_eq!(rig.visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
-    assert_eq!(rig.notifications(), 1, "the sponsor link leaves the notice alone");
 
     rig.click("update-download");
     assert_eq!(*rig.opened.borrow(), ["https://github.com/tablex-org/tablex/releases/tag/v0.2.0"]);
@@ -256,7 +252,6 @@ fn the_palette_check_with_an_equal_version_says_up_to_date_even_when_not_due(cx:
     assert_eq!(rig.releases.calls(), 2);
     assert!(rig.center_open() && rig.shows("update-status"));
     assert_eq!(rig.status_line(), "tablex is up to date (0.1.0)");
-    assert!(!rig.shows("update-sponsor"), "no sponsor line when there is nothing to update");
     assert!(rig.shown().is_empty(), "no notice besides the dialog");
     assert_eq!(rig.notifications(), 0);
 }
@@ -269,16 +264,6 @@ fn the_palette_check_shows_a_newer_release_even_when_it_was_skipped(cx: &mut Tes
     assert!(rig.center_open());
     assert_eq!(rig.status_line(), "tablex 0.2.0 is available");
     assert!(rig.visual.debug_bounds("update-download").is_some());
-    assert!(rig.shows("update-sponsor"), "the dialog that tells about an update has the sponsor line");
-    rig.click("update-sponsor-link");
-    assert_eq!(rig.visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
-}
-
-#[gpui::test]
-fn the_sponsor_line_is_only_where_an_update_is_on_offer(cx: &mut TestAppContext) {
-    let mut rig = UpdateRig::new(cx, FakeReleases::failing("connection refused"), "0.1.0");
-    rig.open_center();
-    assert!(rig.shows("update-error") && !rig.shows("update-sponsor"), "no sponsor line on an error");
 }
 
 #[gpui::test]

@@ -73,19 +73,10 @@ fn the_welcome_page_shows_its_sections(cx: &mut TestAppContext) {
         "welcome-links",
         "welcome-link-repository",
         "welcome-link-release-notes",
-        "welcome-link-sponsor",
     ] {
         assert!(rendered(visual, selector.into()), "{selector} is drawn");
     }
     assert!(!rendered(visual, "welcome-recent-empty".into()));
-}
-
-#[gpui::test]
-fn the_welcome_sponsor_link_opens_the_sponsor_page(cx: &mut TestAppContext) {
-    let (_app, visual) = welcome_app(cx);
-    assert_eq!(visual.cx.opened_url(), None);
-    click(visual, "welcome-link-sponsor".into());
-    assert_eq!(visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
 }
 
 #[gpui::test]

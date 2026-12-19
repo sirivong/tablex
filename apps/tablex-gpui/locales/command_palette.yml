@@ -567,15 +567,6 @@ command_palette:
       en: "Show the application version"
       vi: "Hiện phiên bản ứng dụng"
       zh-CN: 显示应用版本
-  sponsor:
-    title:
-      en: "Sponsor tablex"
-      vi: "Tài trợ tablex"
-      zh-CN: 赞助 tablex
-    detail:
-      en: "Open the page where you can support tablex"
-      vi: "Mở trang để ủng hộ tablex"
-      zh-CN: 打开可以支持 tablex 的页面
   check_for_updates:
     title:
       en: "Check for Updates"

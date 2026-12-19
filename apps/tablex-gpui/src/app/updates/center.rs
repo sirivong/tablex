@@ -319,24 +319,6 @@ fn muted(text: impl Into<SharedString>, cx: &gpui::App) -> gpui::Div {
     div().text_sm().text_color(cx.theme().muted_foreground).child(text.into())
 }
 
-/// "Like tablex? Sponsor it": one muted line, the second part a link. Only with an update on offer.
-pub(super) fn sponsor_hint(cx: &gpui::App) -> gpui::Div {
-    use gpui_component::button::ButtonVariants as _;
-    h_flex()
-        .debug_selector(|| "update-sponsor".into())
-        .items_center()
-        .gap_1()
-        .child(muted(t!("updates.sponsor_hint"), cx))
-        .child(
-            Button::new("update-sponsor-link")
-                .debug_selector(|| "update-sponsor-link".into())
-                .label(t!("updates.sponsor_link"))
-                .link()
-                .compact()
-                .on_click(|_, _, cx| cx.open_url(crate::app::welcome::SPONSOR_URL)),
-        )
-}
-
 fn heading(text: impl Into<SharedString>) -> gpui::Div {
     div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(text.into())
 }
@@ -485,7 +467,6 @@ fn release_tab(this: &AppRoot, root: &gpui::WeakEntity<AppRoot>, cx: &gpui::App)
                             .debug_selector(|| "update-ready".into()),
                     )
                 })
-                .child(sponsor_hint(cx))
                 .into_any_element()
         }
     }

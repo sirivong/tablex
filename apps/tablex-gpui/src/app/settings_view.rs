@@ -1647,17 +1647,6 @@ impl AppRoot {
             .flex_col()
             .child(line(t!("settings.about.version"), env!("CARGO_PKG_VERSION").to_owned()))
             .child(line(t!("settings.about.settings_file"), path))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .text_size(px(12.0))
-                    .child(div().w(px(110.0)).text_color(theme::text_muted()).child(t!("settings.about.sponsor")))
-                    // A flex row keeps the button as wide as its label, at the start of the column.
-                    .child(div().flex_1().min_w_0().flex().child(super::menus::sponsor_link("settings-about-sponsor"))),
-            )
             .into_any_element()
     }
 

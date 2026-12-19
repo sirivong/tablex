@@ -104,14 +104,6 @@ updates:
     en: Skip This Version
     vi: Bỏ qua phiên bản này
     zh-CN: 跳过此版本
-  sponsor_hint:
-    en: Like tablex?
-    vi: Bạn thích tablex?
-    zh-CN: 喜欢 tablex？
-  sponsor_link:
-    en: Sponsor it
-    vi: Hãy tài trợ
-    zh-CN: 赞助它
   loading_releases:
     en: Loading releases…
     vi: Đang tải các bản phát hành…
