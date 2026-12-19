@@ -396,8 +396,20 @@ fn elasticsearch_judges_a_console_request_by_its_path_and_has_no_script_or_sessi
         assert!(!layer.call("execute_query", query("es", text)).is_error(), "{text}");
     }
     assert_eq!(approver.asked.lock().unwrap().len(), 4);
+    // The driver asks for `confirmed` on every request that is not a read: the approval is that confirmation.
+    let runs = main.runs.lock().unwrap().clone();
+    for text in ["POST shop/_doc {\"a\":1}", "PUT shop/_doc/1 {\"a\":1}", "POST shop/_update_by_query {\"query\":{\"term\":{\"a\":1}}}", "PUT shop {}"] {
+        assert!(runs.contains(&(text.to_owned(), true)), "{text} reached the driver unconfirmed: {runs:?}");
+    }
+    for text in ["SELECT * FROM shop", "GET shop/_search {\"query\":{\"match_all\":{}}}"] {
+        assert!(runs.iter().any(|(run, confirmed)| run == text && !confirmed), "{text}");
+    }
     for text in [
         "DELETE shop",
+        "POST shop/orders/_delete_by_query {\"query\":{\"term\":{\"a\":1}}}",
+        "POST shop/_update_by_query {\"query\":{\"match_all\":{}}}",
+        "POST _aliases {\"actions\":[{\"\\u0072emove_index\":{\"index\":\"shop\"}}]}",
+        "POST _bulk\n{\"index\":{}}\n\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}\n{\"index\":{}}\n{\"a\":1}",
         "POST shop/_delete_by_query {\"query\":{\"match_all\":{}}}",
         "POST shop/_update_by_query",
         "PUT _cluster/settings {\"persistent\":{}}",

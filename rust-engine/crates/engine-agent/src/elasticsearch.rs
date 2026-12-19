@@ -149,16 +149,24 @@ impl Request {
         serde_json::from_str(&self.body).ok()
     }
 
-    /// The action lines of a `_bulk` body (`None`: a line that is no JSON, so what it does cannot be told).
+    /// The action lines of a `_bulk` body (`None`: a line that is no JSON, a blank line (a server may skip it where the agent
+    /// would take it for a source, and the other way round), an action that is not one of the four, or a missing source, so what it
+    /// does cannot be told).
     fn bulk_actions(&self) -> Option<Vec<Value>> {
         let mut actions = Vec::new();
-        let mut lines = self.body.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut lines = self.body.lines().map(str::trim);
         while let Some(line) = lines.next() {
             let action: Value = serde_json::from_str(line).ok()?;
-            let kind = action.as_object()?.keys().next()?.clone();
+            let map = action.as_object().filter(|map| map.len() == 1)?;
+            let kind = map.keys().next()?;
+            if !matches!(kind.as_str(), "index" | "create" | "update" | "delete") {
+                return None;
+            }
             if kind != "delete" {
                 // The line of the document or the update that follows.
-                lines.next()?;
+                if lines.next()?.is_empty() {
+                    return None;
+                }
             }
             actions.push(action);
         }
@@ -167,6 +175,41 @@ impl Request {
 
     fn api(&self) -> Option<&str> {
         self.split().1.first().copied()
+    }
+
+    /// Whether the path is one of the plain writes the agent reads for certain. Any other shape (a typed path of a 7.x server such as
+    /// `idx/type/_delete_by_query`, an API the agent does not know) is dangerous: what it cannot read for certain it does not call plain.
+    fn plain_shape(&self) -> bool {
+        let (scoped, rest) = self.split();
+        match (scoped.is_some(), rest.as_slice()) {
+            (true, [] | ["_doc"] | ["_mapping" | "_mappings" | "_settings" | "_refresh" | "_flush" | "_open" | "_bulk" | "_update_by_query"]) => true,
+            // The last segment is an id or a name; one that starts with `_` is an API (`idx/_doc/_bulk` is a bulk on a 7.x server).
+            (true, ["_doc" | "_create" | "_update" | "_alias" | "_aliases", id])
+            | (false, ["_index_template" | "_template" | "_component_template", id] | ["_ingest", "pipeline", id]) => !id.starts_with('_'),
+            (false, ["_bulk" | "_aliases"]) => true,
+            _ => false,
+        }
+    }
+
+    /// Why an `_update_by_query` is dangerous, when it is: it changes every document unless its query is narrow, and a script can
+    /// delete the match (`ctx.op = 'delete'`), which the agent cannot tell from an update.
+    fn update_by_query_danger(&self) -> Option<&'static str> {
+        let body = if self.body.is_empty() {
+            None
+        } else {
+            match self.json() {
+                Some(body) => Some(body),
+                None => return Some("the body of _update_by_query cannot be read, so what it updates or deletes cannot be told"),
+            }
+        };
+        if body.as_ref().is_some_and(|body| has_key(body, "script")) {
+            return Some("a script in _update_by_query can delete the documents it matches, which the agent cannot tell from an update");
+        }
+        let q = self.param("q").map(str::trim);
+        let query = body.as_ref().and_then(|body| body.get("query"));
+        let broad = q.is_some_and(|q| matches!(q, "*" | "*:*")) || query.is_some_and(|query| has_key(query, "match_all"));
+        (broad || (q.is_none() && query.is_none()))
+            .then_some("_update_by_query without a narrow query (none, `*` or match_all) updates every document of the index")
     }
 
     /// Why the request needs a person's look beyond the question of a plain write, when it does.
@@ -184,31 +227,34 @@ impl Request {
             let Some(actions) = self.bulk_actions() else {
                 return Some("its _bulk body cannot be read to the end, so what it deletes cannot be told".into());
             };
-            for action in &actions {
-                let Some((kind, meta)) = action.as_object().and_then(|map| map.iter().next()) else {
-                    continue;
-                };
-                if kind == "delete" {
-                    return Some("the _bulk request deletes documents".into());
-                }
-                if meta.get("_index").and_then(Value::as_str).is_some_and(|index| index.starts_with('.')) {
-                    return Some(SYSTEM_INDEX.into());
-                }
+            if actions.iter().any(|action| action.get("delete").is_some()) {
+                return Some("the _bulk request deletes documents".into());
             }
-            return None;
+            let indices = actions.iter().filter_map(|action| action.as_object()?.values().next()?.get("_index")?.as_str());
+            if indices.into_iter().any(|index| index.starts_with('.')) {
+                return Some(SYSTEM_INDEX.into());
+            }
         }
         match api {
             "_delete_by_query" => return Some("_delete_by_query deletes every document that matches its query, which the agent cannot count".into()),
             "_update_by_query" => {
-                let has_query = self.param("q").is_some() || self.json().is_some_and(|body| body.get("query").is_some());
-                if !has_query {
-                    return Some("_update_by_query without a query updates every document of the index".into());
+                if let Some(reason) = self.update_by_query_danger() {
+                    return Some(reason.into());
                 }
             }
             "_close" | "_shrink" | "_split" | "_clone" | "_reindex" | "_rollover" | "_freeze" | "_unfreeze" => {
                 return Some(format!("{api} closes, copies or replaces indices"))
             }
-            "_aliases" if self.body.contains("remove_index") => return Some("its remove_index action deletes an index".into()),
+            "_aliases" if scoped.is_none() => {
+                // The action names are read from the parsed JSON: `"\u0072emove_index"` is `remove_index` to the server.
+                let removes = self.json().and_then(|body| {
+                    let actions = body.get("actions")?.as_array()?;
+                    Some(actions.iter().any(|action| action.as_object().is_none_or(|map| map.contains_key("remove_index"))))
+                });
+                if removes != Some(false) {
+                    return Some("its actions cannot be read, or remove_index deletes an index".into());
+                }
+            }
             _ => {}
         }
         let first = self.segments.first().map(String::as_str).unwrap_or_default();
@@ -231,6 +277,9 @@ impl Request {
             if !document {
                 return Some("DELETE removes an index, an alias, a data stream, a template or another object of the cluster".into());
             }
+        }
+        if !self.plain_shape() {
+            return Some("its path is not one of the plain writes the agent knows, so what it changes cannot be told".into());
         }
         None
     }
@@ -306,6 +355,15 @@ impl Request {
     }
 }
 
+/// Whether `key` is a key of `value` or of any object inside it.
+fn has_key(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key(key) || map.values().any(|member| has_key(member, key)),
+        Value::Array(items) => items.iter().any(|item| has_key(item, key)),
+        _ => false,
+    }
+}
+
 /// The classification of a console request (one statement).
 pub(crate) fn classify(text: &str) -> Classified {
     let (statements, class, danger, schema, verb) = match Request::parse(text) {
@@ -332,7 +390,8 @@ pub(crate) fn classify(text: &str) -> Classified {
         class,
         danger,
         schema,
-        driver_confirms: false,
+        // The driver asks for `confirmed` on every request that is not a read; the approval is that confirmation.
+        driver_confirms: true,
         verb,
         session_state: false,
         session_statement: None,
@@ -453,6 +512,27 @@ mod tests {
             "POST .tasks/_doc {}",
             "POST _bulk\n{\"index\":{\"_index\":\".security\"}}\n{\"a\":1}",
             "POST idx,.hidden/_doc {}",
+            // Typed paths of a 7.x server, and a `_bulk` under one: an API name in any segment counts.
+            "POST shop/orders/_delete_by_query {\"query\":{\"term\":{\"a\":1}}}",
+            "POST x/_doc/_bulk\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}",
+            "PUT shop/orders/1 {}",
+            "POST idx/_refresh/x {}",
+            "POST _sql {\"query\":\"DELETE FROM shop\"}",
+            // An action name written with an escape is the name the server reads.
+            "POST _aliases {\"actions\":[{\"\\u0072emove_index\":{\"index\":\"x\"}}]}",
+            "POST _aliases {not json",
+            "POST _aliases {\"actions\":[\"x\"]}",
+            // A blank line inside a `_bulk` body is no line the agent can pair with the server's reading of it.
+            "POST _bulk\n{\"index\":{}}\n\n{\"delete\":{\"_index\":\"shop\",\"_id\":\"1\"}}\n{\"index\":{}}\n{\"a\":1}",
+            "POST _bulk\n{\"index\":{}}\n{\"a\":1}\n\n{\"index\":{}}\n{\"a\":2}",
+            "POST _bulk\n{\"frobnicate\":{}}\n{}",
+            // An update by query that matches everything, or whose script may delete.
+            "POST idx/_update_by_query {\"query\":{\"match_all\":{}}}",
+            "POST idx/_update_by_query {\"query\":{\"bool\":{\"must\":[{\"match_all\":{}}]}}}",
+            "POST idx/_update_by_query?q=*",
+            "POST idx/_update_by_query?q=*:*",
+            "POST idx/_update_by_query {\"query\":{\"term\":{\"a\":1}},\"script\":{\"source\":\"ctx.op='delete'\"}}",
+            "POST idx/_update_by_query {not json",
         ] {
             assert!(judged(text).danger.is_some(), "{text}");
         }
@@ -483,5 +563,13 @@ mod tests {
             assert!(targets(text).1, "{text}");
         }
         assert_eq!(targets("PUT _cluster/settings {}"), (Vec::<String>::new(), false));
+    }
+
+    /// An ordinary write reaches the driver confirmed: it asks for `confirmed` on every request that is not a read.
+    #[test]
+    fn the_driver_confirms_every_write_it_is_sent() {
+        for text in ["POST idx/_doc {}", "PUT idx {}", "DELETE idx", "GET idx/_search"] {
+            assert!(judged(text).driver_confirms, "{text}");
+        }
     }
 }
