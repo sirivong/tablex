@@ -151,7 +151,7 @@ impl ConnectionKind {
     /// The engine keeps a transaction on the one session that began it, so `begin_transaction`
     /// can give an agent a session of its own (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL
     /// Server, Oracle, Db2, Firebird). ClickHouse, MongoDB and Redis have none that fits, nor has Trino (a transaction
-    /// is the client's, and many connectors take none) Cassandra (CQL has no transaction) or Elasticsearch and OpenSearch (a request is one atomic call).
+    /// is the client's, and many connectors take none), Cassandra (CQL has no transaction) or Elasticsearch and OpenSearch (a request is one atomic call).
     pub const fn supports_transactions(self) -> bool {
         matches!(
             self,

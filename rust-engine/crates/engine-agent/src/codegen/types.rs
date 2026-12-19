@@ -162,8 +162,6 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     }
 }
 
-/// A CQL type as the driver reports it (`frozen<list<text>>`, `map<text, int>`, `tuple<..>`, `vector<float, 3>`, a user-defined type
-/// by its name): a list or a set is an array, a map a JSON object, the rest a text.
 /// Elasticsearch and OpenSearch: the type names of a mapping or of a SQL reply, as the driver labels them.
 fn classify_search(lower: &str) -> Kind {
     match lower {
@@ -182,6 +180,8 @@ fn classify_search(lower: &str) -> Kind {
     }
 }
 
+/// A CQL type as the driver reports it (`frozen<list<text>>`, `map<text, int>`, `tuple<..>`, `vector<float, 3>`, a user-defined type
+/// by its name): a list or a set is an array, a map a JSON object, the rest a text.
 fn classify_cql(text: &str, lower: &str) -> Kind {
     if let Some(inner) = lower.strip_prefix("frozen<").and_then(|rest| rest.strip_suffix('>')) {
         return classify_cql(&text[7..7 + inner.len()], inner);
