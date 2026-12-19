@@ -25,6 +25,7 @@ mod host;
 mod menu;
 mod name_dialog;
 mod partition;
+pub(in crate::app) mod search;
 mod table_form;
 
 pub(in crate::app) use host::{ObjectActionEvent, ObjectActionHost};
