@@ -20,6 +20,7 @@ use crate::ports::{
     SessionInfo, SessionProvider, TableRef, TransactionApproval, TxControl, WriteApproval,
     WriteApprover,
 };
+use crate::history_mask::mask_statement;
 use crate::redact::{redact, Masks};
 use crate::result::QueryResult;
 use crate::limits::truncate_text;
@@ -1137,7 +1138,7 @@ impl ToolLayer {
         let mut entry = AuditEntry::now(&self.front_end, &sanitize_tool_name(name))
             .with_origin(&trace.origin);
         entry.connection_id = trace.connection_id;
-        entry.statement = trace.statement.map(|text| redact(&text, &trace.secrets));
+        entry.statement = trace.statement.map(|text| redact(&mask_statement(&text), &trace.secrets));
         entry.outcome = outcome.to_owned();
         entry.rows = trace.rows;
         entry.approval = trace.approval;
@@ -3441,7 +3442,7 @@ impl ToolLayer {
                 let mut entry = AuditEntry::now(&self.front_end, call.tool.as_str())
                     .with_origin(&trace.origin);
                 entry.connection_id = Some(info.id.chars().take(128).collect());
-                entry.statement = trace.statement.as_ref().map(|text| slot.masks.redact(text));
+                entry.statement = trace.statement.as_ref().map(|text| slot.masks.redact(&mask_statement(text)));
                 entry.outcome = "started".into();
                 entry.approval = trace.approval.clone();
                 if audit.record_blocking(entry).is_err() {
@@ -3973,7 +3974,7 @@ impl ToolLayer {
                 let mut entry = AuditEntry::now(&self.front_end, tool.as_str())
                     .with_origin(&trace.origin);
                 entry.connection_id = Some(info.id.chars().take(128).collect());
-                entry.statement = Some(slot.masks.redact(text));
+                entry.statement = Some(slot.masks.redact(&mask_statement(text)));
                 entry.outcome = "started".into();
                 entry.approval = trace.approval.clone();
                 if audit.record_blocking(entry).is_err() {

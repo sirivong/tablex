@@ -13,8 +13,9 @@ const MASK: &str = "***";
 
 /// Words that make a statement worth scanning (lowercase): the others cannot carry a password.
 /// A JSON escape can spell any of them (`"pass\u0077ord"`), so it is one too.
-const HINTS: [&str; 12] =
-    ["password", "identified", "auth", "requirepass", "masterauth", "pwd", "createuser", "updateuser", "setuser", "api_key", "hash", "\\u"];
+const HINTS: [&str; 15] = [
+    "password", "identified", "auth", "requirepass", "masterauth", "pwd", "createuser", "updateuser", "setuser", "api_key", "hash", "\\u", "token", "secret", "apikey",
+];
 
 /// `statement` with every password literal it carries hidden; the text itself when it has none.
 pub fn mask_statement(statement: &str) -> Cow<'_, str> {
@@ -253,52 +254,123 @@ fn mask_sql(statement: &str) -> Option<String> {
 
 // ---- Elasticsearch and OpenSearch ----------------------------------------------------------------
 
-/// The content of every string value of a member named `*password*` or `api_key` (and `hash`, in a request to the security
-/// plugin) in the body of a console request (`PUT _security/user/bob {"password": "..."}`, `_bulk` lines too). The member name is
-/// read as JSON, so an escape in it does not hide it.
-fn mask_search(statement: &str) -> Option<String> {
-    if !crate::elasticsearch::is_console(statement) {
-        return None;
-    }
-    let bytes = statement.as_bytes();
-    // The text of a string literal that starts at `at` (`"`): the end of its content, or `None` when it never closes.
-    let close = |at: usize| -> Option<usize> {
-        let mut end = at + 1;
+/// The first line of `statement` that is no comment or blank, when it is a console request (a method of the REST API in any case, then a
+/// path): the SQL `DELETE FROM` and every other text are not.
+fn request_line(statement: &str) -> Option<&str> {
+    let line = statement.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))?;
+    let mut words = line.split_whitespace();
+    let (method, path) = (words.next()?, words.next()?);
+    let method = method.to_ascii_uppercase();
+    (matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "HEAD") && !(method == "DELETE" && path.eq_ignore_ascii_case("from")) && !path.starts_with('(')).then_some(line)
+}
+
+/// Whether a member of this name (any case) holds a secret: a password (also `password_hash`, `current_password`), an API key, a
+/// token or a secret, and `hash` in a request to the security plugin (a password hash).
+fn secret_member(key: &str, security: bool) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("password")
+        || matches!(key.as_str(), "api_key" | "apikey" | "token" | "secret")
+        || key.ends_with("_token")
+        || key.ends_with("_secret")
+        || key.contains("secret_key")
+        || (security && key == "hash")
+}
+
+/// The content ranges of the strings of the value that starts at `at`: a string, to its closing quote or the end of the text when it
+/// never closes, or each string of an array.
+fn secret_value(bytes: &[u8], at: usize, out: &mut Vec<std::ops::Range<usize>>) {
+    // The end of the content of the string that opens at `open`.
+    let close = |open: usize| {
+        let mut end = open + 1;
         while end < bytes.len() && bytes[end] != b'"' {
             end += if bytes[end] == b'\\' { 2 } else { 1 };
         }
-        (end < bytes.len()).then_some(end)
+        end.min(bytes.len())
     };
+    match bytes.get(at) {
+        Some(b'"') => out.push(at + 1..close(at)),
+        Some(b'[') => {
+            let mut cursor = at + 1;
+            while cursor < bytes.len() && bytes[cursor] != b']' {
+                if bytes[cursor] == b'"' {
+                    let end = close(cursor);
+                    out.push(cursor + 1..end);
+                    cursor = end;
+                }
+                cursor += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The content of every string value of a member that holds a secret (see [`secret_member`]) in a console request
+/// (`PUT _security/user/bob {"password": "..."}`, `_bulk` lines too). The member name is read as JSON, so an escape in it does not
+/// hide it; a second pass finds the names again by their text, so a quote missing earlier, or a body that is no JSON, does not
+/// hide them either.
+fn mask_search(statement: &str) -> Option<String> {
+    let line = request_line(statement)?;
+    let bytes = statement.as_bytes();
     let skip_space = |mut at: usize| {
         while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
         at
     };
-    let security = statement.lines().next().is_some_and(|line| line.to_ascii_lowercase().contains("security"));
+    let security = line.to_ascii_lowercase().contains("security");
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    // First pass: the strings of the text, in order.
     let mut at = 0;
     while let Some(open) = statement[at..].find('"').map(|found| at + found) {
-        let Some(end) = close(open) else { break };
+        let mut end = open + 1;
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        if end >= bytes.len() {
+            break;
+        }
         at = end + 1;
         let colon = skip_space(at);
         if bytes.get(colon) != Some(&b':') {
             continue;
         }
         let Ok(key) = serde_json::from_str::<String>(&statement[open..=end]) else { continue };
-        let key = key.to_ascii_lowercase();
-        if !(key.contains("password") || key == "api_key" || (security && key == "hash")) {
-            continue;
+        if secret_member(&key, security) {
+            secret_value(bytes, skip_space(colon + 1), &mut ranges);
         }
-        let value = skip_space(colon + 1);
-        if bytes.get(value) == Some(&b'"') {
-            if let Some(end) = close(value) {
-                ranges.push(value + 1..end);
-                at = end + 1;
+    }
+    // Second pass: a name written out, wherever the first pass lost its place.
+    let lower = statement.to_ascii_lowercase();
+    for word in ["password", "api_key", "apikey", "token", "secret", "hash"] {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(word) {
+            let hit = from + found;
+            from = hit + word.len();
+            let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
+            let start = bytes[..hit].iter().rposition(|byte| !is_name(byte)).map_or(0, |at| at + 1);
+            let end = hit + bytes[hit..].iter().position(|byte| !is_name(byte)).unwrap_or(bytes.len() - hit);
+            if start == 0 || bytes[start - 1] != b'"' || bytes.get(end) != Some(&b'"') {
+                continue;
+            }
+            let colon = skip_space(end + 1);
+            if bytes.get(colon) == Some(&b':') && secret_member(&statement[start..end], security) {
+                secret_value(bytes, skip_space(colon + 1), &mut ranges);
             }
         }
     }
-    (!ranges.is_empty()).then(|| replace_ranges(statement, &ranges, |_| MASK.to_owned()))
+    if ranges.is_empty() {
+        return None;
+    }
+    // Ascending and disjoint, as `replace_ranges` takes them.
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    Some(replace_ranges(statement, &merged, |_| MASK.to_owned()))
 }
 
 #[cfg(test)]
@@ -374,6 +446,19 @@ mod tests {
             // A key written with an escape is the same key.
             ("PUT _security/user/bob {\"pass\\u0077ord\":\"hunter2\"}", "PUT _security/user/bob {\"pass\\u0077ord\":\"***\"}"),
             ("POST _bulk\n{\"index\":{}}\n{\"password\":\"x\"}", "POST _bulk\n{\"index\":{}}\n{\"password\":\"***\"}"),
+        ] {
+            assert_eq!(masked(statement), expected);
+        }
+        // A comment before the request, a method in lower case, a value that is no JSON string or that never closes, a quote missing
+        // before the name, a token, and a password in an array: none keeps its secret.
+        for (statement, expected) in [
+            ("# new user\nPUT _plugins/_security/api/internalusers/bob {\"hash\":\"$2y$hunter2\"}", "# new user\nPUT _plugins/_security/api/internalusers/bob {\"hash\":\"***\"}"),
+            ("put _security/user/bob {\"password\":\"hunter2\"}", "put _security/user/bob {\"password\":\"***\"}"),
+            ("PUT _security/user/bob {\"password\":\"hunter2", "PUT _security/user/bob {\"password\":\"***"),
+            ("PUT _security/user/bob {\"roles\":[\"a],\"password\":\"hunter2\"}", "PUT _security/user/bob {\"roles\":[\"a],\"password\":\"***\"}"),
+            ("POST _security/oauth2/token {\"grant_type\":\"refresh_token\",\"refresh_token\":\"hunter2\"}", "POST _security/oauth2/token {\"grant_type\":\"refresh_token\",\"refresh_token\":\"***\"}"),
+            ("PUT _plugins/_security/api/internalusers/bob?pretty\n{\"password\":[\"hunter2\",\"two\"]}", "PUT _plugins/_security/api/internalusers/bob?pretty\n{\"password\":[\"***\",\"***\"]}"),
+            ("PUT _security/user/bob {\"password\":\n\"hun\\\"ter2\"}", "PUT _security/user/bob {\"password\":\n\"***\"}"),
         ] {
             assert_eq!(masked(statement), expected);
         }

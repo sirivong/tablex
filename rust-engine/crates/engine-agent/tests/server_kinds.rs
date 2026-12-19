@@ -3,7 +3,7 @@
 //! refused, and explain and transactions say what each engine needs.
 
 use engine_agent::testing::{connection, FakeCatalog, FakeProvider, FakeSession, ScriptedApprover};
-use engine_agent::{AgentAccess, ApprovalDecision, ConnectionKind, ToolLayer, ToolOutcome, TxControl};
+use engine_agent::{read_entries, AgentAccess, ApprovalDecision, AuditConfig, AuditLog, ConnectionKind, ToolLayer, ToolOutcome, TxControl};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -427,4 +427,35 @@ fn elasticsearch_judges_a_console_request_by_its_path_and_has_no_script_or_sessi
     }
     let explain = layer.call("explain_query", query("es", "SELECT * FROM shop"));
     assert_eq!(code(&explain), "agent.unsupported", "{}", message(&explain));
+}
+
+/// The audit log keeps what the history keeps of a console request: no password, hash, key or token of its body.
+#[test]
+fn the_audit_log_hides_the_secrets_of_a_console_body_as_the_history_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let audit = Arc::new(AuditLog::open(&path, AuditConfig::default()).unwrap());
+    let provider = FakeProvider::new();
+    provider.with_session("es", FakeSession::new(ConnectionKind::Elasticsearch).arc());
+    let catalog = FakeCatalog::new(vec![connection("es", ConnectionKind::Elasticsearch, Some(AgentAccess::ReadWrite))]);
+    let approver = ScriptedApprover::new(ApprovalDecision::Approve, true);
+    let layer = ToolLayer::new(catalog, provider, "test").with_audit(Arc::clone(&audit)).with_approver(approver);
+    assert!(!layer.call("open_session", json!({"connection_id": "es"})).is_error());
+    let texts = [
+        "PUT _security/user/bob {\"password_hash\":\"$2a$hunter2\"}",
+        "PUT _plugins/_security/api/internalusers/bob {\"hash\":\"$2y$hunter2\"}",
+        "PUT _security/user/bob {\"pass\\u0077ord\":\"hunter2\"}",
+        "PUT _security/user/bob {\"password\":\n\"hunter2\"}",
+        "PUT _security/user/bob {\"password\":\"hun\\\"ter2\"}",
+        "POST _security/oauth2/token {\"refresh_token\":\"hunter2\"}",
+    ];
+    for text in texts {
+        let outcome = layer.call("execute_query", json!({"connection_id": "es", "statement": text, "dangerous": true}));
+        assert!(!outcome.is_error(), "{text}: {outcome:?}");
+    }
+    audit.flush();
+    let entries = read_entries(&path, 100).unwrap().entries;
+    let written: Vec<&str> = entries.iter().filter(|entry| entry.tool == "execute_query").filter_map(|entry| entry.statement.as_deref()).collect();
+    assert!(written.len() >= texts.len(), "{written:?}");
+    assert!(written.iter().all(|statement| !statement.contains("ter2")), "{written:?}");
 }
