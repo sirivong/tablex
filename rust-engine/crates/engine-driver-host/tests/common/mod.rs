@@ -22,12 +22,11 @@ pub fn helper_target_dir(key: &str) -> PathBuf {
         .join(key)
 }
 
-/// Builds helper `key` into its [`helper_target_dir`] once per test process
-/// and hands every later caller the same file. Cargo replaces the library in
-/// `release/` on every build, even one with nothing to do, so a second build
-/// while another test copies the file would race; building inside one lock
-/// (all keys share it, which only slows the first test of each kind) rules
-/// that out.
+/// Builds helper `key` into its [`helper_target_dir`] once per test process and hands every later
+/// caller the same file. Cargo replaces the library in `release/` on every build, even one with
+/// nothing to do, and nextest runs each test in a process of its own, so a test must never read that
+/// path: another process may be replacing it. The callers get a copy (see [`settled_copy`]), made
+/// while this process holds the key's lock file, which every build of the key takes.
 pub fn built_once(key: &str, build: impl FnOnce(&Path) -> PathBuf) -> PathBuf {
     static BUILT: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
     let mut built = BUILT
@@ -36,8 +35,31 @@ pub fn built_once(key: &str, build: impl FnOnce(&Path) -> PathBuf) -> PathBuf {
         .unwrap_or_else(PoisonError::into_inner);
     built
         .entry(key.to_owned())
-        .or_insert_with(|| build(&helper_target_dir(key)))
+        .or_insert_with(|| {
+            let target_dir = helper_target_dir(key);
+            std::fs::create_dir_all(&target_dir).expect("helper target directory");
+            let lock = std::fs::File::create(target_dir.join("build.lock")).expect("helper build lock");
+            lock.lock().expect("lock the helper build");
+            settled_copy(&target_dir, &build(&target_dir))
+        })
         .clone()
+}
+
+/// A copy of the library cargo just built, in a folder named after its size and modification time (a
+/// build with nothing to do keeps both), so it is made once per build and never replaced.
+fn settled_copy(target_dir: &Path, library: &Path) -> PathBuf {
+    let metadata = std::fs::metadata(library).expect("built library");
+    let modified = metadata.modified().expect("modification time");
+    let stamp = modified.duration_since(std::time::UNIX_EPOCH).expect("time after 1970").as_nanos();
+    let dir = target_dir.join("settled").join(format!("{}-{stamp}", metadata.len()));
+    let copy = dir.join(library.file_name().expect("library name"));
+    if !copy.exists() {
+        std::fs::create_dir_all(&dir).expect("settled directory");
+        let partial = dir.join("partial");
+        std::fs::copy(library, &partial).expect("copy the built library");
+        std::fs::rename(&partial, &copy).expect("settle the copy");
+    }
+    copy
 }
 
 /// The key of a mock-driver build with `features` (none: the default set).
