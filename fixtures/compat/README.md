@@ -118,6 +118,14 @@ From v0.1.22 on: a MongoDB find tab of the session with its filter, sort, fields
 a dashboard of the data folder (`Projects/General/Dashboards/sales-overview.toml`, the full one of the project fixtures saved by the app's
 own store, unknown keys included), and `Drivers/v2/last-update-check-app` saying `0.1.22`. The schema did not change.
 
+From v0.1.23 on: in `tablex.db` a Trino connection (`db_type` `trino`, the catalog and the schema the path of the URI, `secure=true` and
+`ca_cert` in it, its password one more sealed secret and not in the URI), a Cassandra connection (`db_type` `cassandra`, a list of contact
+points with their ports `cass1.example.com:9042,cass2.example.com:9043`, the keyspace the path, `datacenter` and `consistency` in the URI, its
+password sealed and not in it) and a ScyllaDB one (the Cassandra kind, the preset `scylladb` as the one key `preset` of `network_settings_json`);
+in the driver store the Trino 0.1.0 and Cassandra 0.1.0 drivers, and `Drivers/v2/last-update-check-app` saying `0.1.23`. Nothing else is new:
+the `v0.1.22..v0.1.23` diff touches no setting, no sidebar field, no session field, no migration and no table (the schema is still 11,
+`min_reader_version` 5), so `settings.json`, the sidebar preferences and the session are what the v0.1.22 build writes.
+
 The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
 changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
 find tab with a filter, sort, projection and the query builder's rules (`tabs[].mongo_query`, left out of the file while the tab is what a new
@@ -308,6 +316,14 @@ changed: `tablex-mcp` stays 0.1.13), the two markers moved on and `last-update-c
 `the_drivers_and_the_mcp_tool_of_v0_1_20_are_the_v0_1_19_ones_and_the_marker_names_0_1_20` (`engine-driver-host`), and in `tablex-gpui` the
 marker test, which reads the `0.1.20` marker as the time of the check while the app is 0.1.20 (`the_update_check_of_a_release_is_due_again_...`);
 everything else runs over the new set through `VERSIONS` and treats it like the v0.1.19 one.
+
+### v0.1.23 was generated from the 0.1.23 tree, before its tag
+
+The two generators ran on the Linux box on the tree that became 0.1.23 (the engine-connect one holds the Trino, Cassandra and ScyllaDB
+connections and the two sealed passwords). By hand: `Drivers/v2/` is the v0.1.22 one with the Trino and Cassandra 0.1.0 records added (catalog
+installs, made-up digests), `tools/tablex-mcp/` is the v0.1.22 one (`tablex-mcp` stays 0.1.13) and `last-update-check-app` says `0.1.23`.
+What the set checks: `assert_connections` and `assert_passwords_of_0_1_23` (`engine-connect`), `the_trino_and_cassandra_drivers_of_v0_1_23_...`
+(`engine-driver-host`); everything else runs over it through `VERSIONS`.
 
 ### v0.1.22 was generated from the 0.1.22 tree, before its tag
 

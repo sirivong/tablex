@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "templates": {
+    "rust": "// {{type_name}} is generated\n#[derive(Debug)]\npub struct {{type_name}} {\n{{#columns}}\n    pub {{name}}: {{type}},\n{{/columns}}\n}\n"
+  }
+}

@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
 
 /// The releases whose records say how the install was accepted (`source`, `previousSource`).
-const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
+const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
 
 /// The MongoDB record of a set: `(version, previous version, previous source)`. The v0.1.18 to v0.1.21 sets hold 0.2.8, a catalog install over
 /// 0.2.0 (a catalog install too); the sets before hold 0.2.0 over a developer-installed 0.1.0.
 fn mongodb_of(version: &str) -> (&'static str, &'static str, InstallSource) {
-    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22") {
+    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22" | "v0.1.23") {
         ("0.2.8", "0.2.0", InstallSource::Catalog)
     } else {
         ("0.2.0", "0.1.0", InstallSource::Developer)
@@ -564,5 +564,43 @@ fn the_drivers_and_the_mcp_tool_of_v0_1_21_are_the_v0_1_20_ones_and_the_marker_n
     let seconds = |dir: &Path, file: &str| fs::read_to_string(dir.join("Drivers/v2").join(file)).unwrap().trim().parse::<i64>().unwrap();
     for file in ["last-update-check", "manifest-generated-at"] {
         assert!(seconds(&base, file) > seconds(&old_base, file), "{file}: moved on");
+    }
+}
+
+/// What the v0.1.23 set holds beside the v0.1.22 one: the Trino and Cassandra drivers 0.1.0 (catalog installs, one URI scheme each; the
+/// ScyllaDB preset runs on the Cassandra driver). The format of a record did not change and the other records and the installed tool are the
+/// v0.1.22 ones; the update-check marker of the app (`last-update-check-app`) says `0.1.23`.
+#[test]
+fn the_trino_and_cassandra_drivers_of_v0_1_23_are_read_as_installed_and_the_rest_is_the_v0_1_22_set() {
+    let (_temp, base, _old) = rig("v0.1.23", |temp| temp.join("tablex"));
+    let store = InstalledDriverStore::new(&base);
+    let records = store.load_all().unwrap();
+    assert_eq!(
+        records.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["cassandra", "db2", "duckdb", "mariadb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "sqlite", "trino"]
+    );
+    for (id, scheme) in [("trino", "trino"), ("cassandra", "cassandra")] {
+        let record = &records[id];
+        assert_eq!((record.version.as_str(), record.previous_version.as_deref(), record.source, record.disabled, record.app_abi_version), ("0.1.0", None, Some(InstallSource::Catalog), false, 2), "{id}");
+        assert_eq!(record.uri_schemes, [scheme], "{id}");
+        assert!(record.path.starts_with(&base) && record.path.is_file(), "{id}");
+    }
+    // The records of the release before are as they were, and a write that touches another record keeps the new ones.
+    let (_old_temp, old_base, _) = rig("v0.1.22", |temp| temp.join("tablex"));
+    let before = InstalledDriverStore::new(&old_base).load_all().unwrap();
+    for (id, old) in &before {
+        let (new, old) = (&records[id], old);
+        assert_eq!((&new.version, &new.previous_version, new.source, new.previous_source, new.disabled, &new.uri_schemes), (&old.version, &old.previous_version, old.source, old.previous_source, old.disabled, &old.uri_schemes), "{id}");
+    }
+    assert!(store.set_disabled("sqlite", false).unwrap());
+    assert!(store.set_disabled("sqlite", true).unwrap());
+    for id in ["trino", "cassandra"] {
+        assert_eq!(store.load_all().unwrap()[id], records[id], "{id}");
+    }
+    let marker = |dir: &Path| fs::read_to_string(dir.join("Drivers/v2/last-update-check-app")).unwrap();
+    assert_eq!((marker(&base).as_str(), marker(&old_base).as_str()), ("0.1.23\n", "0.1.22\n"));
+    let tool = |version: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/compat").join(version).join("tablex/tools/tablex-mcp");
+    for name in ["installed.json", "tablex-mcp"] {
+        assert_eq!(fs::read(tool("v0.1.22").join(name)).unwrap(), fs::read(tool("v0.1.23").join(name)).unwrap(), "{name}");
     }
 }

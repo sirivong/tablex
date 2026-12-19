@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
 /// The data of a release only grows: change no value below once a fixture set holds it, add new
 /// rows (the checks look each expected row up, so a later set may hold more).
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
 
 /// The master key of the fixtures' secrets: made up, used only here (base64 of 32 bytes `0x24`).
 const FIXTURE_KEY: &str = "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=";
@@ -358,6 +358,32 @@ fn secrets_v0_1_21() -> Vec<(SecretKind, String, &'static str)> {
     vec![(SecretKind::Database, FIREBIRD.into(), "example-firebird-password")]
 }
 
+/// What v0.1.23 saves that the releases before did not. Expected in the sets from v0.1.23 on.
+const TRINO: &str = "AAAAAAAA-0000-4000-8000-000000000024";
+const CASSANDRA: &str = "AAAAAAAA-0000-4000-8000-000000000025";
+const SCYLLADB: &str = "AAAAAAAA-0000-4000-8000-000000000026";
+
+/// Connections of v0.1.23: a Trino one (the catalog and the schema are the path, TLS and the CA file are options of the URI, the password
+/// is not in it), a Cassandra one (a list of contact points with their ports, the keyspace as the path, the datacenter and the consistency
+/// level as options, the password is not in the URI) and a ScyllaDB one (the Cassandra kind with the `scylladb` preset, the one key
+/// `preset` of the network settings).
+fn connections_v0_1_23() -> Vec<SavedConnectionRecord> {
+    use engine_connect::preset;
+    vec![
+        record(TRINO, "Lake Trino", "trino://alice@trino.example.com:8443/iceberg/sales?secure=true&ca_cert=%2Fetc%2Fssl%2Fexample-ca.pem", "trino", "#DD00A1", false, "test", "", "{}"),
+        record(CASSANDRA, "Events Cassandra", "cassandra://app@cass1.example.com:9042,cass2.example.com:9043/events?datacenter=dc1&consistency=quorum", "cassandra", "#1287B1", false, "development", "", "{}"),
+        record(SCYLLADB, "Metrics ScyllaDB", "cassandra://scylla@scylla1.example.com:9042/metrics?datacenter=dc2", "cassandra", "", false, "development", "", &preset::write_into("{}", preset::by_id("scylladb"))),
+    ]
+}
+
+/// The passwords of `TRINO` and `CASSANDRA`, under each connection's own account.
+fn secrets_v0_1_23() -> Vec<(SecretKind, String, &'static str)> {
+    vec![
+        (SecretKind::Database, TRINO.into(), "example-trino-password"),
+        (SecretKind::Database, CASSANDRA.into(), "example-cassandra-password"),
+    ]
+}
+
 /// The secrets a set of `version` holds.
 fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     let mut all = secrets();
@@ -375,6 +401,9 @@ fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     }
     if since(version, "v0.1.21") {
         all.extend(secrets_v0_1_21());
+    }
+    if since(version, "v0.1.23") {
+        all.extend(secrets_v0_1_23());
     }
     all
 }
@@ -633,6 +662,8 @@ fn generate_fixture_set() {
     connection::upsert_connections_batch(&connections_v0_1_19()).unwrap();
     // Since v0.1.21: a Firebird connection and the three presets OceanBase, Databend and PGlite.
     connection::upsert_connections_batch(&connections_v0_1_21()).unwrap();
+    // Since v0.1.23: a Trino connection, a Cassandra one with a list of contact points and a ScyllaDB one.
+    connection::upsert_connections_batch(&connections_v0_1_23()).unwrap();
     for (conn, state) in VIEW_STATE {
         view_state::save_state(conn, state).unwrap();
     }
@@ -644,7 +675,7 @@ fn generate_fixture_set() {
         pinned_nodes::pin(&db, conn, node).unwrap();
     }
     let store = secret_store(&db);
-    for (kind, account, value) in secrets_of("v0.1.21") {
+    for (kind, account, value) in secrets_of("v0.1.23") {
         store.write(kind, &account, value).unwrap();
     }
     // Since v0.1.11 (Linux without a keyring): the key in a file of the data dir, chosen once.
@@ -815,6 +846,27 @@ fn assert_connections(version: &str) {
             let record = loaded.iter().find(|record| record.id == id).unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&record.network_settings_json).unwrap(), serde_json::json!({ "preset": preset }), "{version}");
         }
+    }
+    if since(version, "v0.1.23") {
+        for expected in connections_v0_1_23() {
+            assert_eq!(loaded.iter().find(|record| record.id == expected.id), Some(&expected), "{version}: saved connection {}", expected.name);
+            assert!(records::validate_uri(by_id[expected.id.as_str()].kind, &expected.uri).is_ok(), "{version}: {}", expected.uri);
+            assert_eq!(records::sanitized_uri(&expected.uri).unwrap(), expected.uri, "{version}: {}", expected.uri);
+            assert_eq!(records::public_connection_uri(&expected.uri).unwrap(), expected.uri, "{version}: a shared URL keeps the routing options");
+        }
+        // Both are driven, have no password in the URI, and name their endpoint by the first contact point of a list and the catalog or keyspace.
+        let (trino, cassandra, scylla) = (&by_id[TRINO], &by_id[CASSANDRA], &by_id[SCYLLADB]);
+        assert_eq!((trino.kind, trino.disabled, trino.preset.is_none()), (ConnectionKind::Trino, false, true), "{version}");
+        assert_eq!((cassandra.kind, cassandra.disabled, cassandra.preset.is_none()), (ConnectionKind::Cassandra, false, true), "{version}");
+        for uri in [&trino.uri, &cassandra.uri, &scylla.uri] {
+            assert!(!uri.contains("-password") && records::password_option_of_uri(uri).is_none(), "{version}: {uri}");
+        }
+        assert_eq!(engine_connect::profile::endpoint_of(&trino.uri).as_deref(), Some("trino.example.com:8443/iceberg"), "{version}");
+        assert_eq!(engine_connect::profile::endpoint_of(&cassandra.uri).as_deref(), Some("cass1.example.com:9042,cass2.example.com:9043/events"), "{version}");
+        // ScyllaDB is the Cassandra kind and the preset, in the one key `preset` beside which the driver kind stays what an older build drives.
+        assert_eq!((scylla.kind, scylla.preset.map(|found| found.id)), (ConnectionKind::Cassandra, Some("scylladb")), "{version}");
+        let record = loaded.iter().find(|record| record.id == SCYLLADB).unwrap();
+        assert_eq!((record.db_type.as_str(), serde_json::from_str::<serde_json::Value>(&record.network_settings_json).unwrap()), ("cassandra", serde_json::json!({ "preset": "scylladb" })), "{version}");
     }
     // A connection of an earlier release states neither a level nor a production database: Default, and none.
     for older in loaded.iter().filter(|record| record.id != GUARDED) {
@@ -1061,7 +1113,7 @@ fn assert_presets_change_nothing_for_old_connections(version: &str) {
     use engine_connect::preset;
     use engine_connect::tunnel::ssh::SshSettings;
 
-    // The sets before 0.1.16 name no preset; the v0.1.16 one has two connections that do, the v0.1.17 one five more, the v0.1.21 one three.
+    // The sets before 0.1.16 name no preset; the v0.1.16 one has two connections that do, the v0.1.17 one five more, the v0.1.21 one three, the v0.1.23 one ScyllaDB.
     let mut named: Vec<(&str, &str)> = Vec::new();
     if since(version, "v0.1.16") {
         named.extend([(TIDB, "tidb"), (COCKROACH, "cockroachdb")]);
@@ -1071,6 +1123,9 @@ fn assert_presets_change_nothing_for_old_connections(version: &str) {
     }
     if since(version, "v0.1.21") {
         named.extend(PRESETS_V0_1_21.iter().map(|(id, preset, _)| (*id, *preset)));
+    }
+    if since(version, "v0.1.23") {
+        named.push((SCYLLADB, "scylladb"));
     }
     let before = connection::list_connections().unwrap();
     for record in &before {
@@ -1273,6 +1328,26 @@ fn assert_firebird_password_of_0_1_21(version: &str, db: &Path) {
     assert_eq!(store.load(SecretKind::Database, FIREBIRD).unwrap(), None, "{version}");
 }
 
+/// 0.1.23 (Trino, Cassandra): a connection of an earlier release is none; the v0.1.23 set holds two under the ids of `TRINO` and `CASSANDRA`,
+/// whose passwords are rows of `secrets` of the usual kind, never in the URI, and go with the connection's other secrets when they are deleted.
+fn assert_passwords_of_0_1_23(version: &str, db: &Path) {
+    let store = secret_store(db);
+    if !since(version, "v0.1.23") {
+        for id in [TRINO, CASSANDRA, SCYLLADB] {
+            assert!(connection::get_connection(id).unwrap().is_none(), "{version}: no connection {id}");
+            assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+        }
+        return;
+    }
+    for (id, password) in [(TRINO, "example-trino-password"), (CASSANDRA, "example-cassandra-password")] {
+        let saved = SavedConnection::from_record(&connection::get_connection(id).unwrap().unwrap());
+        assert!(records::password_option_of_uri(&saved.uri).is_none(), "{version}: {}", saved.uri);
+        assert_eq!(store.load(SecretKind::Database, id).unwrap().as_deref(), Some(password), "{version}");
+        store.delete_all(id).unwrap();
+        assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+    }
+}
+
 fn check_version(version: &str) {
     let _turn = serial();
     let (_dir, db) = use_fixture(version);
@@ -1319,4 +1394,5 @@ fn check_version(version: &str) {
     assert_redis_deployments_of_0_1_19(version, &db);
     assert_sentinel_password_of_0_1_19(version, &db);
     assert_firebird_password_of_0_1_21(version, &db);
+    assert_passwords_of_0_1_23(version, &db);
 }
