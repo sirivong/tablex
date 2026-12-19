@@ -30,6 +30,8 @@ pub struct PaginationState {
     removed_in_place: Vec<(u64, u64)>,
     /// The server cut the result short: the page on screen is not full, and no later page can be had (see [`Self::set_driver_page_of`]).
     cut_by_server: bool,
+    /// The cut is a guess: the page is empty after one that promised more, which a server's limit and rows removed meanwhile both do.
+    cut_is_a_guess: bool,
 }
 
 impl Default for PaginationState {
@@ -48,6 +50,7 @@ impl PaginationState {
             pending_page: None,
             removed_in_place: Vec::new(),
             cut_by_server: false,
+            cut_is_a_guess: false,
         }
     }
 
@@ -148,6 +151,7 @@ impl PaginationState {
     pub fn set_result_count(&mut self, count: usize) {
         self.commit_page();
         self.cut_by_server = false;
+        self.cut_is_a_guess = false;
         self.exact_total = None;
         self.has_next = count >= self.page_size as usize;
     }
@@ -160,6 +164,7 @@ impl PaginationState {
     ) {
         self.commit_page();
         self.cut_by_server = false;
+        self.cut_is_a_guess = false;
         self.exact_total = total_count.filter(|_| total_is_exact);
         self.has_next = match total_count {
             Some(total) if total_is_exact => {
@@ -182,6 +187,7 @@ impl PaginationState {
         self.exact_total = total_count.filter(|_| total_is_exact);
         self.has_next = truncated;
         self.cut_by_server = false;
+        self.cut_is_a_guess = false;
     }
 
     /// [`Self::set_driver_page`] for a page of `row_count` rows. A driver that says `truncated` for a page that is not full has
@@ -191,10 +197,17 @@ impl PaginationState {
     pub fn set_driver_page_of(&mut self, row_count: usize, total_count: Option<u64>, total_is_exact: bool, truncated: bool) {
         self.set_driver_page(total_count, total_is_exact, truncated);
         // An empty page after one that promised more: the server's reply ended where its limit did (the page before was the whole of it).
-        if (truncated && (row_count as i64) < self.page_size) || (row_count == 0 && self.page > 0) {
+        let short = truncated && (row_count as i64) < self.page_size;
+        if short || (row_count == 0 && self.page > 0) {
             self.has_next = false;
             self.cut_by_server = true;
+            self.cut_is_a_guess = !short;
         }
+    }
+
+    /// The cut of [`Self::cut_by_server`] is only a guess (an empty page: another session may have removed the rows).
+    pub fn cut_is_a_guess(&self) -> bool {
+        self.cut_is_a_guess
     }
 
     pub fn cut_by_server(&self) -> bool {
@@ -226,6 +239,7 @@ impl PaginationState {
 
     pub fn reset(&mut self) {
         self.cut_by_server = false;
+        self.cut_is_a_guess = false;
         self.page = 0;
         self.pending_page = None;
         self.removed_in_place.clear();
@@ -683,6 +697,12 @@ mod tests {
         pagination.begin_page(1);
         pagination.set_driver_page_of(0, None, false, false);
         assert!(!pagination.has_next() && pagination.cut_by_server() && pagination.page() == 1);
+        // An empty page cannot tell a limit from rows removed meanwhile; a short truncated page can.
+        assert!(pagination.cut_is_a_guess());
+        pagination.set_driver_page_of(50, None, false, true);
+        assert!(pagination.cut_by_server() && !pagination.cut_is_a_guess());
+        pagination.reset();
+        assert!(!pagination.cut_by_server() && !pagination.cut_is_a_guess());
     }
 
     #[test]

@@ -610,7 +610,7 @@ impl AppRoot {
             }));
 
         let summary = if pagination.cut_by_server() {
-            cut_text(self.grid(tab_id).loaded_row_count(), last_query_ms)
+            cut_text(self.grid(tab_id).loaded_row_count(), last_query_ms, pagination.cut_is_a_guess())
         } else {
             fetched_text(self.grid(tab_id).loaded_row_count(), pagination.has_next(), last_query_ms)
         };
@@ -1375,8 +1375,8 @@ fn fetched_text(rows: usize, more: bool, milliseconds: Option<u64>) -> String {
 }
 
 /// What the status row says of a result the server cut short: the rows that came, and that more exist.
-fn cut_text(rows: usize, milliseconds: Option<u64>) -> String {
-    let count = t!("grid.fetched_cut", count = rows).into_owned();
+fn cut_text(rows: usize, milliseconds: Option<u64>, guess: bool) -> String {
+    let count = if guess { t!("grid.fetched_cut_maybe", count = rows) } else { t!("grid.fetched_cut", count = rows) }.into_owned();
     match milliseconds {
         Some(milliseconds) => format!("{count} \u{b7} {milliseconds} ms"),
         None => count,
@@ -1472,8 +1472,15 @@ mod fit_tests {
 
 #[cfg(test)]
 mod status_text_tests {
-    use super::{fetched_text, selection_text};
+    use super::{cut_text, fetched_text, selection_text};
     use crate::i18n::{self, Locale};
+
+    #[test]
+    fn a_cut_that_is_only_a_guess_does_not_claim_the_server_limit() {
+        assert_eq!(cut_text(3, None, false), "3 rows fetched, cut at the server's limit");
+        let guess = cut_text(3, Some(5), true);
+        assert!(guess.starts_with("3 rows fetched, and no more came") && guess.contains("or rows were removed") && guess.ends_with("5 ms"), "{guess}");
+    }
 
     #[test]
     fn the_fetched_count_says_what_it_counts_and_the_time_what_it_is() {
