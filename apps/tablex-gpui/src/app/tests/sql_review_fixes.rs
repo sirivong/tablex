@@ -82,6 +82,26 @@ fn paging_without_an_executed_statement_is_a_no_op(cx: &mut TestAppContext) {
     assert_eq!(rig.paging(), (0, true));
 }
 
+/// An empty page after one that promised more (another session deleted the rows meanwhile) is no cut at "the server's limit": only a
+/// search server can cap a reply, and the footer of any other engine says nothing of the kind.
+#[gpui::test]
+fn an_empty_next_page_of_a_sql_engine_is_not_blamed_on_a_server_limit(cx: &mut TestAppContext) {
+    let db = SqliteDb::new(ITEMS_SEED);
+    let mut rig = SqlRig::sqlite(cx, &db);
+    rig.set_page_size(4);
+    rig.run("SELECT id FROM items ORDER BY id");
+    rig.wait_not_running("page 1");
+    assert_eq!(rig.paging(), (0, true));
+    db.sql("DELETE FROM items WHERE id = 5");
+    rig.next_page();
+    rig.wait_not_running("the empty page");
+    assert_eq!(rig.rows(), 0);
+    let tab = rig.tab;
+    let cut = rig.app.read_with(rig.visual, |this, _| this.workspace.runtime(tab).unwrap().pagination.cut_by_server());
+    assert!(!cut, "no cap on this engine");
+    assert_eq!(rig.paging(), (1, false));
+}
+
 // --- finding 4: refusal / withdrawal leaves the page on screen alone ---------
 
 #[gpui::test]
