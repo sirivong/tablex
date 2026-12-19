@@ -87,6 +87,7 @@ pub(in crate::app) enum StaticAction {
     NextTabGroup,
     PreviousTabGroup,
     About,
+    Sponsor,
     CheckForUpdates,
     ResetSavedPasswords,
     LockNow,
@@ -95,7 +96,7 @@ pub(in crate::app) enum StaticAction {
 }
 
 impl StaticAction {
-    pub(super) const ALL: [Self; 90] = [
+    pub(super) const ALL: [Self; 91] = [
         Self::NewQuery,
         Self::NewConnection,
         Self::SaveQuery,
@@ -181,6 +182,7 @@ impl StaticAction {
         Self::NextTabGroup,
         Self::PreviousTabGroup,
         Self::About,
+        Self::Sponsor,
         Self::CheckForUpdates,
         Self::ResetSavedPasswords,
         Self::LockNow,
@@ -268,6 +270,7 @@ impl StaticAction {
             Self::NextTabGroup => rust_i18n::t!("command_palette.next_tab_group.title", locale = locale),
             Self::PreviousTabGroup => rust_i18n::t!("command_palette.previous_tab_group.title", locale = locale),
             Self::About => rust_i18n::t!("command_palette.about.title", locale = locale),
+            Self::Sponsor => rust_i18n::t!("command_palette.sponsor.title", locale = locale),
             Self::CheckForUpdates => rust_i18n::t!("command_palette.check_for_updates.title", locale = locale),
             Self::ResetSavedPasswords => rust_i18n::t!("command_palette.reset_saved_passwords.title", locale = locale),
             Self::LockNow => rust_i18n::t!("command_palette.lock_now.title", locale = locale),
@@ -381,6 +384,7 @@ impl StaticAction {
             Self::NextTabGroup => rust_i18n::t!("command_palette.next_tab_group.detail", locale = locale),
             Self::PreviousTabGroup => rust_i18n::t!("command_palette.previous_tab_group.detail", locale = locale),
             Self::About => rust_i18n::t!("command_palette.about.detail", locale = locale),
+            Self::Sponsor => rust_i18n::t!("command_palette.sponsor.detail", locale = locale),
             Self::CheckForUpdates => rust_i18n::t!("command_palette.check_for_updates.detail", locale = locale),
             Self::ResetSavedPasswords => rust_i18n::t!("command_palette.reset_saved_passwords.detail", locale = locale),
             Self::LockNow => rust_i18n::t!("command_palette.lock_now.detail", locale = locale),
@@ -464,6 +468,7 @@ impl StaticAction {
             Self::NextTabGroup => "switch connection chip cycle",
             Self::PreviousTabGroup => "switch connection chip cycle back",
             Self::About => "version info help",
+            Self::Sponsor => "donate support fund github sponsors free open source help",
             Self::CheckForUpdates => "update upgrade new version release download latest",
             Self::ResetSavedPasswords => "master key keychain credentials forget clear delete secrets passwords ssh passphrase ai key unreadable",
             Self::LockNow => "master password lock vault secure saved passwords forget key memory",
@@ -537,6 +542,7 @@ impl StaticAction {
             Self::NextTabGroup => "icons/chevrons-up-down.svg",
             Self::PreviousTabGroup => "icons/chevrons-up-down.svg",
             Self::About => "icons/info.svg",
+            Self::Sponsor => "icons/link.svg",
             Self::CheckForUpdates => "icons/refresh-cw.svg",
             Self::ResetSavedPasswords => "icons/key-round.svg",
             Self::LockNow | Self::UnlockNow => "icons/key-round.svg",
@@ -662,6 +668,7 @@ impl StaticAction {
             Self::NextTabGroup => app.step_tab_group(1, cx),
             Self::PreviousTabGroup => app.step_tab_group(-1, cx),
             Self::About => app.open_about(window, cx),
+            Self::Sponsor => cx.open_url(crate::app::welcome::SPONSOR_URL),
             Self::CheckForUpdates => app.check_for_updates(cx),
             Self::ResetSavedPasswords => app.confirm_reset_saved_passwords(window, cx),
             Self::LockNow => app.lock_vault_now(window, cx),

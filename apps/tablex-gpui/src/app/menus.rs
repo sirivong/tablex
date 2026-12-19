@@ -22,6 +22,7 @@ gpui::actions!(
     tablex_menu,
     [
         About,
+        OpenSponsorPage,
         CheckForUpdates,
         Quit,
         Hide,
@@ -141,6 +142,9 @@ fn register_actions(cx: &mut App) {
     on_app_root::<About>(cx, |app, window, cx| {
         StaticAction::About.run(app, window, cx)
     });
+    on_app_root::<OpenSponsorPage>(cx, |app, window, cx| {
+        StaticAction::Sponsor.run(app, window, cx)
+    });
     on_app_root::<CheckForUpdates>(cx, |app, window, cx| {
         StaticAction::CheckForUpdates.run(app, window, cx)
     });
@@ -246,8 +250,24 @@ pub(super) fn build() -> Vec<Menu> {
             MenuItem::action(t!("menu.minimize"), Minimize),
             MenuItem::action(t!("menu.zoom"), Zoom),
         ]),
-        Menu::new(t!("menu.help")).items([MenuItem::action(t!("menu.command_palette"), OpenCommandPalette)]),
+        Menu::new(t!("menu.help")).items([
+            MenuItem::action(t!("menu.command_palette"), OpenCommandPalette),
+            MenuItem::action(t!("menu.sponsor"), OpenSponsorPage),
+        ]),
     ]
+}
+
+/// The "Sponsor tablex" link button, which opens the sponsor page.
+pub(super) fn sponsor_link(id: &'static str) -> gpui_component::button::Button {
+    use gpui_component::button::{Button, ButtonVariants as _};
+    use gpui::InteractiveElement as _;
+    use gpui_component::Sizable as _;
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .label(t!("menu.sponsor_button"))
+        .link()
+        .small()
+        .on_click(|_, _, cx| cx.open_url(super::welcome::SPONSOR_URL))
 }
 
 impl AppRoot {
@@ -255,9 +275,19 @@ impl AppRoot {
         use gpui::ParentElement as _;
         use gpui_component::WindowExt as _;
         window.open_alert_dialog(cx, |dialog, _, _| {
+            use gpui::Styled as _;
             dialog
                 .title(t!("menu.about", name = APP_NAME).into_owned())
                 .child(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")))
+                .child(
+                    gpui::div()
+                        .mt_2()
+                        .text_sm()
+                        .text_color(crate::theme::text_muted())
+                        .child(t!("menu.sponsor_text")),
+                )
+                // In a flex row the link keeps its label's width and stays left, under the text.
+                .child(gpui::div().flex().child(sponsor_link("about-sponsor")))
         });
     }
 }
@@ -327,7 +357,7 @@ mod tests {
             ]
         );
         assert_eq!(names(&menus[4]), ["Minimize", "Zoom"]);
-        assert_eq!(names(&menus[5]), ["Command Palette"]);
+        assert_eq!(names(&menus[5]), ["Command Palette", "Sponsor tablex…"]);
     }
 
     #[test]
@@ -355,6 +385,7 @@ mod tests {
             action_of(0, "Driver Manager…"),
             "tablex_menu::DriverManager"
         );
+        assert_eq!(action_of(5, "Sponsor tablex…"), "tablex_menu::OpenSponsorPage");
         assert_eq!(action_of(0, "Quit tablex"), "tablex_menu::Quit");
         assert_eq!(action_of(1, "Close Tab"), "tablex::CloseActiveTab");
         assert_eq!(action_of(3, "Error Log"), "tablex::ToggleErrorLog");

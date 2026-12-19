@@ -68,6 +68,17 @@ fn toggle_setting(visual: &mut gpui::VisualTestContext, id: &str) {
 }
 
 #[gpui::test]
+fn the_about_page_has_a_sponsor_link(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = settings_app(cx);
+    open_settings_page(&app, visual);
+    settings_nav(visual, "about");
+    assert!(rendered(visual, "settings-about".into()));
+    click(visual, "settings-about-sponsor".into());
+    assert_eq!(visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
+}
+
+#[gpui::test]
 fn settings_open_from_the_gear_the_shortcut_and_the_palette(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     let (app, visual) = settings_app(cx);
