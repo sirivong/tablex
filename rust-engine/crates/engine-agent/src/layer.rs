@@ -2991,12 +2991,14 @@ impl ToolLayer {
         let (slot, _pinned) = self.session_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::ExplainQuery)?;
         Self::require_locked_file_access(&slot, ToolName::ExplainQuery)?;
-        if matches!(slot.info.kind, ConnectionKind::Mssql | ConnectionKind::Db2 | ConnectionKind::Firebird) {
+        if matches!(slot.info.kind, ConnectionKind::Mssql | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Elasticsearch) {
             return Err(AgentError::Unsupported(format!(
                 "explain_query is not available on {} connections: {}",
                 slot.info.kind.display_name(),
                 if slot.info.kind == ConnectionKind::Mssql {
                     "the server shows a plan only through SET SHOWPLAN, which is session state an agent may not set"
+                } else if slot.info.kind == ConnectionKind::Elasticsearch {
+                    "the server has no plan statement: `POST _sql/translate` answers the Query DSL a statement becomes, and a search's `profile` is a timing tree of Lucene queries"
                 } else if slot.info.kind == ConnectionKind::Firebird {
                     "the server has no plan statement: the plan comes from the driver's describe call, which no agent tool makes yet"
                 } else {

@@ -413,4 +413,6 @@ fn elasticsearch_judges_a_console_request_by_its_path_and_has_no_script_or_sessi
     for tool in ["list_processes", "server_stats", "begin_transaction"] {
         assert!(layer.call(tool, json!({"connection_id": "es"})).is_error(), "{tool}");
     }
+    let explain = layer.call("explain_query", query("es", "SELECT * FROM shop"));
+    assert_eq!(code(&explain), "agent.unsupported", "{}", message(&explain));
 }
