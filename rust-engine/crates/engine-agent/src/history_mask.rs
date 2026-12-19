@@ -1,7 +1,8 @@
 //! Password literals of a statement, hidden before the statement is kept in the query history
 //! (the history is plain text in the app database and is shown, searched and copied): Redis `AUTH`
 //! and `CONFIG SET requirepass`, `ACL SETUSER` password rules, MongoDB `createUser` / `updateUser` `pwd`, and the SQL account
-//! statements (`CREATE|ALTER USER|ROLE|LOGIN ... PASSWORD '..'`, `IDENTIFIED BY '..'`, `SET PASSWORD`).
+//! statements (`CREATE|ALTER USER|ROLE|LOGIN ... PASSWORD '..'`, `IDENTIFIED BY '..'`, `SET PASSWORD`), and the
+//! password and API key strings in the JSON body of an Elasticsearch or OpenSearch console request.
 //! The statement stays readable and runnable-looking: the literal becomes `'***'`.
 
 use engine_driver_kit::sql::{tokens, SqlLexOptions, SqlToken, SqlTokenKind};
@@ -11,7 +12,9 @@ use std::borrow::Cow;
 const MASK: &str = "***";
 
 /// Words that make a statement worth scanning (lowercase): the others cannot carry a password.
-const HINTS: [&str; 9] = ["password", "identified", "auth", "requirepass", "masterauth", "pwd", "createuser", "updateuser", "setuser"];
+/// A JSON escape can spell any of them (`"pass\u0077ord"`), so it is one too.
+const HINTS: [&str; 12] =
+    ["password", "identified", "auth", "requirepass", "masterauth", "pwd", "createuser", "updateuser", "setuser", "api_key", "hash", "\\u"];
 
 /// `statement` with every password literal it carries hidden; the text itself when it has none.
 pub fn mask_statement(statement: &str) -> Cow<'_, str> {
@@ -24,6 +27,9 @@ pub fn mask_statement(statement: &str) -> Cow<'_, str> {
         text = masked;
     }
     if let Some(masked) = mask_sql(&text) {
+        text = masked;
+    }
+    if let Some(masked) = mask_search(&text) {
         text = masked;
     }
     if text == statement {
@@ -245,6 +251,56 @@ fn mask_sql(statement: &str) -> Option<String> {
     (!ranges.is_empty()).then(|| replace_ranges(statement, &ranges, |_| format!("'{MASK}'")))
 }
 
+// ---- Elasticsearch and OpenSearch ----------------------------------------------------------------
+
+/// The content of every string value of a member named `*password*` or `api_key` (and `hash`, in a request to the security
+/// plugin) in the body of a console request (`PUT _security/user/bob {"password": "..."}`, `_bulk` lines too). The member name is
+/// read as JSON, so an escape in it does not hide it.
+fn mask_search(statement: &str) -> Option<String> {
+    if !crate::elasticsearch::is_console(statement) {
+        return None;
+    }
+    let bytes = statement.as_bytes();
+    // The text of a string literal that starts at `at` (`"`): the end of its content, or `None` when it never closes.
+    let close = |at: usize| -> Option<usize> {
+        let mut end = at + 1;
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        (end < bytes.len()).then_some(end)
+    };
+    let skip_space = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let security = statement.lines().next().is_some_and(|line| line.to_ascii_lowercase().contains("security"));
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    while let Some(open) = statement[at..].find('"').map(|found| at + found) {
+        let Some(end) = close(open) else { break };
+        at = end + 1;
+        let colon = skip_space(at);
+        if bytes.get(colon) != Some(&b':') {
+            continue;
+        }
+        let Ok(key) = serde_json::from_str::<String>(&statement[open..=end]) else { continue };
+        let key = key.to_ascii_lowercase();
+        if !(key.contains("password") || key == "api_key" || (security && key == "hash")) {
+            continue;
+        }
+        let value = skip_space(colon + 1);
+        if bytes.get(value) == Some(&b'"') {
+            if let Some(end) = close(value) {
+                ranges.push(value + 1..end);
+                at = end + 1;
+            }
+        }
+    }
+    (!ranges.is_empty()).then(|| replace_ranges(statement, &ranges, |_| MASK.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +359,34 @@ mod tests {
             ("SELECT * FROM users WHERE password = 'x' ORDER BY 'a'", "SELECT * FROM users WHERE password = 'x' ORDER BY 'a'"),
         ] {
             assert_eq!(masked(statement), expected);
+        }
+    }
+
+    #[test]
+    fn elasticsearch_console_passwords_and_api_keys_are_hidden() {
+        for (statement, expected) in [
+            ("PUT _security/user/bob {\"password\":\"hunter2\",\"roles\":[\"a\"]}", "PUT _security/user/bob {\"password\":\"***\",\"roles\":[\"a\"]}"),
+            ("POST _security/user/bob/_password\n{ \"password\" : \"hun\\\"ter2\" }", "POST _security/user/bob/_password\n{ \"password\" : \"***\" }"),
+            ("PUT _plugins/_security/api/internalusers/bob {\"hash\":\"$2y$12$abc\",\"password\":\"x\"}", "PUT _plugins/_security/api/internalusers/bob {\"hash\":\"***\",\"password\":\"***\"}"),
+            ("PUT _plugins/_security/api/account {\"current_password\":\"a\",\"password\":\"b\"}", "PUT _plugins/_security/api/account {\"current_password\":\"***\",\"password\":\"***\"}"),
+            ("PUT _security/user/bob {\"password_hash\":\"$2a$10$x\"}", "PUT _security/user/bob {\"password_hash\":\"***\"}"),
+            ("PUT _snapshot/r {\"settings\":{\"api_key\":\"k\",\"bucket\":\"b\"}}", "PUT _snapshot/r {\"settings\":{\"api_key\":\"***\",\"bucket\":\"b\"}}"),
+            // A key written with an escape is the same key.
+            ("PUT _security/user/bob {\"pass\\u0077ord\":\"hunter2\"}", "PUT _security/user/bob {\"pass\\u0077ord\":\"***\"}"),
+            ("POST _bulk\n{\"index\":{}}\n{\"password\":\"x\"}", "POST _bulk\n{\"index\":{}}\n{\"password\":\"***\"}"),
+        ] {
+            assert_eq!(masked(statement), expected);
+        }
+        // A request that has none, a `hash` outside the security plugin, a value that is no string, a value that is a key's name,
+        // and text that is no console request stay.
+        for statement in [
+            "GET idx/_search {\"query\":{\"term\":{\"user\":\"password\"}}}",
+            "POST idx/_doc {\"hash\":\"abc\"}",
+            "POST idx/_doc {\"password\":null}",
+            "SELECT '{\"password\":\"x\"}'",
+            "db.t.insertOne({\"password\": \"x\"})",
+        ] {
+            assert_eq!(masked(statement), statement);
         }
     }
 }
