@@ -142,14 +142,16 @@ fn identifier(sql: &str, token: &SqlToken) -> Option<String> {
 pub(crate) fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>, targets: &mut Targets) {
     // A console request names the indices it writes to in its path and its body; a pattern, date math or an unreadable body names
     // an unknown one.
-    if kind == ConnectionKind::Elasticsearch && crate::elasticsearch::is_console(sql) {
+    if kind == ConnectionKind::Elasticsearch {
         match crate::elasticsearch::Request::parse(sql) {
-            Ok(request) => {
+            Ok(request) if crate::elasticsearch::is_console(sql) => {
                 let (names, unknown) = request.targets();
                 targets.unknown |= unknown;
                 names.into_iter().for_each(|name| targets.add(Some(name)));
             }
-            Err(_) => targets.unknown = true,
+            // A SQL write (OpenSearch's `DELETE FROM idx`, off by default) names its index with one part, which is no database:
+            // the target is not told.
+            _ => targets.unknown = true,
         }
         return;
     }
@@ -316,9 +318,28 @@ mod tests {
             assert!(es(cluster, text), "{text}");
         }
         // Only the cluster-only APIs name no index.
-        for text in ["PUT _index_template/t {}", "PUT _ingest/pipeline/p {}", "PUT _snapshot/r {}", "PUT _security/user/x {}", "POST other/_doc {}"] {
+        for text in ["PUT _scripts/s {}", "PUT _snapshot/r {}", "PUT _security/user/x {}", "PUT _cluster/settings {}", "POST other/_doc {}"] {
             assert!(!es(cluster, text), "{text}");
         }
+        // What the parameters, the body or a pipeline move: the target is not told, so it counts as production.
+        for text in [
+            "POST _bulk?index=shop\n{\"index\":{}}\n{\"a\":1}",
+            "PUT other/_alias/a {\"index\":\"shop\"}",
+            "PUT ,/_settings {\"index.number_of_replicas\":0}",
+            "POST ,/_update_by_query {\"query\":{\"term\":{\"a\":1}}}",
+            "PUT _ingest/pipeline/p {\"processors\":[]}",
+            "POST other/_doc?pipeline=p {}",
+            "PUT other {\"aliases\":{\"shop\":{}}}",
+            "PUT _index_template/t {\"index_patterns\":[\"shop*\"]}",
+            "POST _cluster/reroute {}",
+            "POST _snapshot/r/s/_restore {\"indices\":[]}",
+            "POST _reindex {\"source\":{\"index\":\"a\"},\"dest\":{\"index\":\"b\"},\"script\":{\"source\":\"ctx._index='shop'\"}}",
+            "DELETE FROM shop WHERE a = 1",
+            "DELETE FROM other",
+        ] {
+            assert!(es(cluster, text), "{text}");
+        }
+        assert!(!es(cluster, "PUT _index_template/t {\"index_patterns\":[\"logs\"]}"));
         // The cluster itself, when it is the listed database.
         assert!(es(Some("shop"), "POST other/_doc {}"));
         assert!(es(None, "POST other/_doc {}"), "no database to tell");
