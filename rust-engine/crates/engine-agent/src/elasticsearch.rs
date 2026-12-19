@@ -215,13 +215,10 @@ impl Request {
     /// server such as `idx/type/_delete_by_query`, a segment holding a `/`, an API the agent does not know) is not plain: what it
     /// cannot read for certain it does not call plain.
     fn shape(&self) -> Option<Shape> {
-        if self.segments.iter().any(|segment| segment.contains('/')) {
-            return None;
-        }
         let (scoped, rest) = self.split();
         // The last segment is an id or a name; one that starts with `_` is an API (`idx/_doc/_bulk` is a bulk on a 7.x server).
         let named = |name: &&str| !name.starts_with('_');
-        Some(match (scoped.is_some(), rest.as_slice()) {
+        let shape = match (scoped.is_some(), rest.as_slice()) {
             (true, []) => Shape::Index,
             (true, ["_doc"]) => Shape::Doc,
             (true, ["_doc" | "_create", id]) if named(id) => Shape::Doc,
@@ -234,7 +231,11 @@ impl Request {
             (false, ["_index_template" | "_template" | "_component_template", id]) if named(id) => Shape::Template,
             (false, ["_ingest", "pipeline", id]) if named(id) => Shape::Pipeline,
             _ => return None,
-        })
+        };
+        // An encoded `/` is part of a document id (`a%2Fb`), and of nothing else: in an index or an API segment it would move the write.
+        let id_at = matches!(shape, Shape::Doc | Shape::DocUpdate).then(|| self.segments.len() - 1).filter(|_| !rest.is_empty());
+        let slash = self.segments.iter().enumerate().any(|(at, segment)| segment.contains('/') && Some(at) != id_at);
+        (!slash).then_some(shape)
     }
 
     /// Whether every query parameter is one `shape` takes without changing its target or its effect, and none is repeated (the
@@ -290,6 +291,12 @@ impl Request {
         if self.named().0.iter().any(|expression| expression.split(',').any(is_system)) {
             return Some(SYSTEM_INDEX.into());
         }
+        if self.broad_expression() {
+            return Some("its index expression is a pattern, `_all` or has an empty element: it writes to many indices at once".into());
+        }
+        if let Some(reason) = self.body_danger() {
+            return Some(reason.into());
+        }
         if api == "_bulk" {
             let Some(actions) = self.bulk_actions() else {
                 return Some("its _bulk body cannot be read to the end, so what it deletes cannot be told".into());
@@ -317,15 +324,8 @@ impl Request {
             "_close" | "_shrink" | "_split" | "_clone" | "_reindex" | "_rollover" | "_freeze" | "_unfreeze" => {
                 return Some(format!("{api} closes, copies or replaces indices"))
             }
-            "_aliases" if scoped.is_none() => {
-                // The action names are read from the parsed JSON: `"\u0072emove_index"` is `remove_index` to the server.
-                let removes = self.json().and_then(|body| {
-                    let actions = body.get("actions")?.as_array()?;
-                    Some(actions.iter().any(|action| action.as_object().is_none_or(|map| map.contains_key("remove_index"))))
-                });
-                if removes != Some(false) {
-                    return Some("its actions cannot be read, or remove_index deletes an index".into());
-                }
+            "_aliases" if scoped.is_none() && self.alias_actions_danger() != Some(false) => {
+                return Some("its actions cannot be read, or they remove an index or an alias that the request does not add again".into());
             }
             _ => {}
         }
@@ -354,6 +354,86 @@ impl Request {
             return Some("its path or its parameters are not those of a plain write the agent knows, so what it changes cannot be told".into());
         }
         None
+    }
+
+    /// Whether an index expression of the request (the path's, a `_bulk` action's `_index`) is a pattern, `_all` or has an empty element
+    /// (`,` is every index): a write to many indices at once, system ones among them.
+    fn broad_expression(&self) -> bool {
+        let (scoped, _) = self.split();
+        let mut expressions: Vec<String> = scoped.map(str::to_owned).into_iter().collect();
+        if self.shape() == Some(Shape::Bulk) {
+            for action in self.bulk_actions().unwrap_or_default() {
+                if let Some(Value::String(index)) = action.meta.get("_index") {
+                    expressions.push(index.clone());
+                }
+            }
+        }
+        expressions.iter().flat_map(|expression| expression.split(',')).map(str::trim).any(|part| part.is_empty() || part == "_all" || part.contains(['*', '?']))
+    }
+
+    /// Whether the body of a plain shape sets an ingest pipeline (`pipeline`, `default_pipeline`, `final_pipeline`; `_none` unsets one): a
+    /// pipeline can send what passes through it to any index, and the agent does not read processors.
+    fn sets_pipeline(&self) -> bool {
+        let (_, rest) = self.split();
+        let Some(shape) = self.shape() else { return false };
+        match (shape, self.body_map()) {
+            (Shape::Index, Ok(Some(body))) => body.get("settings").is_some_and(pipeline_set),
+            (Shape::Admin, Ok(Some(body))) => rest.first() == Some(&"_settings") && pipeline_set(&Value::Object(body)),
+            (Shape::Template, Ok(Some(body))) => [body.get("settings"), body.get("template").and_then(|template| template.get("settings"))].into_iter().flatten().any(pipeline_set),
+            (Shape::Bulk, _) => self.bulk_actions().unwrap_or_default().iter().any(|action| pipeline_set(&action.meta)),
+            _ => false,
+        }
+    }
+
+    /// Why the body of a plain shape makes the request dangerous, beyond what the path and the query say.
+    fn body_danger(&self) -> Option<&'static str> {
+        match self.shape()? {
+            Shape::Pipeline => Some("an ingest pipeline can send the documents that pass through it to any index, which the agent cannot read from its processors"),
+            Shape::PathAlias if !self.alias_body_plain() => Some("the body of this alias request holds a field the agent does not read: a nested index can replace the path's"),
+            _ if self.sets_pipeline() => Some("it sets an ingest pipeline, which can send documents to any index"),
+            _ => None,
+        }
+    }
+
+    /// Whether the body of `PUT idx/_alias/name` holds, outside `filter`, only scalars (and lists of names under `index` and `alias`):
+    /// the server replaces the path's index and alias by the ones the body names, wherever it names them.
+    fn alias_body_plain(&self) -> bool {
+        let Ok(body) = self.body_map() else { return false };
+        body.is_none_or(|body| {
+            body.iter().all(|(key, value)| match key.as_str() {
+                "filter" => true,
+                "index" | "alias" => expressions(Some(value)).is_some(),
+                "routing" | "index_routing" | "search_routing" | "is_write_index" => !value.is_object() && !value.is_array(),
+                _ => false,
+            })
+        })
+    }
+
+    /// For the actions of `POST _aliases`: `Some(true)` when one removes an index, an alias with a wildcard, or an alias the same request
+    /// does not add again (a swap is plain); `None` when they cannot be read.
+    fn alias_actions_danger(&self) -> Option<bool> {
+        let body = self.json()?;
+        let actions = body.get("actions")?.as_array()?;
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        let mut broad = false;
+        for action in actions {
+            let map = action.as_object()?;
+            for (kind, meta) in map {
+                let meta = meta.as_object()?;
+                let aliases = ["alias", "aliases"].iter().filter_map(|key| meta.get(*key)).map(|value| expressions(Some(value))).collect::<Option<Vec<_>>>()?.concat();
+                let indices = ["index", "indices"].iter().filter_map(|key| meta.get(*key)).map(|value| expressions(Some(value))).collect::<Option<Vec<_>>>()?.concat();
+                match kind.as_str() {
+                    "add" => added.extend(aliases),
+                    "remove" => {
+                        broad |= aliases.is_empty() || aliases.iter().chain(&indices).flat_map(|name| name.split(',')).any(|part| part.trim().is_empty() || part.trim() == "_all" || part.contains(['*', '?']));
+                        removed.extend(aliases);
+                    }
+                    "remove_index" => return Some(true),
+                    _ => return None,
+                }
+            }
+        }
+        Some(broad || removed.iter().any(|alias| !added.contains(alias)))
     }
 
     /// The request changes documents only (a write that is not a change of the structure).
@@ -393,18 +473,7 @@ impl Request {
         match shape {
             // A document is data.
             Shape::Doc => {}
-            Shape::Index => match &body {
-                Ok(Some(body)) => {
-                    *readable &= body.keys().all(|key| matches!(key.as_str(), "settings" | "mappings" | "aliases")) && !has_pipeline_key(&Value::Object(body.clone()));
-                    match body.get("aliases") {
-                        None => {}
-                        Some(Value::Object(aliases)) => names.extend(aliases.keys().cloned()),
-                        Some(_) => *readable = false,
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => *readable = false,
-            },
+            Shape::Index => self.index_body(&[], names, readable),
             Shape::DocUpdate => match &body {
                 Ok(body) => *readable &= !body.as_ref().is_some_and(|body| body.contains_key("script")),
                 Err(()) => *readable = false,
@@ -414,9 +483,10 @@ impl Request {
                 Err(()) => *readable = false,
             },
             Shape::Admin => {
-                if matches!(rest.first(), Some(&("_mapping" | "_mappings" | "_settings"))) {
+                // The body of `_settings` is settings; the field names of a mapping are data, whatever they are called.
+                if rest.first() == Some(&"_settings") {
                     match &body {
-                        Ok(body) => *readable &= !body.as_ref().is_some_and(|body| has_pipeline_key(&Value::Object(body.clone()))),
+                        Ok(body) => *readable &= !body.as_ref().is_some_and(|body| pipeline_set(&Value::Object(body.clone()))),
                         Err(()) => *readable = false,
                     }
                 }
@@ -439,20 +509,11 @@ impl Request {
             // The path names the alias, and the body may replace both it and the index.
             Shape::PathAlias => {
                 names.extend(rest.get(1).map(|name| (*name).to_owned()));
-                match &body {
-                    Ok(Some(body)) => {
-                        *readable &= body.keys().all(|key| matches!(key.as_str(), "index" | "alias" | "filter" | "routing" | "index_routing" | "search_routing" | "is_write_index"));
-                        for key in ["index", "alias"] {
-                            if body.contains_key(key) {
-                                match expressions(body.get(key)) {
-                                    Some(found) => names.extend(found),
-                                    None => *readable = false,
-                                }
-                            }
-                        }
+                *readable &= self.alias_body_plain();
+                if let Ok(Some(body)) = &body {
+                    for key in ["index", "alias"] {
+                        names.extend(expressions(body.get(key)).unwrap_or_default());
                     }
-                    Ok(None) => {}
-                    Err(()) => *readable = false,
                 }
             }
             Shape::Aliases => {
@@ -489,7 +550,7 @@ impl Request {
             // The patterns of a template are the indices it will apply to, and its aliases and pipelines reach further.
             Shape::Template => match self.json().filter(Value::is_object) {
                 Some(body) => {
-                    *readable &= !has_pipeline_key(&body);
+                    *readable &= !self.sets_pipeline();
                     if rest.first() != Some(&"_component_template") {
                         match expressions(body.get("index_patterns")) {
                             Some(found) => names.extend(found),
@@ -510,14 +571,36 @@ impl Request {
         }
     }
 
+    /// The body of an index (`PUT idx`, and the new index of a rollover, a clone, a shrink and a split): `settings`, `mappings` and
+    /// `aliases` (and the `extra` keys); the aliases it makes are names, and a pipeline set in its settings is unreadable.
+    fn index_body(&self, extra: &[&str], names: &mut Vec<String>, readable: &mut bool) {
+        match self.body_map() {
+            Ok(Some(body)) => {
+                *readable &= body.keys().all(|key| matches!(key.as_str(), "settings" | "mappings" | "aliases") || extra.contains(&key.as_str()));
+                *readable &= !body.get("settings").is_some_and(pipeline_set);
+                match body.get("aliases") {
+                    None => {}
+                    Some(Value::Object(aliases)) => names.extend(aliases.keys().cloned()),
+                    Some(_) => *readable = false,
+                }
+            }
+            Ok(None) => {}
+            Err(()) => *readable = false,
+        }
+    }
+
     /// The part of [`Self::named`] for the APIs that are no plain write: the ones whose body or path names more indices, and the
     /// short list of cluster-only ones that name none.
     fn name_other(&self, rest: &[&str], scoped: bool, names: &mut Vec<String>, readable: &mut bool) {
         let named = |name: &&str| !name.starts_with('_');
         match (scoped, rest) {
-            (true, ["_close" | "_rollover" | "_delete_by_query"]) => {}
-            // The new index of a clone, a shrink, a split or a rollover.
-            (true, ["_clone" | "_shrink" | "_split" | "_rollover", target]) if named(target) => names.push((*target).to_owned()),
+            (true, ["_close" | "_delete_by_query"]) => {}
+            // The new index of a clone, a shrink, a split or a rollover, whose body is read as the body of an index.
+            (true, ["_rollover"]) => self.index_body(&["conditions"], names, readable),
+            (true, ["_clone" | "_shrink" | "_split" | "_rollover", target]) if named(target) => {
+                names.push((*target).to_owned());
+                self.index_body(&["conditions"], names, readable);
+            }
             (false, ["_reindex"]) => match self.json() {
                 Some(body) => {
                     for part in ["source", "dest"] {
@@ -605,7 +688,10 @@ struct BulkAction {
 }
 
 /// The keys the metadata of a `_bulk` action may have: none of them moves the write to another index.
-const BULK_META: [&str; 10] = ["_index", "_id", "_type", "routing", "_routing", "if_seq_no", "if_primary_term", "version", "version_type", "require_alias"];
+const BULK_META: [&str; 14] = [
+    "_index", "_id", "_type", "routing", "_routing", "if_seq_no", "if_primary_term", "version", "version_type", "require_alias", "retry_on_conflict",
+    "dynamic_templates", "require_data_stream", "list_executed_pipelines",
+];
 
 /// The APIs that write no index: they change the cluster, a script or the nodes. Short on purpose: any other write that is not
 /// scoped to an index counts as one whose target cannot be told.
@@ -620,7 +706,8 @@ fn expressions(value: Option<&Value>) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `query` is one the agent knows narrows an `_update_by_query`: a term, terms, ids, range with a bound, or match.
+/// Whether `query` is one the agent knows narrows an `_update_by_query`: a term, terms, ids, range with a bound, or match (none on
+/// `_index`, which every document has), or a `bool` whose `must` or `filter` holds one.
 fn narrow_query(query: &Value) -> bool {
     let Some((kind, spec)) = query.as_object().filter(|map| map.len() == 1).and_then(|map| map.iter().next()) else {
         return false;
@@ -629,24 +716,33 @@ fn narrow_query(query: &Value) -> bool {
         return false;
     };
     match kind.as_str() {
+        "bool" => ["must", "filter"].iter().filter_map(|key| spec.get(*key)).any(|clauses| match clauses {
+            Value::Array(clauses) => clauses.iter().any(narrow_query),
+            clause => narrow_query(clause),
+        }),
+        "term" | "terms" | "ids" | "match" | "range" if spec.contains_key("_index") => false,
         "term" | "terms" | "ids" => true,
         // `zero_terms_query: all` matches everything an analyzer reduces to nothing.
         "match" => !has_key(&Value::Object(spec.clone()), "zero_terms_query"),
-        "range" => spec.values().all(|field| field.as_object().is_some_and(|bounds| bounds.keys().any(|key| matches!(key.as_str(), "gt" | "gte" | "lt" | "lte" | "from" | "to")))),
+        // A bound that is null is no bound.
+        "range" => spec.values().all(|field| {
+            field.as_object().is_some_and(|bounds| bounds.iter().any(|(key, bound)| matches!(key.as_str(), "gt" | "gte" | "lt" | "lte" | "from" | "to") && !bound.is_null()))
+        }),
         _ => false,
     }
 }
 
-/// Whether the `q` parameter (a Lucene query string) narrows: it has no wildcard and is no negation.
+/// Whether the `q` parameter (a Lucene query string) narrows: it has no wildcard and no negation (`NOT` as a word, a leading `-` or `!`).
 fn narrow_q(q: &str) -> bool {
-    !q.is_empty() && !q.contains(['*', '?']) && !q.starts_with(['-', '!']) && !q.to_ascii_uppercase().contains("NOT")
+    !q.is_empty() && !q.contains(['*', '?']) && !q.starts_with(['-', '!']) && !q.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|word| word == "NOT")
 }
 
-/// Whether any key of `value`, at any depth, names a pipeline (`pipeline`, `default_pipeline`, `index.final_pipeline`).
-fn has_pipeline_key(value: &Value) -> bool {
+/// Whether `value`, at any depth, sets an ingest pipeline: a key that names one (`pipeline`, `default_pipeline`,
+/// `index.final_pipeline`) whose value is not `_none`.
+fn pipeline_set(value: &Value) -> bool {
     match value {
-        Value::Object(map) => map.iter().any(|(key, member)| key.to_ascii_lowercase().contains("pipeline") || has_pipeline_key(member)),
-        Value::Array(items) => items.iter().any(has_pipeline_key),
+        Value::Object(map) => map.iter().any(|(key, member)| (key.to_ascii_lowercase().ends_with("pipeline") && member.as_str() != Some("_none")) || pipeline_set(member)),
+        Value::Array(items) => items.iter().any(pipeline_set),
         _ => false,
     }
 }
@@ -996,6 +1092,15 @@ mod tests {
             "POST _bulk?index=shop\n{\"index\":{}}\n{\"a\":1}",
             "POST other/_bulk?pipeline=p\n{\"index\":{}}\n{\"a\":1}",
             "POST other/_doc?pipeline=p {\"a\":1}",
+            "POST other/_bulk\n{\"index\":{\"pipeline\":\"p\"}}\n{\"a\":1}",
+            "PUT ,/_settings {\"index.number_of_replicas\":0}",
+            "POST ,/_update_by_query {\"query\":{\"term\":{\"a\":1}}}",
+            "PUT ,/_mapping {\"properties\":{}}",
+            "PUT _ingest/pipeline/p {\"processors\":[{\"set\":{\"field\":\"_index\",\"value\":\"shop\"}}]}",
+            "PUT other/_settings {\"index.default_pipeline\":\"p\"}",
+            "PUT other {\"settings\":{\"index\":{\"final_pipeline\":\"p\"}}}",
+            "PUT _index_template/t {\"index_patterns\":[\"logs\"],\"template\":{\"settings\":{\"index.default_pipeline\":\"p\"}}}",
+            "PUT other/_alias/a {\"index\":[\"shop\",5]}",
             "POST other/_doc?index=shop {\"a\":1}",
             "POST other/_doc?refresh=true&refresh=false {\"a\":1}",
             "POST other/_update_by_query?pipeline=p {\"query\":{\"term\":{\"a\":1}}}",
@@ -1033,17 +1138,9 @@ mod tests {
         // Unknown target, no more than that: the request itself is an ordinary one.
         for text in [
             "POST _bulk\n{\"index\":{}}\n{\"a\":1}",
-            "POST other/_bulk\n{\"index\":{\"pipeline\":\"p\"}}\n{\"a\":1}",
-            "PUT ,/_settings {\"index.number_of_replicas\":0}",
-            "POST ,/_update_by_query {\"query\":{\"term\":{\"a\":1}}}",
-            "PUT ,/_mapping {\"properties\":{}}",
-            "PUT _ingest/pipeline/p {\"processors\":[{\"set\":{\"field\":\"_index\",\"value\":\"shop\"}}]}",
-            "PUT other/_settings {\"index.default_pipeline\":\"p\"}",
-            "PUT other {\"settings\":{\"index\":{\"final_pipeline\":\"p\"}}}",
             "PUT _index_template/t {\"index_patterns\":[\"shop*\"]}",
             "PUT _index_template/t {\"template\":{}}",
-            "PUT _index_template/t {\"index_patterns\":[\"logs\"],\"template\":{\"settings\":{\"index.default_pipeline\":\"p\"}}}",
-            "PUT other/_alias/a {\"index\":[\"shop\",5]}",
+            "PUT other {\"foo\":1}",
         ] {
             let (danger, (_, unknown)) = judge(text);
             assert!(danger.is_none() && unknown, "{text}: {danger:?} {unknown}");
@@ -1054,6 +1151,84 @@ mod tests {
         assert!(judge("PUT _index_template/t {\"index_patterns\":[\"logs\"],\"template\":{\"aliases\":{\"shop\":{}}}}").1 .0.contains(&"shop".to_owned()));
         for text in ["PUT other/_alias/a {\"index\":\".kibana\"}", "POST _bulk?index=.kibana\n{\"index\":{}}\n{}", "PUT other {\"aliases\":{\".kibana\":{}}}"] {
             assert!(judge(text).0.is_some_and(|reason| reason.contains("system index")), "{text}");
+        }
+    }
+
+    /// Nested fields that replace the path's index, the bodies of a rollover, a clone, a shrink and a split, writes to many indices,
+    /// pipelines, and the removal of aliases: not plain, whether a production list is set or not. And the ordinary writes that look like
+    /// them (a field called `pipeline`, a swap of an alias, a filter with a term) stay plain.
+    #[test]
+    fn the_nested_broad_pipeline_and_removal_forms_are_dangerous_and_the_ordinary_ones_beside_them_are_not() {
+        let judge = |text: &str| {
+            let request = Request::parse(text).unwrap();
+            (request.danger(), request.targets())
+        };
+        for text in [
+            // An alias body: a nested object can replace the index of the path.
+            "PUT other/_alias/a {\"routing\":{\"index\":\"shop\"}}",
+            "PUT other/_alias/a {\"is_write_index\":{\"index\":\".kibana\"}}",
+            "PUT other/_alias/a {\"foo\":1}",
+            // Writes to many indices at once, with or without a production list.
+            "PUT _all/_settings {\"index.blocks.write\":true}",
+            "PUT ,/_settings {\"index.number_of_replicas\":0}",
+            "PUT */_settings?expand_wildcards=all {\"index.number_of_replicas\":0}",
+            "PUT _all/_mapping {\"properties\":{\"x\":{\"type\":\"keyword\"}}}",
+            "POST _all/_open",
+            "PUT a,b*/_mapping {\"properties\":{}}",
+            "POST _bulk\n{\"index\":{\"_index\":\"a*\"}}\n{\"a\":1}",
+            // Pipelines: a write to one, and setting one, anywhere.
+            "PUT _ingest/pipeline/p {\"processors\":[{\"drop\":{}}]}",
+            "PUT other/_settings {\"index\":{\"default_pipeline\":\"p\"}}",
+            "PUT other {\"settings\":{\"index.final_pipeline\":\"p\"}}",
+            "PUT _index_template/t {\"index_patterns\":[\"logs\"],\"template\":{\"settings\":{\"index\":{\"default_pipeline\":\"p\"}}}}",
+            "POST other/_bulk\n{\"index\":{\"pipeline\":\"p\"}}\n{\"a\":1}",
+            // The removal of an alias that is not put back, and one with a wildcard.
+            "POST _aliases {\"actions\":[{\"remove\":{\"index\":\"other\",\"alias\":\"a\"}}]}",
+            "POST _aliases {\"actions\":[{\"remove\":{\"index\":\"*\",\"alias\":\"*\"}}]}",
+            "POST _aliases {\"actions\":[{\"remove\":{\"index\":\"other\",\"alias\":\"a\"}},{\"add\":{\"index\":\"other\",\"alias\":\"b\"}}]}",
+            "POST _aliases {\"actions\":[{\"remove\":{\"index\":\"other\"}}]}",
+            // A `/` in an index segment moves the write.
+            "PUT shop%2Fx/_doc/1 {}",
+            // A query that matches everything: on `_index`, or with a bound that is null, or a negation.
+            "POST other/_update_by_query {\"query\":{\"term\":{\"_index\":\"other\"}}}",
+            "POST other/_update_by_query {\"query\":{\"range\":{\"_seq_no\":{\"gte\":null}}}}",
+            "POST other/_update_by_query {\"query\":{\"bool\":{\"must_not\":[{\"term\":{\"a\":1}}]}}}",
+            "POST other/_update_by_query?q=a:1%20AND%20NOT%20b:2",
+        ] {
+            assert!(judge(text).0.is_some(), "{text}");
+        }
+        // Their targets: the nested index, and the aliases a rollover or a clone makes, are read; an unreadable body is unknown.
+        assert!(judge("POST a/_rollover {\"aliases\":{\"shop\":{}}}").1 .0.contains(&"shop".to_owned()));
+        assert!(judge("POST a/_clone/b {\"aliases\":{\"shop\":{}}}").1 .0.contains(&"shop".to_owned()));
+        assert!(judge("POST a/_shrink/b {\"aliases\":{\"shop\":{}}}").1 .0.contains(&"shop".to_owned()));
+        assert!(judge("POST a/_split/b {\"settings\":{\"index.default_pipeline\":\"p\"}}").1 .1);
+        assert!(judge("POST a/_rollover {\"conditions\":{\"max_docs\":1},\"settings\":{\"index.default_pipeline\":\"p\"}}").1 .1);
+        assert!(judge("POST a/_rollover {\"conditions\":{\"max_docs\":1}}") == (judge("POST a/_rollover {\"conditions\":{\"max_docs\":1}}").0, (vec!["a".to_owned()], false)));
+        assert!(judge("PUT other/_alias/a {\"routing\":{\"index\":\"shop\"}}").1 .1);
+        for text in ["PUT other/_alias/a {\"is_write_index\":{\"index\":\".kibana\"}}", "PUT .x%2Fy/_doc/1 {}"] {
+            assert!(judge(text).0.is_some_and(|reason| !reason.is_empty()), "{text}");
+        }
+        // Ordinary writes beside them stay plain, with their targets named.
+        for (text, names) in [
+            ("PUT other/_mapping {\"properties\":{\"pipeline\":{\"type\":\"keyword\"}}}", vec!["other"]),
+            ("PUT other {\"mappings\":{\"properties\":{\"pipeline_id\":{\"type\":\"keyword\"}}}}", vec!["other"]),
+            ("PUT other {\"settings\":{\"index\":{\"default_pipeline\":\"_none\"}}}", vec!["other"]),
+            ("POST _bulk\n{\"update\":{\"_index\":\"other\",\"_id\":\"1\",\"retry_on_conflict\":3}}\n{\"doc\":{\"a\":3}}", vec!["other"]),
+            ("POST _bulk\n{\"index\":{\"_index\":\"other\",\"dynamic_templates\":{\"a\":\"b\"}}}\n{\"a\":3}", vec!["other"]),
+            ("POST other/_update_by_query {\"query\":{\"bool\":{\"filter\":[{\"term\":{\"a\":1}}]}}}", vec!["other"]),
+            ("POST other/_update_by_query {\"query\":{\"bool\":{\"must\":[{\"match_all\":{}},{\"range\":{\"t\":{\"lt\":\"now-1d\"}}}]}}}", vec!["other"]),
+            ("POST other/_update_by_query?q=status:notified", vec!["other"]),
+            ("POST other/_update_by_query?q=title:notebook", vec!["other"]),
+            ("POST _aliases {\"actions\":[{\"remove\":{\"index\":\"other\",\"alias\":\"a\"}},{\"add\":{\"index\":\"other2\",\"alias\":\"a\"}}]}", vec!["other", "a", "other2", "a"]),
+            ("PUT other/_doc/a%2Fb {\"a\":1}", vec!["other"]),
+            ("POST _index_template/t {\"index_patterns\":[\"logs-*\"]}", vec![]),
+        ] {
+            let (danger, (found, unknown)) = judge(text);
+            if names.is_empty() {
+                assert!(danger.is_none(), "{text}: {danger:?}");
+            } else {
+                assert_eq!((danger, unknown, found), (None, false, names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()), "{text}");
+            }
         }
     }
 
