@@ -1043,7 +1043,7 @@ impl ConnectionDialogInputs {
         }
         // Elasticsearch 8 and OpenSearch answer over HTTPS and ask for a login out of the box: a new connection starts with Secure on.
         if kind == ConnectionKind::Elasticsearch {
-            self.secure.set(chosen.map_or(true, |preset| preset.tls));
+            self.secure.set(chosen.is_none_or(|preset| preset.tls));
         }
     }
 
