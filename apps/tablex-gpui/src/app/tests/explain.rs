@@ -2430,6 +2430,12 @@ fn a_search_console_request_loses_its_closing_semicolon_and_asks_for_no_paramete
     assert_eq!(ranges(&rig, two), Some(vec![0..12, 14..26]));
     let at = |rig: &ExplainRig, cursor| rig.app.read_with(rig.visual, |this, _| this.statement_at_in(tab, two, cursor));
     assert_eq!((at(&rig, 3), at(&rig, 20)), (Some(0..12), Some(14..26)));
+    // A body that is one document is never cut, whatever a string of it holds; a request and an SQL statement are a script again.
+    let quoted = "GET a/_search {\"query\":{\"match\":{\"t\":\"say \\\"; GET x\"}}}";
+    assert_eq!(ranges(&rig, quoted), Some(one(quoted.len())));
+    let pasted = "POST a/_doc {\"t\":\"n\\\"; DELETE shop; GET b \\\"x\"}";
+    assert_eq!(ranges(&rig, pasted), Some(one(pasted.len())));
+    assert_eq!(ranges(&rig, "GET a/_count;\nSELECT 1"), Some(vec![0..12, 14..22]));
     // SQL and other tabs are not console text.
     assert_eq!(ranges(&rig, "SELECT 1;"), None);
     let postgres = rig.tab(ConnectionKind::Postgres, "GET _cat/indices;");

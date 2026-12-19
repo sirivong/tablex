@@ -264,6 +264,15 @@ fn a_read_only_search_connection_runs_the_console_reads_of_the_drivers_list_and_
         let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
         assert!(message.contains(verb) && message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
     }
+    // A script is judged piece by piece: one that writes refuses the whole of it, before the first runs.
+    for sql in ["GET a/_count {};\nDELETE shop", "GET a/_count;\nPOST shop/_doc {\"a\":1}", "GET a/_count;\nPUT b {}"] {
+        assert!(gate(&mut rig, sql), "{sql}");
+        let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
+        assert!(message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
+    }
+    for sql in ["GET a/_count;\nGET b/_count", "GET a/_count;\nSELECT 1", "GET a/_count;"] {
+        assert!(!gate(&mut rig, sql), "{sql}");
+    }
     // A connection that may write leaves the request to the driver.
     give_profile(&rig.app.clone(), rig.visual, &key, typed(DEVELOPMENT));
     assert!(!gate(&mut rig, "POST shop/_doc {\"a\":1}"));

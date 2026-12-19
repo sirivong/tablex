@@ -36,6 +36,13 @@ pub fn is_console(text: &str) -> bool {
     METHODS.contains(&method) && !(method == "DELETE" && target.eq_ignore_ascii_case("from")) && !target.starts_with('(')
 }
 
+/// Whether the console request in `text` is one request whatever its body holds: the body is one JSON document, the NDJSON of a
+/// `_bulk` or an `_msearch`, or there is none. A `;` or a `\"` inside it is then no end of a statement.
+pub fn is_one_request(text: &str) -> bool {
+    let Ok(request) = Request::parse(text) else { return false };
+    request.body.is_empty() || request.json().is_some() || matches!(request.segments.last().map(String::as_str), Some("_bulk" | "_msearch"))
+}
+
 /// Whether a console request may change what a navigator lists (an index, an alias or a data stream appears or goes): the writes that
 /// make or remove one, a document write among them (it makes the index when there is none). The ones that change content, mappings,
 /// settings or the cluster do not.
@@ -803,6 +810,22 @@ mod tests {
 
     fn judged(text: &str) -> Classified {
         classify(text)
+    }
+
+    #[test]
+    fn a_request_whose_body_is_one_document_is_one_request() {
+        for text in [
+            "GET a/_count",
+            "GET a/_search {\"q\":\"say \\\"; GET x\"}",
+            "POST a/_doc {\"t\":\"n\\\"; DELETE shop; GET b \\\"x\"}",
+            "POST _bulk\n{\"index\":{}}\n{\"a\":1}",
+            "POST _msearch\n{}\n{\"query\":{}}",
+        ] {
+            assert!(is_one_request(text), "{text}");
+        }
+        for text in ["GET a/_count;\nGET b/_count", "GET a/_count {};\nDELETE shop", "GET a/_count;\nSELECT 1", "SELECT 1"] {
+            assert!(!is_one_request(text), "{text}");
+        }
     }
 
     #[test]

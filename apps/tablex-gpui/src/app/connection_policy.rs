@@ -367,7 +367,7 @@ impl AppRoot {
                         .next()
                         .map_or_else(|| t!("app_text.an_empty_command").into_owned(), str::to_ascii_uppercase)
                 })
-            } else if let Some(write) = self.search_console_write(&connection, sql) {
+            } else if let Some(write) = self.search_console_write(tab_id, &connection, sql) {
                 write
             } else {
                 let lex = self.sql_lex(tab_id);
@@ -385,15 +385,17 @@ impl AppRoot {
 
     /// For a console request (`GET idx/_search {...}`) on an Elasticsearch or OpenSearch connection: `Some(None)` when it is one of the
     /// reads the driver's allow-list knows, `Some(Some(method))` when it is not (the driver refuses it read-only too); `None` when the
-    /// text is no console request or the connection is no such one, so SQL keeps its own check.
-    fn search_console_write(&self, connection: &str, sql: &str) -> Option<Option<String>> {
+    /// text is no console request or the connection is no such one, so SQL keeps its own check. A script of several requests is judged
+    /// piece by piece: one that writes refuses the whole of it, before anything runs.
+    fn search_console_write(&self, tab_id: u64, connection: &str, sql: &str) -> Option<Option<String>> {
         let saved = self.saved_connections.iter().find(|saved| saved.matches_id(connection))?;
-        if saved.kind != ConnectionKind::Elasticsearch || !engine_agent::elasticsearch::is_console(sql) {
-            return None;
-        }
+        let ranges = self.search_console_ranges(tab_id, sql).filter(|_| saved.kind == ConnectionKind::Elasticsearch)?;
         let kind = engine_agent::ConnectionKind::from_driver_id(saved.kind.driver_id())?;
-        let classified = engine_agent::classify::classify_sql(sql, kind, &engine_driver_kit::sql::SqlLexOptions::elasticsearch());
-        Some((classified.class != engine_agent::classify::StatementClass::Read).then_some(classified.verb))
+        let lex = engine_driver_kit::sql::SqlLexOptions::elasticsearch();
+        Some(ranges.into_iter().find_map(|range| {
+            let classified = engine_agent::classify::classify_sql(&sql[range], kind, &lex);
+            (classified.class != engine_agent::classify::StatementClass::Read).then_some(classified.verb)
+        }))
     }
 
     /// A driver with no read-only run (Trino) cannot stop a read that hands a text to a data source (`TABLE(catalog.system.query(...))`

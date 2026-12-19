@@ -172,18 +172,27 @@ impl AppRoot {
         self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch) && engine_agent::elasticsearch::is_console(text)
     }
 
-    /// The statements of console text on a search tab: several requests the lexer splits at `;` when every piece is one (a script of
-    /// requests, as before), else the whole text without the `;` that may end it (a `;` inside a string of the body is no end). `None`
-    /// when the text is no console request of this tab.
+    /// The statements of console text on a search tab. One request when its body is one JSON document (a `;` or a `\"` inside a string
+    /// of it is no end of a statement), without the `;` that may end it. Else the lexer splits it at `;`, when every piece is a console
+    /// request or an SQL statement (a script, as before), and it is one request when not. `None` when the text is no console request of
+    /// this tab.
     pub(super) fn search_console_ranges(&self, tab_id: u64, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
         if !self.is_search_console(tab_id, text) {
             return None;
         }
+        let whole = std::iter::once(0..text.trim_end_matches(|ch: char| ch == ';' || ch.is_whitespace()).len()).collect::<Vec<_>>();
+        if engine_agent::elasticsearch::is_one_request(&text[whole[0].clone()]) {
+            return Some(whole);
+        }
         let ranges = crate::sql_script::statement_ranges(text, &self.sql_lex(tab_id));
-        if ranges.len() > 1 && ranges.iter().all(|range| engine_agent::elasticsearch::is_console(&text[range.clone()])) {
+        let statement = |piece: &str| {
+            engine_agent::elasticsearch::is_console(piece)
+                || piece.split_whitespace().next().is_some_and(|word| ["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "DELETE"].iter().any(|sql| word.eq_ignore_ascii_case(sql)))
+        };
+        if ranges.len() > 1 && ranges.iter().all(|range| statement(&text[range.clone()])) {
             return Some(ranges);
         }
-        Some(std::iter::once(0..text.trim_end_matches(|ch: char| ch == ';' || ch.is_whitespace()).len()).collect())
+        Some(whole)
     }
 
     /// [`crate::sql_script::statement_at`] for the text of the tab's editor: a console request is one statement, whole.
