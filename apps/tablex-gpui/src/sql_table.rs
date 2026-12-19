@@ -655,6 +655,23 @@ pub fn search_request(index: &str, query: &str, order_by: &str) -> Result<String
     })
 }
 
+/// Whether a value of the mapping type `data_type` (the catalog type of an Elasticsearch or OpenSearch field, `(utc)` or `(read-only)` as
+/// the driver may label it) can be written back from text: the scalars a document takes as they are. A geo shape or point, a nested or
+/// object field, a range, a vector, an `alias`... are the server's own text and stay read-only (the driver's `<type> (read-only)`).
+pub fn search_type_is_writable(data_type: &str) -> bool {
+    let trimmed = data_type.trim_end();
+    if trimmed.ends_with("(read-only)") {
+        return false;
+    }
+    let head = trimmed.trim_end_matches("(utc)").trim().to_ascii_lowercase();
+    matches!(
+        head.as_str(),
+        "boolean" | "bool" | "byte" | "tinyint" | "short" | "smallint" | "integer" | "int" | "long" | "bigint" | "unsigned_long" | "float" | "half_float"
+            | "double" | "scaled_float" | "date" | "datetime" | "timestamp" | "binary" | "keyword" | "text" | "string" | "ip" | "constant_keyword"
+            | "wildcard" | "match_only_text" | "version" | "search_as_you_type"
+    )
+}
+
 /// The `_id` of a document as a column of its table: the primary key an edit addresses, filled by the server on an insert.
 pub fn search_id_column() -> crate::catalog::CatalogColumn {
     crate::catalog::CatalogColumn {
@@ -1287,5 +1304,31 @@ mod tests {
         };
         assert!(sql(true).starts_with("\"n\"::text LIKE"), "{}", sql(true));
         assert!(sql(false).starts_with("\"n\" LIKE"), "{}", sql(false));
+    }
+
+    #[test]
+    fn a_table_tab_of_elasticsearch_runs_a_search_request_with_its_query_and_sort() {
+        let search = SqlDialect::ELASTICSEARCH;
+        assert_eq!(build_table_sql(search, None, "orders", "", "").unwrap(), "GET orders/_search");
+        let sql = build_table_sql(search, Some("ignored"), "my index", "status:active AND qty:>3", "created DESC, \"a b\"").unwrap();
+        let (head, body) = sql.split_once('\n').unwrap();
+        assert_eq!(head, "GET my%20index/_search");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["query"]["query_string"]["query"], "status:active AND qty:>3");
+        assert_eq!(body["sort"], serde_json::json!([{"created": {"order": "desc"}}, {"a b": {"order": "asc"}}]));
+        // A leading WHERE or ORDER BY word is dropped, as in the SQL bars.
+        let typed = build_table_sql(search, None, "t", "WHERE a:1", "ORDER BY b").unwrap();
+        assert!(typed.contains("\"query\":\"a:1\"") && typed.contains("\"b\""), "{typed}");
+        // The Lucene text is the server's to read; a sort that is not `field [ASC|DESC]` is refused here.
+        assert_eq!(where_error(search, "a:(1 OR"), None);
+        assert!(order_by_error(search, "a SIDEWAYS").is_some());
+        assert!(order_by_error(search, "\"a").is_some());
+        assert_eq!(order_by_error(search, "a DESC, b"), None);
+        // The `_id` of a document is the table's key, filled by the server.
+        assert!(search_type_is_writable("keyword") && search_type_is_writable("date (utc)") && search_type_is_writable("scaled_float"));
+        assert!(!search_type_is_writable("geo_point") && !search_type_is_writable("nested") && !search_type_is_writable("date_nanos (read-only)") && !search_type_is_writable("integer_range"));
+        let id = search_id_column();
+        assert!(id.primary_key && id.auto_increment == Some(true) && !id.nullable);
+        assert_eq!(SqlDialect::for_kind(ConnectionKind::Elasticsearch), search);
     }
 }

@@ -146,10 +146,10 @@ pub(in crate::app) fn value_kind(type_name: &str) -> ValueKind {
         "int" | "integer" | "tinyint" | "smallint" | "mediumint" | "bigint" | "int1" | "int2"
         | "int3" | "int4" | "int8" | "int16" | "int32" | "int64" | "int128" | "int256"
         | "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" | "serial"
-        | "smallserial" | "bigserial" | "serial2" | "serial4" | "serial8" | "varint" => ValueKind::Integer,
+        | "smallserial" | "bigserial" | "serial2" | "serial4" | "serial8" | "varint" | "unsigned_long" => ValueKind::Integer,
         "numeric" | "decimal" | "dec" | "fixed" | "decimal32" | "decimal64" | "decimal128"
         | "decimal256" => ValueKind::Decimal,
-        "real" | "float" | "float4" | "float8" | "float32" | "float64" | "double" | "number" => {
+        "real" | "float" | "float4" | "float8" | "float32" | "float64" | "double" | "number" | "half_float" | "scaled_float" => {
             ValueKind::Float
         }
         "bool" | "boolean" => ValueKind::Boolean,

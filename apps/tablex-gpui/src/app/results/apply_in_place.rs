@@ -259,6 +259,11 @@ impl AppRoot {
         if !tab.query_mode.is_table_data() || self.scenario_ui.service.is_some() {
             return None;
         }
+        // The rows of an Elasticsearch or OpenSearch table are read by a search request, not by a SELECT on the key (SQL cannot select
+        // `_id`): the page reloads instead.
+        if self.sql_table_dialect(tab).search {
+            return None;
+        }
         let runtime = self.workspace.runtime(tab_id)?;
         // Only when nothing else is staged: the page is not changed under changes that stay.
         if runtime.pending_edits.len() != edits.len() || runtime.pending_sql_rows.len() != rows.len() {

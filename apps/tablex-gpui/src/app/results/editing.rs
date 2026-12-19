@@ -574,6 +574,13 @@ impl AppRoot {
         if native.is_some_and(|native| native.trim_end().ends_with(READ_ONLY_SUFFIX)) {
             return Some(SERVER_TEXT_REASON);
         }
+        // A search request's reply is typed by its values (a geo point is text there): the mapping's type of the field decides what can be
+        // written back.
+        if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch)
+            && self.resolved_column_type(tab_id, source_column).is_some_and(|resolved| !crate::sql_table::search_type_is_writable(&resolved))
+        {
+            return Some(SERVER_TEXT_REASON);
+        }
         (self.tab_connection_kind(tab_id) == Some(ConnectionKind::Clickhouse)
             && (native.is_some_and(is_clickhouse_composite)
                 || self
@@ -1230,6 +1237,18 @@ impl AppRoot {
                     .map(|tab| tab.connection_id.clone());
                 self.report_error(Area::Mutation, connection.as_deref(), &error);
                 self.view_mut(tab_id).detail_ui.error = Some(apply_failure_message(&error));
+                // The server may or may not have written the batch (its answer never came): applying it again could write a
+                // document twice, so the submitted changes leave the queue and the page is read again for the user to look at.
+                if matches!(driver_rejection(&error), Some((engine_driver_api::sql::codes::MUTATION_COMMIT_UNKNOWN, _))) {
+                    let nothing_left = self.workspace.runtime_mut(tab_id).is_some_and(|runtime| {
+                        reconcile_submitted_sql_batch(runtime, submitted_edits, submitted_rows);
+                        runtime.pending_edits.is_empty() && runtime.pending_sql_rows.is_empty()
+                    });
+                    if nothing_left {
+                        self.keep_grid_view_for_reload(tab_id);
+                        self.rerun_shown_result(tab_id, false, cx);
+                    }
+                }
             }
             // Part of the batch is committed and stays committed: it leaves
             // the staging area; the failed and never-attempted changes stay.
@@ -1905,6 +1924,9 @@ pub(in crate::app) fn apply_failure_message(error: &str) -> String {
         Some((codes::MUTATION_VALUE_NOT_EDITABLE, message)) => format!(
             "This column cannot be edited: {message}. Nothing was written; discard that change."
         ),
+        Some((codes::MUTATION_COMMIT_UNKNOWN, message)) => format!(
+            "The server did not say whether the changes were written: {message}. They are no longer staged and the page was read again: look at it before you apply anything again."
+        ),
         _ => crate::sessions::redact_secrets(error),
     }
 }
@@ -2232,4 +2254,18 @@ pub(in crate::app) fn insert_values_from_json(
             Ok((name, value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod apply_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_that_may_have_happened_says_the_changes_left_the_queue_and_the_page_was_read_again() {
+        let text = "driver rejected the request: mutation.commit_unknown: the reply never came";
+        let message = apply_failure_message(text);
+        assert!(message.contains("did not say whether") && message.contains("no longer staged") && message.contains("reply never came"), "{message}");
+        // The refusals of a value keep their own words.
+        assert!(apply_failure_message("driver rejected the request: mutation.invalid_value: not a number").starts_with("A value cannot be written"));
+    }
 }
