@@ -18,6 +18,11 @@
 
 const LIVE_OFFICIAL_KEY: &str = "d3AP0ATwJT0nMlUz5e84cAjxGPzvEYazlqhH7E+TmZI=";
 const LIVE_DEV_KEY: &str = "PcjR2auT+V+YvquR+phRcdjpAX33Rvh+dyHjSg6QCqM=";
+/// Every driver of the published catalog.
+const LIVE_CATALOG: [&str; 14] = [
+    "cassandra", "clickhouse", "db2", "duckdb", "firebird", "mariadb", "mongodb", "mssql", "mysql", "oracle", "postgresql", "redis", "sqlite", "trino",
+];
+/// The ones the install proof below has a local container or file for.
 const LIVE_DRIVERS: [&str; 7] = ["clickhouse", "mariadb", "mongodb", "mysql", "postgresql", "redis", "sqlite"];
 const LIVE_TOOLS: [&str; 3] = ["tablex-mcp", "tablex-mongo-shell", "tablex-sqruff"];
 
@@ -99,7 +104,7 @@ fn live_catalog_is_fetched_and_verified_with_the_production_key() {
     }
     let mut ids: Vec<&str> = full.drivers.iter().map(|item| item.id.as_str()).collect();
     ids.sort();
-    assert_eq!(ids, LIVE_DRIVERS);
+    assert_eq!(ids, LIVE_CATALOG);
     for item in &full.drivers {
         assert_eq!(item.state, engine_driver_host::DriverCatalogState::Available, "{}", item.id);
         assert!(item.manifest.as_ref().is_some_and(|entry| entry.artifact_for_target(&target).is_some()));
@@ -134,7 +139,7 @@ fn live_catalog_is_fetched_and_verified_with_the_production_key() {
     let compiled = InstalledDriverStore::new(root.join("compiled-store"));
     let trust = crate::drivers::manifest_trust(TrustPolicy::Strict).expect("compiled keys");
     let (accepted, _) = live_catalog(&compiled, &tools, crate::drivers::DEFAULT_MANIFEST_SOURCE, trust);
-    assert_eq!(accepted.expect("compiled trust").drivers.len(), 7);
+    assert_eq!(accepted.expect("compiled trust").drivers.len(), LIVE_CATALOG.len());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -917,4 +922,28 @@ fn live_driver_manager_refuses_a_tampered_manifest_and_offers_nothing_from_it(cx
     assert_eq!(installable, 0, "nothing can be installed or updated from the refused manifest");
     assert!(rig.read(|this| this.driver_ui.model.row("sqlite").is_some_and(|row| row.is_installed())));
     assert!(!rig.rendered("driver-action-postgresql"));
+}
+
+/// The published Trino and Cassandra drivers (since drivers-v2026.12.19) install from the Driver Manager and answer a statement. The
+/// servers are named by the variables the other live tests use: `TABLEX_TEST_TRINO_URI`, `TABLEX_TEST_CASSANDRA_URI` and
+/// `TABLEX_TEST_SCYLLA_URI`.
+#[gpui::test]
+#[ignore = "network + a Trino, a Cassandra and a ScyllaDB server: installs the two published drivers"]
+fn live_the_published_trino_and_cassandra_drivers_install_and_connect(cx: &mut TestAppContext) {
+    let uri = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let servers = [
+        ("trino", uri("TABLEX_TEST_TRINO_URI"), "SELECT node_version FROM system.runtime.nodes LIMIT 1"),
+        ("cassandra", uri("TABLEX_TEST_CASSANDRA_URI"), "SELECT release_version FROM system.local"),
+        ("cassandra", uri("TABLEX_TEST_SCYLLA_URI"), "SELECT release_version FROM system.local"),
+    ];
+    let mut rig = live_rig(cx);
+    rig.open_live_manager();
+    for id in ["trino", "cassandra"] {
+        rig.live_install(id);
+    }
+    for (id, uri, sql) in servers {
+        let version = live_sql(&rig.live_store(), id, &uri, sql);
+        eprintln!("LIVE   {id} answers {version}");
+        assert!(!version.is_empty(), "{id}");
+    }
 }
