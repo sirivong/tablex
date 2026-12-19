@@ -5218,6 +5218,53 @@ mod tests {
         assert_eq!(cx.read(|app| inputs.uri_options.read(app).value().to_string()), "async_insert=1");
     }
 
+    /// The search dialog sends only what it shows: an API key hides the User field and the name left in it (the OpenSearch tile fills
+    /// `admin`) is not sent, and a CA file left in the field that the unchecked certificate hides is not sent either.
+    #[gpui::test]
+    fn the_search_dialog_sends_neither_the_hidden_user_nor_the_hidden_ca_file(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        let (cx, inputs) = open_config(cx, ConnectionKind::Elasticsearch);
+        let drawn = |cx: &mut gpui::VisualTestContext, selector: &'static str| cx.debug_bounds(selector).is_some();
+        let click_row = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            for _ in 0..2 {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is shown"));
+            cx.simulate_click(gpui::point(row.origin.x + px(LABEL_WIDTH + 12.0 + 40.0), row.origin.y + row.size.height / 2.0), Default::default());
+            cx.run_until_parked();
+        };
+        cx.update(|window, app| {
+            replace_input(&inputs.host, "es.example.com", window, app);
+            replace_input(&inputs.username, "admin", window, app);
+            replace_input(&inputs.password, "KEY123", window, app);
+            replace_input(&inputs.ca_cert, "/etc/ca.pem", window, app);
+        });
+        let form = |cx: &mut gpui::VisualTestContext| cx.read(|app| inputs.read_form(app, ConnectionFormState::new(ConnectionKind::Elasticsearch)));
+        // HTTPS on (the picker does it for a new connection); the login is a user and a password.
+        if !inputs.secure.get() {
+            click_row(cx, "connection-config-secure");
+        }
+        assert!(inputs.secure.get() && drawn(cx, "connection-config-username") && drawn(cx, "connection-config-ca-cert"));
+        assert!(form(cx).runtime_uri().unwrap().starts_with("elasticsearch://admin:KEY123@es.example.com"));
+
+        // Use an API key: the User field goes, and the URL has no user, nor does the form refuse it.
+        click_row(cx, "connection-config-search-api-key");
+        assert!(inputs.search_api_key.get() && !drawn(cx, "connection-config-username"));
+        let keyed = form(cx);
+        let uri = keyed.runtime_uri().unwrap();
+        assert!(uri.starts_with("elasticsearch://es.example.com") && uri.contains("api_key=KEY123") && !uri.contains("admin"), "{uri}");
+        assert!(keyed.validate().is_ok(), "{:?}", keyed.validate());
+
+        // Check the certificate off: the CA file field goes, and the file is not sent.
+        click_row(cx, "connection-config-search-verify");
+        assert!(inputs.search_skip_verify.get() && !drawn(cx, "connection-config-ca-cert"));
+        let unchecked = form(cx);
+        let uri = unchecked.runtime_uri().unwrap();
+        assert!(uri.contains("tls_verify=false") && !uri.contains("ca_cert"), "{uri}");
+        assert!(unchecked.validate().is_ok(), "{:?}", unchecked.validate());
+    }
+
     #[gpui::test]
     fn applying_a_url_fills_the_tls_tab_and_keeps_the_url_params_free_of_tls(cx: &mut TestAppContext) {
         use crate::connection_tls::TlsMode;

@@ -1305,7 +1305,8 @@ impl ConnectionFormState {
         };
         let mut url = url::Url::parse(&format!("{scheme}://{host}"))
             .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
-        if !self.username.trim().is_empty() {
+        // An API key is the whole login: the User field is hidden then, so a name left in it (the OpenSearch tile fills `admin`) is not sent.
+        if !self.username.trim().is_empty() && !self.search_api_key_mode() {
             url.set_username(&connections::url_userinfo(self.username.trim()))
                 .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         }
@@ -1366,6 +1367,9 @@ impl ConnectionFormState {
         }
         let ca_cert = typed_ca.as_deref().unwrap_or(self.ca_cert.trim());
         let secure = typed_secure.unwrap_or_else(|| self.clickhouse_secure());
+        // The CA file field is hidden without TLS and with the certificate check off: what is left in it is not sent (the driver refuses
+        // a CA file there).
+        let ca_cert = if self.kind == ConnectionKind::Elasticsearch && (!secure || self.search_skip_verify) { "" } else { ca_cert };
         if Self::has_secure_switch(self.kind) && (secure || !ca_cert.is_empty()) {
             let mut pairs = url.query_pairs_mut();
             if secure {
@@ -2966,6 +2970,85 @@ mod tests {
         form.username = "app".into();
         form.database = "shop".into();
         form
+    }
+
+    /// The Elasticsearch and OpenSearch form: an API key is the whole login (the hidden User field, which the OpenSearch tile fills, is
+    /// not sent), the CA file field is hidden without TLS and with the certificate check off (what is left in it is not sent), and
+    /// what the driver refuses is said before the connection is saved.
+    #[test]
+    fn a_search_form_writes_an_api_key_login_and_its_options_and_says_what_the_driver_refuses() {
+        let mut form = remote(ConnectionKind::Elasticsearch, "es.example.com");
+        form.database.clear();
+        form.secure = true;
+        form.password = "pw".into();
+        let uri = form.runtime_uri().unwrap();
+        let url = url::Url::parse(&uri).unwrap();
+        assert_eq!((url.username(), url.password()), ("app", Some("pw")), "{uri}");
+        assert!(form.validate().is_ok());
+
+        // An API key: no user, no password, the key is the `api_key` option; the driver takes it.
+        form.search_api_key = true;
+        form.password = "KEY123".into();
+        let uri = form.runtime_uri().unwrap();
+        let url = url::Url::parse(&uri).unwrap();
+        assert_eq!((url.username(), url.password()), ("", None), "{uri}");
+        assert!(url.query_pairs().any(|(key, value)| key == "api_key" && value == "KEY123"), "{uri}");
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Elasticsearch);
+        reopened.uri = uri;
+        reopened.parse_uri_fields();
+        assert!(reopened.search_api_key && reopened.password == "KEY123" && reopened.username.is_empty(), "{:?}", (&reopened.username, &reopened.password));
+        // The same over plain HTTP is refused, and so is a password.
+        form.secure = false;
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.search_secret_needs_tls"));
+        form.search_api_key = false;
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.search_secret_needs_tls"));
+
+        // A certificate that is not checked, the CA file, and the system indices.
+        let mut form = remote(ConnectionKind::Elasticsearch, "es.example.com");
+        form.database.clear();
+        form.secure = true;
+        form.ca_cert = "/etc/ca.pem".into();
+        let pairs = |form: &ConnectionFormState| -> Vec<(String, String)> {
+            url::Url::parse(&form.runtime_uri().unwrap()).unwrap().query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())).collect()
+        };
+        assert!(pairs(&form).contains(&("ca_cert".into(), "/etc/ca.pem".into())));
+        assert!(form.validate().is_ok());
+        form.search_skip_verify = true;
+        form.search_system_indices = true;
+        let written = pairs(&form);
+        assert!(written.contains(&("tls_verify".into(), "false".into())) && written.contains(&("system_indices".into(), "true".into())), "{written:?}");
+        assert!(!written.iter().any(|(key, _)| key == "ca_cert"), "a hidden CA file is not sent: {written:?}");
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Elasticsearch);
+        reopened.uri = form.runtime_uri().unwrap();
+        reopened.parse_uri_fields();
+        assert!(reopened.search_skip_verify && reopened.search_system_indices && !reopened.search_api_key);
+        form.search_skip_verify = false;
+        form.secure = false;
+        assert!(!pairs(&form).iter().any(|(key, _)| key == "ca_cert"));
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+
+        // The URL as typed is checked too.
+        let mut typed = ConnectionFormState::new(ConnectionKind::Elasticsearch);
+        for (uri, error) in [
+            ("elasticsearch://app:pw@h:9200", Some("connection_form.search_secret_needs_tls")),
+            ("elasticsearch://h:9200?api_key=k", Some("connection_form.search_secret_needs_tls")),
+            ("elasticsearch://:pw@h:9200?secure=true", Some("connection_form.search_password_needs_user")),
+            ("elasticsearch://h:9200?ca_cert=%2Fx", Some("connection_form.search_ca_needs_tls")),
+            ("elasticsearch://h:9200?secure=true&tls_verify=false&ca_cert=%2Fx", Some("connection_form.search_ca_and_unverified")),
+            ("elasticsearch://app:pw@h:9200?secure=true", None),
+            ("elasticsearch://h:9200?secure=true&api_key=k", None),
+            ("elasticsearch://h:9200", None),
+        ] {
+            typed.uri = uri.into();
+            typed.use_uri = true;
+            let result = typed.validate_search(uri);
+            match error {
+                Some(key) => assert_eq!(result.unwrap_err(), t!(key), "{uri}"),
+                None => assert!(result.is_ok(), "{uri}: {result:?}"),
+            }
+        }
     }
 
     /// A service that takes only TLS (or has it on by default): a new connection to its host is made with TLS, by the form's default
