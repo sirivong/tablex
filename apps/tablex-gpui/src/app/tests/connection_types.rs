@@ -234,6 +234,42 @@ fn a_read_only_trino_connection_refuses_a_table_function_that_hands_a_text_to_a_
 }
 
 #[gpui::test]
+fn a_read_only_search_connection_runs_the_console_reads_of_the_drivers_list_and_nothing_else(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    publish_types(&rig.app.clone(), rig.visual, false);
+    let tab = rig.tab(ConnectionKind::Elasticsearch, "SELECT 1");
+    let key = rig.key_of(tab);
+    give_profile(&rig.app.clone(), rig.visual, &key, typed("replica"));
+    let gate = |rig: &mut ExplainRig, sql: &str| rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, sql, cx));
+    for sql in [
+        "GET shop/_search {\"query\":{\"match_all\":{}}}",
+        "POST shop/_count",
+        "GET _cat/indices?format=json",
+        "# note\nGET _cluster/health",
+        "GET shop/_mapping",
+        "SELECT * FROM shop",
+    ] {
+        assert!(!gate(&mut rig, sql), "{sql}");
+    }
+    for (sql, verb) in [
+        ("POST shop/_doc {\"a\":1}", "POST"),
+        ("PUT shop {}", "PUT"),
+        ("DELETE shop/_doc/1", "DELETE"),
+        ("GET shop/_search?scroll=1m", "GET"),
+        ("POST _search/scroll {}", "POST"),
+        ("GET _cluster/reroute", "GET"),
+        ("POST shop/_delete_by_query {\"query\":{}}", "POST"),
+    ] {
+        assert!(gate(&mut rig, sql), "{sql}");
+        let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
+        assert!(message.contains(verb) && message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
+    }
+    // A connection that may write leaves the request to the driver.
+    give_profile(&rig.app.clone(), rig.visual, &key, typed(DEVELOPMENT));
+    assert!(!gate(&mut rig, "POST shop/_doc {\"a\":1}"));
+}
+
+#[gpui::test]
 fn the_read_only_guard_and_run_current_statement_read_a_line_comment_as_the_server_does(cx: &mut TestAppContext) {
     let mut rig = ExplainRig::new(cx);
     publish_types(&rig.app.clone(), rig.visual, false);

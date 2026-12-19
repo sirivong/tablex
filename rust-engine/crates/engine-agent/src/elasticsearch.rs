@@ -25,7 +25,7 @@ fn significant(text: &str) -> &str {
 }
 
 /// Whether `text` is a console request rather than SQL (the driver's own test).
-pub(crate) fn is_console(text: &str) -> bool {
+pub fn is_console(text: &str) -> bool {
     let Some(line) = significant(text).lines().next() else {
         return false;
     };
