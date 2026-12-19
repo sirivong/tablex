@@ -153,7 +153,7 @@ impl SqlDialect {
             double_quote_identifiers: info.double_quote_identifiers,
             bracket_identifiers: info.bracket_identifiers,
             cql: false,
-        search: false,
+            search: false,
         }
     }
 
@@ -580,12 +580,18 @@ pub fn search_sort(order_by: &str) -> Result<Vec<(String, bool)>, String> {
     let mut terms = Vec::new();
     let (mut term, mut quote) = (String::new(), None::<char>);
     let mut parts = Vec::new();
-    for ch in order_by.chars() {
+    let mut chars = order_by.chars().peekable();
+    while let Some(ch) = chars.next() {
         match quote {
             Some(open) => {
                 term.push(ch);
+                // A doubled quote is one inside the name (`quote` writes it so).
                 if ch == open {
-                    quote = None;
+                    if chars.next_if_eq(&open).is_some() {
+                        term.push(open);
+                    } else {
+                        quote = None;
+                    }
                 }
             }
             None => match ch {
@@ -604,10 +610,22 @@ pub fn search_sort(order_by: &str) -> Result<Vec<(String, bool)>, String> {
     parts.push(term);
     for part in parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty()) {
         let (name, rest) = match part.chars().next() {
-            Some(open @ ('"' | '`')) => match part[1..].find(open) {
-                Some(end) => (part[1..1 + end].to_owned(), part[end + 2..].trim()),
-                None => return Err("ORDER BY: a quote is not closed".into()),
-            },
+            Some(open @ ('"' | '`')) => {
+                let (mut name, mut at) = (String::new(), 1);
+                let mut inside = part[1..].chars().peekable();
+                while let Some(ch) = inside.next() {
+                    at += ch.len_utf8();
+                    if ch != open {
+                        name.push(ch);
+                    } else if inside.next_if_eq(&open).is_some() {
+                        name.push(open);
+                        at += open.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                (name, part[at..].trim())
+            }
             _ => match part.split_once(char::is_whitespace) {
                 Some((name, rest)) => (name.to_owned(), rest.trim()),
                 None => (part.to_owned(), ""),
@@ -1324,6 +1342,11 @@ mod tests {
         assert!(order_by_error(search, "a SIDEWAYS").is_some());
         assert!(order_by_error(search, "\"a").is_some());
         assert_eq!(order_by_error(search, "a DESC, b"), None);
+        // A quote inside a name is doubled, as the sort term of the context menu writes it, and a comma inside the quotes is the name's.
+        let odd = sort_term(search, "a\"b, c", true);
+        assert_eq!(search_sort(&odd).unwrap(), [("a\"b, c".to_owned(), true)], "{odd}");
+        assert_eq!(search_sort("`x``y` DESC, z").unwrap(), [("x`y".to_owned(), true), ("z".to_owned(), false)]);
+        assert!(search_sort("\"a\"\"").is_err());
         // The `_id` of a document is the table's key, filled by the server.
         assert!(search_type_is_writable("keyword") && search_type_is_writable("date (utc)") && search_type_is_writable("scaled_float"));
         assert!(!search_type_is_writable("geo_point") && !search_type_is_writable("nested") && !search_type_is_writable("date_nanos (read-only)") && !search_type_is_writable("integer_range"));
