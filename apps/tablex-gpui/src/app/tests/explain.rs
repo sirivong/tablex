@@ -2417,13 +2417,14 @@ fn a_search_request_that_changes_an_index_refreshes_the_navigator_like_a_ddl(cx:
 fn a_search_console_request_loses_its_closing_semicolon_and_asks_for_no_parameter(cx: &mut TestAppContext) {
     let mut rig = ExplainRig::new(cx);
     let tab = rig.tab(ConnectionKind::Elasticsearch, "GET _cat/indices;");
+    let one = |end: usize| std::iter::once(0..end).collect::<Vec<_>>();
     let ranges = |rig: &ExplainRig, text: &str| rig.app.read_with(rig.visual, |this, _| this.search_console_ranges(tab, text));
-    assert_eq!(ranges(&rig, "GET _cat/indices;"), Some(vec![0..16]));
+    assert_eq!(ranges(&rig, "GET _cat/indices;"), Some(one(16)));
     let search = "GET shop/_search {\"query\":{\"term\":{\"a\":\"x;y\"}}} ;\n";
-    assert_eq!(ranges(&rig, search), Some(vec![0..search.trim_end_matches([';', ' ', '\n']).len()]));
+    assert_eq!(ranges(&rig, search), Some(one(search.trim_end_matches([';', ' ', '\n']).len())));
     // An escaped quote and a `;` in a script string are one request.
     let script = "POST shop/_search {\"query\":{\"script\":{\"script\":\"a\\\"; b\"}}}";
-    assert_eq!(ranges(&rig, script), Some(vec![0..script.len()]));
+    assert_eq!(ranges(&rig, script), Some(one(script.len())));
     // Two requests are the two statements they were.
     let two = "GET a/_count;\nGET b/_count";
     assert_eq!(ranges(&rig, two), Some(vec![0..12, 14..26]));

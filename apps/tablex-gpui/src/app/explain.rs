@@ -183,7 +183,7 @@ impl AppRoot {
         if ranges.len() > 1 && ranges.iter().all(|range| engine_agent::elasticsearch::is_console(&text[range.clone()])) {
             return Some(ranges);
         }
-        Some(vec![0..text.trim_end_matches(|ch: char| ch == ';' || ch.is_whitespace()).len()])
+        Some(std::iter::once(0..text.trim_end_matches(|ch: char| ch == ';' || ch.is_whitespace()).len()).collect())
     }
 
     /// [`crate::sql_script::statement_at`] for the text of the tab's editor: a console request is one statement, whole.
