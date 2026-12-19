@@ -5,9 +5,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 # The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
-# minAppVersion): the Elasticsearch driver is new in 0.1.23.
+# minAppVersion): the Elasticsearch driver is new in 0.1.24.
 [package.metadata.tablex]
-min-app-version = "0.1.23"
+min-app-version = "0.1.24"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
