@@ -2387,3 +2387,25 @@ fn a_search_editor_reads_sql_as_the_server_does_and_never_splits_a_console_reque
     assert_eq!((ranges.0.map(|range| &sql[range]), ranges.1.map(|range| &sql[range])), (Some("SELECT 1"), Some("SELECT 2")));
     assert_eq!(crate::app::data_transfer::order::lex_options(ConnectionKind::Elasticsearch), engine_driver_kit::sql::SqlLexOptions::elasticsearch());
 }
+
+/// A search editor is a SQL editor for the navigator: a request that makes or removes an index is noted, and the folders are reloaded
+/// after it, as after a `CREATE TABLE` elsewhere. A read or a change of documents notes nothing.
+#[gpui::test]
+fn a_search_request_that_changes_an_index_refreshes_the_navigator_like_a_ddl(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    let tab = rig.tab(ConnectionKind::Elasticsearch, "PUT idx {}");
+    assert!(super::explain::speaks_sql(ConnectionKind::Elasticsearch));
+    let connection = rig.app.read_with(rig.visual, |this, _| this.workspace.tab(tab).unwrap().connection_id.clone());
+    assert!(rig.app.read_with(rig.visual, |this, _| this.is_sql_connection(&connection)));
+    let pending = |rig: &mut ExplainRig, text: &str| {
+        rig.app.update(rig.visual, |this, _| {
+            this.workspace.runtime_mut(tab).unwrap().pending_ddl.clear();
+            this.note_ddl_run(tab, text);
+            this.workspace.runtime(tab).unwrap().pending_ddl.len()
+        })
+    };
+    assert_eq!(pending(&mut rig, "PUT idx {}"), 2);
+    assert_eq!(pending(&mut rig, "DELETE idx"), 2);
+    assert_eq!(pending(&mut rig, "POST idx/_doc {}"), 0);
+    assert_eq!(pending(&mut rig, "GET idx/_search"), 0);
+}
