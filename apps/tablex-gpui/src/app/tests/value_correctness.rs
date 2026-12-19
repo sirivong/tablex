@@ -1750,6 +1750,48 @@ fn value_rejected(code: &str, message: &str) -> DriverQueryError {
     })
 }
 
+/// A commit whose answer never came: a search server may have written the batch, so what was sent leaves the queue and the message says
+/// what became of the page; every other engine keeps what it staged, as it did before (nothing was necessarily written).
+#[gpui::test]
+fn value_an_unknown_commit_drops_the_sent_changes_on_a_search_server_only(cx: &mut TestAppContext) {
+    let (app, visual, tab_id) = value_orders_app(cx, &VALUE_ORDERS);
+    app.update(visual, |this, _| {
+        let tab = this.workspace.tab(tab_id).unwrap().clone();
+        for (row, original, text) in [(0, "NULL", "a"), (1, "null", "b")] {
+            let position = CellPosition { row, column: 2 };
+            let payload = this.cell_detail_payload(&tab, &this.build_cell_detail(&tab, position).unwrap()).expect("payload");
+            this.try_stage_sql_edit(tab_id, position, &payload, original, text).expect("staged");
+        }
+    });
+    let staged = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| app.read_with(visual, |this, _| this.workspace.runtime(tab_id).unwrap().pending_edits.clone());
+    let unknown = || SqlApplyError::from(value_rejected("mutation.commit_unknown", "the reply never came"));
+    let message = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| app.read_with(visual, |this, _| this.view(tab_id).detail_ui.error.clone().expect("says what happened"));
+    // The first change alone is sent (the second was staged after it).
+    let sent = staged(&app, visual)[..1].to_vec();
+
+    // Another engine: the changes stay staged, and the text is the driver's own.
+    app.update(visual, |this, cx| {
+        this.workspace.runtime_mut(tab_id).unwrap().sql_apply_running = true;
+        this.finish_sql_apply(tab_id, &sent, &[], Err(unknown()), cx);
+    });
+    assert_eq!(staged(&app, visual).len(), 2, "nothing is dropped on an engine that did not say it may have written");
+    let other = message(&app, visual);
+    assert!(other.contains("the reply never came") && !other.contains("no longer staged"), "{other}");
+
+    // A search server: the sent change leaves, the other stays, and the page was not read again, which the message does not claim.
+    app.update(visual, |this, cx| {
+        let key = this.workspace.tab(tab_id).unwrap().connection_id.clone();
+        this.saved_connections.iter_mut().filter(|saved| saved.matches_id(&key)).for_each(|saved| saved.kind = ConnectionKind::Elasticsearch);
+        this.workspace.runtime_mut(tab_id).unwrap().sql_apply_running = true;
+        this.finish_sql_apply(tab_id, &sent, &[], Err(unknown()), cx);
+    });
+    let left = staged(&app, visual);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].row, 1);
+    let search = message(&app, visual);
+    assert!(search.contains("no longer staged") && search.contains("still staged were not sent") && !search.contains("was read again"), "{search}");
+}
+
 #[gpui::test]
 fn value_a_partially_applied_batch_keeps_only_the_unapplied_changes_staged(
     cx: &mut TestAppContext,

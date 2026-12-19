@@ -1236,17 +1236,26 @@ impl AppRoot {
                     .tab(tab_id)
                     .map(|tab| tab.connection_id.clone());
                 self.report_error(Area::Mutation, connection.as_deref(), &error);
-                self.view_mut(tab_id).detail_ui.error = Some(apply_failure_message(&error));
-                // The server may or may not have written the batch (its answer never came): applying it again could write a
-                // document twice, so the submitted changes leave the queue and the page is read again for the user to look at.
-                if matches!(driver_rejection(&error), Some((engine_driver_api::sql::codes::MUTATION_COMMIT_UNKNOWN, _))) {
-                    let nothing_left = self.workspace.runtime_mut(tab_id).is_some_and(|runtime| {
-                        reconcile_submitted_sql_batch(runtime, submitted_edits, submitted_rows);
-                        runtime.pending_edits.is_empty() && runtime.pending_sql_rows.is_empty()
-                    });
-                    if nothing_left {
-                        self.keep_grid_view_for_reload(tab_id);
-                        self.rerun_shown_result(tab_id, false, cx);
+                // On Elasticsearch and OpenSearch the server may or may not have written the batch (its answer never came), and applying it
+                // again could write a document twice: the submitted changes leave the queue and the page is read again for the user to
+                // look at. The other engines keep what was staged on this answer, as they always did.
+                let unknown = (self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch))
+                    .then(|| driver_rejection(&error))
+                    .flatten()
+                    .filter(|(code, _)| *code == engine_driver_api::sql::codes::MUTATION_COMMIT_UNKNOWN)
+                    .map(|(_, message)| message.to_owned());
+                match unknown {
+                    None => self.view_mut(tab_id).detail_ui.error = Some(apply_failure_message(&error)),
+                    Some(unknown) => {
+                        let nothing_left = self.workspace.runtime_mut(tab_id).is_some_and(|runtime| {
+                            reconcile_submitted_sql_batch(runtime, submitted_edits, submitted_rows);
+                            runtime.pending_edits.is_empty() && runtime.pending_sql_rows.is_empty()
+                        });
+                        self.view_mut(tab_id).detail_ui.error = Some(commit_unknown_message(&unknown, nothing_left));
+                        if nothing_left {
+                            self.keep_grid_view_for_reload(tab_id);
+                            self.rerun_shown_result(tab_id, false, cx);
+                        }
                     }
                 }
             }
@@ -1924,11 +1933,19 @@ pub(in crate::app) fn apply_failure_message(error: &str) -> String {
         Some((codes::MUTATION_VALUE_NOT_EDITABLE, message)) => format!(
             "This column cannot be edited: {message}. Nothing was written; discard that change."
         ),
-        Some((codes::MUTATION_COMMIT_UNKNOWN, message)) => format!(
-            "The server did not say whether the changes were written: {message}. They are no longer staged and the page was read again: look at it before you apply anything again."
-        ),
         _ => crate::sessions::redact_secrets(error),
     }
+}
+
+/// What the status row says when a search server did not say whether an Apply was written (`page_read`: nothing else is staged, so
+/// the page was read again).
+pub(in crate::app) fn commit_unknown_message(message: &str, page_read: bool) -> String {
+    let tail = if page_read {
+        "the page was read again"
+    } else {
+        "the changes still staged were not sent"
+    };
+    format!("The server did not say whether the changes were written: {message}. The changes of this Apply are no longer staged and {tail}: look at the page before you apply anything again.")
 }
 
 /// For each staged cell edit and each staged row operation, the index of the
@@ -2261,11 +2278,15 @@ mod apply_failure_tests {
     use super::*;
 
     #[test]
-    fn a_commit_that_may_have_happened_says_the_changes_left_the_queue_and_the_page_was_read_again() {
-        let text = "driver rejected the request: mutation.commit_unknown: the reply never came";
-        let message = apply_failure_message(text);
-        assert!(message.contains("did not say whether") && message.contains("no longer staged") && message.contains("reply never came"), "{message}");
-        // The refusals of a value keep their own words.
+    fn a_commit_that_may_have_happened_says_the_changes_left_the_queue_and_what_became_of_the_page() {
+        let read = commit_unknown_message("the reply never came", true);
+        assert!(read.contains("did not say whether") && read.contains("no longer staged") && read.contains("page was read again") && read.contains("reply never came"), "{read}");
+        // With other changes still staged the page was not read again, and the message does not say it was.
+        let kept = commit_unknown_message("the reply never came", false);
+        assert!(!kept.contains("was read again") && kept.contains("still staged were not sent"), "{kept}");
+        // The refusals of a value keep their own words, and another engine's unknown commit keeps its raw text.
         assert!(apply_failure_message("driver rejected the request: mutation.invalid_value: not a number").starts_with("A value cannot be written"));
+        let raw = "driver rejected the request: mutation.commit_unknown: the reply never came";
+        assert_eq!(apply_failure_message(raw), raw);
     }
 }
