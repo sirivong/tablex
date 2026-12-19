@@ -449,8 +449,9 @@ pub fn password_option_of_uri(uri: &str) -> Option<String> {
 /// The query option of an Elasticsearch or OpenSearch API key.
 const API_KEY_OPTION: &str = "api_key";
 
+/// The driver reads the name of an option decoded (`api%5Fkey` is `api_key`, as `+` is a space), so it is compared decoded.
 fn is_api_key_option(key: &str) -> bool {
-    key.eq_ignore_ascii_case(API_KEY_OPTION)
+    url::form_urlencoded::parse(key.as_bytes()).next().is_some_and(|(name, _)| name.eq_ignore_ascii_case(API_KEY_OPTION))
 }
 
 /// `elasticsearch://` and `opensearch://`.
@@ -2441,6 +2442,12 @@ mod tests {
             public_connection_uri("elasticsearch://u:pw@es.internal:9200?secure=true&api_key=abc&system_indices=true&secret=x").unwrap(),
             "elasticsearch://u@es.internal:9200?secure=true&system_indices=true&api_key="
         );
+        // The name of the option is read decoded, as the driver reads it: an encoded name keeps no key in the saved URI or the copy.
+        let encoded = "elasticsearch://h:9200?secure=true&api%5Fkey=SECRET%3D%3D";
+        assert_eq!(password_option_of_uri(encoded).as_deref(), Some("SECRET=="));
+        for kept in [sanitized_uri(encoded).unwrap(), public_connection_uri(encoded).unwrap()] {
+            assert!(!kept.contains("SECRET") && uri_uses_api_key(&kept), "{kept}");
+        }
         // Another kind's `api_key` option is not this one.
         assert_eq!(password_option_of_uri("postgresql://u@h/db?api_key=abc"), None);
         assert!(!public_connection_uri("postgresql://u@h/db?api_key=abc").unwrap().contains("api_key"));
