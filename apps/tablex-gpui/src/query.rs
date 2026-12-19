@@ -28,6 +28,8 @@ pub struct PaginationState {
     /// the ones before it keep their start. Kept until the first page is read again or the paging is reset. Rows an
     /// Apply inserted in place are not counted: one may show again on a later page (a duplicate, never a loss).
     removed_in_place: Vec<(u64, u64)>,
+    /// The server cut the result short: the page on screen is not full, and no later page can be had (see [`Self::set_driver_page_of`]).
+    cut_by_server: bool,
 }
 
 impl Default for PaginationState {
@@ -45,6 +47,7 @@ impl PaginationState {
             exact_total: None,
             pending_page: None,
             removed_in_place: Vec::new(),
+            cut_by_server: false,
         }
     }
 
@@ -144,6 +147,7 @@ impl PaginationState {
 
     pub fn set_result_count(&mut self, count: usize) {
         self.commit_page();
+        self.cut_by_server = false;
         self.exact_total = None;
         self.has_next = count >= self.page_size as usize;
     }
@@ -155,6 +159,7 @@ impl PaginationState {
         total_is_exact: bool,
     ) {
         self.commit_page();
+        self.cut_by_server = false;
         self.exact_total = total_count.filter(|_| total_is_exact);
         self.has_next = match total_count {
             Some(total) if total_is_exact => {
@@ -176,6 +181,24 @@ impl PaginationState {
         self.commit_page();
         self.exact_total = total_count.filter(|_| total_is_exact);
         self.has_next = truncated;
+        self.cut_by_server = false;
+    }
+
+    /// [`Self::set_driver_page`] for a page of `row_count` rows. A driver that says `truncated` for a page that is not full has
+    /// nothing more to give: the server cut the result at a limit of its own (OpenSearch's SQL size limit), and a next page would
+    /// read the same rows again. A page of exactly that limit looks full: its next page is empty, which says it the same way. The page says so
+    /// (see [`Self::cut_by_server`]) and offers no next page.
+    pub fn set_driver_page_of(&mut self, row_count: usize, total_count: Option<u64>, total_is_exact: bool, truncated: bool) {
+        self.set_driver_page(total_count, total_is_exact, truncated);
+        // An empty page after one that promised more: the server's reply ended where its limit did (the page before was the whole of it).
+        if (truncated && (row_count as i64) < self.page_size) || (row_count == 0 && self.page > 0) {
+            self.has_next = false;
+            self.cut_by_server = true;
+        }
+    }
+
+    pub fn cut_by_server(&self) -> bool {
+        self.cut_by_server
     }
 
     /// The driver refused to page this result (`query.not_pageable`): the page
@@ -202,6 +225,7 @@ impl PaginationState {
     }
 
     pub fn reset(&mut self) {
+        self.cut_by_server = false;
         self.page = 0;
         self.pending_page = None;
         self.removed_in_place.clear();
@@ -640,10 +664,25 @@ mod tests {
         assert!(pagination.has_next());
         assert_eq!(pagination.next_page(), Some(1));
         assert_eq!(pagination.offset_of(1), 200);
+        // A page that is not full and says it is truncated was cut by the server: no next page, and the page says so.
+        pagination.set_driver_page_of(50, None, false, true);
+        assert!(!pagination.has_next() && pagination.cut_by_server());
+        pagination.set_driver_page_of(200, None, false, true);
+        assert!(pagination.has_next() && !pagination.cut_by_server());
         // The driver refused to page: the shown page stays, no next.
         pagination.begin_page(1);
         pagination.stop_paging();
         assert_eq!((pagination.page(), pagination.has_next()), (0, false));
+    }
+
+    #[test]
+    fn the_empty_page_after_a_reply_the_server_cut_says_so() {
+        let mut pagination = PaginationState::new(200);
+        pagination.set_driver_page_of(200, None, false, true);
+        assert!(pagination.has_next() && !pagination.cut_by_server(), "a full page cannot tell");
+        pagination.begin_page(1);
+        pagination.set_driver_page_of(0, None, false, false);
+        assert!(!pagination.has_next() && pagination.cut_by_server() && pagination.page() == 1);
     }
 
     #[test]

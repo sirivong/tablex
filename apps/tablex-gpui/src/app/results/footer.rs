@@ -609,7 +609,11 @@ impl AppRoot {
                 this.page_tab_query(tab_id, true, cx);
             }));
 
-        let summary = fetched_text(self.grid(tab_id).loaded_row_count(), pagination.has_next(), last_query_ms);
+        let summary = if pagination.cut_by_server() {
+            cut_text(self.grid(tab_id).loaded_row_count(), last_query_ms)
+        } else {
+            fetched_text(self.grid(tab_id).loaded_row_count(), pagination.has_next(), last_query_ms)
+        };
         // Where the time went, for the tooltip of the summary: only when the run measured stages.
         let timing_tooltip = self
             .workspace
@@ -1364,6 +1368,15 @@ fn fetched_text(rows: usize, more: bool, milliseconds: Option<u64>) -> String {
         (1, false) => t!("grid.fetched_one").into_owned(),
         (count, false) => t!("grid.fetched_other", count = count).into_owned(),
     };
+    match milliseconds {
+        Some(milliseconds) => format!("{count} \u{b7} {milliseconds} ms"),
+        None => count,
+    }
+}
+
+/// What the status row says of a result the server cut short: the rows that came, and that more exist.
+fn cut_text(rows: usize, milliseconds: Option<u64>) -> String {
+    let count = t!("grid.fetched_cut", count = rows).into_owned();
     match milliseconds {
         Some(milliseconds) => format!("{count} \u{b7} {milliseconds} ms"),
         None => count,

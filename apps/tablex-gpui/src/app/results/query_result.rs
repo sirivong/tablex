@@ -319,7 +319,8 @@ impl AppRoot {
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
             runtime.driver_page_id = None;
             // The driver decides whether another page exists.
-            runtime.pagination.set_driver_page(
+            runtime.pagination.set_driver_page_of(
+                page.row_count as usize,
                 page.total_count,
                 page.total_is_exact,
                 page.flags.truncated,
