@@ -276,31 +276,59 @@ fn secret_member(key: &str, security: bool) -> bool {
         || (security && key == "hash")
 }
 
-/// The content ranges of the strings of the value that starts at `at`: a string, to its closing quote or the end of the text when it
-/// never closes, or each string of an array.
-fn secret_value(bytes: &[u8], at: usize, out: &mut Vec<std::ops::Range<usize>>) {
-    // The end of the content of the string that opens at `open`.
-    let close = |open: usize| {
+/// A scan of the bytes of a console request for secret members. **Linear**: every byte is looked at a bounded number of times, whatever
+/// the text (an array that never closes is read once, not once per `"password":[` that opens inside it); `work` counts the looks, so a
+/// test bounds the work and not the clock.
+struct Scan<'a> {
+    bytes: &'a [u8],
+    work: usize,
+    /// The bytes before this one are read as part of an array already.
+    covered: usize,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl Scan<'_> {
+    fn skip_space(&mut self, mut at: usize) -> usize {
+        while self.bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+            self.work += 1;
+        }
+        at
+    }
+
+    /// The end of the content of the string that opens at `open`: its closing quote, or the end of the text when it never closes.
+    fn close(&mut self, open: usize) -> usize {
         let mut end = open + 1;
-        while end < bytes.len() && bytes[end] != b'"' {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        while end < self.bytes.len() && self.bytes[end] != b'"' {
+            end += if self.bytes[end] == b'\\' { 2 } else { 1 };
+            self.work += 1;
         }
-        end.min(bytes.len())
-    };
-    match bytes.get(at) {
-        Some(b'"') => out.push(at + 1..close(at)),
-        Some(b'[') => {
-            let mut cursor = at + 1;
-            while cursor < bytes.len() && bytes[cursor] != b']' {
-                if bytes[cursor] == b'"' {
-                    let end = close(cursor);
-                    out.push(cursor + 1..end);
-                    cursor = end;
-                }
-                cursor += 1;
+        end.min(self.bytes.len())
+    }
+
+    /// The content ranges of the strings of the value that starts at `at`: a string, or each string of an array.
+    fn secret_value(&mut self, at: usize) {
+        match self.bytes.get(at) {
+            Some(b'"') => {
+                let end = self.close(at);
+                self.ranges.push(at + 1..end);
             }
+            // An array opened inside one that was read already adds nothing: its strings are in `ranges`.
+            Some(b'[') if at >= self.covered => {
+                let mut cursor = at + 1;
+                while cursor < self.bytes.len() && self.bytes[cursor] != b']' {
+                    if self.bytes[cursor] == b'"' {
+                        let end = self.close(cursor);
+                        self.ranges.push(cursor + 1..end);
+                        cursor = end;
+                    }
+                    cursor += 1;
+                    self.work += 1;
+                }
+                self.covered = cursor;
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -309,57 +337,64 @@ fn secret_value(bytes: &[u8], at: usize, out: &mut Vec<std::ops::Range<usize>>) 
 /// hide it; a second pass finds the names again by their text, so a quote missing earlier, or a body that is no JSON, does not
 /// hide them either.
 fn mask_search(statement: &str) -> Option<String> {
-    let line = request_line(statement)?;
-    let bytes = statement.as_bytes();
-    let skip_space = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
+    scan_search(statement).0
+}
+
+/// [`mask_search`], and how many looks at a byte it took.
+fn scan_search(statement: &str) -> (Option<String>, usize) {
+    let Some(line) = request_line(statement) else { return (None, 0) };
     let security = line.to_ascii_lowercase().contains("security");
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut scan = Scan { bytes: statement.as_bytes(), work: 0, covered: 0, ranges: Vec::new() };
     // First pass: the strings of the text, in order.
     let mut at = 0;
     while let Some(open) = statement[at..].find('"').map(|found| at + found) {
         let mut end = open + 1;
-        while end < bytes.len() && bytes[end] != b'"' {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        while end < scan.bytes.len() && scan.bytes[end] != b'"' {
+            end += if scan.bytes[end] == b'\\' { 2 } else { 1 };
+            scan.work += 1;
         }
-        if end >= bytes.len() {
+        scan.work += open - at;
+        if end >= scan.bytes.len() {
             break;
         }
         at = end + 1;
-        let colon = skip_space(at);
-        if bytes.get(colon) != Some(&b':') {
+        let colon = scan.skip_space(at);
+        if scan.bytes.get(colon) != Some(&b':') {
             continue;
         }
         let Ok(key) = serde_json::from_str::<String>(&statement[open..=end]) else { continue };
         if secret_member(&key, security) {
-            secret_value(bytes, skip_space(colon + 1), &mut ranges);
+            let value = scan.skip_space(colon + 1);
+            scan.secret_value(value);
         }
     }
-    // Second pass: a name written out, wherever the first pass lost its place.
-    let lower = statement.to_ascii_lowercase();
-    for word in ["password", "api_key", "apikey", "token", "secret", "hash"] {
-        let mut from = 0;
-        while let Some(found) = lower[from..].find(word) {
-            let hit = from + found;
-            from = hit + word.len();
-            let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
-            let start = bytes[..hit].iter().rposition(|byte| !is_name(byte)).map_or(0, |at| at + 1);
-            let end = hit + bytes[hit..].iter().position(|byte| !is_name(byte)).unwrap_or(bytes.len() - hit);
-            if start == 0 || bytes[start - 1] != b'"' || bytes.get(end) != Some(&b'"') {
-                continue;
-            }
-            let colon = skip_space(end + 1);
-            if bytes.get(colon) == Some(&b':') && secret_member(&statement[start..end], security) {
-                secret_value(bytes, skip_space(colon + 1), &mut ranges);
-            }
+    // Second pass: a name written out, wherever the first pass lost its place. Each run of name characters is one candidate.
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
+    let mut at = 0;
+    while at < scan.bytes.len() {
+        scan.work += 1;
+        if !is_name(scan.bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < scan.bytes.len() && is_name(scan.bytes[at]) {
+            at += 1;
+            scan.work += 1;
+        }
+        if start == 0 || scan.bytes[start - 1] != b'"' || scan.bytes.get(at) != Some(&b'"') || !secret_member(&statement[start..at], security) {
+            continue;
+        }
+        let colon = scan.skip_space(at + 1);
+        if scan.bytes.get(colon) == Some(&b':') {
+            let value = scan.skip_space(colon + 1);
+            scan.secret_value(value);
         }
     }
+    let work = scan.work;
+    let mut ranges = scan.ranges;
     if ranges.is_empty() {
-        return None;
+        return (None, work);
     }
     // Ascending and disjoint, as `replace_ranges` takes them.
     ranges.sort_by_key(|range| (range.start, range.end));
@@ -370,7 +405,7 @@ fn mask_search(statement: &str) -> Option<String> {
             _ => merged.push(range),
         }
     }
-    Some(replace_ranges(statement, &merged, |_| MASK.to_owned()))
+    (Some(replace_ranges(statement, &merged, |_| MASK.to_owned())), work)
 }
 
 #[cfg(test)]
@@ -431,6 +466,24 @@ mod tests {
             ("SELECT * FROM users WHERE password = 'x' ORDER BY 'a'", "SELECT * FROM users WHERE password = 'x' ORDER BY 'a'"),
         ] {
             assert_eq!(masked(statement), expected);
+        }
+    }
+
+    /// The scan is linear: what is odd about a text (one long name, arrays that never close) costs a few looks per byte, whatever its
+    /// size, so the work is bounded here and not the clock.
+    #[test]
+    fn the_scan_of_a_console_request_looks_a_bounded_number_of_times_at_each_byte() {
+        let long = 64 * 1024;
+        for text in [
+            format!("POST a/_doc {}", "password".repeat(long / 8)),
+            format!("POST a/_doc {}", "\"password\":[".repeat(long / 12)),
+            format!("POST a/_doc {}", "\"password\":\"".repeat(long / 12)),
+            format!("POST a/_doc {}", "\"password\" ".repeat(long / 11)),
+            format!("POST a/_bulk\n{}", "{\"index\":{}}\n{\"token\":\"abcdef\"}\n".repeat(long / 33)),
+            format!("POST a/_doc {}", "\"a\\\"".repeat(long / 5)),
+        ] {
+            let (_, work) = scan_search(&text);
+            assert!(work <= 12 * text.len(), "{work} looks at {} bytes", text.len());
         }
     }
 
