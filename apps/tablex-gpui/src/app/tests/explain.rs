@@ -2406,7 +2406,8 @@ fn a_search_request_that_changes_an_index_refreshes_the_navigator_like_a_ddl(cx:
     };
     assert_eq!(pending(&mut rig, "PUT idx {}"), 2);
     assert_eq!(pending(&mut rig, "DELETE idx"), 2);
-    assert_eq!(pending(&mut rig, "POST idx/_doc {}"), 0);
+    assert_eq!(pending(&mut rig, "POST idx/_doc {}"), 2, "a document may make its index");
+    assert_eq!(pending(&mut rig, "POST idx/_refresh"), 0);
     assert_eq!(pending(&mut rig, "GET idx/_search"), 0);
 }
 

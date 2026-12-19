@@ -36,6 +36,28 @@ pub fn is_console(text: &str) -> bool {
     METHODS.contains(&method) && !(method == "DELETE" && target.eq_ignore_ascii_case("from")) && !target.starts_with('(')
 }
 
+/// Whether a console request may change what a navigator lists (an index, an alias or a data stream appears or goes): the writes that
+/// make or remove one, a document write among them (it makes the index when there is none). The ones that change content, mappings,
+/// settings or the cluster do not.
+pub fn may_change_listing(text: &str) -> bool {
+    let Ok(request) = Request::parse(text) else { return false };
+    if request.is_read() {
+        return false;
+    }
+    let (scoped, rest) = request.split();
+    match (scoped.is_some(), rest.first().copied()) {
+        (true, None) => true,
+        (true, Some("_doc" | "_create")) => request.method != "DELETE",
+        (true, Some("_bulk" | "_alias" | "_aliases" | "_rollover" | "_clone" | "_shrink" | "_split" | "_freeze" | "_unfreeze")) => true,
+        (false, _) => match request.segments.first().map(String::as_str) {
+            Some("_bulk" | "_aliases" | "_reindex" | "_data_stream") => true,
+            Some("_snapshot") => request.segments.last().is_some_and(|last| last == "_restore"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn decode(part: &str) -> String {
     let bytes = part.as_bytes();
     let hex = |at: usize| bytes.get(at).and_then(|byte| (*byte as char).to_digit(16));
@@ -685,6 +707,47 @@ mod tests {
 
     fn judged(text: &str) -> Classified {
         classify(text)
+    }
+
+    #[test]
+    fn what_may_change_the_listing_of_the_navigator_is_told_from_what_may_not() {
+        for text in [
+            "PUT idx {}",
+            "DELETE idx",
+            "POST new/_doc {}",
+            "PUT new/_doc/1 {}",
+            "PUT new/_create/1 {}",
+            "POST _bulk\n{\"index\":{\"_index\":\"n\"}}\n{}",
+            "POST _aliases {}",
+            "PUT idx/_alias/a",
+            "DELETE idx/_alias/a",
+            "PUT _data_stream/logs",
+            "DELETE _data_stream/logs",
+            "POST a/_rollover",
+            "POST a/_clone/b",
+            "POST _reindex {}",
+            "POST _snapshot/r/s/_restore {}",
+        ] {
+            assert!(may_change_listing(text), "{text}");
+        }
+        for text in [
+            "GET idx/_search",
+            "POST idx/_refresh",
+            "POST idx/_flush",
+            "PUT idx/_mapping {}",
+            "PUT idx/_settings {}",
+            "POST idx/_update/1 {}",
+            "DELETE idx/_doc/1",
+            "POST idx/_update_by_query {}",
+            "POST idx/_delete_by_query {}",
+            "PUT _cluster/settings {}",
+            "PUT _index_template/t {}",
+            "PUT _snapshot/r {}",
+            "POST _search/scroll {}",
+            "GET",
+        ] {
+            assert!(!may_change_listing(text), "{text}");
+        }
     }
 
     #[test]

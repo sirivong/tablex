@@ -77,13 +77,12 @@ fn read_qualifier(tokens: &mut Peekable<impl Iterator<Item = SqlToken>>, sql: &s
     parts.len().checked_sub(2).map(|qualifier| parts[qualifier].to_owned())
 }
 
-/// The folders a console request of Elasticsearch or OpenSearch changes: a write that is not a change of documents (`PUT idx`,
-/// `DELETE idx`, an alias, a data stream, `_close`, ...) lists the indices and the aliases again. A read, a change of documents and
-/// SQL (read-only on both servers) change nothing the navigator lists.
+/// The folders a console request of Elasticsearch or OpenSearch changes: one that may make or remove an index, an alias or a data
+/// stream (`PUT idx`, `DELETE idx`, an alias, a document written to an index that may not exist yet) lists the indices and the
+/// aliases again. A read, a change of content, mappings or settings, a refresh, and SQL (read-only on both servers) change nothing the
+/// navigator lists.
 pub fn search_ddl_targets(text: &str) -> Vec<DdlTarget> {
-    use engine_agent::classify::{classify_sql, StatementClass};
-    let classified = classify_sql(text, engine_agent::ConnectionKind::Elasticsearch, &SqlLexOptions::elasticsearch());
-    if classified.class != StatementClass::Write || !classified.schema {
+    if !engine_agent::elasticsearch::may_change_listing(text) {
         return Vec::new();
     }
     [ObjectGroup::Tables, ObjectGroup::Views].map(|group| DdlTarget { scope: DdlScope::Group(group), qualifier: None }).to_vec()
@@ -183,10 +182,10 @@ mod tests {
         use DdlScope::*;
         use ObjectGroup::*;
         let both = vec![DdlTarget { scope: Group(Tables), qualifier: None }, DdlTarget { scope: Group(Views), qualifier: None }];
-        for text in ["PUT idx {}", "DELETE idx", "DELETE idx,other", "POST _aliases {\"actions\":[{\"add\":{\"index\":\"a\",\"alias\":\"b\"}}]}", "PUT idx/_alias/a", "PUT _data_stream/logs", "POST idx/_close", "PUT idx/_mapping {}"] {
+        for text in ["PUT idx {}", "DELETE idx", "DELETE idx,other", "POST _aliases {\"actions\":[{\"add\":{\"index\":\"a\",\"alias\":\"b\"}}]}", "PUT idx/_alias/a", "PUT _data_stream/logs", "POST new/_doc {}", "PUT new/_doc/1 {}", "POST idx/_bulk\n{\"index\":{}}\n{}"] {
             assert_eq!(search_ddl_targets(text), both, "{text}");
         }
-        for text in ["GET idx/_search", "POST idx/_doc {}", "PUT idx/_doc/1 {}", "DELETE idx/_doc/1", "POST idx/_update/1 {}", "POST idx/_bulk\n{\"index\":{}}\n{}", "SELECT * FROM idx", ""] {
+        for text in ["GET idx/_search", "DELETE idx/_doc/1", "POST idx/_update/1 {}", "POST idx/_refresh", "PUT _cluster/settings {}", "PUT idx/_mapping {}", "SELECT * FROM idx", ""] {
             assert!(search_ddl_targets(text).is_empty(), "{text}");
         }
     }
