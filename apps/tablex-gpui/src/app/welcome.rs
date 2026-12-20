@@ -16,8 +16,8 @@ const MAX_WIDTH: f32 = 820.0;
 /// The narrowest a section gets before the next one wraps under it.
 const SECTION_MIN_WIDTH: f32 = 280.0;
 const REPOSITORY: &str = "https://github.com/tablex-org/tablex";
-/// Where "Sponsor tablex" leads, from the welcome page, the Help menu, the About dialog and the
-/// update notice.
+/// Where "Sponsor tablex" leads, from the title bar, the welcome page, the Help menu, the About
+/// dialog and the update notice.
 pub(super) const SPONSOR_URL: &str = "https://github.com/sponsors/huydangg";
 const RELEASE_NOTES: &str = concat!("https://github.com/tablex-org/tablex/releases/tag/v", env!("CARGO_PKG_VERSION"));
 

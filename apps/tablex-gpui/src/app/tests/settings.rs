@@ -79,6 +79,21 @@ fn the_about_page_has_a_sponsor_link(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_title_bar_heart_is_the_last_button_and_opens_the_sponsor_page(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = settings_app(cx);
+    let heart = visual.debug_bounds("title-sponsor-button").expect("the Sponsor button");
+    let updates = visual.debug_bounds("title-updates-button").expect("the Updates button");
+    let theme = visual.debug_bounds("title-theme-button").expect("the theme button");
+    assert_eq!(heart.size, theme.size, "the same size as the theme button");
+    assert_eq!(heart.center().y, theme.center().y, "the same bar");
+    assert!(updates.right() <= theme.left() && theme.right() <= heart.left(), "updates, theme, heart, from left to right");
+    assert_eq!(visual.cx.opened_url(), None);
+    click(visual, "title-sponsor-button".into());
+    assert_eq!(visual.cx.opened_url().as_deref(), Some(super::welcome::SPONSOR_URL));
+}
+
+#[gpui::test]
 fn settings_open_from_the_gear_the_shortcut_and_the_palette(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     let (app, visual) = settings_app(cx);

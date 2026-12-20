@@ -147,6 +147,7 @@ impl AssetSource for Assets {
                 "calendar-days.svg",
                 "key-round.svg",
                 "hash.svg",
+                "heart.svg",
                 "snowflake.svg",
                 "camera.svg",
                 "circle-plus.svg",
@@ -333,6 +334,7 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
         }
         "icons/key-round.svg" => Some(include_bytes!("../assets/icons/key-round.svg")),
         "icons/hash.svg" => Some(include_bytes!("../assets/icons/hash.svg")),
+        "icons/heart.svg" => Some(include_bytes!("../assets/icons/heart.svg")),
         "icons/snowflake.svg" => Some(include_bytes!("../assets/icons/snowflake.svg")),
         "icons/camera.svg" => Some(include_bytes!("../assets/icons/camera.svg")),
         "icons/circle-plus.svg" => Some(include_bytes!("../assets/icons/circle-plus.svg")),

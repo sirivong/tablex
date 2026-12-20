@@ -542,7 +542,7 @@ impl StaticAction {
             Self::NextTabGroup => "icons/chevrons-up-down.svg",
             Self::PreviousTabGroup => "icons/chevrons-up-down.svg",
             Self::About => "icons/info.svg",
-            Self::Sponsor => "icons/link.svg",
+            Self::Sponsor => "icons/heart.svg",
             Self::CheckForUpdates => "icons/refresh-cw.svg",
             Self::ResetSavedPasswords => "icons/key-round.svg",
             Self::LockNow | Self::UnlockNow => "icons/key-round.svg",

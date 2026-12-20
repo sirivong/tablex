@@ -115,6 +115,8 @@ palette! {
     icon_view: rgb(0xa855f7), rgb(0x7e22ce);
     icon_collection: rgb(0x4ade80), rgb(0x178a43);
     icon_bucket: rgb(0x06b6d6), rgb(0x0e7490);
+    /// The heart that opens the sponsor page: the pink GitHub gives its Sponsor buttons.
+    sponsor: rgb(0xdb61a2), rgb(0xbf3989);
     /// Series colors of the result charts (`gpui-component`'s `chart_1..chart_5`): each is 3:1
     /// against the background (graphics, not text).
     chart_1: rgb(0x89addf), rgb(0x2a62b5);

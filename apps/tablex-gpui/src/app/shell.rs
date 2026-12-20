@@ -141,6 +141,17 @@ impl AppRoot {
         )
     }
 
+    /// The title bar's Sponsor button, the last one on the right: a pink heart that opens the sponsor page.
+    fn render_sponsor_button(&self) -> impl IntoElement {
+        Button::new("title-sponsor")
+            .debug_selector(|| "title-sponsor-button".into())
+            .icon(Icon::empty().path("icons/heart.svg").size(px(14.0)).text_color(theme::sponsor()))
+            .compact()
+            .ghost()
+            .tooltip(t!("titlebar.sponsor"))
+            .on_click(|_, _, cx| cx.open_url(super::welcome::SPONSOR_URL))
+    }
+
     /// The title bar's theme picker: a ghost icon button showing the current
     /// choice, opening Light / Dark / System with the current one checked.
     fn render_theme_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -290,7 +301,7 @@ impl Render for AppRoot {
             .border_b_1()
             .border_color(theme::border())
             // Window title ("tablex 0.1.0 - <active tab>"),
-            // centred in the space between the window controls and the Updates and theme buttons.
+            // centred in the space between the window controls and the Updates, theme and Sponsor buttons.
             .child(
                 div()
                     .debug_selector(|| "window-title".into())
@@ -318,7 +329,8 @@ impl Render for AppRoot {
                     .items_center()
                     .pr(px(8.0))
                     .child(self.render_updates_button(cx))
-                    .child(self.render_theme_button(cx)),
+                    .child(self.render_theme_button(cx))
+                    .child(self.render_sponsor_button()),
             )
             .children(super::window_buttons::extra_window_buttons(window, cx));
 
