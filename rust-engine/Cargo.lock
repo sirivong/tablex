@@ -1671,6 +1671,7 @@ dependencies = [
 name = "dbengine-kafka"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-schema",
  "base64 0.22.1",
@@ -2350,6 +2351,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-schema",
+ "base64 0.22.1",
  "engine-driver-api",
  "engine-ffi-util",
  "serde",
