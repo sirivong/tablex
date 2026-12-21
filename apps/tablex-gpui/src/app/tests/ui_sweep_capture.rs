@@ -480,6 +480,12 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v024-kafka-sidebar", "connection-tree", "sample", sweep_v024_kafka_sidebar),
     ("v024-kafka-messages", "result-grid", "populated", sweep_v024_kafka_messages),
     ("v024-kafka-command", "result-grid", "populated", sweep_v024_kafka_command),
+    ("v024-nats-picker", "new-connection", "sample", |c| sweep_v024_nats_dialog(c, false)),
+    ("v024-nats-form", "new-connection", "sample", |c| sweep_v024_nats_dialog(c, true)),
+    ("v024-nats-sidebar", "connection-tree", "sample", sweep_v024_nats_sidebar),
+    ("v024-nats-messages", "result-grid", "populated", sweep_v024_nats_messages),
+    ("v024-nats-keys", "result-grid", "populated", sweep_v024_nats_keys),
+    ("v024-nats-subscribe", "result-grid", "populated", sweep_v024_nats_subscribe),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -6170,6 +6176,208 @@ fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
     });
     let editor = sweep_v018_query_editor(c)?;
     c.with_app(|_, window, cx| editor.update(cx, |state, cx| state.set_value(text, window, cx)));
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+// ---- 0.1.24: NATS ----
+
+/// The New Connection picker with the NATS tile chosen (Message queues), or the form of one with a URL pasted (servers, TLS, the login).
+fn sweep_v024_nats_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile("nats", window, cx));
+    c.settle();
+    let name = c.name.clone();
+    if !form {
+        return c.shot_all(&name);
+    }
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    c.type_text("nats://alice:s3cret@nats1.example.com:4222?servers=nats2.example.com:4222,nats3.example.com:4222&secure=true&ca_cert=%2Fetc%2Fssl%2Fnats-ca.pem");
+    c.shot_all(&name)
+}
+
+/// A NATS server in the sidebar: the Streams, Key-Value and Object Stores groups (each with its count) and the server.
+fn sweep_v024_nats_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{provider_child, NavigatorNodeId};
+    c.settle();
+    let connection = uuid::Uuid::new_v4().to_string();
+    c.with_app(|this, _, cx| {
+        let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
+        this.saved_connections.insert(
+            0,
+            SavedConnection { id, name: "NATS shop".into(), uri: "nats://alice@nats1.example.com:4222".into(), kind: ConnectionKind::Nats, save_password: false, is_pinned: false, disabled: false, ssh_tunnel: false, preset: None },
+        );
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.navigator.enable_provider(&connection);
+        let node = |id: &str, kind: &str, label: &str, subtitle: Option<&str>, has_children: bool, payload: serde_json::Value| engine_driver_api::NavigatorNode {
+            id: id.into(),
+            kind: kind.into(),
+            label: label.into(),
+            subtitle: subtitle.map(str::to_owned),
+            icon: None,
+            has_children,
+            payload,
+            actions: if has_children { Vec::new() } else { vec!["open".into()] },
+        };
+        let load = |navigator: &mut crate::navigator::NavigatorState, id: &NavigatorNodeId, children: Vec<crate::navigator::LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: connection.clone() };
+        let groups: Vec<_> = [("streams", "Streams", "3"), ("kv", "Key-Value", "2"), ("objects", "Object Stores", "1")]
+            .iter()
+            .map(|(group, label, count)| provider_child(&root, node(&format!("group:{group}"), "nats_group", label, Some(count), true, serde_json::json!({"group": group}))))
+            .chain([provider_child(&root, node("group:server", "nats_server", "Server", None, false, serde_json::json!({"group": "server"})))])
+            .collect();
+        let group_ids: Vec<_> = groups.iter().map(|group| group.id.clone()).collect();
+        load(&mut this.navigator, &root, groups);
+        let streams: Vec<_> = [("orders", "1,204 msgs, 312.0 KB"), ("payments", "88 msgs, 20.1 KB"), ("audit", "9,310 msgs, 2.4 MB")]
+            .iter()
+            .map(|(name, subtitle)| provider_child(&group_ids[0], node(&format!("stream:{name}"), "nats_stream", name, Some(subtitle), false, serde_json::json!({"group": "streams", "name": name}))))
+            .collect();
+        load(&mut this.navigator, &group_ids[0], streams);
+        let buckets: Vec<_> = [("cfg", "14 values, 2.1 KB"), ("sessions", "320 values, 41.0 KB")]
+            .iter()
+            .map(|(name, subtitle)| provider_child(&group_ids[1], node(&format!("kv:{name}"), "nats_kv", name, Some(subtitle), false, serde_json::json!({"group": "kv", "name": name}))))
+            .collect();
+        load(&mut this.navigator, &group_ids[1], buckets);
+        let selected = crate::navigator::provider_child_id(&group_ids[0], "stream:orders");
+        this.navigator.select_visible(&selected, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        this.sync_sidebar_connections(cx);
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// What a NATS tab of the sweep reads: a stream's newest messages, a bucket's keys and the messages of a live subscription.
+struct SweepNats(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::app::nats::session::NatsApi for SweepNats {
+    fn query(&mut self, kind: &str, _object: Option<&str>, _payload: serde_json::Value, _limit: u64) -> Result<crate::app::nats::session::Reply, crate::sql_account::catalog::ReadError> {
+        use crate::app::nats::session::{test_batch, Reply};
+        let time = |n: u64| (1_704_103_200_000_000 + n * 1_300_000).to_string();
+        let (batch, truncated) = match kind {
+            "nats.messages" => {
+                let message = |seq: u64, subject: &str, format: &str, headers: &str, data: &str| vec![seq.to_string(), subject.into(), time(seq), headers.into(), data.len().to_string(), format.into(), data.into()];
+                let rows = vec![
+                    message(1201, "orders.created", "json", "{\"Nats-Msg-Id\":\"a91\"}", "{\"id\":1201,\"customer\":\"Zoë Ünï\",\"items\":[{\"sku\":\"A-1\",\"qty\":2}],\"total\":41.5}"),
+                    message(1202, "orders.paid", "json", "", "{\"id\":1201,\"method\":\"card\"}"),
+                    message(1203, "orders.created", "json", "", "{\"id\":1203,\"customer\":\"Bob\",\"items\":[],\"total\":0}"),
+                    message(1204, "orders.cancelled", "text", "", "customer changed their mind\nsee ticket 88"),
+                    message(1205, "orders.created", "base64", "", "//4AAQID"),
+                    message(1206, "orders.shipped", "json", "{\"Carrier\":\"dhl\"}", "{\"id\":1201,\"tracking\":\"JD014600006\"}"),
+                ];
+                (test_batch(&[("seq", 'i'), ("subject", 's'), ("time", 't'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's')], &rows), true)
+            }
+            "nats.kv_keys" => {
+                let key = |name: &str, value: &str, revision: u64| vec![name.into(), value.into(), "text".into(), revision.to_string(), time(revision), "PUT".into(), value.len().to_string()];
+                let rows = vec![key("app.name", "tablex", 4), key("app.theme", "dark", 9), key("feature.beta", "true", 12), key("limits.rate", "{\"per_minute\":600}", 15)];
+                (test_batch(&[("key", 's'), ("value", 's'), ("format", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i')], &rows), false)
+            }
+            "nats.subscribe" => {
+                // The first poll delivers the messages, the next ones are empty.
+                let rows = if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Vec::new()
+                } else {
+                    (1..=7u64)
+                        .map(|n| {
+                            let subject = ["orders.created", "orders.paid", "orders.shipped"][(n % 3) as usize];
+                            let data = format!("{{\"id\":{},\"event\":\"{}\"}}", 1200 + n, subject);
+                            vec![n.to_string(), time(n), subject.into(), "orders.*".into(), String::new(), String::new(), data.len().to_string(), "json".into(), data, "false".into(), "0".into()]
+                        })
+                        .collect()
+                };
+                (test_batch(&[("seq", 'i'), ("received", 't'), ("subject", 's'), ("pattern", 's'), ("reply", 's'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's'), ("truncated", 'b'), ("dropped", 'i')], &rows), false)
+            }
+            _ => (test_batch(&[("name", 's')], &[]), false),
+        };
+        Ok(Reply { batch, truncated, total: None })
+    }
+
+    fn mutate(&mut self, _kind: &str, _object: Option<&str>, _payload: serde_json::Value) -> Result<u64, crate::sql_account::catalog::ReadError> {
+        Ok(1)
+    }
+}
+
+/// The fixture's PostgreSQL connection made a NATS one, answered by [`SweepNats`].
+fn sweep_make_nats(c: &mut SweepCapture) {
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Nats;
+        saved.name = "NATS shop".into();
+        saved.uri = "nats://alice@nats1.example.com:4222".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+        let polled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        this.nats_injected = Some(std::sync::Arc::new(move || -> Box<dyn crate::app::nats::session::NatsApi> { Box::new(SweepNats(polled.clone())) }) as std::sync::Arc<crate::app::nats::session::Injected>);
+    });
+    c.settle();
+}
+
+/// A tab of the fixture's connection (made a NATS one), opened the way a click on its row opens it, once its read is answered.
+fn sweep_nats_tab(c: &mut SweepCapture, target: crate::app::nats::Target, select_row: bool) -> Result<(), String> {
+    sweep_make_nats(c);
+    c.with_app(|this, window, cx| this.open_nats(crate::ui_fixture::POSTGRES_ID, target, window, cx));
+    for _ in 0..10 {
+        c.settle();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    c.settle();
+    if select_row {
+        c.with_app(|this, _, cx| {
+            let tab = this.active_id();
+            if let Some(crate::app::nats::NatsTab::Browse(view)) = this.nats_tabs.get(&tab).cloned() {
+                view.update(cx, |view, cx| view.select_for_sweep(1, cx));
+            }
+        });
+        c.settle();
+    }
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+fn sweep_v024_nats_messages(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_nats_tab(c, crate::app::nats::Target::Stream("orders".into()), true)
+}
+
+fn sweep_v024_nats_keys(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_nats_tab(c, crate::app::nats::Target::Bucket("cfg".into()), true)
+}
+
+/// The live subscription tab: one subscription (a wildcard) and the messages it received.
+fn sweep_v024_nats_subscribe(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_nats(c);
+    c.with_app(|this, window, cx| this.open_nats_subscribe(crate::ui_fixture::POSTGRES_ID, window, cx));
+    c.settle();
+    c.with_app(|this, window, cx| {
+        let tab = this.active_id();
+        if let Some(crate::app::nats::NatsTab::Subscribe(view)) = this.nats_tabs.get(&tab).cloned() {
+            view.update(cx, |view, cx| view.subscribe_for_sweep("orders.*", window, cx));
+        }
+    });
+    for _ in 0..10 {
+        c.settle();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    c.settle();
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        if let Some(crate::app::nats::NatsTab::Subscribe(view)) = this.nats_tabs.get(&tab).cloned() {
+            view.update(cx, |view, cx| view.select_for_sweep(3, cx));
+        }
+    });
     c.settle();
     let name = c.name.clone();
     c.shot(&name, c.handle)
