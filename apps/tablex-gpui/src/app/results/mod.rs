@@ -76,11 +76,13 @@ pub(super) fn query_preview_body(
     let id = |name: &str| gpui::ElementId::NamedInteger(format!("{prefix}-{name}").into(), tab_id);
     let body = div()
         .debug_selector(move || format!("{prefix}-query-command"))
-        .id(id("query-code"))
         .flex_1()
         .min_h(px(0.0))
         .p(px(8.0))
-        .overflow_y_scroll()
+        // The official scroll area, so a panel that scrolls around it (the Mongo filter builder) and this body
+        // do not both scroll under one wheel.
+        .overflow_y_scrollbar()
+        .id(id("query-code"))
         .text_size(px(12.0))
         .line_height(px(18.0))
         .text_color(theme::text());

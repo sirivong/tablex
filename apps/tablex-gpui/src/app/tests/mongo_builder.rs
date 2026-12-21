@@ -350,4 +350,111 @@ mod mongo_builder_ui {
         assert_eq!(workspace.runtime(reopened).unwrap().mongo.window, before.3);
     }
 
+
+    /// A find tab with the builder open in a short window, `rules` rules deep with long values: the sections of the
+    /// panel scroll, and the query preview in them has more text than its box shows.
+    fn long_builder(cx: &mut TestAppContext, rules: usize) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext) {
+        let (app, visual, tab_id) = builder_app(cx);
+        // The scroll areas hold a gesture and bounce only while motion is not reduced (the test app reduces it).
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(600.0)));
+        app.update(visual, |this, cx| {
+            let mongo = &mut this.workspace.runtime_mut(tab_id).unwrap().mongo;
+            for n in 0..rules {
+                let id = mongo.add_filter_rule("status");
+                mongo.filter_rule_mut(id).expect("the rule").value = format!("a-long-value-{n:03}-{}", "x".repeat(40));
+            }
+            cx.notify();
+        });
+        settle(visual);
+        open_builder(visual);
+        (app, visual)
+    }
+
+    fn builder_packet(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, dy: f32, phase: gpui::TouchPhase) {
+        visual.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+            touch_phase: phase,
+            ..Default::default()
+        });
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    }
+
+    /// The top of the sections' content (it moves up by what they scrolled) and how far the query preview's own text
+    /// has scrolled inside its box.
+    fn builder_scrolled(visual: &mut gpui::VisualTestContext) -> (f32, f32) {
+        let preview = f32::from(bounds(visual, "mongo-builder-preview").expect("the preview").top());
+        let text = f32::from(bounds(visual, "mongo-builder-query-command").expect("the preview text").top());
+        (preview, text - preview)
+    }
+
+    /// Just above the Apply row, where the sections end.
+    fn above_the_footer(visual: &mut gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
+        let apply = bounds(visual, "mongo-filter-apply").expect("Apply");
+        gpui::point(apply.left() - gpui::px(200.0), apply.top() - gpui::px(25.0))
+    }
+
+    #[gpui::test]
+    fn a_gesture_that_began_on_the_sections_keeps_scrolling_them_under_the_query_preview(cx: &mut TestAppContext) {
+        let (_app, visual) = long_builder(cx, 12);
+        let start = above_the_footer(visual);
+        assert!(bounds(visual, "mongo-builder-preview").unwrap().top() > start.y, "the preview starts below the cursor");
+        let (preview_before, inside_before) = builder_scrolled(visual);
+        builder_packet(visual, start, 0.0, gpui::TouchPhase::Started);
+        // Until the preview has come well under the cursor.
+        let mut packets = 0;
+        while bounds(visual, "mongo-builder-preview").unwrap().top() + gpui::px(80.0) > start.y && packets < 60 {
+            builder_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+            packets += 1;
+        }
+        let under = bounds(visual, "mongo-builder-query-command").expect("the preview text");
+        assert!(under.top() < start.y && start.y < under.bottom(), "the preview came under the cursor: {under:?} {start:?}");
+        for _ in 0..6 {
+            builder_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+        }
+        let (preview, inside) = builder_scrolled(visual);
+        let scrolled = preview_before - preview;
+        // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the preview
+        // takes the gesture as it passes under the cursor.
+        if gpui_base::ScrollBounce::enabled_by_default() {
+            assert!(scrolled > 100.0, "the sections scrolled with the whole gesture: {scrolled}");
+            assert_eq!(inside, inside_before, "the preview text did not scroll");
+        } else {
+            assert!(scrolled > 15.0, "the sections scrolled until the preview came under the cursor: {scrolled}");
+        }
+        builder_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
+    }
+
+    #[gpui::test]
+    fn a_gesture_that_begins_on_the_query_preview_scrolls_it_and_not_the_sections(cx: &mut TestAppContext) {
+        let (_app, visual) = long_builder(cx, 12);
+        // Bring the top of the preview into view, with room left to scroll the sections.
+        let (footer, clear) = (above_the_footer(visual), bounds(visual, "mongo-filter-clear").expect("Clear"));
+        // From the top of the sections, which the preview never reaches.
+        let above = gpui::point(footer.x, clear.bottom() + gpui::px(30.0));
+        builder_packet(visual, above, 0.0, gpui::TouchPhase::Started);
+        let mut packets = 0;
+        while bounds(visual, "mongo-builder-preview").unwrap().top() + gpui::px(70.0) > footer.y && packets < 60 {
+            builder_packet(visual, above, -15.0, gpui::TouchPhase::Moved);
+            packets += 1;
+        }
+        builder_packet(visual, above, 0.0, gpui::TouchPhase::Ended);
+        assert_eq!(builder_scrolled(visual).1, 33.0, "the preview text is still at its top");
+        // A pause between gestures, longer than the area holds one.
+        visual.executor().advance_clock(std::time::Duration::from_millis(400));
+        let (preview_before, inside_before) = builder_scrolled(visual);
+        let text = bounds(visual, "mongo-builder-query-command").unwrap();
+        let at = gpui::point(text.center().x, text.top() + gpui::px(20.0));
+        assert!(at.y < footer.y, "that part of the preview is in view");
+        builder_packet(visual, at, 0.0, gpui::TouchPhase::Started);
+        for _ in 0..4 {
+            builder_packet(visual, at, -15.0, gpui::TouchPhase::Moved);
+        }
+        builder_packet(visual, at, 0.0, gpui::TouchPhase::Ended);
+        let (preview, inside) = builder_scrolled(visual);
+        assert!(inside_before - inside > 30.0, "the preview text scrolled: {inside_before} -> {inside}");
+        assert_eq!(preview, preview_before, "the sections stayed");
+    }
 }

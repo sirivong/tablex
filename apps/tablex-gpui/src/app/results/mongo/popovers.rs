@@ -1041,9 +1041,11 @@ impl AppRoot {
             )
             .child(
                 div()
-                    .id("mongo-filter-sections")
                     .max_h(px(sections_height))
-                    .overflow_y_scroll()
+                    // The official scroll area: the query preview inside it is one too (a plain one would scroll
+                    // along with it).
+                    .overflow_y_scrollbar()
+                    .id(("mongo-filter-sections", tab_id))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
