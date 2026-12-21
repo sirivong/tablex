@@ -293,6 +293,7 @@ pub(super) fn connection_brand_asset(
         crate::connections::ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
         crate::connections::ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
         crate::connections::ConnectionKind::Kafka => Some("icons/kafka.svg"),
+        crate::connections::ConnectionKind::Nats => Some("icons/nats.svg"),
     }
 }
 
@@ -416,6 +417,14 @@ fn row_glyph(
                 .text_color(if provider_kind == Some(mongo_index_tree::FOLDER_KIND) { theme::icon_folder() } else { theme::text_muted() })
                 .into_any_element(),
             Some("bucket") | Some("gridfs") => icon(SidebarGlyph::Table, theme::icon_bucket()),
+            // NATS: a group is a folder, a stream a collection, a Key-Value bucket and an Object store buckets, the server a database.
+            Some("nats_group") => {
+                let name = if row.expanded { IconName::FolderOpen } else { IconName::FolderClosed };
+                component(name, theme::icon_folder())
+            }
+            Some("nats_stream") => icon(SidebarGlyph::Table, theme::icon_collection()),
+            Some("nats_kv") | Some("nats_objects") => icon(SidebarGlyph::Table, theme::icon_bucket()),
+            Some("nats_server") => icon(SidebarGlyph::Database, theme::icon_database()),
             // Redis: a key wears the color of its type, a namespace is a folder.
             Some(crate::navigator::redis_tree::KEY) => Icon::empty()
                 .path("icons/key-round.svg")
@@ -773,6 +782,8 @@ impl AppRoot {
             self.handle_navigator_disclosure(row, cx);
         } else if self.open_redis_key_node(&row.id, cx) {
             // A Redis key opens its value tab.
+        } else if self.open_nats_node(&row.id, cx) {
+            // A NATS stream, bucket, store or the server opens its tab.
         } else if let NavigatorNodeId::Provider { connection, .. } = &row.id {
             let can_open = self
                 .navigator
@@ -3094,6 +3105,17 @@ impl AppRoot {
                                                 target_root.clone(),
                                                 target.clone(),
                                             )
+                                        })
+                                        .into_any_element();
+                                }
+                                // NATS groups, streams, buckets, stores and the server.
+                                if let Some(node) = this.nats_node(&row_id) {
+                                    let target_root = menu_root.clone();
+                                    let pin_id = row_id.clone();
+                                    return base
+                                        .context_menu(move |menu, _, cx| {
+                                            let menu = super::sidebar_pins::pin_menu_head(menu, &target_root, &pin_id, cx);
+                                            super::nats::build_nats_node_menu(menu, target_root.clone(), node.clone())
                                         })
                                         .into_any_element();
                                 }

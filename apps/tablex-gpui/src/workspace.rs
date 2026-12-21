@@ -77,6 +77,10 @@ pub enum TabKind {
     /// Live Pub/Sub of a Redis server (one tab per connection): the connection is in the tab's identity fields; the view is a
     /// `RedisPubSubView` entity of the app, which holds a subscription. Never persisted: a restart does not resume it.
     RedisPubSub,
+    /// A NATS tab (one per stream, Key-Value bucket, Object store, the server, and the live subscriptions of a connection): the
+    /// connection is in the tab's identity fields, what it shows in `collection` (`stream:orders`, `server:`, `subscribe:`); the view is
+    /// a `NatsView` or `SubscribeView` entity of the app. Never persisted: it is a live read of the server.
+    Nats,
     /// The DDL of two tables or views side by side as a line diff: the first one's connection is in the tab's identity fields; the
     /// diff is a `DdlCompareState` of the app. Never persisted: it is a read of the server.
     Compare,
@@ -799,7 +803,7 @@ fn session_tab(tab: &Tab, runtime: Option<&TabRuntime>) -> Option<crate::gpui_se
         // Singleton utility tab; reopened on demand.
         TabKind::DriverManager | TabKind::Settings => return None,
         // A wizard over a file and a load in flight: nothing to restore.
-        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::UserDashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
+        TabKind::Import | TabKind::Transfer | TabKind::SqlFile | TabKind::MockData | TabKind::DataDictionary | TabKind::Backup | TabKind::Restore | TabKind::Accounts | TabKind::ProcessList | TabKind::Dashboard | TabKind::UserDashboard | TabKind::GridFs | TabKind::RedisSlowlog | TabKind::RedisPubSub | TabKind::Nats | TabKind::Compare | TabKind::SchemaCompare | TabKind::FindData | TabKind::Profile | TabKind::DataCompare | TabKind::MultiRun | TabKind::Results | TabKind::CellDetail | TabKind::ErrorLog | TabKind::History | TabKind::Tasks | TabKind::QueryBuilder => return None,
     };
     Some(SessionTab {
         kind: kind.into(),
@@ -1676,6 +1680,17 @@ impl WorkspaceState {
     }
 
     /// Opens the Slowlog or Pub/Sub tab (`kind`) of a Redis connection.
+    /// Opens the tab of a NATS object (`key` says which: `stream:orders`, `subscribe:`).
+    pub fn open_nats_tab(&mut self, connection_id: &str, key: &str, title: &str) -> u64 {
+        let id = self.open_tab_with_kind(TabKind::Nats, title.to_string());
+        if let Some(tab) = self.active_tab_mut() {
+            tab.connection_id = connection_id.to_string();
+            tab.collection = key.to_string();
+        }
+        self.normalize();
+        id
+    }
+
     pub fn open_redis_panel_tab(&mut self, kind: TabKind, connection_id: &str, title: &str) -> u64 {
         let id = self.open_tab_with_kind(kind, title.to_string());
         if let Some(tab) = self.active_tab_mut() {

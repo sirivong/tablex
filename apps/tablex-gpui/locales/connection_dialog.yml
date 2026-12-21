@@ -884,3 +884,47 @@ connection_dialog:
     en: List __consumer_offsets and the other internal topics
     vi: Liệt kê __consumer_offsets và các topic nội bộ khác
     zh-CN: 列出 __consumer_offsets 等内部主题
+  nats_login:
+    en: "Login"
+    vi: "Đăng nhập"
+    zh-CN: "登录方式"
+  nats_creds:
+    en: "Credentials file"
+    vi: "Tệp credentials"
+    zh-CN: "凭据文件"
+  nats_creds_placeholder:
+    en: "Path of the .creds file (JWT and seed)"
+    vi: "Đường dẫn tệp .creds (JWT và seed)"
+    zh-CN: ".creds 文件路径（JWT 和种子）"
+  nats_servers:
+    en: "Other servers"
+    vi: "Máy chủ khác"
+    zh-CN: "其他服务器"
+  nats_servers_placeholder:
+    en: "host2:4222, host3:4222 (optional, the same cluster)"
+    vi: "host2:4222, host3:4222 (tuỳ chọn, cùng cluster)"
+    zh-CN: "host2:4222, host3:4222（可选，同一集群）"
+  nats_use_tls:
+    en: "Use TLS"
+    vi: "Dùng TLS"
+    zh-CN: "使用 TLS"
+  nats_client_cert:
+    en: "Client certificate"
+    vi: "Chứng chỉ máy khách"
+    zh-CN: "客户端证书"
+  nats_client_key:
+    en: "Client key"
+    vi: "Khoá máy khách"
+    zh-CN: "客户端密钥"
+  nats_token:
+    en: "Token"
+    vi: "Token"
+    zh-CN: "令牌"
+  nats_seed:
+    en: "NKey seed"
+    vi: "Seed NKey"
+    zh-CN: "NKey 种子"
+  nats_database_placeholder:
+    en: "A NATS server has no database"
+    vi: "Máy chủ NATS không có cơ sở dữ liệu"
+    zh-CN: "NATS 服务器没有数据库"

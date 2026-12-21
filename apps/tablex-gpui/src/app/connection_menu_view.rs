@@ -1183,6 +1183,7 @@ pub(super) fn build_connection_menu(
         .unwrap_or_default();
     let (can_create, history_loading, history_entries, history_error, can_backup, can_accounts, can_process_list) = snapshot;
     let can_redis_panels = menu_root.update(cx, |this, _| this.redis_panels_supported(&connection_id)).unwrap_or_default();
+    let can_nats = menu_root.update(cx, |this, _| this.nats_supported(&connection_id)).unwrap_or_default();
     let can_dashboard = menu_root.update(cx, |this, _| this.dashboard_supported(&connection_id)).unwrap_or_default();
 
     // Pin / Unpin leads the menu.
@@ -1582,6 +1583,27 @@ pub(super) fn build_connection_menu(
                 },
             ))
         })
+    } else {
+        menu
+    };
+
+    // The server's information and the live subscriptions of a NATS server: hidden for the others.
+    let menu = if can_nats {
+        let (root, id) = (menu_root.clone(), connection_id.clone());
+        let server = super::mongo_admin_view::entry_item(
+            super::mongo_admin_view::Entry { selector: "connection-menu-nats-server", label: t!("menu.nats_server"), icon: Icon::empty().path("icons/nats.svg").size(px(12.0)), disabled: None, destructive: false },
+            move |window, app| {
+                let _ = root.update(app, |this, cx| this.open_nats(&id, super::nats::Target::Server, window, cx));
+            },
+        );
+        let (root, id) = (menu_root.clone(), connection_id.clone());
+        let subscribe = super::mongo_admin_view::entry_item(
+            super::mongo_admin_view::Entry { selector: "connection-menu-nats-subscribe", label: t!("menu.nats_subscribe"), icon: Icon::empty().path("icons/arrow-left-right.svg").size(px(12.0)), disabled: None, destructive: false },
+            move |window, app| {
+                let _ = root.update(app, |this, cx| this.open_nats_subscribe(&id, window, cx));
+            },
+        );
+        menu.item(server).item(subscribe)
     } else {
         menu
     };

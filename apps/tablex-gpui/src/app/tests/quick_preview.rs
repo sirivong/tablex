@@ -570,6 +570,7 @@ fn qp_object_card(kind: ConnectionKind) -> QpObjectCard {
         | ConnectionKind::Kafka => QpObjectCard::Columns,
         ConnectionKind::Mongodb => QpObjectCard::Collection,
         ConnectionKind::Redis => QpObjectCard::Key,
+        ConnectionKind::Nats => QpObjectCard::Columns,
     }
 }
 

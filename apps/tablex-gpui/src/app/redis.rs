@@ -79,29 +79,29 @@ pub(super) enum RedisTarget {
 }
 
 /// One input of a Redis dialog.
-struct FormField {
+pub(super) struct FormField {
     label: &'static str,
     kind: FieldKind,
     initial: String,
     placeholder: &'static str,
 }
 
-enum FieldKind {
+pub(super) enum FieldKind {
     Line,
     Text,
     Choice(Vec<String>),
 }
 
 impl FormField {
-    fn line(label: &'static str, initial: impl Into<String>, placeholder: &'static str) -> Self {
+    pub(super) fn line(label: &'static str, initial: impl Into<String>, placeholder: &'static str) -> Self {
         Self { label, kind: FieldKind::Line, initial: initial.into(), placeholder }
     }
 
-    fn text(label: &'static str, initial: impl Into<String>, placeholder: &'static str) -> Self {
+    pub(super) fn text(label: &'static str, initial: impl Into<String>, placeholder: &'static str) -> Self {
         Self { label, kind: FieldKind::Text, initial: initial.into(), placeholder }
     }
 
-    fn choice(label: &'static str, options: &[&str]) -> Self {
+    pub(super) fn choice(label: &'static str, options: &[&str]) -> Self {
         Self {
             label,
             kind: FieldKind::Choice(options.iter().map(|option| (*option).to_owned()).collect()),
@@ -124,7 +124,7 @@ type EditDone = Box<dyn FnOnce(&mut AppRoot, u64, &mut Context<AppRoot>)>;
 type MenuAction = Box<dyn Fn(&mut AppRoot, &mut Window, &mut Context<AppRoot>)>;
 
 /// The answer of a dialog's OK: `Err` keeps the dialog open and says why.
-type FormOk = std::rc::Rc<dyn Fn(&mut AppRoot, Vec<String>, &mut Context<AppRoot>) -> Result<(), String>>;
+pub(super) type FormOk = std::rc::Rc<dyn Fn(&mut AppRoot, Vec<String>, &mut Context<AppRoot>) -> Result<(), String>>;
 
 /// Colors of the key-type glyph and badge (the navigator's object colors).
 pub(super) fn type_color(key_type: Option<KeyType>) -> gpui::Rgba {
@@ -1141,7 +1141,7 @@ impl AppRoot {
 
     #[allow(clippy::too_many_arguments)] // each parameter is one input of the operation; a parameter struct would only rename the list
     /// Opens a form dialog: `fields` in order, `on_ok` receives their values.
-    fn open_redis_form(
+    pub(super) fn open_redis_form(
         &mut self,
         title: String,
         intro: Option<String>,
@@ -1239,7 +1239,7 @@ impl AppRoot {
     }
 
     /// A destructive action asks first.
-    fn confirm_redis(
+    pub(super) fn confirm_redis(
         &mut self,
         title: String,
         message: String,

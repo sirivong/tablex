@@ -211,6 +211,53 @@ impl CassandraVerify {
 /// The port of a Kafka broker.
 const KAFKA_PORT: &str = "9092";
 
+/// How a NATS connection logs in. Saved as the `auth` option of the URI (nothing for [`Self::None`], and for [`Self::Password`] too:
+/// a user name says it). The secret of a password, a token and an NKey seed is the connection's password, kept in the credential store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NatsAuth {
+    #[default]
+    None,
+    Password,
+    Token,
+    NKey,
+    Credentials,
+}
+
+impl NatsAuth {
+    pub const ALL: [Self; 5] = [Self::None, Self::Password, Self::Token, Self::NKey, Self::Credentials];
+
+    /// The value of the URI's `auth` option.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Password => "password",
+            Self::Token => "token",
+            Self::NKey => "nkey",
+            Self::Credentials => "creds",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| name.trim().eq_ignore_ascii_case(mode.as_str()))
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::None => t!("connection_form.nats_auth_none"),
+            Self::Password => t!("connection_form.nats_auth_password"),
+            Self::Token => t!("connection_form.nats_auth_token"),
+            Self::NKey => t!("connection_form.nats_auth_nkey"),
+            Self::Credentials => t!("connection_form.nats_auth_creds"),
+        }
+        .into_owned()
+    }
+
+    /// The secret field means something: the password of a user, a token or an NKey seed.
+    pub fn has_secret(self) -> bool {
+        matches!(self, Self::Password | Self::Token | Self::NKey)
+    }
+}
+
 /// What a name must have escaped in the userinfo, the keyspace or an option value of a `cassandra://` or `kafka://` URI: everything
 /// but the unreserved characters (the drivers read them with a percent-decoder and no more).
 const CASSANDRA_ESCAPE: &percent_encoding::AsciiSet =
@@ -310,6 +357,15 @@ pub struct ConnectionFormState {
     pub kafka_client_cert: String,
     pub kafka_client_key: String,
     pub kafka_show_internal: bool,
+    /// NATS: how the connection logs in, the credentials file of [`NatsAuth::Credentials`], the other servers of the cluster
+    /// (`servers=`, `host:port` each), a certificate that is not checked (`tls_verify=false`) and the client certificate and key.
+    /// TLS itself is `secure` and `ca_cert`.
+    pub nats_auth: NatsAuth,
+    pub nats_creds: String,
+    pub nats_servers: String,
+    pub nats_skip_verify: bool,
+    pub nats_client_cert: String,
+    pub nats_client_key: String,
 }
 
 impl Default for ConnectionFormState {
@@ -360,6 +416,12 @@ impl Default for ConnectionFormState {
             kafka_client_cert: String::new(),
             kafka_client_key: String::new(),
             kafka_show_internal: false,
+            nats_auth: NatsAuth::default(),
+            nats_creds: String::new(),
+            nats_servers: String::new(),
+            nats_skip_verify: false,
+            nats_client_cert: String::new(),
+            nats_client_key: String::new(),
         }
     }
 }
@@ -397,7 +459,7 @@ impl ConnectionFormState {
 
     /// Whether the kind speaks HTTP(S) and so has the Secure switch and the CA file on its Connection tab.
     pub(crate) fn has_secure_switch(kind: ConnectionKind) -> bool {
-        matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Elasticsearch)
+        matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Elasticsearch | ConnectionKind::Nats)
     }
 
     pub fn from_saved(saved: &SavedConnection) -> Self {
@@ -504,6 +566,7 @@ impl ConnectionFormState {
         self.validate_cassandra()?;
         self.validate_kafka()?;
         self.validate_search(&uri)?;
+        self.validate_nats()?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
@@ -549,7 +612,8 @@ impl ConnectionFormState {
     pub fn runtime_uri(&self) -> Result<String, String> {
         self.validate()?;
         let uri = self.effective_uri()?;
-        if self.kind.is_file_database() || self.password.is_empty() {
+        // A NATS login with no secret (none, a credentials file) keeps what was typed in the password field to itself.
+        if self.kind.is_file_database() || self.password.is_empty() || self.nats_hides_secret() {
             return Ok(connections::with_default_postgres_database(uri));
         }
         connections::runtime_uri(&uri, &self.password)
@@ -652,6 +716,7 @@ impl ConnectionFormState {
             ConnectionKind::Cassandra => connections::DB_TYPE_CASSANDRA.to_string(),
             ConnectionKind::Elasticsearch => connections::DB_TYPE_ELASTICSEARCH.to_string(),
             ConnectionKind::Kafka => connections::DB_TYPE_KAFKA.to_string(),
+            ConnectionKind::Nats => connections::DB_TYPE_NATS.to_string(),
         };
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
@@ -769,6 +834,7 @@ impl ConnectionFormState {
             self.extract_clickhouse_options(&url);
         }
         self.extract_search_options();
+        self.extract_nats_options();
         if self.kind == ConnectionKind::Mongodb {
             if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "authSource") {
                 self.auth_database = value.into_owned();
@@ -1344,6 +1410,16 @@ impl ConnectionFormState {
         Ok(())
     }
 
+    /// A NATS login that has no user name: none at all, a token, a seed, a credentials file.
+    fn nats_hides_user(&self) -> bool {
+        self.kind == ConnectionKind::Nats && self.nats_auth != NatsAuth::Password
+    }
+
+    /// A NATS login with no secret (none, a credentials file: the file holds it).
+    fn nats_hides_secret(&self) -> bool {
+        self.kind == ConnectionKind::Nats && !self.nats_auth.has_secret()
+    }
+
     /// Elasticsearch and OpenSearch with the secret as an API key.
     fn search_api_key_mode(&self) -> bool {
         self.kind == ConnectionKind::Elasticsearch && self.search_api_key
@@ -1396,6 +1472,104 @@ impl ConnectionFormState {
             }
         }
         self.uri_options = kept.join("&");
+    }
+
+    /// The options of the URI a NATS form has fields for (`key=value`, the value encoded): how it logs in, the credentials file, the other
+    /// servers, a certificate that is not checked and the client certificate and key.
+    fn nats_option_pairs(&self) -> Vec<(&'static str, String)> {
+        if self.kind != ConnectionKind::Nats {
+            return Vec::new();
+        }
+        let encode = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+        let mut pairs = Vec::new();
+        // None and Password say themselves (no user, a user); the others are named.
+        if matches!(self.nats_auth, NatsAuth::Token | NatsAuth::NKey | NatsAuth::Credentials) {
+            pairs.push(("auth", self.nats_auth.as_str().to_owned()));
+        }
+        if self.nats_auth == NatsAuth::Credentials && !self.nats_creds.trim().is_empty() {
+            pairs.push(("creds", encode(self.nats_creds.trim())));
+        }
+        let servers: Vec<&str> = redis_node_list(&self.nats_servers);
+        if !servers.is_empty() {
+            pairs.push(("servers", servers.iter().map(|server| encode(server)).collect::<Vec<_>>().join("%2C")));
+        }
+        if self.nats_skip_verify && self.clickhouse_secure() {
+            pairs.push(("tls_verify", "false".to_owned()));
+        }
+        if !self.nats_client_cert.trim().is_empty() && !self.nats_client_key.trim().is_empty() && self.clickhouse_secure() {
+            pairs.push(("client_cert", encode(self.nats_client_cert.trim())));
+            pairs.push(("client_key", encode(self.nats_client_key.trim())));
+        }
+        pairs
+    }
+
+    /// Takes the options of `nats_option_pairs` out of the URL params into their fields.
+    fn extract_nats_options(&mut self) {
+        if self.kind != ConnectionKind::Nats {
+            return;
+        }
+        self.nats_auth = if self.username.is_empty() && self.password.is_empty() { NatsAuth::None } else { NatsAuth::Password };
+        self.nats_creds.clear();
+        self.nats_servers.clear();
+        self.nats_skip_verify = false;
+        self.nats_client_cert.clear();
+        self.nats_client_key.clear();
+        let mut kept = Vec::new();
+        for part in self.uri_options.split('&').filter(|part| !part.is_empty()) {
+            let (key, value) = url::form_urlencoded::parse(part.as_bytes())
+                .next()
+                .map_or((String::new(), String::new()), |(key, value)| (key.into_owned(), value.into_owned()));
+            match key.as_str() {
+                "auth" => {
+                    if let Some(mode) = NatsAuth::parse(&value) {
+                        self.nats_auth = mode;
+                    }
+                }
+                "creds" | "credentials" => self.nats_creds = value,
+                "servers" => self.nats_servers = redis_node_list(&value).join(", "),
+                "tls_verify" => self.nats_skip_verify = matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
+                "client_cert" => self.nats_client_cert = value,
+                "client_key" => self.nats_client_key = value,
+                // The server's own spelling of `secure`.
+                "tls" => self.secure = matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                _ => kept.push(part),
+            }
+        }
+        self.uri_options = kept.join("&");
+    }
+
+    /// What the driver refuses, said before the connection is saved: a login that lacks what it needs, a credentials file that is not named,
+    /// a client certificate without its key, and a CA file together with a certificate that is not checked.
+    fn validate_nats(&self) -> Result<(), String> {
+        if self.kind != ConnectionKind::Nats || self.use_uri {
+            return Ok(());
+        }
+        match self.nats_auth {
+            NatsAuth::Password if self.username.trim().is_empty() => return Err(t!("connection_form.nats_password_needs_user").into_owned()),
+            NatsAuth::Token | NatsAuth::NKey if self.password.is_empty() => return Err(t!("connection_form.nats_secret_missing").into_owned()),
+            NatsAuth::Credentials if self.nats_creds.trim().is_empty() => return Err(t!("connection_form.nats_creds_missing").into_owned()),
+            _ => {}
+        }
+        if self.nats_auth == NatsAuth::NKey && !self.password.starts_with('S') {
+            return Err(t!("connection_form.nats_nkey_seed").into_owned());
+        }
+        if self.nats_client_cert.trim().is_empty() != self.nats_client_key.trim().is_empty() {
+            return Err(t!("connection_form.nats_client_cert_needs_key").into_owned());
+        }
+        let secure = self.clickhouse_secure();
+        if !secure && (!self.ca_cert.trim().is_empty() || !self.nats_client_cert.trim().is_empty()) {
+            return Err(t!("connection_form.nats_files_need_tls").into_owned());
+        }
+        if secure && self.nats_skip_verify && !self.ca_cert.trim().is_empty() {
+            return Err(t!("connection_form.search_ca_and_unverified").into_owned());
+        }
+        for server in redis_node_list(&self.nats_servers) {
+            let port_ok = server.rsplit_once(':').is_none_or(|(_, port)| port.parse::<u16>().is_ok());
+            if server.contains(['/', '@']) || !port_ok {
+                return Err(t!("connection_form.nats_server_invalid", server = server).into_owned());
+            }
+        }
+        Ok(())
     }
 
     /// What the driver refuses, said before the connection is saved: a password or an API key is sent only over TLS (and not through an
@@ -1528,12 +1702,13 @@ impl ConnectionFormState {
         let mut url = url::Url::parse(&format!("{scheme}://{host}"))
             .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         // An API key is the whole login: the User field is hidden then, so a name left in it (the OpenSearch tile fills `admin`) is not sent.
-        if !self.username.trim().is_empty() && !self.search_api_key_mode() {
+        // A token, a seed and a credentials file name no user either.
+        if !self.username.trim().is_empty() && !self.search_api_key_mode() && !self.nats_hides_user() {
             url.set_username(&connections::url_userinfo(self.username.trim()))
                 .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         }
         // An API key is not a password: it is the `api_key` option below.
-        if !self.password.is_empty() && !self.search_api_key_mode() {
+        if !self.password.is_empty() && !self.search_api_key_mode() && !self.nats_hides_secret() {
             url.set_password(Some(&connections::url_userinfo(&self.password)))
                 .map_err(|_| t!("connection_form.invalid_uri").into_owned())?;
         }
@@ -1572,7 +1747,7 @@ impl ConnectionFormState {
         if let Some((family, tls, _)) = &tls {
             tls.append_to(*family, &mut options);
         }
-        for (key, value) in self.redis_option_pairs().into_iter().chain(self.firebird_option_pairs()).chain(self.search_option_pairs()) {
+        for (key, value) in self.redis_option_pairs().into_iter().chain(self.firebird_option_pairs()).chain(self.search_option_pairs()).chain(self.nats_option_pairs()) {
             if !options.is_empty() {
                 options.push('&');
             }
@@ -1591,7 +1766,7 @@ impl ConnectionFormState {
         let secure = typed_secure.unwrap_or_else(|| self.clickhouse_secure());
         // The CA file field is hidden without TLS and with the certificate check off: what is left in it is not sent (the driver refuses
         // a CA file there).
-        let ca_cert = if self.kind == ConnectionKind::Elasticsearch && (!secure || self.search_skip_verify) { "" } else { ca_cert };
+        let ca_cert = if (self.kind == ConnectionKind::Elasticsearch && (!secure || self.search_skip_verify)) || (self.kind == ConnectionKind::Nats && (!secure || self.nats_skip_verify)) { "" } else { ca_cert };
         if Self::has_secure_switch(self.kind) && (secure || !ca_cert.is_empty()) {
             let mut pairs = url.query_pairs_mut();
             if secure {
@@ -3192,6 +3367,108 @@ mod tests {
         form.username = "app".into();
         form.database = "shop".into();
         form
+    }
+
+    /// The NATS form: the login (none, user and password, token, NKey seed, credentials file) decides what the URL names, the extra servers and
+    /// the TLS files are options, and what the driver refuses is said before the connection is saved.
+    #[test]
+    fn a_nats_form_writes_each_login_its_options_and_says_what_the_driver_refuses() {
+        let pairs = |form: &ConnectionFormState| -> Vec<(String, String)> {
+            url::Url::parse(&form.generated_uri().unwrap()).unwrap().query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())).collect()
+        };
+        let mut form = remote(ConnectionKind::Nats, "nats.example.com");
+        form.database.clear();
+        // No authentication: the user and the password typed before are not sent.
+        form.password = "pw".into();
+        let uri = form.runtime_uri().unwrap();
+        assert_eq!(uri, "nats://nats.example.com", "{uri}");
+        assert!(form.validate().is_ok());
+        // A user and a password.
+        form.nats_auth = NatsAuth::Password;
+        let url = url::Url::parse(&form.runtime_uri().unwrap()).unwrap();
+        assert_eq!((url.username(), url.password()), ("app", Some("pw")));
+        assert!(pairs(&form).is_empty(), "a user says it: no auth option");
+        form.username.clear();
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_password_needs_user"));
+        // A token and a seed are the password, with no user; the option names them.
+        form.nats_auth = NatsAuth::Token;
+        form.password = "tok/en".into();
+        form.username = "left over".into();
+        let uri = form.runtime_uri().unwrap();
+        let url = url::Url::parse(&uri).unwrap();
+        assert_eq!((url.username(), url.password()), ("", Some("tok%2Fen")), "{uri}");
+        assert!(pairs(&form).contains(&("auth".into(), "token".into())));
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Nats);
+        reopened.uri = uri;
+        reopened.parse_uri_fields();
+        assert_eq!((reopened.nats_auth, reopened.password.as_str(), reopened.username.as_str()), (NatsAuth::Token, "tok/en", ""));
+        form.password.clear();
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_secret_missing"));
+        form.nats_auth = NatsAuth::NKey;
+        form.password = "notaseed".into();
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_nkey_seed"));
+        form.password = "SUAABC".into();
+        assert!(form.validate().is_ok());
+        assert!(pairs(&form).contains(&("auth".into(), "nkey".into())));
+        // A credentials file: the path, no secret in the URL.
+        form.nats_auth = NatsAuth::Credentials;
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_creds_missing"));
+        form.nats_creds = "/home/me/a.creds".into();
+        let uri = form.runtime_uri().unwrap();
+        assert!(!uri.contains("SUAABC") && !uri.contains('@'), "{uri}");
+        assert!(pairs(&form).contains(&("creds".into(), "/home/me/a.creds".into())));
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Nats);
+        reopened.uri = uri;
+        reopened.parse_uri_fields();
+        assert_eq!((reopened.nats_auth, reopened.nats_creds.as_str()), (NatsAuth::Credentials, "/home/me/a.creds"));
+        assert!(engine_connect::records::validate_uri(ConnectionKind::Nats, &form.runtime_uri().unwrap()).is_ok());
+
+        // The other servers, TLS with a CA file, a certificate that is not checked, and a client certificate.
+        let mut form = remote(ConnectionKind::Nats, "n1.example.com");
+        form.database.clear();
+        form.username.clear();
+        form.nats_servers = "n2.example.com:4223, n3.example.com".into();
+        form.secure = true;
+        form.ca_cert = "/etc/ca.pem".into();
+        form.nats_client_cert = "/etc/c.pem".into();
+        form.nats_client_key = "/etc/c.key".into();
+        let written = pairs(&form);
+        for expected in [("servers", "n2.example.com:4223,n3.example.com"), ("secure", "true"), ("ca_cert", "/etc/ca.pem"), ("client_cert", "/etc/c.pem"), ("client_key", "/etc/c.key")] {
+            assert!(written.contains(&(expected.0.into(), expected.1.into())), "{expected:?} in {written:?}");
+        }
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Nats);
+        reopened.uri = form.runtime_uri().unwrap();
+        reopened.parse_uri_fields();
+        assert_eq!(reopened.nats_servers, "n2.example.com:4223, n3.example.com");
+        assert!(reopened.secure && reopened.ca_cert == "/etc/ca.pem" && reopened.nats_client_cert == "/etc/c.pem" && reopened.nats_client_key == "/etc/c.key");
+        form.nats_skip_verify = true;
+        let written = pairs(&form);
+        assert!(written.contains(&("tls_verify".into(), "false".into())) && !written.iter().any(|(key, _)| key == "ca_cert"), "a hidden CA file is not sent: {written:?}");
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.search_ca_and_unverified"));
+        form.ca_cert.clear();
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        let mut reopened = ConnectionFormState::new(ConnectionKind::Nats);
+        reopened.uri = form.runtime_uri().unwrap();
+        reopened.parse_uri_fields();
+        assert!(reopened.nats_skip_verify);
+        // Refused: files without TLS, half a client certificate, a bad server.
+        form.secure = false;
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_files_need_tls"));
+        form.secure = true;
+        form.nats_client_key.clear();
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_client_cert_needs_key"));
+        form.nats_client_cert.clear();
+        form.nats_servers = "bad/host".into();
+        assert!(form.validate().unwrap_err().contains("bad/host"));
+        form.nats_servers = "n2:notaport".into();
+        assert!(form.validate().is_err());
+        // The saved URL names no secret: a token goes to the credential store like a password.
+        let mut tok = remote(ConnectionKind::Nats, "n1.example.com");
+        tok.nats_auth = NatsAuth::Token;
+        tok.password = "tok3n".into();
+        assert_eq!(tok.userinfo_password().as_deref(), Some("tok3n"));
     }
 
     /// The Elasticsearch and OpenSearch form: an API key is the whole login (the hidden User field, which the OpenSearch tile fills, is

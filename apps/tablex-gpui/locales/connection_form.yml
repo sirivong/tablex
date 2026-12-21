@@ -148,3 +148,51 @@ connection_form:
     en: "A client certificate and its key go together: give both files or neither"
     vi: "Chứng chỉ máy khách và khóa của nó đi cùng nhau: cung cấp cả hai tệp hoặc không tệp nào"
     zh-CN: "客户端证书和密钥须同时提供：两个文件都填或都不填"
+  nats_auth_none:
+    en: "No authentication"
+    vi: "Không xác thực"
+    zh-CN: "无需认证"
+  nats_auth_password:
+    en: "User and password"
+    vi: "Người dùng và mật khẩu"
+    zh-CN: "用户名和密码"
+  nats_auth_token:
+    en: "Token"
+    vi: "Token"
+    zh-CN: "令牌"
+  nats_auth_nkey:
+    en: "NKey seed"
+    vi: "Seed NKey"
+    zh-CN: "NKey 种子"
+  nats_auth_creds:
+    en: "Credentials file"
+    vi: "Tệp credentials"
+    zh-CN: "凭据文件"
+  nats_password_needs_user:
+    en: "User and password login needs a user name: fill in the user, or choose another login"
+    vi: "Đăng nhập bằng người dùng và mật khẩu cần tên người dùng: điền người dùng, hoặc chọn cách đăng nhập khác"
+    zh-CN: "用户名和密码登录需要用户名：请填写用户，或选择其他登录方式"
+  nats_secret_missing:
+    en: "This login needs its token or seed: fill in the secret field"
+    vi: "Cách đăng nhập này cần token hoặc seed: điền vào ô bí mật"
+    zh-CN: "此登录方式需要令牌或种子：请填写密钥字段"
+  nats_creds_missing:
+    en: "Name the credentials file"
+    vi: "Chọn tệp credentials"
+    zh-CN: "请指定凭据文件"
+  nats_nkey_seed:
+    en: "An NKey seed starts with S (SU..., SA..., SO...)"
+    vi: "Seed NKey bắt đầu bằng S (SU..., SA..., SO...)"
+    zh-CN: "NKey 种子以 S 开头（SU...、SA...、SO...）"
+  nats_client_cert_needs_key:
+    en: "A client certificate needs its key, and a key its certificate"
+    vi: "Chứng chỉ máy khách cần khoá của nó, và khoá cần chứng chỉ"
+    zh-CN: "客户端证书需要对应的密钥，密钥也需要证书"
+  nats_files_need_tls:
+    en: "A CA certificate and a client certificate need TLS: turn on Use TLS, or clear the files"
+    vi: "Chứng chỉ CA và chứng chỉ máy khách cần TLS: bật Dùng TLS, hoặc xóa các tệp"
+    zh-CN: "CA 证书和客户端证书需要启用 TLS：请开启“使用 TLS”，或清除这些文件"
+  nats_server_invalid:
+    en: "`%{server}` is not a server address (host or host:port)"
+    vi: "`%{server}` không phải địa chỉ máy chủ (host hoặc host:port)"
+    zh-CN: "`%{server}` 不是服务器地址（host 或 host:port）"

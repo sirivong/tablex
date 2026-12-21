@@ -124,6 +124,14 @@ assistant:
     en: List GridFS files
     vi: Liệt kê tệp GridFS
     zh-CN: 列出 GridFS 文件
+  tool_nats_read:
+    en: Read NATS
+    vi: Đọc NATS
+    zh-CN: 读取 NATS
+  tool_nats_write:
+    en: Change NATS
+    vi: Thay đổi NATS
+    zh-CN: 更改 NATS
   tool_mongo_insert:
     en: Insert documents
     vi: Thêm tài liệu

@@ -30,6 +30,7 @@ pub(in crate::app) enum StaticAction {
     ServerDashboard,
     RedisSlowlog,
     RedisPubSub,
+    NatsSubscribe,
     SchemaCompare,
     FindData,
     DataDictionary,
@@ -96,7 +97,7 @@ pub(in crate::app) enum StaticAction {
 }
 
 impl StaticAction {
-    pub(super) const ALL: [Self; 91] = [
+    pub(super) const ALL: [Self; 92] = [
         Self::NewQuery,
         Self::NewConnection,
         Self::SaveQuery,
@@ -114,6 +115,7 @@ impl StaticAction {
         Self::ServerDashboard,
         Self::RedisSlowlog,
         Self::RedisPubSub,
+        Self::NatsSubscribe,
         Self::SchemaCompare,
         Self::FindData,
         Self::DataDictionary,
@@ -215,6 +217,7 @@ impl StaticAction {
             Self::ServerDashboard => rust_i18n::t!("command_palette.server_dashboard.title", locale = locale),
             Self::RedisSlowlog => rust_i18n::t!("command_palette.redis_slowlog.title", locale = locale),
             Self::RedisPubSub => rust_i18n::t!("command_palette.redis_pubsub.title", locale = locale),
+            Self::NatsSubscribe => rust_i18n::t!("command_palette.nats_subscribe.title", locale = locale),
             Self::SchemaCompare => rust_i18n::t!("command_palette.schema_compare.title", locale = locale),
             Self::FindData => rust_i18n::t!("command_palette.find_data.title", locale = locale),
             Self::DataDictionary => rust_i18n::t!("command_palette.data_dictionary.title", locale = locale),
@@ -329,6 +332,7 @@ impl StaticAction {
             Self::ServerDashboard => rust_i18n::t!("command_palette.server_dashboard.detail", locale = locale),
             Self::RedisSlowlog => rust_i18n::t!("command_palette.redis_slowlog.detail", locale = locale),
             Self::RedisPubSub => rust_i18n::t!("command_palette.redis_pubsub.detail", locale = locale),
+            Self::NatsSubscribe => rust_i18n::t!("command_palette.nats_subscribe.detail", locale = locale),
             Self::SchemaCompare => rust_i18n::t!("command_palette.schema_compare.detail", locale = locale),
             Self::FindData => rust_i18n::t!("command_palette.find_data.detail", locale = locale),
             Self::DataDictionary => rust_i18n::t!("command_palette.data_dictionary.detail", locale = locale),
@@ -418,6 +422,7 @@ impl StaticAction {
             Self::ServerDashboard => "server dashboard monitor live charts metrics load activity performance qps tps cache hit rate connections memory top queries pg_stat_statements",
             Self::ProcessList => "processes sessions connections running queries activity kill cancel terminate processlist pg_stat_activity slow long blocking",
             Self::RedisSlowlog => "redis valkey slowlog slow log slow commands latency threshold performance reset",
+            Self::NatsSubscribe => "nats jetstream subscribe subject message live stream listen queue group wildcard",
             Self::RedisPubSub => "redis valkey pubsub pub sub publish subscribe channel pattern message live stream listen",
             Self::UsersAndPrivileges => "users roles accounts permissions privileges grant revoke password create user create role drop user security access",
             Self::FormatSql => "format beautify prettify indent reformat sql query",
@@ -496,6 +501,7 @@ impl StaticAction {
             Self::ServerDashboard => "icons/layout-dashboard.svg",
             Self::RedisSlowlog => "icons/calendar-clock.svg",
             Self::RedisPubSub => "icons/arrow-left-right.svg",
+            Self::NatsSubscribe => "icons/nats.svg",
             Self::SchemaCompare => "icons/git-compare.svg",
             Self::FindData => "icons/search.svg",
             Self::DataDictionary => "icons/download.svg",
@@ -575,6 +581,7 @@ impl StaticAction {
             Self::ServerDashboard => app.open_dashboard_from_context(window, cx),
             Self::RedisSlowlog => app.open_redis_slowlog_from_context(window, cx),
             Self::RedisPubSub => app.open_redis_pubsub_from_context(window, cx),
+            Self::NatsSubscribe => app.open_nats_subscribe_from_context(window, cx),
             Self::SchemaCompare => app.open_schema_compare_from_context(window, cx),
             Self::FindData => app.open_find_data_from_context(window, cx),
             Self::DataDictionary => app.open_data_dictionary_from_context(window, cx),

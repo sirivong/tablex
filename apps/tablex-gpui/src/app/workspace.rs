@@ -541,6 +541,7 @@ impl AppRoot {
         self.user_dashboards.views.remove(&tab_id);
         self.redis_slowlogs.remove(&tab_id);
         self.redis_pubsubs.remove(&tab_id);
+        self.nats_tabs.remove(&tab_id);
         self.schema_compares.remove(&tab_id);
         self.find_datas.remove(&tab_id);
         self.profiles.remove(&tab_id);
@@ -935,7 +936,7 @@ impl AppRoot {
                 None => utility(None, String::new()),
             },
             // The bucket is in the tab's `collection`.
-            TabKind::GridFs => utility(None, tab.collection.clone()),
+            TabKind::GridFs | TabKind::Nats => utility(None, tab.collection.clone()),
             TabKind::Settings
             | TabKind::DriverManager
             | TabKind::Transfer
@@ -1105,6 +1106,7 @@ impl AppRoot {
             TabKind::GridFs => self.open_gridfs(&gridfs::BucketTarget { connection: connection.to_owned(), database: database.to_owned(), bucket: object.to_owned() }, gridfs::Start::Browse, window, cx),
             TabKind::RedisSlowlog => self.open_redis_slowlog(connection, window, cx),
             TabKind::RedisPubSub => self.open_redis_pubsub(connection, window, cx),
+            TabKind::Nats => self.reopen_nats(connection, object, window, cx),
             // A view whose place was not known keeps only its connection: the first database it lists.
             TabKind::FindData | TabKind::SchemaCompare | TabKind::DataCompare => {
                 let place = if database.is_empty() { self.file_run_target_of_connection(connection) } else { namespace };

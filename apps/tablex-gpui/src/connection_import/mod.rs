@@ -171,6 +171,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
+        ConnectionKind::Nats => "NATS",
     }
 }
 
@@ -516,7 +517,7 @@ impl ImportedConnection {
                         ConnectionKind::Mysql | ConnectionKind::Mariadb => {
                             form.uri_options = "ssl-mode=REQUIRED".into()
                         }
-                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => form.secure = true,
+                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats => form.secure = true,
                         ConnectionKind::Mssql => {
                             form.uri_options = if self.trust_certificate { "encrypt=true&trustServerCertificate=true" } else { "encrypt=true" }.into()
                         }

@@ -318,6 +318,11 @@ impl AppRoot {
         let dashboard = (tab.kind == TabKind::Dashboard).then(|| self.dashboards.get(&tab_id).cloned()).flatten();
         let user_dashboard = (tab.kind == TabKind::UserDashboard).then(|| self.user_dashboards.views.get(&tab_id).cloned()).flatten();
         let redis_slowlog = (tab.kind == TabKind::RedisSlowlog).then(|| self.redis_slowlogs.get(&tab_id).cloned()).flatten();
+        let nats = (tab.kind == TabKind::Nats).then(|| match self.nats_tabs.get(&tab_id) {
+            Some(nats::NatsTab::Browse(view)) => Some(div().flex_1().min_h_0().min_w_0().child(view.clone())),
+            Some(nats::NatsTab::Subscribe(view)) => Some(div().flex_1().min_h_0().min_w_0().child(view.clone())),
+            None => None,
+        });
         let redis_pubsub = (tab.kind == TabKind::RedisPubSub).then(|| self.redis_pubsubs.get(&tab_id).cloned()).flatten();
         let schema_compare = (tab.kind == TabKind::SchemaCompare).then(|| self.schema_compares.get(&tab_id).cloned()).flatten();
         let find_data = (tab.kind == TabKind::FindData).then(|| self.find_datas.get(&tab_id).cloned()).flatten();
@@ -618,6 +623,7 @@ impl AppRoot {
             .children(user_dashboard)
             .children(redis_slowlog)
             .children(redis_pubsub)
+            .children(nats.flatten())
             .children(schema_compare)
             .children(find_data)
             .children(multi_run)

@@ -154,7 +154,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 52] = [
+const CATALOG: [PickerEntry; 53] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -485,6 +485,13 @@ const CATALOG: [PickerEntry; 52] = [
         monogram: "KA",
     },
     PickerEntry {
+        id: "nats",
+        label: "NATS",
+        category: PickerCategory::MessageQueues,
+        kind: Some(ConnectionKind::Nats),
+        monogram: "NA",
+    },
+    PickerEntry {
         id: "ferretdb",
         label: "FerretDB",
         category: PickerCategory::DocsCacheSearch,
@@ -554,6 +561,7 @@ pub(crate) fn logo_asset(id: &str) -> Option<&'static str> {
         "scylladb" => Some("icons/scylladb.svg"),
         "elasticsearch" => Some("icons/elasticsearch.svg"),
         "opensearch" => Some("icons/opensearch.svg"),
+        "nats" => Some("icons/nats.svg"),
         "cockroachdb" => Some("icons/cockroachlabs.svg"),
         "cloud-spanner" => Some("icons/cloud-spanner.svg"),
         "db2" => Some("icons/db2.svg"),
@@ -682,6 +690,7 @@ mod tests {
             ("elasticsearch", PickerCategory::DocsCacheSearch),
             ("kafka", PickerCategory::MessageQueues),
             ("opensearch", PickerCategory::DocsCacheSearch),
+            ("nats", PickerCategory::MessageQueues),
         ] {
             assert!(entries(category).any(|entry| entry.id == id), "{id} in {category:?}");
         }

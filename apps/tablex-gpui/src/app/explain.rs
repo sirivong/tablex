@@ -83,7 +83,7 @@ pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
         // N/A: Elasticsearch and OpenSearch have no plan to draw: `_sql/translate` answers the Query DSL the SQL becomes, and a search's `profile`
         // is a timing tree of Lucene queries, neither of which is a plan of tables and joins.
         // N/A: a Kafka command reads or changes a topic, a group or a broker: it has no plan.
-        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
+        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }
 

@@ -13,7 +13,7 @@ enum Cover {
     NotApplicable(&'static str),
 }
 
-const EVERY_KIND: [ConnectionKind; 16] = [
+const EVERY_KIND: [ConnectionKind; 17] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -27,6 +27,7 @@ const EVERY_KIND: [ConnectionKind; 16] = [
     ConnectionKind::Cassandra,
     ConnectionKind::Elasticsearch,
     ConnectionKind::Kafka,
+    ConnectionKind::Nats,
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
@@ -47,6 +48,7 @@ fn dashboard_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("an embedded file: nothing it could chart moves unless this app writes"),
         ConnectionKind::Trino => Cover::NotApplicable("a coordinator keeps a bounded history of queries and no counter that grows: no rate to chart (the Process List has the queries)"),
         ConnectionKind::Cassandra => Cover::NotApplicable("the counters are JMX and metrics-endpoint values of each node, not a CQL statement a connection can read"),
+        ConnectionKind::Nats => Cover::NotApplicable("the counters of a server are on its monitoring endpoint (`/varz`, HTTP), not in a request the protocol makes"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads"),
         ConnectionKind::Kafka => Cover::NotApplicable("a broker's counters are JMX metrics, which no request of the protocol reads"),
     }
@@ -67,6 +69,7 @@ fn process_list_cover(kind: ConnectionKind) -> Cover {
         | ConnectionKind::Trino => Cover::Has,
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("runs inside this app: no other session to list or end"),
         ConnectionKind::Cassandra => Cover::NotApplicable("no list of running statements that CQL reads on every version, and no statement that stops one"),
+        ConnectionKind::Nats => Cover::NotApplicable("the connections of a server are on its monitoring endpoint (`/connz`, HTTP), not in a request the protocol makes, and a client cannot end another one"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the running tasks are nested JSON (`GET _tasks`), not rows of sessions, and a task is stopped by a request of its own"),
         ConnectionKind::Kafka => Cover::NotApplicable("a cluster has no sessions of clients to list or end: the consumer groups are `SHOW GROUPS`"),
     }

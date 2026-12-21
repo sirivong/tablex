@@ -112,6 +112,7 @@ mod dashboard;
 mod user_dashboard;
 mod recovery;
 mod redis;
+mod nats;
 mod redis_pubsub;
 mod redis_session;
 mod redis_slowlog;
@@ -320,6 +321,9 @@ pub struct AppRoot {
     /// The tabs of each Redis connection's Slowlog and Pub/Sub.
     redis_slowlogs: redis_slowlog::SlowlogViews,
     redis_pubsubs: redis_pubsub::PubSubViews,
+    nats_tabs: nats::NatsTabs,
+    #[cfg(test)]
+    nats_injected: Option<Arc<nats::session::Injected>>,
     /// Test double: where the Redis Slowlog and Pub/Sub tabs get their session from.
     #[cfg(test)]
     redis_session_injected: Option<Arc<redis_session::InjectedRedisSession>>,
@@ -703,6 +707,9 @@ impl AppRoot {
             dashboard_injected: None,
             redis_slowlogs: HashMap::new(),
             redis_pubsubs: HashMap::new(),
+            nats_tabs: HashMap::new(),
+            #[cfg(test)]
+            nats_injected: None,
             #[cfg(test)]
             redis_session_injected: None,
             schema_compares: HashMap::new(),
@@ -1192,6 +1199,10 @@ mod tests {
     mod redis_panels_ui {
         use super::*;
         include!("tests/redis_panels.rs");
+    }
+    mod nats_ui {
+        use super::*;
+        include!("tests/nats.rs");
     }
     mod dashboard_ui {
         use super::*;

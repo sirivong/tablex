@@ -398,7 +398,7 @@ fn tables(kind: ConnectionKind) -> [Table; 2] {
         ConnectionKind::Firebird => [FIREBIRD, &[]],
         ConnectionKind::Trino => [TRINO, &[]],
         ConnectionKind::Cassandra => [CASSANDRA, &[]],
-        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => [&[], &[]],
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats => [&[], &[]],
     }
 }
 

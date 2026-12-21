@@ -237,6 +237,8 @@ pub(in crate::app) fn tool_label(name: &str) -> std::borrow::Cow<'_, str> {
         "mongo_insert" => t!("assistant.tool_mongo_insert"),
         "mongo_update" => t!("assistant.tool_mongo_update"),
         "mongo_delete" => t!("assistant.tool_mongo_delete"),
+        "nats_read" => t!("assistant.tool_nats_read"),
+        "nats_write" => t!("assistant.tool_nats_write"),
         "list_routines" => t!("assistant.tool_list_routines"),
         "get_routine_source" => t!("assistant.tool_get_routine_source"),
         "begin_transaction" => t!("assistant.tool_begin_transaction"),

@@ -1,0 +1,980 @@
+//! The NATS tab: what a stream, a Key-Value bucket, an Object store or the server holds, and what can be done with it.
+//!
+//! The rows are the driver's pages (`dbengine-nats`) drawn by a `gpui-component` `DataTable`, which builds only the rows in view; a row
+//! is cells of text with no entity or timer of its own. The detail of the selected row (a message's headers and data, pretty-printed
+//! when it is JSON; a key's value, which can be edited) is a panel at the side. Every request runs on the tab's own session off the UI
+//! thread; a newer read replaces the one in flight (its answer is dropped).
+//!
+//! Browsing reads through an ephemeral consumer the driver deletes again: it leaves nothing on the server. A change (publish, put,
+//! purge, delete, create) goes through a dialog that names the connection; a read-only connection refuses it, and a destructive one
+//! always asks first.
+
+use std::sync::Arc;
+
+use gpui::{ClipboardItem, Entity, SharedString, Subscription, WeakEntity};
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::select::{Select, SelectEvent, SelectState};
+use gpui_component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_component::IndexPath;
+
+use super::super::*;
+use super::model::{detail_of, messages_payload, stream_config, Detail, Grid, Pane, Start, Target};
+use super::session::{release, with_api, Reply, Slot, Source};
+
+/// The rows one read asks for.
+const PAGE_ROWS: u64 = 100;
+/// The width of the detail panel.
+const DETAIL_WIDTH: f32 = 380.0;
+/// The widest and narrowest a column starts out.
+const MIN_COLUMN: f32 = 70.0;
+const MAX_COLUMN: f32 = 420.0;
+
+/// The width a column starts with: wide for text, narrow for a number.
+fn column_width(name: &str, number: bool) -> f32 {
+    match name {
+        "data" | "value" | "headers" | "subjects" | "description" | "digest" => MAX_COLUMN,
+        "subject" | "key" | "name" | "filter" => 220.0,
+        "time" | "created" | "modified" | "received" => 170.0,
+        _ if number => 90.0,
+        _ => 120.0,
+    }
+    .clamp(MIN_COLUMN, MAX_COLUMN)
+}
+
+pub(super) struct GridDelegate {
+    grid: Arc<Grid>,
+    empty: SharedString,
+}
+
+impl TableDelegate for GridDelegate {
+    fn columns_count(&self, _: &gpui::App) -> usize {
+        self.grid.columns.len()
+    }
+
+    fn rows_count(&self, _: &gpui::App) -> usize {
+        self.grid.rows.len()
+    }
+
+    fn column(&self, ix: usize, _: &gpui::App) -> Column {
+        let column = &self.grid.columns[ix];
+        let built = Column::new(column.name.clone(), column.name.clone()).width(px(column_width(&column.name, column.number))).movable(false);
+        if column.number {
+            built.text_right()
+        } else {
+            built
+        }
+    }
+
+    fn render_tr(&mut self, row_ix: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> gpui::Stateful<Div> {
+        let row = div().id(("nats-row", row_ix));
+        if row_ix < self.grid.rows.len() {
+            row.debug_selector(move || format!("nats-row-{row_ix}"))
+        } else {
+            row
+        }
+    }
+
+    fn render_td(&mut self, row_ix: usize, col_ix: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
+        if row_ix >= self.grid.rows.len() {
+            return div().into_any_element();
+        }
+        let faint = self.grid.nulls[row_ix][col_ix];
+        div()
+            .size_full()
+            .truncate()
+            .text_size(px(12.0))
+            .text_color(if faint { theme::text_faint() } else { theme::text() })
+            .debug_selector(move || format!("nats-cell-{row_ix}-{col_ix}"))
+            .child(self.grid.display(row_ix, col_ix))
+            .into_any_element()
+    }
+
+    fn render_empty(&mut self, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
+        div().size_full().flex().items_center().justify_center().text_size(px(12.0)).text_color(theme::text_muted()).child(self.empty.clone())
+    }
+}
+
+pub(in crate::app) struct NatsView {
+    root: WeakEntity<AppRoot>,
+    tab_id: u64,
+    connection: String,
+    target: Target,
+    pane: Pane,
+    session: Slot,
+    /// Numbers the reads: the answer of an older one is dropped.
+    generation: u64,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    /// What the last change said, and whether it failed.
+    notice: Option<(String, bool)>,
+    disconnected: bool,
+    table: Entity<TableState<GridDelegate>>,
+    grid: Arc<Grid>,
+    truncated: bool,
+    total: Option<u64>,
+    selected: Option<usize>,
+    detail: Option<Detail>,
+    detail_input: Entity<TextareaState>,
+    /// The detail's text is a key's value that Save writes (the revision it was read at).
+    editing: Option<(String, u64)>,
+    // The controls of the panes.
+    start_select: Entity<SelectState<Vec<SharedString>>>,
+    start: Start,
+    start_value: Entity<InputState>,
+    subject: Entity<InputState>,
+    key_filter: Entity<InputState>,
+    /// The first and the last sequence of the page, for the pages before and after it.
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    before: Option<u64>,
+    after: Option<u64>,
+    /// The key whose history is shown.
+    history_key: Option<String>,
+    show_deleted: bool,
+    /// The configuration of the stream, read with its Info (what Edit sends back).
+    config: Option<serde_json::Value>,
+    /// A reply of a request (the Reply pane): what was asked.
+    request: Option<serde_json::Value>,
+    /// A source the app handed over for the next request.
+    handed: Option<Result<Source, String>>,
+    /// The text the detail's editor takes at the next draw (there is a window to set it with only then).
+    pending_detail: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NatsView {
+    pub(super) fn new(root: WeakEntity<AppRoot>, tab_id: u64, connection: String, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let delegate = GridDelegate { grid: Arc::new(Grid::default()), empty: t!("nats.reading").into_owned().into() };
+        let table = cx.new(|cx| TableState::new(delegate, window, cx).col_resizable(true).col_movable(false).sortable(false).row_header(false));
+        let start_select = cx.new(|cx| SelectState::new(Start::ALL.iter().map(|start| SharedString::from(start.label())).collect::<Vec<_>>(), Some(IndexPath::default().row(0)), window, cx));
+        let start_value = cx.new(|cx| InputState::new(window, cx).placeholder(t!("nats.start_value_placeholder")));
+        let subject = cx.new(|cx| InputState::new(window, cx).placeholder(t!("nats.subject_filter_placeholder")));
+        let key_filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("nats.key_filter_placeholder")));
+        let detail_input = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder(t!("nats.detail_placeholder")));
+        let pane = target.panes()[0];
+        let subscriptions = vec![
+            cx.subscribe(&table, |this: &mut Self, _, event: &TableEvent, cx| match event {
+                TableEvent::SelectRow(row) => this.select(Some(*row), cx),
+                TableEvent::ClearSelection => this.select(None, cx),
+                _ => {}
+            }),
+            cx.subscribe(&start_select, |this: &mut Self, _, event: &SelectEvent<Vec<SharedString>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    if let Some(start) = Start::ALL.into_iter().find(|start| start.label() == label.as_ref()) {
+                        this.start = start;
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&subject, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.reload(cx);
+                }
+            }),
+            cx.subscribe(&start_value, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.reload(cx);
+                }
+            }),
+            cx.subscribe(&key_filter, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.reload(cx);
+                }
+            }),
+        ];
+        Self {
+            root,
+            tab_id,
+            connection,
+            target,
+            pane,
+            session: Slot::default(),
+            generation: 0,
+            loading: false,
+            loaded: false,
+            error: None,
+            notice: None,
+            disconnected: false,
+            table,
+            grid: Arc::new(Grid::default()),
+            truncated: false,
+            total: None,
+            selected: None,
+            detail: None,
+            detail_input,
+            editing: None,
+            start_select,
+            start: Start::Newest,
+            start_value,
+            subject,
+            key_filter,
+            first_seq: None,
+            last_seq: None,
+            before: None,
+            after: None,
+            history_key: None,
+            show_deleted: false,
+            config: None,
+            request: None,
+            pending_detail: None,
+            handed: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(in crate::app) fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub(in crate::app) fn connection(&self) -> &str {
+        &self.connection
+    }
+
+    /// Where a request gets its session: a second one of the connection. Not while the app is being updated: a reopen is handed its
+    /// source instead.
+    fn source(&mut self, cx: &gpui::App) -> Result<Source, String> {
+        if let Some(handed) = self.handed.take() {
+            return handed;
+        }
+        self.root.read_with(cx, |root, _| root.nats_source(&self.connection)).unwrap_or_else(|_| Err(t!("nats.window_closing").into_owned()))
+    }
+
+    /// The source for the next request, given by the app when it updates the tab (the tab cannot ask the app then).
+    pub(in crate::app) fn hand(&mut self, source: Result<Source, String>) {
+        self.handed = Some(source);
+    }
+
+    // ---- reading ---------------------------------------------------------------------------------------------------------
+
+    pub(in crate::app) fn start(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+        self.read_with(source, cx);
+    }
+
+    /// Reads the pane again with the controls as they are now.
+    pub(in crate::app) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.before = None;
+        self.after = None;
+        let source = self.source(cx);
+        self.disconnected &= source.is_err();
+        self.read_with(source, cx);
+    }
+
+    /// The query of the pane for the controls; `Err` is what is wrong with them.
+    fn query(&self, cx: &gpui::App) -> Result<(&'static str, Option<String>, serde_json::Value, u64), String> {
+        let name = self.target.name().to_owned();
+        let object = (!name.is_empty()).then_some(name.clone());
+        Ok(match self.pane {
+            Pane::Messages => {
+                let value = self.start_value.read(cx).value().to_string();
+                let (start, value) = match self.after {
+                    Some(after) => (Start::Sequence, after.to_string()),
+                    None => (self.start, value),
+                };
+                let payload = messages_payload(start, &value, self.subject.read(cx).value().as_ref(), self.before.filter(|_| start == Start::Newest))?;
+                ("nats.messages", object, payload, PAGE_ROWS)
+            }
+            Pane::Info | Pane::Consumers => (self.pane.kind(), self.target.server_stream(), serde_json::json!({}), 0),
+            Pane::Keys => {
+                let filter = self.key_filter.read(cx).value().trim().to_string();
+                let mut payload = serde_json::Map::new();
+                if !filter.is_empty() {
+                    payload.insert("filter".into(), serde_json::json!(filter));
+                }
+                if self.show_deleted {
+                    payload.insert("include_deleted".into(), serde_json::json!(true));
+                }
+                ("nats.kv_keys", object, serde_json::Value::Object(payload), 1000)
+            }
+            Pane::History => {
+                let key = self.history_key.clone().ok_or_else(|| t!("nats.history_pick_a_key").into_owned())?;
+                ("nats.kv_history", object, serde_json::json!({"key": key}), 1000)
+            }
+            Pane::Objects => ("nats.objects", object, serde_json::json!({}), 1000),
+            Pane::Server => ("nats.info", None, serde_json::json!({}), 0),
+            Pane::Reply => ("nats.request", None, self.request.clone().ok_or_else(|| t!("nats.nothing_here").into_owned())?, 0),
+        })
+    }
+
+    fn read_with(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+        let (kind, object, payload, limit) = match self.query(cx) {
+            Ok(query) => query,
+            Err(message) => {
+                self.error = Some(message);
+                self.loaded = true;
+                self.apply(Grid::default(), false, None, cx);
+                return;
+            }
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+        let slot = Arc::clone(&self.session);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.query(kind, object.as_deref(), payload, limit))).await });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.read_done(generation, result, cx));
+        })
+        .detach();
+    }
+
+    fn read_done(&mut self, generation: u64, result: Result<Reply, crate::sql_account::catalog::ReadError>, cx: &mut Context<Self>) {
+        if generation != self.generation {
+            return;
+        }
+        self.loading = false;
+        self.loaded = true;
+        match result {
+            Ok(reply) => {
+                let grid = Grid::of(&reply.batch);
+                if self.pane == Pane::Info {
+                    self.config = stream_config(&grid);
+                }
+                self.apply(grid, reply.truncated, reply.total, cx);
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.apply(Grid::default(), false, None, cx);
+            }
+        }
+    }
+
+    fn apply(&mut self, grid: Grid, truncated: bool, total: Option<u64>, cx: &mut Context<Self>) {
+        let seqs: Vec<u64> = (0..grid.rows.len()).filter_map(|row| grid.number(row, "seq")).collect();
+        self.first_seq = seqs.first().copied();
+        self.last_seq = seqs.last().copied();
+        self.truncated = truncated;
+        self.total = total;
+        self.grid = Arc::new(grid);
+        let empty = match (&self.error, self.pane) {
+            (Some(_), _) => t!("nats.could_not_read"),
+            (None, Pane::History) if self.history_key.is_none() => t!("nats.history_pick_a_key"),
+            (None, _) => t!("nats.nothing_here"),
+        };
+        let grid = Arc::clone(&self.grid);
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.grid = grid;
+            delegate.empty = empty.into_owned().into();
+            table.clear_selection(cx);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.select(None, cx);
+        cx.notify();
+    }
+
+    // ---- selection and detail --------------------------------------------------------------------------------------------
+
+    fn select(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        self.selected = row.filter(|row| *row < self.grid.rows.len());
+        self.detail = self.selected.and_then(|row| detail_of(self.pane, &self.grid, row));
+        self.editing = None;
+        let text = self.detail.as_ref().map(|detail| detail.value.clone()).unwrap_or_default();
+        if let (Pane::Keys, Some(row)) = (self.pane, self.selected) {
+            if self.grid.text(row, "operation") == Some("PUT") {
+                if let (Some(key), Some(revision)) = (self.grid.text(row, "key"), self.grid.number(row, "revision")) {
+                    self.editing = Some((key.to_owned(), revision));
+                }
+            }
+        }
+        self.pending_detail = Some(text);
+        cx.notify();
+    }
+
+    /// The selected row's key (the Keys and History panes).
+    pub(in crate::app) fn selected_key(&self) -> Option<String> {
+        let row = self.selected?;
+        matches!(self.pane, Pane::Keys | Pane::History).then(|| self.grid.text(row, "key").map(str::to_owned))?
+    }
+
+    pub(in crate::app) fn selected_text(&self, column: &str) -> Option<String> {
+        self.grid.text(self.selected?, column).map(str::to_owned)
+    }
+
+    pub(in crate::app) fn selected_number(&self, column: &str) -> Option<u64> {
+        self.grid.number(self.selected?, column)
+    }
+
+    pub(in crate::app) fn config(&self) -> Option<serde_json::Value> {
+        self.config.clone()
+    }
+
+    // ---- panes and pages -------------------------------------------------------------------------------------------------
+
+    pub(in crate::app) fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        if self.pane != pane {
+            self.pane = pane;
+            self.config = None;
+        }
+        self.reload(cx);
+    }
+
+    /// The history of a key.
+    pub(in crate::app) fn show_history(&mut self, key: String, cx: &mut Context<Self>) {
+        self.history_key = Some(key);
+        self.set_pane(Pane::History, cx);
+    }
+
+    fn older(&mut self, cx: &mut Context<Self>) {
+        if let Some(first) = self.first_seq {
+            self.before = Some(first);
+            self.after = None;
+            self.start = Start::Newest;
+            let source = self.source(cx);
+            self.read_with(source, cx);
+        }
+    }
+
+    fn newer(&mut self, cx: &mut Context<Self>) {
+        if let Some(last) = self.last_seq {
+            self.after = Some(last + 1);
+            self.before = None;
+            let source = self.source(cx);
+            self.read_with(source, cx);
+        }
+    }
+
+    // ---- changes ---------------------------------------------------------------------------------------------------------
+
+    /// Runs one change on the tab's session, says what happened, then reads the pane again.
+    pub(in crate::app) fn mutate(&mut self, kind: &'static str, object: Option<String>, payload: serde_json::Value, done: String, cx: &mut Context<Self>) {
+        let source = self.source(cx);
+        let slot = Arc::clone(&self.session);
+        self.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.mutate(kind, object.as_deref(), payload))).await });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.notice = Some((done, false));
+                        let root = this.root.clone();
+                        let connection = this.connection.clone();
+                        // A stream, bucket or store that came or went changes the tree.
+                        if matches!(kind, "stream_create" | "stream_delete" | "kv_create_bucket" | "kv_delete_bucket" | "object_create_store" | "object_delete_store") {
+                            let _ = root.update(cx, |root, cx| root.nats_reload_tree(&connection, cx));
+                        }
+                        if matches!(kind, "stream_delete" | "kv_delete_bucket" | "object_delete_store") {
+                            let tab_id = this.tab_id;
+                            let _ = root.update(cx, |root, cx| root.close_tab_unremembered(tab_id, cx));
+                            return;
+                        }
+                        this.config = None;
+                        this.reload(cx);
+                    }
+                    Err(error) => {
+                        this.notice = Some((error.to_string(), true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a request (the Reply pane): what was asked is kept so Refresh asks again.
+    pub(in crate::app) fn request(&mut self, payload: serde_json::Value, cx: &mut Context<Self>) {
+        self.request = Some(payload);
+        self.pane = Pane::Reply;
+        self.reload(cx);
+    }
+
+    /// The key being edited, the revision it was read at and the text in the detail's editor.
+    pub(in crate::app) fn value_edit(&self, cx: &gpui::App) -> Option<(String, u64, String)> {
+        let (key, revision) = self.editing.clone()?;
+        Some((key, revision, self.detail_input.read(cx).value().to_string()))
+    }
+
+    /// Asks the app to do what a button says. After this update: the app reads and updates the tab, which is being updated now.
+    fn ask_app(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let (root, view) = (self.root.clone(), cx.entity());
+        window.defer(cx, move |window, cx| {
+            let _ = root.update(cx, |root, cx| root.nats_action(view, action, window, cx));
+        });
+    }
+
+    /// Says something in the tab (a refusal, a result).
+    pub(in crate::app) fn say(&mut self, text: String, failed: bool, cx: &mut Context<Self>) {
+        self.notice = Some((text, failed));
+        cx.notify();
+    }
+
+    /// Copies the object `name` of the store into the file at `path`.
+    pub(in crate::app) fn download(&mut self, name: String, path: String, cx: &mut Context<Self>) {
+        let source = self.source(cx);
+        let slot = Arc::clone(&self.session);
+        let store = self.target.name().to_owned();
+        self.notice = Some((t!("nats.downloading", object = name.as_str()).into_owned(), false));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let payload = serde_json::json!({"name": name, "destination": path});
+            let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.query("nats.object_get", Some(&store), payload, 0))).await });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(_) => (t!("nats.downloaded", object = name.as_str(), path = path.as_str()).into_owned(), false),
+                    Err(error) => (error.to_string(), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes the rows to `path`: JSON when it ends in `.json`, CSV otherwise.
+    pub(in crate::app) fn export_to(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let text = if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) { self.json() } else { self.csv() };
+        let rows = self.grid.rows.len();
+        cx.spawn(async move |this, cx| {
+            let shown = path.display().to_string();
+            let result = cx.background_executor().spawn(async move { std::fs::write(&path, text) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(()) => (t!("nats.exported", count = rows, path = shown.as_str()).into_owned(), false),
+                    Err(error) => (t!("nats.export_failed", error = error.to_string()).into_owned(), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
+        release(&self.session);
+        self.disconnected = true;
+        self.generation += 1;
+        self.loading = false;
+        self.error = Some(t!("nats.connection_closed").into_owned());
+        cx.notify();
+    }
+
+    pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+        self.disconnected = false;
+        self.read_with(source, cx);
+    }
+
+    /// The rows as CSV text (what the grid shows, with the whole text of each cell).
+    pub(in crate::app) fn csv(&self) -> String {
+        let quote = |text: &str| {
+            if text.contains(['"', ',', '\n', '\r']) {
+                format!("\"{}\"", text.replace('"', "\"\""))
+            } else {
+                text.to_owned()
+            }
+        };
+        let mut out = self.grid.columns.iter().map(|column| quote(&column.name)).collect::<Vec<_>>().join(",");
+        out.push('\n');
+        for row in &self.grid.rows {
+            out.push_str(&row.iter().map(|cell| quote(cell)).collect::<Vec<_>>().join(","));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The rows as a JSON array of objects.
+    pub(in crate::app) fn json(&self) -> String {
+        let rows: Vec<serde_json::Value> = self
+            .grid
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row, cells)| {
+                let mut object = serde_json::Map::new();
+                for (column, cell) in self.grid.columns.iter().zip(cells) {
+                    let null = self.grid.nulls[row][self.grid.index(&column.name).unwrap_or(0)];
+                    object.insert(
+                        column.name.clone(),
+                        if null {
+                            serde_json::Value::Null
+                        } else if column.number {
+                            cell.parse::<i64>().map_or_else(|_| serde_json::json!(cell.to_string()), |number| serde_json::json!(number))
+                        } else {
+                            serde_json::json!(cell.to_string())
+                        },
+                    );
+                }
+                serde_json::Value::Object(object)
+            })
+            .collect();
+        serde_json::to_string_pretty(&rows).unwrap_or_default()
+    }
+
+    /// Selects a row as a click does (the sweep has no pointer).
+    #[cfg(all(test, feature = "bench"))]
+    pub(in crate::app) fn select_for_sweep(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.select(Some(row), cx);
+    }
+
+    /// Puts `text` into the detail's editor (a test types into it).
+    #[cfg(test)]
+    pub(in crate::app) fn set_detail_text_for_test(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            pane: self.pane,
+            columns: self.grid.columns.iter().map(|column| column.name.clone()).collect(),
+            rows: self.grid.rows.iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect(),
+            truncated: self.truncated,
+            error: self.error.clone(),
+            notice: self.notice.clone(),
+            selected: self.selected,
+            detail: self.detail.clone(),
+            loading: self.loading,
+        }
+    }
+}
+
+/// What the tests read of a tab.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(in crate::app) struct Snapshot {
+    pub(in crate::app) pane: Pane,
+    pub(in crate::app) columns: Vec<String>,
+    pub(in crate::app) rows: Vec<Vec<String>>,
+    pub(in crate::app) truncated: bool,
+    pub(in crate::app) error: Option<String>,
+    pub(in crate::app) notice: Option<(String, bool)>,
+    pub(in crate::app) selected: Option<usize>,
+    pub(in crate::app) detail: Option<Detail>,
+    pub(in crate::app) loading: bool,
+}
+
+impl Drop for NatsView {
+    /// Closing the tab lets go of its session (off the UI thread).
+    fn drop(&mut self) {
+        release(&self.session);
+    }
+}
+
+impl Render for NatsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The detail's text is put into its editor here, where there is a window to do it with.
+        if let Some(text) = self.pending_detail.take() {
+            let editable = self.editing.is_some();
+            self.detail_input.update(cx, |input, cx| {
+                input.set_value(text, window, cx);
+                input.set_disabled(!editable, cx);
+            });
+        }
+        let tab_id = self.tab_id;
+        let target = self.target.clone();
+        let title = match &target {
+            Target::Stream(name) => t!("nats.title_stream", name = name.as_str()).into_owned(),
+            Target::Bucket(name) => t!("nats.title_bucket", name = name.as_str()).into_owned(),
+            Target::Store(name) => t!("nats.title_store", name = name.as_str()).into_owned(),
+            Target::Server => t!("nats.title_server").into_owned(),
+        };
+        let rows = self.grid.rows.len();
+        let subtitle = if self.loading && !self.loaded {
+            t!("nats.reading").into_owned()
+        } else {
+            let total = self.total.map_or(String::new(), |total| t!("nats.of_total", total = total).into_owned());
+            let more = if self.truncated { t!("nats.more_exist").into_owned() } else { String::new() };
+            format!("{}{}{}", t!("nats.rows_n", count = rows), total, more)
+        };
+        let reply_pane: &[Pane] = if self.request.is_some() && matches!(target, Target::Server) { &[Pane::Reply] } else { &[] };
+        let panes: Vec<AnyElement> = target
+            .panes()
+            .iter()
+            .chain(reply_pane)
+            .map(|pane| {
+                let pane = *pane;
+                Button::new(("nats-pane", pane as usize + tab_id as usize * 16))
+                    .debug_selector(move || format!("nats-pane-{}", pane.kind()))
+                    .label(pane.label())
+                    .compact()
+                    .when(self.pane == pane, |button| button.selected(true))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_pane(pane, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let controls = self.render_controls(cx);
+        let actions = self.render_actions(cx);
+        let banner = self.error.clone().map(|error| (error, "nats-error", true)).or_else(|| self.notice.clone().map(|(text, failed)| (text, if failed { "nats-error" } else { "nats-notice" }, failed)));
+        let detail = self.render_detail(cx);
+        div()
+            .id(("nats-view", tab_id))
+            .debug_selector(|| "nats-view".into())
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme::background())
+            .text_size(px(12.0))
+            .text_color(theme::text())
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .bg(theme::chrome())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(Icon::empty().path("icons/nats.svg").size(px(16.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().debug_selector(|| "nats-title".into()).truncate().text_size(px(13.0)).child(title))
+                            .child(div().debug_selector(|| "nats-subtitle".into()).truncate().text_size(px(11.0)).text_color(theme::text_muted()).child(subtitle)),
+                    )
+                    .children(panes),
+            )
+            .child(div().flex_shrink_0().px(px(12.0)).py(px(6.0)).flex().items_center().gap(px(6.0)).flex_wrap().border_b_1().border_color(theme::border()).children(controls).children(actions))
+            .children(banner.map(|(text, selector, failed)| {
+                div()
+                    .debug_selector(move || selector.into())
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(if failed { theme::danger() } else { theme::text_muted() })
+                    .child(text)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(div().debug_selector(|| "nats-table".into()).flex_1().min_w_0().h_full().child(DataTable::new(&self.table).stripe(true)))
+                    .child(detail),
+            )
+    }
+}
+
+impl NatsView {
+    /// The inputs of the pane: where a read starts and its filters, or a key filter.
+    fn render_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut controls: Vec<AnyElement> = Vec::new();
+        match self.pane {
+            Pane::Messages => {
+                controls.push(div().debug_selector(|| "nats-start".into()).w(px(130.0)).child(Select::new(&self.start_select).small()).into_any_element());
+                if self.start.takes_value() && self.after.is_none() {
+                    controls.push(div().debug_selector(|| "nats-start-value".into()).w(px(170.0)).child(Input::new(&self.start_value).small()).into_any_element());
+                }
+                controls.push(div().debug_selector(|| "nats-subject".into()).w(px(190.0)).child(Input::new(&self.subject).small()).into_any_element());
+                controls.push(
+                    Button::new(("nats-refresh", self.tab_id))
+                        .debug_selector(|| "nats-refresh".into())
+                        .label(t!("nats.refresh"))
+                        .icon(Icon::empty().path("icons/refresh-cw.svg").size(px(12.0)))
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                        .into_any_element(),
+                );
+                controls.push(
+                    Button::new(("nats-older", self.tab_id))
+                        .debug_selector(|| "nats-older".into())
+                        .label(t!("nats.older"))
+                        .compact()
+                        .disabled(self.first_seq.is_none_or(|first| first <= 1))
+                        .on_click(cx.listener(|this, _, _, cx| this.older(cx)))
+                        .into_any_element(),
+                );
+                controls.push(
+                    Button::new(("nats-newer", self.tab_id))
+                        .debug_selector(|| "nats-newer".into())
+                        .label(t!("nats.newer"))
+                        .compact()
+                        .disabled(self.last_seq.is_none() || (!self.truncated && self.after.is_none() && self.before.is_none() && self.start == Start::Newest))
+                        .on_click(cx.listener(|this, _, _, cx| this.newer(cx)))
+                        .into_any_element(),
+                );
+            }
+            Pane::Keys => {
+                controls.push(div().debug_selector(|| "nats-key-filter".into()).w(px(220.0)).child(Input::new(&self.key_filter).small()).into_any_element());
+                controls.push(
+                    div().debug_selector(|| "nats-show-deleted".into()).child(Checkbox::new(("nats-show-deleted", self.tab_id))
+                        .label(ts!("nats.show_deleted"))
+                        .checked(self.show_deleted)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.show_deleted = *checked;
+                            this.reload(cx);
+                        }))).into_any_element(),
+                );
+                controls.push(
+                    Button::new(("nats-refresh", self.tab_id))
+                        .debug_selector(|| "nats-refresh".into())
+                        .label(t!("nats.refresh"))
+                        .icon(Icon::empty().path("icons/refresh-cw.svg").size(px(12.0)))
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                        .into_any_element(),
+                );
+            }
+            _ => controls.push(
+                Button::new(("nats-refresh", self.tab_id))
+                    .debug_selector(|| "nats-refresh".into())
+                    .label(t!("nats.refresh"))
+                    .icon(Icon::empty().path("icons/refresh-cw.svg").size(px(12.0)))
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                    .into_any_element(),
+            ),
+        }
+        controls
+    }
+
+    /// The buttons of what can be done in the pane (each asks the app, which owns the dialogs and the rules of the connection).
+    fn render_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let tab_id = self.tab_id;
+        let selected = self.selected.is_some();
+        let button = |id: &'static str, label: String, danger: bool, enabled: bool, what: Action, cx: &mut Context<Self>| -> AnyElement {
+            let mut button = Button::new((id, tab_id)).debug_selector(move || id.to_owned()).label(label).compact().disabled(!enabled);
+            if danger {
+                button = button.danger();
+            }
+            button
+                .on_click(cx.listener(move |this, _, window, cx| this.ask_app(what, window, cx)))
+                .into_any_element()
+        };
+        let mut actions: Vec<AnyElement> = Vec::new();
+        let mut act = |id: &'static str, label: std::borrow::Cow<'static, str>, danger: bool, enabled: bool, what: Action, cx: &mut Context<Self>| actions.push(button(id, label.into_owned(), danger, enabled, what, cx));
+        match (&self.target, self.pane) {
+            (Target::Stream(_), Pane::Messages) => {
+                act("nats-publish", t!("nats.publish"), false, true, Action::Publish, cx);
+                act("nats-delete-message", t!("nats.delete_message"), true, selected, Action::DeleteMessage, cx);
+                act("nats-purge", t!("nats.purge"), true, true, Action::Purge, cx);
+            }
+            (Target::Stream(_), Pane::Info) => {
+                act("nats-edit-stream", t!("nats.edit_stream"), false, self.config.is_some(), Action::EditStream, cx);
+                act("nats-purge", t!("nats.purge"), true, true, Action::Purge, cx);
+                act("nats-delete-stream", t!("nats.delete_stream"), true, true, Action::DeleteStream, cx);
+            }
+            (Target::Stream(_), Pane::Consumers) => {
+                act("nats-new-consumer", t!("nats.new_consumer"), false, true, Action::NewConsumer, cx);
+                act("nats-delete-consumer", t!("nats.delete_consumer"), true, selected, Action::DeleteConsumer, cx);
+            }
+            (Target::Bucket(_), Pane::Keys) => {
+                act("nats-put-key", t!("nats.put_key"), false, true, Action::PutKey, cx);
+                act("nats-key-history", t!("nats.key_history"), false, selected, Action::History, cx);
+                act("nats-delete-key", t!("nats.delete_key"), true, selected, Action::DeleteKey, cx);
+                act("nats-purge-key", t!("nats.purge_key"), true, selected, Action::PurgeKey, cx);
+                act("nats-delete-bucket", t!("nats.delete_bucket"), true, true, Action::DeleteBucket, cx);
+            }
+            (Target::Bucket(_), _) => act("nats-delete-bucket", t!("nats.delete_bucket"), true, true, Action::DeleteBucket, cx),
+            (Target::Store(_), Pane::Objects) => {
+                act("nats-upload", t!("nats.upload"), false, true, Action::Upload, cx);
+                act("nats-download", t!("nats.download"), false, selected, Action::Download, cx);
+                act("nats-delete-object", t!("nats.delete_object"), true, selected, Action::DeleteObject, cx);
+                act("nats-delete-store", t!("nats.delete_store"), true, true, Action::DeleteStore, cx);
+            }
+            (Target::Store(_), _) => act("nats-delete-store", t!("nats.delete_store"), true, true, Action::DeleteStore, cx),
+            (Target::Server, _) => {
+                act("nats-publish", t!("nats.publish"), false, true, Action::Publish, cx);
+                act("nats-request", t!("nats.request"), false, true, Action::Request, cx);
+                act("nats-new-stream", t!("nats.new_stream"), false, true, Action::NewStream, cx);
+                act("nats-new-bucket", t!("nats.new_bucket"), false, true, Action::NewBucket, cx);
+                act("nats-new-store", t!("nats.new_store"), false, true, Action::NewStore, cx);
+            }
+            _ => {}
+        }
+        act("nats-subscribe", t!("nats.subscribe"), false, true, Action::Subscribe, cx);
+        act("nats-export", t!("nats.export"), false, !self.grid.rows.is_empty(), Action::Export, cx);
+        actions
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab_id = self.tab_id;
+        let body: AnyElement = match &self.detail {
+            None => div().flex_1().flex().items_center().justify_center().text_color(theme::text_muted()).child(t!("nats.select_a_row")).into_any_element(),
+            Some(detail) => {
+                let facts: Vec<AnyElement> = detail
+                    .facts
+                    .iter()
+                    .map(|(name, value)| {
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(div().w(px(84.0)).flex_shrink_0().text_color(theme::text_muted()).child(name.clone()))
+                            .child(div().flex_1().min_w_0().child(value.clone()))
+                            .into_any_element()
+                    })
+                    .collect();
+                let value = detail.value.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(div().debug_selector(|| "nats-detail-title".into()).text_size(px(13.0)).truncate().child(detail.title.clone()))
+                    .child(div().flex().flex_col().gap(px(3.0)).text_size(px(11.5)).children(facts))
+                    .child(div().debug_selector(|| "nats-detail-value".into()).flex_1().min_h_0().child(Textarea::new(&self.detail_input).size_full()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new(("nats-copy-value", tab_id))
+                                    .debug_selector(|| "nats-copy-value".into())
+                                    .label(t!("nats.copy_value"))
+                                    .compact()
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))),
+                            )
+                            .children(self.editing.is_some().then(|| {
+                                Button::new(("nats-save-value", tab_id))
+                                    .debug_selector(|| "nats-save-value".into())
+                                    .label(t!("nats.save_value"))
+                                    .primary()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, window, cx| this.ask_app(Action::SaveValue, window, cx)))
+                            })),
+                    )
+                    .into_any_element()
+            }
+        };
+        div()
+            .debug_selector(|| "nats-detail".into())
+            .w(px(DETAIL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .p(px(10.0))
+            .border_l_1()
+            .border_color(theme::border())
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// What a button of the tab asks the app to do (the app owns the dialogs and the rules of the connection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Action {
+    Publish,
+    Request,
+    Subscribe,
+    Purge,
+    DeleteMessage,
+    EditStream,
+    DeleteStream,
+    NewStream,
+    NewConsumer,
+    DeleteConsumer,
+    NewBucket,
+    PutKey,
+    History,
+    DeleteKey,
+    PurgeKey,
+    SaveValue,
+    DeleteBucket,
+    NewStore,
+    Upload,
+    Download,
+    DeleteObject,
+    DeleteStore,
+    Export,
+}

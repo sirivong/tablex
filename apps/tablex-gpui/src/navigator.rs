@@ -2884,11 +2884,12 @@ pub fn driver_title(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
+        ConnectionKind::Nats => "NATS",
     }
 }
 
 /// The order of the database-type sections.
-const DRIVER_SECTIONS: [ConnectionKind; 16] = [
+const DRIVER_SECTIONS: [ConnectionKind; 17] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -2905,6 +2906,7 @@ const DRIVER_SECTIONS: [ConnectionKind; 16] = [
     ConnectionKind::Redis,
     ConnectionKind::Elasticsearch,
     ConnectionKind::Kafka,
+    ConnectionKind::Nats,
 ];
 
 pub fn quote_identifier(value: &str) -> String {

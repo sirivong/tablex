@@ -72,6 +72,8 @@ impl Family {
             ConnectionKind::Elasticsearch => None,
             // N/A: a broker's counters are JMX metrics, which no request of the protocol reads.
             ConnectionKind::Kafka => None,
+            // N/A: the counters of a server are in its monitoring endpoint (`/varz`, HTTP), not in a request a connection of the protocol makes.
+            ConnectionKind::Nats => None,
         }
     }
 

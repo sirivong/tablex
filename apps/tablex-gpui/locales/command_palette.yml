@@ -135,6 +135,15 @@ command_palette:
       en: "Subscribe to channels and patterns of a Redis server, watch the messages live, and publish one (Redis and Valkey)"
       vi: "Đăng ký kênh và mẫu của máy chủ Redis, xem tin nhắn trực tiếp và gửi một tin (Redis và Valkey)"
       zh-CN: 订阅 Redis 服务器的频道和模式，实时查看消息，并发布消息（Redis 和 Valkey）
+  nats_subscribe:
+    title:
+      en: "NATS Subscribe"
+      vi: "Đăng ký NATS"
+      zh-CN: NATS 订阅
+    detail:
+      en: "Subscribe to subjects of a NATS server (wildcards and queue groups), watch the messages live and pause or clear the list (NATS)"
+      vi: "Đăng ký subject của máy chủ NATS (ký tự đại diện và queue group), xem tin nhắn trực tiếp, tạm dừng hoặc xoá danh sách (NATS)"
+      zh-CN: 订阅 NATS 服务器的主题（通配符和队列组），实时查看消息，可暂停或清空列表（NATS）
   schema_compare:
     title:
       en: "Compare Schemas"

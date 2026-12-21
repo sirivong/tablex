@@ -1,0 +1,710 @@
+_version: 2
+nats:
+  apply:
+    en: "Apply"
+    vi: "Áp dụng"
+    zh-CN: "应用"
+  apply_this_change:
+    en: "Apply this change?"
+    vi: "Áp dụng thay đổi này?"
+    zh-CN: "应用此更改？"
+  are_you_sure:
+    en: "Are you sure?"
+    vi: "Bạn có chắc không?"
+    zh-CN: "确定吗？"
+  bucket_created:
+    en: "Bucket %{bucket} created"
+    vi: "Đã tạo bucket %{bucket}"
+    zh-CN: "已创建存储桶 %{bucket}"
+  bucket_deleted:
+    en: "Bucket %{bucket} deleted"
+    vi: "Đã xoá bucket %{bucket}"
+    zh-CN: "已删除存储桶 %{bucket}"
+  bucket_name_needed:
+    en: "Name the bucket"
+    vi: "Hãy đặt tên cho bucket"
+    zh-CN: "请填写存储桶名称"
+  changing_is:
+    en: "Changing a stream, a bucket, a store or a message is"
+    vi: "Thay đổi stream, bucket, store hoặc tin nhắn"
+    zh-CN: "更改流、存储桶、对象存储或消息"
+  choose_file:
+    en: "Choose the file to upload"
+    vi: "Chọn tệp để tải lên"
+    zh-CN: "选择要上传的文件"
+  clear:
+    en: "Clear"
+    vi: "Xoá"
+    zh-CN: "清空"
+  config_invalid:
+    en: "The configuration is not valid JSON: %{error}"
+    vi: "Cấu hình không phải JSON hợp lệ: %{error}"
+    zh-CN: "配置不是有效的 JSON：%{error}"
+  confirm_delete_bucket:
+    en: "Delete the bucket %{bucket} and every key and revision in it? This cannot be undone."
+    vi: "Xoá bucket %{bucket} cùng mọi key và revision trong đó? Không thể hoàn tác."
+    zh-CN: "删除存储桶 %{bucket} 及其中所有键和版本？此操作无法撤销。"
+  confirm_delete_consumer:
+    en: "Delete the consumer %{consumer} of %{stream}?"
+    vi: "Xoá consumer %{consumer} của %{stream}?"
+    zh-CN: "删除 %{stream} 的消费者 %{consumer}？"
+  confirm_delete_key:
+    en: "Delete the key %{key} of %{bucket}? Its history stays until it is purged."
+    vi: "Xoá key %{key} của %{bucket}? Lịch sử vẫn còn cho đến khi purge."
+    zh-CN: "删除 %{bucket} 的键 %{key}？在清除之前历史记录仍会保留。"
+  confirm_delete_message:
+    en: "Delete message #%{seq} (%{subject}) of %{stream}? This cannot be undone."
+    vi: "Xoá tin nhắn #%{seq} (%{subject}) của %{stream}? Không thể hoàn tác."
+    zh-CN: "删除 %{stream} 的消息 #%{seq}（%{subject}）？此操作无法撤销。"
+  confirm_delete_object:
+    en: "Delete the object %{object} of %{store}?"
+    vi: "Xoá object %{object} của %{store}?"
+    zh-CN: "删除 %{store} 的对象 %{object}？"
+  confirm_delete_store:
+    en: "Delete the object store %{store} and every object in it? This cannot be undone."
+    vi: "Xoá object store %{store} cùng mọi object trong đó? Không thể hoàn tác."
+    zh-CN: "删除对象存储 %{store} 及其中所有对象？此操作无法撤销。"
+  confirm_delete_stream:
+    en: "Delete the stream %{stream} with all its messages and consumers? This cannot be undone."
+    vi: "Xoá stream %{stream} cùng mọi tin nhắn và consumer? Không thể hoàn tác."
+    zh-CN: "删除流 %{stream} 及其所有消息和消费者？此操作无法撤销。"
+  confirm_purge_all:
+    en: "Remove every message of %{stream}? This cannot be undone."
+    vi: "Xoá mọi tin nhắn của %{stream}? Không thể hoàn tác."
+    zh-CN: "删除 %{stream} 的所有消息？此操作无法撤销。"
+  confirm_purge_key:
+    en: "Purge the key %{key} of %{bucket}, with its whole history? This cannot be undone."
+    vi: "Purge key %{key} của %{bucket} cùng toàn bộ lịch sử? Không thể hoàn tác."
+    zh-CN: "清除 %{bucket} 的键 %{key} 及其全部历史？此操作无法撤销。"
+  confirm_purge_subject:
+    en: "Remove the messages of %{subject} from %{stream}? This cannot be undone."
+    vi: "Xoá các tin nhắn của %{subject} khỏi %{stream}? Không thể hoàn tác."
+    zh-CN: "从 %{stream} 删除主题 %{subject} 的消息？此操作无法撤销。"
+  connection_closed:
+    en: "The connection is closed"
+    vi: "Kết nối đã đóng"
+    zh-CN: "连接已关闭"
+  connection_gone:
+    en: "The connection is no longer saved"
+    vi: "Kết nối không còn được lưu"
+    zh-CN: "连接已不再保存"
+  consumer_created:
+    en: "Consumer %{name} created"
+    vi: "Đã tạo consumer %{name}"
+    zh-CN: "已创建消费者 %{name}"
+  consumer_deleted:
+    en: "Consumer %{name} deleted"
+    vi: "Đã xoá consumer %{name}"
+    zh-CN: "已删除消费者 %{name}"
+  consumer_name_needed:
+    en: "Name the consumer"
+    vi: "Hãy đặt tên cho consumer"
+    zh-CN: "请填写消费者名称"
+  copy_name:
+    en: "Copy Name"
+    vi: "Sao chép tên"
+    zh-CN: "复制名称"
+  copy_value:
+    en: "Copy"
+    vi: "Sao chép"
+    zh-CN: "复制"
+  could_not_read:
+    en: "Could not be read"
+    vi: "Không đọc được"
+    zh-CN: "无法读取"
+  create:
+    en: "Create"
+    vi: "Tạo"
+    zh-CN: "创建"
+  delete:
+    en: "Delete"
+    vi: "Xoá"
+    zh-CN: "删除"
+  delete_bucket:
+    en: "Delete Bucket"
+    vi: "Xoá bucket"
+    zh-CN: "删除存储桶"
+  delete_consumer:
+    en: "Delete Consumer"
+    vi: "Xoá consumer"
+    zh-CN: "删除消费者"
+  delete_key:
+    en: "Delete Key"
+    vi: "Xoá key"
+    zh-CN: "删除键"
+  delete_message:
+    en: "Delete Message"
+    vi: "Xoá tin nhắn"
+    zh-CN: "删除消息"
+  delete_object:
+    en: "Delete Object"
+    vi: "Xoá object"
+    zh-CN: "删除对象"
+  delete_store:
+    en: "Delete Store"
+    vi: "Xoá store"
+    zh-CN: "删除对象存储"
+  delete_stream:
+    en: "Delete Stream"
+    vi: "Xoá stream"
+    zh-CN: "删除流"
+  delivery_core:
+    en: "Core NATS"
+    vi: "NATS core"
+    zh-CN: "核心 NATS"
+  delivery_jetstream:
+    en: "JetStream (wait for the stream)"
+    vi: "JetStream (chờ stream xác nhận)"
+    zh-CN: "JetStream（等待流确认）"
+  detail_placeholder:
+    en: "Select a row to see it here"
+    vi: "Chọn một dòng để xem tại đây"
+    zh-CN: "选择一行以在此查看"
+  download:
+    en: "Download"
+    vi: "Tải xuống"
+    zh-CN: "下载"
+  downloaded:
+    en: "%{object} saved to %{path}"
+    vi: "Đã lưu %{object} vào %{path}"
+    zh-CN: "%{object} 已保存到 %{path}"
+  downloading:
+    en: "Downloading %{object}…"
+    vi: "Đang tải %{object}…"
+    zh-CN: "正在下载 %{object}…"
+  dropped:
+    en: "%{count} dropped"
+    vi: "%{count} bị bỏ"
+    zh-CN: "已丢弃 %{count} 条"
+  edit_stream:
+    en: "Edit Stream"
+    vi: "Sửa stream"
+    zh-CN: "编辑流"
+  export:
+    en: "Export"
+    vi: "Xuất"
+    zh-CN: "导出"
+  export_failed:
+    en: "The file could not be written: %{error}"
+    vi: "Không ghi được tệp: %{error}"
+    zh-CN: "无法写入文件：%{error}"
+  exported:
+    en: "%{count} rows written to %{path}"
+    vi: "Đã ghi %{count} dòng vào %{path}"
+    zh-CN: "已将 %{count} 行写入 %{path}"
+  field_ack:
+    en: "Acknowledgement"
+    vi: "Xác nhận"
+    zh-CN: "确认方式"
+  field_bucket_name:
+    en: "Bucket name"
+    vi: "Tên bucket"
+    zh-CN: "存储桶名称"
+  field_config:
+    en: "Configuration (JSON)"
+    vi: "Cấu hình (JSON)"
+    zh-CN: "配置（JSON）"
+  field_consumer_name:
+    en: "Consumer name"
+    vi: "Tên consumer"
+    zh-CN: "消费者名称"
+  field_deliver:
+    en: "Start at"
+    vi: "Bắt đầu từ"
+    zh-CN: "起始位置"
+  field_delivery:
+    en: "Delivery"
+    vi: "Cách gửi"
+    zh-CN: "投递方式"
+  field_description:
+    en: "Description"
+    vi: "Mô tả"
+    zh-CN: "描述"
+  field_durable:
+    en: "Durable"
+    vi: "Bền vững"
+    zh-CN: "持久化"
+  field_filter:
+    en: "Filter subject"
+    vi: "Subject lọc"
+    zh-CN: "过滤主题"
+  field_headers:
+    en: "Headers (Name: value, one per line)"
+    vi: "Header (Tên: giá trị, mỗi dòng một cái)"
+    zh-CN: "消息头（名称: 值，每行一个）"
+  field_history:
+    en: "History per key"
+    vi: "Lịch sử mỗi key"
+    zh-CN: "每个键的历史数"
+  field_key:
+    en: "Key"
+    vi: "Key"
+    zh-CN: "键"
+  field_object_name:
+    en: "Object name"
+    vi: "Tên object"
+    zh-CN: "对象名称"
+  field_payload:
+    en: "Payload"
+    vi: "Nội dung"
+    zh-CN: "负载"
+  field_purge_subject:
+    en: "Subject (empty: every message)"
+    vi: "Subject (để trống: mọi tin nhắn)"
+    zh-CN: "主题（留空：所有消息）"
+  field_replicas:
+    en: "Replicas"
+    vi: "Số bản sao"
+    zh-CN: "副本数"
+  field_storage:
+    en: "Storage"
+    vi: "Lưu trữ"
+    zh-CN: "存储"
+  field_store_name:
+    en: "Store name"
+    vi: "Tên store"
+    zh-CN: "对象存储名称"
+  field_reply:
+    en: "Reply to (optional subject)"
+    vi: "Trả lời tới (subject, tuỳ chọn)"
+    zh-CN: "回复到（可选主题）"
+  reply_needs_core:
+    en: "A reply subject is for core NATS: choose Core NATS delivery, or clear it"
+    vi: "Subject trả lời dành cho NATS core: chọn gửi NATS core, hoặc xoá nó"
+    zh-CN: "回复主题仅用于核心 NATS：请选择核心 NATS 投递，或清除它"
+  field_subject:
+    en: "Subject"
+    vi: "Subject"
+    zh-CN: "主题"
+  field_timeout:
+    en: "Timeout (ms)"
+    vi: "Thời gian chờ (ms)"
+    zh-CN: "超时（毫秒）"
+  field_ttl:
+    en: "Time to live (seconds, 0: forever)"
+    vi: "Thời gian sống (giây, 0: mãi mãi)"
+    zh-CN: "存活时间（秒，0：永久）"
+  field_value:
+    en: "Value"
+    vi: "Giá trị"
+    zh-CN: "值"
+  filter_placeholder:
+    en: "orders.* (optional)"
+    vi: "orders.* (tuỳ chọn)"
+    zh-CN: "orders.*（可选）"
+  header_invalid:
+    en: "`%{line}` is not a header (Name: value)"
+    vi: "`%{line}` không phải header (Tên: giá trị)"
+    zh-CN: "`%{line}` 不是消息头（名称: 值）"
+  headers_placeholder:
+    en: "Content-Type: application/json"
+    vi: "Content-Type: application/json"
+    zh-CN: "Content-Type: application/json"
+  held_back:
+    en: "%{count} new while paused"
+    vi: "%{count} mới khi đang tạm dừng"
+    zh-CN: "暂停期间新增 %{count} 条"
+  history_pick_a_key:
+    en: "Select a key in Keys and choose Key History"
+    vi: "Chọn một key trong Keys rồi bấm Lịch sử key"
+    zh-CN: "在“键”中选择一个键，然后点击“键历史”"
+  history_placeholder:
+    en: "Revisions kept per key (1 to 64)"
+    vi: "Số revision giữ cho mỗi key (1 đến 64)"
+    zh-CN: "每个键保留的版本数（1 至 64）"
+  key_deleted:
+    en: "Key %{key} deleted"
+    vi: "Đã xoá key %{key}"
+    zh-CN: "已删除键 %{key}"
+  key_filter_placeholder:
+    en: "Filter keys: app.*  or  app.>"
+    vi: "Lọc key: app.*  hoặc  app.>"
+    zh-CN: "筛选键：app.* 或 app.>"
+  key_history:
+    en: "Key History"
+    vi: "Lịch sử key"
+    zh-CN: "键历史"
+  key_needed:
+    en: "Name the key"
+    vi: "Hãy đặt tên key"
+    zh-CN: "请填写键名"
+  key_placeholder:
+    en: "app.name"
+    vi: "app.name"
+    zh-CN: "app.name"
+  key_purged:
+    en: "Key %{key} purged"
+    vi: "Đã purge key %{key}"
+    zh-CN: "已清除键 %{key}"
+  message_deleted:
+    en: "Message #%{seq} deleted"
+    vi: "Đã xoá tin nhắn #%{seq}"
+    zh-CN: "已删除消息 #%{seq}"
+  more_exist:
+    en: " · more exist"
+    vi: " · còn nữa"
+    zh-CN: " · 还有更多"
+  needs_driver:
+    en: "This NATS driver is too old for this tab; update it in the Driver Manager."
+    vi: "Driver NATS quá cũ cho tab này; hãy cập nhật trong Driver Manager."
+    zh-CN: "此 NATS 驱动过旧，无法用于该标签页；请在驱动管理器中更新。"
+  new_bucket:
+    en: "New Bucket…"
+    vi: "Bucket mới…"
+    zh-CN: "新建存储桶…"
+  new_consumer:
+    en: "New Consumer"
+    vi: "Consumer mới"
+    zh-CN: "新建消费者"
+  new_store:
+    en: "New Object Store…"
+    vi: "Object store mới…"
+    zh-CN: "新建对象存储…"
+  new_stream:
+    en: "New Stream…"
+    vi: "Stream mới…"
+    zh-CN: "新建流…"
+  newer:
+    en: "Newer"
+    vi: "Mới hơn"
+    zh-CN: "较新"
+  next:
+    en: "Next"
+    vi: "Tiếp"
+    zh-CN: "下一步"
+  no:
+    en: "No"
+    vi: "Không"
+    zh-CN: "否"
+  no_subscriptions:
+    en: "Subscribe to a subject to see its messages here"
+    vi: "Đăng ký một subject để xem tin nhắn tại đây"
+    zh-CN: "订阅一个主题即可在此查看消息"
+  nothing_here:
+    en: "Nothing here"
+    vi: "Không có gì"
+    zh-CN: "这里没有内容"
+  number_invalid:
+    en: "%{field} must be a whole number"
+    vi: "%{field} phải là số nguyên"
+    zh-CN: "%{field} 必须是整数"
+  object_deleted:
+    en: "Object %{object} deleted"
+    vi: "Đã xoá object %{object}"
+    zh-CN: "已删除对象 %{object}"
+  object_name_needed:
+    en: "Name the object"
+    vi: "Hãy đặt tên object"
+    zh-CN: "请填写对象名称"
+  object_uploaded:
+    en: "Object %{object} uploaded"
+    vi: "Đã tải lên object %{object}"
+    zh-CN: "已上传对象 %{object}"
+  of_total:
+    en: " of %{total}"
+    vi: " trên %{total}"
+    zh-CN: " / 共 %{total}"
+  older:
+    en: "Older"
+    vi: "Cũ hơn"
+    zh-CN: "较早"
+  on_connection:
+    en: "On %{subject}."
+    vi: "Trên %{subject}."
+    zh-CN: "在 %{subject} 上。"
+  open:
+    en: "Open"
+    vi: "Mở"
+    zh-CN: "打开"
+  open_the_connection_first:
+    en: "Open the connection first"
+    vi: "Hãy mở kết nối trước"
+    zh-CN: "请先打开连接"
+  pane_consumers:
+    en: "Consumers"
+    vi: "Consumer"
+    zh-CN: "消费者"
+  pane_history:
+    en: "History"
+    vi: "Lịch sử"
+    zh-CN: "历史"
+  pane_info:
+    en: "Info"
+    vi: "Thông tin"
+    zh-CN: "信息"
+  pane_keys:
+    en: "Keys"
+    vi: "Key"
+    zh-CN: "键"
+  pane_messages:
+    en: "Messages"
+    vi: "Tin nhắn"
+    zh-CN: "消息"
+  pane_objects:
+    en: "Objects"
+    vi: "Object"
+    zh-CN: "对象"
+  pane_reply:
+    en: "Reply"
+    vi: "Phản hồi"
+    zh-CN: "回复"
+  pane_server:
+    en: "Server"
+    vi: "Máy chủ"
+    zh-CN: "服务器"
+  pause:
+    en: "Pause"
+    vi: "Tạm dừng"
+    zh-CN: "暂停"
+  payload_cut:
+    en: "The payload was cut at 64 KiB"
+    vi: "Nội dung bị cắt ở 64 KiB"
+    zh-CN: "负载在 64 KiB 处被截断"
+  payload_placeholder:
+    en: "Message body (text or JSON)"
+    vi: "Nội dung tin nhắn (văn bản hoặc JSON)"
+    zh-CN: "消息内容（文本或 JSON）"
+  publish:
+    en: "Publish"
+    vi: "Gửi"
+    zh-CN: "发布"
+  published:
+    en: "Published to %{subject}"
+    vi: "Đã gửi tới %{subject}"
+    zh-CN: "已发布到 %{subject}"
+  purge:
+    en: "Purge"
+    vi: "Purge"
+    zh-CN: "清除"
+  purge_intro:
+    en: "Remove messages of %{stream}: all of them, or only those of one subject."
+    vi: "Xoá tin nhắn của %{stream}: tất cả, hoặc chỉ của một subject."
+    zh-CN: "删除 %{stream} 的消息：全部，或仅某个主题的消息。"
+  purge_key:
+    en: "Purge Key"
+    vi: "Purge key"
+    zh-CN: "清除键"
+  purge_subject_placeholder:
+    en: "orders.cancelled"
+    vi: "orders.cancelled"
+    zh-CN: "orders.cancelled"
+  purged_all:
+    en: "%{stream} purged"
+    vi: "Đã purge %{stream}"
+    zh-CN: "已清除 %{stream}"
+  purged_subject:
+    en: "Messages of %{subject} removed"
+    vi: "Đã xoá tin nhắn của %{subject}"
+    zh-CN: "已删除主题 %{subject} 的消息"
+  put_key:
+    en: "Put Key"
+    vi: "Ghi key"
+    zh-CN: "写入键"
+  reading:
+    en: "Reading…"
+    vi: "Đang đọc…"
+    zh-CN: "正在读取…"
+  refresh:
+    en: "Refresh"
+    vi: "Làm mới"
+    zh-CN: "刷新"
+  reply_to:
+    en: "Reply to %{subject}"
+    vi: "Trả lời tới %{subject}"
+    zh-CN: "回复到 %{subject}"
+  request:
+    en: "Request"
+    vi: "Request"
+    zh-CN: "请求"
+  request_intro:
+    en: "Sends a message and waits for the reply of a service listening on the subject."
+    vi: "Gửi một tin nhắn và chờ phản hồi từ dịch vụ đang lắng nghe subject."
+    zh-CN: "发送消息并等待监听该主题的服务回复。"
+  resume:
+    en: "Resume"
+    vi: "Tiếp tục"
+    zh-CN: "继续"
+  retry:
+    en: "Retry"
+    vi: "Thử lại"
+    zh-CN: "重试"
+  revision_n:
+    en: "revision %{revision}"
+    vi: "revision %{revision}"
+    zh-CN: "版本 %{revision}"
+  rows_n:
+    en: "%{count} rows"
+    vi: "%{count} dòng"
+    zh-CN: "%{count} 行"
+  save:
+    en: "Save"
+    vi: "Lưu"
+    zh-CN: "保存"
+  save_value:
+    en: "Save Value"
+    vi: "Lưu giá trị"
+    zh-CN: "保存值"
+  select_a_nats_connection:
+    en: "Select a NATS connection first"
+    vi: "Hãy chọn một kết nối NATS trước"
+    zh-CN: "请先选择 NATS 连接"
+  select_a_row:
+    en: "Select a row"
+    vi: "Chọn một dòng"
+    zh-CN: "选择一行"
+  send:
+    en: "Send"
+    vi: "Gửi"
+    zh-CN: "发送"
+  sequence_invalid:
+    en: "The sequence must be a number of 1 or more"
+    vi: "Số thứ tự phải là số từ 1 trở lên"
+    zh-CN: "序号必须是不小于 1 的数字"
+  show_deleted:
+    en: "Show deleted"
+    vi: "Hiện key đã xoá"
+    zh-CN: "显示已删除"
+  start_newest:
+    en: "Newest"
+    vi: "Mới nhất"
+    zh-CN: "最新"
+  start_oldest:
+    en: "Oldest"
+    vi: "Cũ nhất"
+    zh-CN: "最早"
+  start_sequence:
+    en: "From sequence"
+    vi: "Từ số thứ tự"
+    zh-CN: "从序号"
+  start_time:
+    en: "From time"
+    vi: "Từ thời điểm"
+    zh-CN: "从时间"
+  start_value_placeholder:
+    en: "Sequence, or 2024-05-01 12:30"
+    vi: "Số thứ tự, hoặc 2024-05-01 12:30"
+    zh-CN: "序号，或 2024-05-01 12:30"
+  store_created:
+    en: "Object store %{store} created"
+    vi: "Đã tạo object store %{store}"
+    zh-CN: "已创建对象存储 %{store}"
+  store_deleted:
+    en: "Object store %{store} deleted"
+    vi: "Đã xoá object store %{store}"
+    zh-CN: "已删除对象存储 %{store}"
+  store_name_needed:
+    en: "Name the store"
+    vi: "Hãy đặt tên store"
+    zh-CN: "请填写对象存储名称"
+  stream_created:
+    en: "Stream %{stream} created"
+    vi: "Đã tạo stream %{stream}"
+    zh-CN: "已创建流 %{stream}"
+  stream_deleted:
+    en: "Stream %{stream} deleted"
+    vi: "Đã xoá stream %{stream}"
+    zh-CN: "已删除流 %{stream}"
+  stream_name_needed:
+    en: "The configuration needs a name"
+    vi: "Cấu hình cần có tên"
+    zh-CN: "配置需要名称"
+  stream_updated:
+    en: "Stream %{stream} updated"
+    vi: "Đã cập nhật stream %{stream}"
+    zh-CN: "已更新流 %{stream}"
+  subject_filter_placeholder:
+    en: "Subject filter: orders.*"
+    vi: "Lọc subject: orders.*"
+    zh-CN: "主题过滤：orders.*"
+  subject_needed:
+    en: "Name the subject"
+    vi: "Hãy nhập subject"
+    zh-CN: "请填写主题"
+  subject_placeholder:
+    en: "orders.new"
+    vi: "orders.new"
+    zh-CN: "orders.new"
+  subscribe:
+    en: "Subscribe"
+    vi: "Đăng ký"
+    zh-CN: "订阅"
+  subscribe_filter_placeholder:
+    en: "Filter the messages"
+    vi: "Lọc tin nhắn"
+    zh-CN: "筛选消息"
+  subscribe_no_spaces:
+    en: "A subject and a queue group have no spaces"
+    vi: "Subject và queue group không có khoảng trắng"
+    zh-CN: "主题和队列组不能包含空格"
+  subscribe_queue_placeholder:
+    en: "Queue group (optional)"
+    vi: "Queue group (tuỳ chọn)"
+    zh-CN: "队列组（可选）"
+  subscribe_subject_placeholder:
+    en: "Subject: orders.*  or  orders.>"
+    vi: "Subject: orders.*  hoặc  orders.>"
+    zh-CN: "主题：orders.* 或 orders.>"
+  subscribe_subtitle:
+    en: "%{subscriptions} subscriptions · %{messages} messages"
+    vi: "%{subscriptions} đăng ký · %{messages} tin nhắn"
+    zh-CN: "%{subscriptions} 个订阅 · %{messages} 条消息"
+  tab_server:
+    en: "NATS Server"
+    vi: "Máy chủ NATS"
+    zh-CN: "NATS 服务器"
+  tab_subscribe:
+    en: "Subscribe"
+    vi: "Đăng ký"
+    zh-CN: "订阅"
+  time_invalid:
+    en: "The time is not valid: write 2024-05-01 12:30, an RFC 3339 time or unix milliseconds"
+    vi: "Thời điểm không hợp lệ: viết 2024-05-01 12:30, giờ RFC 3339 hoặc mili giây unix"
+    zh-CN: "时间无效：请写成 2024-05-01 12:30、RFC 3339 时间或 Unix 毫秒"
+  timeout_invalid:
+    en: "The timeout is a number of milliseconds"
+    vi: "Thời gian chờ là số mili giây"
+    zh-CN: "超时是以毫秒为单位的数字"
+  title_bucket:
+    en: "Key-Value bucket %{name}"
+    vi: "Bucket Key-Value %{name}"
+    zh-CN: "键值存储桶 %{name}"
+  title_server:
+    en: "NATS server"
+    vi: "Máy chủ NATS"
+    zh-CN: "NATS 服务器"
+  title_store:
+    en: "Object store %{name}"
+    vi: "Object store %{name}"
+    zh-CN: "对象存储 %{name}"
+  title_stream:
+    en: "Stream %{name}"
+    vi: "Stream %{name}"
+    zh-CN: "流 %{name}"
+  ttl_placeholder:
+    en: "Seconds an entry lives (0: forever)"
+    vi: "Số giây một mục tồn tại (0: mãi mãi)"
+    zh-CN: "条目存活秒数（0：永久）"
+  upload:
+    en: "Upload"
+    vi: "Tải lên"
+    zh-CN: "上传"
+  value_saved:
+    en: "Value of %{key} saved"
+    vi: "Đã lưu giá trị của %{key}"
+    zh-CN: "已保存 %{key} 的值"
+  waiting:
+    en: "Waiting for messages…"
+    vi: "Đang chờ tin nhắn…"
+    zh-CN: "正在等待消息…"
+  will_run_on:
+    en: "%{what} will run on %{subject}."
+    vi: "%{what} sẽ chạy trên %{subject}."
+    zh-CN: "%{what} 将在 %{subject} 上执行。"
+  window_closing:
+    en: "The window is closing"
+    vi: "Cửa sổ đang đóng"
+    zh-CN: "窗口正在关闭"
+  yes:
+    en: "Yes"
+    vi: "Có"
+    zh-CN: "是"

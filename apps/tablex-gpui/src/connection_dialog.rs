@@ -1,4 +1,4 @@
-use crate::connection_form::{CassandraConsistency, CassandraVerify, ConnectionFormState, FirebirdWireCrypt, KafkaSasl, RedisMode};
+use crate::connection_form::{CassandraConsistency, CassandraVerify, ConnectionFormState, FirebirdWireCrypt, KafkaSasl, NatsAuth, RedisMode};
 use crate::connection_tls::{TlsFamily, TlsMode, TlsSettings};
 use crate::connections::ConnectionKind;
 use crate::agent_access::{agent_select, AgentChoice};
@@ -98,7 +98,7 @@ impl ConfigTab {
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
         if kind.is_file_database() {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
-        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
+        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats) {
             // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
             // these drivers reads a mode or a client certificate.
             vec![Self::Connection, Self::Tunnel, Self::Advanced, Self::Overrides]
@@ -197,6 +197,15 @@ pub struct ConnectionDialogInputs {
     kafka_client_cert: Entity<InputState>,
     kafka_client_key: Entity<InputState>,
     pub kafka_show_internal: Rc<Cell<bool>>,
+    /// NATS: how the connection logs in (and the `Select` that picks it), the credentials file, the other servers of the cluster, whether the
+    /// certificate is not checked, and the client certificate and key. TLS is `secure`, the CA file `ca_cert`.
+    pub nats_auth: Rc<Cell<NatsAuth>>,
+    nats_auth_select: Entity<SelectState<Vec<gpui::SharedString>>>,
+    nats_creds: Entity<InputState>,
+    nats_servers: Entity<InputState>,
+    nats_client_cert: Entity<InputState>,
+    nats_client_key: Entity<InputState>,
+    pub nats_skip_verify: Rc<Cell<bool>>,
     /// DuckDB: open the file read-only (`?mode=ro`).
     pub read_only: Rc<Cell<bool>>,
     /// The TLS/SSL tab (PostgreSQL, MySQL / MariaDB, MongoDB).
@@ -576,7 +585,26 @@ impl ConnectionDialogInputs {
         let kafka_client_key = redis_input(window, cx, &form.kafka_client_key, t!("connection_dialog.optional_pem_file").into_owned(), false);
         let cassandra_datacenter = redis_input(window, cx, &form.cassandra_datacenter, t!("connection_dialog.cassandra_datacenter_placeholder").into_owned(), false);
         let cassandra_request_timeout = redis_input(window, cx, &form.cassandra_request_timeout, t!("connection_dialog.cassandra_request_timeout_placeholder").into_owned(), false);
+        let nats_auth_select = cx.new(|cx| {
+            SelectState::new(
+                NatsAuth::ALL.iter().map(|mode| gpui::SharedString::from(mode.label())).collect::<Vec<_>>(),
+                Some(gpui_component::IndexPath::default().row(NatsAuth::ALL.iter().position(|mode| *mode == form.nats_auth).unwrap_or(0))),
+                window,
+                cx,
+            )
+        });
+        let nats_creds = redis_input(window, cx, &form.nats_creds, t!("connection_dialog.nats_creds_placeholder").into_owned(), false);
+        let nats_servers = redis_input(window, cx, &form.nats_servers, t!("connection_dialog.nats_servers_placeholder").into_owned(), false);
+        let nats_client_cert = redis_input(window, cx, &form.nats_client_cert, t!("connection_dialog.optional_pem_file").into_owned(), false);
+        let nats_client_key = redis_input(window, cx, &form.nats_client_key, t!("connection_dialog.optional_pem_file").into_owned(), false);
         let mut this = Self {
+            nats_auth: Rc::new(Cell::new(form.nats_auth)),
+            nats_auth_select,
+            nats_creds,
+            nats_servers,
+            nats_client_cert,
+            nats_client_key,
+            nats_skip_verify: Rc::new(Cell::new(form.nats_skip_verify)),
             cassandra_datacenter,
             cassandra_request_timeout,
             cassandra_consistency: Rc::new(Cell::new(form.cassandra_consistency)),
@@ -944,6 +972,12 @@ impl ConnectionDialogInputs {
         form.kafka_client_cert = self.kafka_client_cert.read(cx).value().trim().to_string();
         form.kafka_client_key = self.kafka_client_key.read(cx).value().trim().to_string();
         form.kafka_show_internal = self.kafka_show_internal.get();
+        form.nats_auth = self.nats_auth.get();
+        form.nats_creds = self.nats_creds.read(cx).value().trim().to_string();
+        form.nats_servers = self.nats_servers.read(cx).value().trim().to_string();
+        form.nats_client_cert = self.nats_client_cert.read(cx).value().trim().to_string();
+        form.nats_client_key = self.nats_client_key.read(cx).value().trim().to_string();
+        form.nats_skip_verify = self.nats_skip_verify.get();
         form.read_only = self.read_only.get();
         form.tls = self.tls.read(cx);
         form.color_hex = self.color.borrow().clone();
@@ -1150,6 +1184,12 @@ impl ConnectionDialogInputs {
                 "elasticsearch://user:password@host:9200/prefix?secure=true",
                 t!("connection_dialog.search_prefix_placeholder"),
                 "9200",
+                "localhost",
+            ),
+            ConnectionKind::Nats => (
+                "nats://user:password@host:4222?servers=host2:4222",
+                t!("connection_dialog.nats_database_placeholder"),
+                "4222",
                 "localhost",
             ),
             ConnectionKind::Redis => (
@@ -1438,6 +1478,8 @@ impl ConnectionDialogInputs {
         }
         if kind == ConnectionKind::Elasticsearch {
             fields = fields.child(self.search_rows());
+        } else if kind == ConnectionKind::Nats {
+            fields = fields.child(self.nats_rows());
         } else if ConnectionFormState::has_secure_switch(kind) {
             fields = fields.child(self.clickhouse_tls_rows(kind));
         }
@@ -1450,27 +1492,31 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Redis {
             fields = fields.child(self.redis_tls_rows());
         }
-        // An API key is the whole login: no user.
-        if !(kind == ConnectionKind::Elasticsearch && self.search_api_key.get()) {
+        // An API key is the whole login: no user. NATS: a user only with a user name and a password.
+        if !(kind == ConnectionKind::Elasticsearch && self.search_api_key.get()) && !(kind == ConnectionKind::Nats && self.nats_auth.get() != NatsAuth::Password) {
             fields = fields.child(config_row(
                 t!("connection_dialog.user"),
                 "connection-config-username",
                 Input::new(&self.username).appearance(true),
             ));
         }
-        fields = fields.child(self.password_rows());
-        let database_row = kind != ConnectionKind::Kafka;
+        // A NATS login with no secret (none, a credentials file) has no password row.
+        if !(kind == ConnectionKind::Nats && !self.nats_auth.get().has_secret()) {
+            fields = fields.child(self.password_rows());
+        }
+        // A Kafka cluster has no database, and a NATS server has no database or prefix: nothing to put in the last row.
+        let database_row = !matches!(kind, ConnectionKind::Kafka | ConnectionKind::Nats);
         if database_row {
             fields = fields.child(config_row(
-            match kind {
-                ConnectionKind::Trino => t!("connection_dialog.trino_catalog"),
-                ConnectionKind::Cassandra => t!("connection_dialog.cassandra_keyspace"),
-                ConnectionKind::Elasticsearch => t!("connection_dialog.search_prefix"),
-                _ => t!("connection_dialog.database"),
-            },
-            "connection-config-database",
-            Input::new(&self.database).appearance(true),
-        ));
+                match kind {
+                    ConnectionKind::Trino => t!("connection_dialog.trino_catalog"),
+                    ConnectionKind::Cassandra => t!("connection_dialog.cassandra_keyspace"),
+                    ConnectionKind::Elasticsearch => t!("connection_dialog.search_prefix"),
+                    _ => t!("connection_dialog.database"),
+                },
+                "connection-config-database",
+                Input::new(&self.database).appearance(true),
+            ));
         }
         if kind == ConnectionKind::Firebird {
             fields = fields.child(self.firebird_rows());
@@ -1611,6 +1657,53 @@ impl ConnectionDialogInputs {
             toggle("search-system-indices", ts!("connection_dialog.search_show_system_indices"), self.search_system_indices.clone()),
         ))
         .into_any_element()
+    }
+
+    /// NATS: how the connection logs in (the user, the secret and the credentials file below depend on it), the other servers of the
+    /// cluster, and TLS (a switch, whether the certificate is checked, an optional CA file and a client certificate with its key).
+    fn nats_rows(&self) -> AnyElement {
+        let mut rows = div().flex().flex_col().gap(px(14.0)).child(config_row(
+            t!("connection_dialog.nats_login"),
+            "connection-config-nats-auth",
+            div().debug_selector(|| "connection-config-nats-auth-select".into()).w(px(260.0)).child(Select::new(&self.nats_auth_select)),
+        ));
+        if self.nats_auth.get() == NatsAuth::Credentials {
+            rows = rows.child(config_row(t!("connection_dialog.nats_creds"), "connection-config-nats-creds", Input::new(&self.nats_creds).appearance(true)));
+        }
+        rows = rows.child(config_row(t!("connection_dialog.nats_servers"), "connection-config-nats-servers", Input::new(&self.nats_servers).appearance(true)));
+        let tls = Checkbox::new("nats-secure")
+            .label(ts!("connection_dialog.nats_use_tls"))
+            .checked(self.secure.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.secure.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        rows = rows.child(config_row(t!("connection_dialog.secure"), "connection-config-secure", tls));
+        if self.secure.get() {
+            let verify = Checkbox::new("nats-verify")
+                .label(ts!("connection_dialog.search_check_certificate"))
+                .checked(!self.nats_skip_verify.get())
+                .on_click({
+                    let inputs = self.clone();
+                    move |checked, window, cx| {
+                        inputs.nats_skip_verify.set(!*checked);
+                        inputs.sync_url_from_fields(window, cx);
+                        cx.refresh_windows();
+                    }
+                });
+            rows = rows.child(config_row(t!("connection_dialog.search_certificate"), "connection-config-nats-verify", verify));
+            if !self.nats_skip_verify.get() {
+                rows = rows.child(config_row(t!("connection_dialog.ca_cert"), "connection-config-ca-cert", Input::new(&self.ca_cert).appearance(true)));
+            }
+            rows = rows
+                .child(config_row(t!("connection_dialog.nats_client_cert"), "connection-config-nats-client-cert", Input::new(&self.nats_client_cert).appearance(true)))
+                .child(config_row(t!("connection_dialog.nats_client_key"), "connection-config-nats-client-key", Input::new(&self.nats_client_key).appearance(true)));
+        }
+        rows.into_any_element()
     }
 
     /// Cassandra and ScyllaDB: the local datacenter, the consistency level, TLS (a switch, how far the certificate is checked and an
@@ -1860,6 +1953,10 @@ impl ConnectionDialogInputs {
             .child(config_row(
                 if self.kind.get() == ConnectionKind::Elasticsearch && self.search_api_key.get() {
                     t!("connection_dialog.search_api_key")
+                } else if self.kind.get() == ConnectionKind::Nats && self.nats_auth.get() == NatsAuth::Token {
+                    t!("connection_dialog.nats_token")
+                } else if self.kind.get() == ConnectionKind::Nats && self.nats_auth.get() == NatsAuth::NKey {
+                    t!("connection_dialog.nats_seed")
                 } else {
                     t!("connection_dialog.password")
                 },
@@ -2630,6 +2727,10 @@ impl ConnectionDialogInputs {
             &self.cassandra_request_timeout,
             &self.kafka_client_cert,
             &self.kafka_client_key,
+            &self.nats_creds,
+            &self.nats_servers,
+            &self.nats_client_cert,
+            &self.nats_client_key,
         ] {
             let field_handler = handler.clone();
             subscriptions.push(cx.subscribe(input, move |_, event: &InputEvent, cx| {
@@ -2669,6 +2770,17 @@ impl ConnectionDialogInputs {
                 sasl.set(KafkaSasl::ALL[row.min(KafkaSasl::ALL.len() - 1)]);
                 cx.refresh_windows();
                 defer_sync(handle, &sasl_handler, cx, Self::sync_url_from_fields);
+            }
+        }));
+        // The NATS login: the URL box says it, and the rows under the select change.
+        let auth = self.nats_auth.clone();
+        let auth_handler = handler.clone();
+        subscriptions.push(cx.subscribe(&self.nats_auth_select, move |select, event: &SelectEvent<Vec<gpui::SharedString>>, cx| {
+            if matches!(event, SelectEvent::Confirm(Some(_))) {
+                let row = select.read(cx).selected_index(cx).map_or(0, |index| index.row);
+                auth.set(NatsAuth::ALL[row.min(NatsAuth::ALL.len() - 1)]);
+                cx.refresh_windows();
+                defer_sync(handle, &auth_handler, cx, Self::sync_url_from_fields);
             }
         }));
         // The Cassandra consistency level and TLS check: the URL box says them.
@@ -2842,6 +2954,23 @@ impl ConnectionDialogInputs {
         replace_input(&self.cassandra_request_timeout, &form.cassandra_request_timeout, window, cx);
     }
 
+    /// The NATS options of a URL that was read: the login, the credentials file, the other servers, the certificate check and the client
+    /// certificate.
+    fn set_nats_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
+        if form.kind != ConnectionKind::Nats {
+            return;
+        }
+        self.nats_auth.set(form.nats_auth);
+        let at = NatsAuth::ALL.iter().position(|mode| *mode == form.nats_auth).unwrap_or(0);
+        self.nats_auth_select
+            .update(cx, |select, cx| select.set_selected_index(Some(gpui_component::IndexPath::default().row(at)), window, cx));
+        self.nats_skip_verify.set(form.nats_skip_verify);
+        replace_input(&self.nats_creds, &form.nats_creds, window, cx);
+        replace_input(&self.nats_servers, &form.nats_servers, window, cx);
+        replace_input(&self.nats_client_cert, &form.nats_client_cert, window, cx);
+        replace_input(&self.nats_client_key, &form.nats_client_key, window, cx);
+    }
+
     /// The Firebird options of a URL that was read: the character set, the role and the wire encryption.
     fn set_firebird_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
         if form.kind != ConnectionKind::Firebird {
@@ -2897,6 +3026,12 @@ impl ConnectionDialogInputs {
             kafka_client_cert: self.kafka_client_cert.read(cx).value().trim().to_string(),
             kafka_client_key: self.kafka_client_key.read(cx).value().trim().to_string(),
             kafka_show_internal: self.kafka_show_internal.get(),
+            nats_auth: self.nats_auth.get(),
+            nats_creds: self.nats_creds.read(cx).value().trim().to_string(),
+            nats_servers: self.nats_servers.read(cx).value().trim().to_string(),
+            nats_client_cert: self.nats_client_cert.read(cx).value().trim().to_string(),
+            nats_client_key: self.nats_client_key.read(cx).value().trim().to_string(),
+            nats_skip_verify: self.nats_skip_verify.get(),
             tls: self.tls.read(cx),
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
@@ -3103,6 +3238,7 @@ impl ConnectionDialogInputs {
                 self.search_api_key.set(form.search_api_key);
                 self.search_skip_verify.set(form.search_skip_verify);
                 self.search_system_indices.set(form.search_system_indices);
+                self.set_nats_options(&form, window, cx);
                 self.read_only.set(form.read_only);
                 self.tls.fill(&form.tls, window, cx);
                 replace_input(&self.file_path, &form.file_path, window, cx);
@@ -4110,6 +4246,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
         ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
         ConnectionKind::Kafka => Some("icons/kafka.svg"),
+        ConnectionKind::Nats => Some("icons/nats.svg"),
     }
 }
 
@@ -4198,6 +4335,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
         ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => PickerCategory::DocsCacheSearch,
         ConnectionKind::Kafka => PickerCategory::MessageQueues,
+        ConnectionKind::Nats => PickerCategory::MessageQueues,
     }
 }
 
@@ -4240,6 +4378,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
+        ConnectionKind::Nats => "NATS",
     }
 }
 
