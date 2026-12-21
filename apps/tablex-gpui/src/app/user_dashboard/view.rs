@@ -1186,6 +1186,8 @@ impl Render for UserDashboardView {
                     // The official scroll area: a gesture that began on the page stays with it while a table passes
                     // under the cursor (nested plain scroll areas would both scroll).
                     .overflow_y_scrollbar()
+                    // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
+                    .scroll_bounce(true)
                     .id(("udash-scroll", tab_id))
                     .child(
                         div()

@@ -2354,14 +2354,9 @@ fn agg_gesture_from_the_gap_into(cx: &mut TestAppContext, inner: &str) {
             agg_stage_output_scrolled(app, visual, ids[1])
         }
     };
-    // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the area
-    // does not hold the gesture and the area under the cursor takes it as it passes.
-    if gpui_base::ScrollBounce::enabled_by_default() {
-        assert!(scrolled > 150.0, "the list scrolled with the whole gesture: {scrolled}");
-        assert_eq!(inner_scrolled(&app, visual), 0.0, "the area under the cursor did not scroll");
-    } else {
-        assert!(scrolled >= 60.0, "the list scrolled until an area came under the cursor: {scrolled}");
-    }
+    // The list bounces on every platform, so it holds the gesture everywhere.
+    assert!(scrolled > 150.0, "the list scrolled with the whole gesture: {scrolled}");
+    assert_eq!(inner_scrolled(&app, visual), 0.0, "the area under the cursor did not scroll");
     agg_gesture_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
 }
 

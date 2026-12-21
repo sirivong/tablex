@@ -416,14 +416,9 @@ mod mongo_builder_ui {
         }
         let (preview, inside) = builder_scrolled(visual);
         let scrolled = preview_before - preview;
-        // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the preview
-        // takes the gesture as it passes under the cursor.
-        if gpui_base::ScrollBounce::enabled_by_default() {
-            assert!(scrolled > 100.0, "the sections scrolled with the whole gesture: {scrolled}");
-            assert_eq!(inside, inside_before, "the preview text did not scroll");
-        } else {
-            assert!(scrolled > 15.0, "the sections scrolled until the preview came under the cursor: {scrolled}");
-        }
+        // The sections bounce on every platform, so they hold the gesture everywhere.
+        assert!(scrolled > 100.0, "the sections scrolled with the whole gesture: {scrolled}");
+        assert_eq!(inside, inside_before, "the preview text did not scroll");
         builder_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
     }
 

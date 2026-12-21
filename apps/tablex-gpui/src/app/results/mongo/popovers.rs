@@ -1045,6 +1045,8 @@ impl AppRoot {
                     // The official scroll area: the query preview inside it is one too (a plain one would scroll
                     // along with it).
                     .overflow_y_scrollbar()
+                    // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
+                    .scroll_bounce(true)
                     .id(("mongo-filter-sections", tab_id))
                     .flex()
                     .flex_col()

@@ -553,15 +553,9 @@ fn a_gesture_that_began_on_the_page_keeps_scrolling_the_page_under_a_table(cx: &
     let table = visual.debug_bounds(Box::leak(format!("udash-table-{id}").into_boxed_str())).expect("the table");
     assert!(table.contains(&start), "the table moved under the cursor: {table:?} {start:?}");
     let (page, rows) = udash_scrolled(&app, visual, &id);
-    // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the table
-    // takes the gesture as it passes under the cursor.
-    if gpui_base::ScrollBounce::enabled_by_default() {
-        assert!(page - page_before > 150.0, "the page scrolled with the whole gesture: {}", page - page_before);
-        assert_eq!(rows, 0.0, "the table did not scroll");
-    } else {
-        assert!(page - page_before >= 30.0, "the page scrolled until the table came under the cursor");
-        assert!(rows > 0.0, "and the table took it from there");
-    }
+    // The page bounces on every platform, so it holds the gesture everywhere.
+    assert!(page - page_before > 150.0, "the page scrolled with the whole gesture: {}", page - page_before);
+    assert_eq!(rows, 0.0, "the table did not scroll");
     udash_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
 }
 

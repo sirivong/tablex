@@ -1336,6 +1336,8 @@ impl AppRoot {
             // The official scroll area: a gesture that began on the list stays with it while a card's
             // editor or output passes under the cursor (a plain scroll div hands it to them).
             .overflow_y_scrollbar()
+            // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
+            .scroll_bounce(true)
             .id(("agg-stages", tab_id))
             .size_full();
         if total == 0 {
