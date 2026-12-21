@@ -28,6 +28,7 @@ A fast, native, cross-platform database client written in Rust with [GPUI](https
 <img src="https://img.shields.io/badge/Elasticsearch-00A7A0?logo=elasticsearch&logoColor=white" alt="Elasticsearch" />
 <img src="https://img.shields.io/badge/OpenSearch-2F81D8?logo=opensearch&logoColor=white" alt="OpenSearch" />
 <img src="https://img.shields.io/badge/Kafka-231F20?logo=apachekafka&logoColor=white" alt="Apache Kafka" />
+<img src="https://img.shields.io/badge/NATS-27AAE1?logo=natsdotio&logoColor=white" alt="NATS" />
 <img src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
 <img src="https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black" alt="DuckDB" />
 <img src="https://img.shields.io/badge/ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse" />

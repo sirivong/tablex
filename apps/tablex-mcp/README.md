@@ -197,6 +197,17 @@ OFFSET n | TIMESTAMP t` (it moves what a group's consumers read; only while the 
 the driver refuses it. The brokers hold no database named in a command, so a production-database list never matches a Kafka change. The tools find no process list, no statistics and no
 dependencies there, `explain_query` and `execute_batch` are refused, and there is no transaction.
 
+On NATS (`nats://`, core NATS and JetStream) the SQL tools do not apply: `nats_read` reads and `nats_write` changes. `nats_read` needs access `read`
+and has the kinds `info` (the server, its version, the usage and limits of JetStream), `streams`, `buckets`, `stores`, `stream_info`,
+`consumers`, `messages` (the newest page, or from the first, a sequence or a time; a subject filter with wildcards; browsing reads through an
+ephemeral consumer that is deleted again, so nothing is left behind), `keys`, `key`, `key_history` and `objects`. `nats_write` needs `read_write`
+and is put to the user as the exact change before anything is sent: `publish`, `kv_put`, `stream_create`, `consumer_create`,
+`kv_create_bucket` and `object_create_store` are plain changes; `kv_delete`, `kv_purge`, `stream_purge`, `stream_delete_message`,
+`stream_update`, `stream_delete`, `consumer_delete`, `kv_delete_bucket`, `object_delete` and `object_delete_store` need `dangerous: true`,
+are put to the user as dangerous changes, and are never run on a production connection. File uploads and downloads of an object store are not
+offered (they would read or write files of the machine the agent runs on). `list_processes` and `server_stats` say why they do not apply
+(the monitoring endpoint is HTTP, not the protocol); `get_ddl`, `object_dependencies` and `generate_code` are for SQL connections.
+
 On SQL Server, Oracle, Db2 and Firebird what reaches beyond the tables is refused at every access level
 (`OPENROWSET`, `OPENQUERY`, `UTL_*`, `DBMS_*` except a few that only compute, `name@link`,
 `BFILENAME`, `NEXT VALUE FOR` / `NEXTVAL`, `ADMIN_CMD`, Firebird's `GEN_ID` and `RDB$SET_CONTEXT`, Oracle's `q'..'` quoting) and what
