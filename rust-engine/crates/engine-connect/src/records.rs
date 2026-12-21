@@ -25,6 +25,7 @@ pub const DB_TYPE_TRINO: &str = "trino";
 pub const DB_TYPE_CASSANDRA: &str = "cassandra";
 pub const DB_TYPE_ELASTICSEARCH: &str = "elasticsearch";
 pub const DB_TYPE_KAFKA: &str = "kafka";
+pub const DB_TYPE_NATS: &str = "nats";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -42,7 +43,7 @@ pub fn is_missing_password_error(message: &str) -> bool {
 /// MySQL "Access denied", Redis "WRONGPASS", MongoDB / ClickHouse "authentication failed").
 pub fn is_auth_failure(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    ["wrongpass", "noauth", "access denied", "unauthorized", "invalid password", "wrong password", "incorrect password", "invalid username-password"]
+    ["wrongpass", "noauth", "access denied", "unauthorized", "authorization violation", "invalid password", "wrong password", "incorrect password", "invalid username-password"]
         .iter()
         .any(|needle| lower.contains(needle))
         || (lower.contains("authentication")
@@ -69,12 +70,13 @@ pub enum ConnectionKind {
     Cassandra,
     Elasticsearch,
     Kafka,
+    Nats,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -91,6 +93,7 @@ impl ConnectionKind {
         Self::Cassandra,
         Self::Elasticsearch,
         Self::Kafka,
+        Self::Nats,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -111,6 +114,7 @@ impl ConnectionKind {
             DB_TYPE_CASSANDRA => Some(Self::Cassandra),
             DB_TYPE_ELASTICSEARCH => Some(Self::Elasticsearch),
             DB_TYPE_KAFKA => Some(Self::Kafka),
+            DB_TYPE_NATS => Some(Self::Nats),
             _ => None,
         }
     }
@@ -134,6 +138,7 @@ impl ConnectionKind {
             Self::Cassandra => "cassandra",
             Self::Elasticsearch => "elasticsearch",
             Self::Kafka => "kafka",
+            Self::Nats => "nats",
         }
     }
 
@@ -158,6 +163,7 @@ impl ConnectionKind {
             Self::Cassandra => DB_TYPE_CASSANDRA,
             Self::Elasticsearch => DB_TYPE_ELASTICSEARCH,
             Self::Kafka => DB_TYPE_KAFKA,
+            Self::Nats => DB_TYPE_NATS,
         }
     }
 
@@ -180,6 +186,7 @@ impl ConnectionKind {
                 | Self::Cassandra
                 | Self::Elasticsearch
                 | Self::Kafka
+                | Self::Nats
         )
     }
 
@@ -194,7 +201,7 @@ impl ConnectionKind {
     /// a Cassandra batch is a series of writes that stops at the first failure, a `_bulk` request of Elasticsearch is validated
     /// and not atomic), which the Apply dialog must say.
     pub fn applies_batches_atomically(&self) -> bool {
-        !matches!(self, Self::Clickhouse | Self::Trino | Self::Cassandra | Self::Elasticsearch)
+        !matches!(self, Self::Clickhouse | Self::Trino | Self::Cassandra | Self::Elasticsearch | Self::Nats)
     }
 }
 
@@ -1160,6 +1167,7 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Cassandra => scheme == "cassandra",
         ConnectionKind::Elasticsearch => matches!(scheme, "elasticsearch" | "opensearch"),
         ConnectionKind::Kafka => scheme == "kafka",
+        ConnectionKind::Nats => scheme == "nats",
     };
     if !scheme_ok {
         return Err(format!(
@@ -1534,7 +1542,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 23] = [
+const URI_MARKERS: [&str; 24] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1556,6 +1564,7 @@ const URI_MARKERS: [&str; 23] = [
     "elasticsearch://",
     "opensearch://",
     "kafka://",
+    "nats://",
     "http://",
     "https://",
 ];
@@ -2470,6 +2479,30 @@ mod tests {
         assert!(ConnectionKind::Cassandra.is_supported() && !ConnectionKind::Cassandra.applies_batches_atomically());
         let redacted = redact_secrets("failed cassandra://u:hunter2@h:9042,h2/ks now");
         assert!(!redacted.contains("hunter2"), "{redacted}");
+    }
+
+    #[test]
+    fn a_nats_uri_is_valid_for_its_kind_loses_its_password_and_keeps_its_routing() {
+        let uri = "nats://alice:s%2Fcr%40t@n1.internal:4222?servers=n2.internal:4222&auth=password&tls=true&ca_cert=%2Fetc%2Fca.pem";
+        assert_eq!(
+            sanitized_uri(uri).unwrap(),
+            "nats://alice@n1.internal:4222?servers=n2.internal:4222&auth=password&tls=true&ca_cert=%2Fetc%2Fca.pem"
+        );
+        assert!(validate_uri(ConnectionKind::Nats, uri).is_ok());
+        assert!(validate_uri(ConnectionKind::Nats, "nats://h").is_ok());
+        assert!(validate_uri(ConnectionKind::Nats, "redis://h").is_err());
+        assert!(validate_uri(ConnectionKind::Redis, "nats://h").is_err());
+        // A token and an NKey seed are the connection's password: stored apart from the URI like any other.
+        let runtime = runtime_uri("nats://@n1.internal:4222?auth=token", "tok/en").unwrap();
+        assert!(runtime.contains("tok%2Fen") && runtime.starts_with("nats://"), "{runtime}");
+        assert_eq!(ConnectionKind::from_persisted("nats"), Some(ConnectionKind::Nats));
+        assert_eq!((ConnectionKind::Nats.driver_id(), ConnectionKind::Nats.expected_scheme()), ("nats", "nats"));
+        assert!(ConnectionKind::Nats.is_supported() && !ConnectionKind::Nats.applies_batches_atomically());
+        for text in ["failed nats://u:hunter2@h:4222 now", "failed nats://:hunter2@h:4222?auth=token now"] {
+            assert!(!redact_secrets(text).contains("hunter2"), "{text}");
+        }
+        assert!(is_auth_failure("NATS authentication failed: Authorization Violation"));
+        assert!(is_auth_failure("nats: authorization violation"));
     }
 
     #[test]

@@ -559,8 +559,8 @@ pub fn endpoint_of(uri: &str) -> Option<String> {
     let database = if scheme.eq_ignore_ascii_case("firebird") {
         let path = path.replace("%5C", "/").replace("%5c", "/");
         path.rsplit('/').find(|part| !part.is_empty()).unwrap_or_default().to_owned()
-    } else if scheme.eq_ignore_ascii_case("elasticsearch") || scheme.eq_ignore_ascii_case("opensearch") || scheme.eq_ignore_ascii_case("kafka") {
-        // The path is the prefix the cluster is served under, not a database: the cluster is the one database.
+    } else if ["elasticsearch", "opensearch", "kafka", "nats"].iter().any(|kind| scheme.eq_ignore_ascii_case(kind)) {
+        // The path is the prefix the cluster is served under (a NATS server has no path at all), not a database: the cluster is the one database.
         String::new()
     } else {
         path.split('/').next().unwrap_or_default().to_owned()
@@ -2278,6 +2278,7 @@ mod tests {
             ("cassandra://u:pw@c1.internal:9042,c2.internal:9042/shop?datacenter=dc1", Some("c1.internal:9042,c2.internal:9042/shop")),
             // Elasticsearch and OpenSearch: the path is a prefix of the server, not a database.
             ("elasticsearch://u:pw@es.internal:9200/search?secure=true", Some("es.internal:9200")),
+            ("nats://u:pw@n1.internal:4222?auth=password", Some("n1.internal:4222")),
             ("sqlite:///var/data/app.db", None),
             ("SQLITE:///x.db", None),
             ("not a uri", None),
@@ -2957,7 +2958,7 @@ mod tests {
     /// Empty today: a kind added to `records::ConnectionKind` must be added to
     /// `engine_agent::ConnectionKind` (classification, read-only scope, explain, transactions,
     /// blocked functions), or listed here so that leaving it out is a decision, not an oversight.
-    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[];
+    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[(ConnectionKind::Nats, "its tools come with the NATS agent layer")];
 
     #[test]
     fn every_connection_kind_of_the_app_is_served_by_the_agent_tools_or_listed_as_unsupported() {
@@ -2980,10 +2981,11 @@ mod tests {
                 | ConnectionKind::Cassandra
                 | ConnectionKind::Elasticsearch
                 | ConnectionKind::Kafka => engine_agent::Language::Sql,
+                ConnectionKind::Nats => engine_agent::Language::Other,
             }
         }
         let settings = ProfileSettings::default();
-        assert_eq!(ConnectionKind::ALL.len(), 16);
+        assert_eq!(ConnectionKind::ALL.len(), 17);
         for kind in ConnectionKind::ALL {
             let unsupported = NOT_SERVED_BY_AGENTS.iter().find(|(listed, _)| *listed == kind);
             let mapped = engine_agent::ConnectionKind::from_driver_id(kind.driver_id());

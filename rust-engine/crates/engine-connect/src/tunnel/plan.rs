@@ -93,6 +93,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Kafka",
+        ConnectionKind::Nats => "NATS",
     }
 }
 
@@ -214,6 +215,7 @@ impl TunnelPlan {
             ConnectionKind::Trino => trino_target(&parts)?,
             ConnectionKind::Cassandra => cassandra_target(&parts)?,
             ConnectionKind::Elasticsearch => elasticsearch_target(&parts)?,
+            ConnectionKind::Nats => nats_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
             // Every bootstrap server is forwarded (the cluster hands out the addresses of its other brokers, which are only
             // reached when they are listed here too): see `kafka_targets`.
@@ -256,7 +258,7 @@ impl TunnelPlan {
                 .build(),
             ConnectionKind::Mongodb => rewrite_mongodb(&parts, *address),
             ConnectionKind::Mssql => rewrite_mssql(&parts, *address),
-            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => parts
+            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Nats => parts
                 .with_endpoint(&address.ip().to_string(), address.port())
                 .build(),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
@@ -763,6 +765,7 @@ const TRINO_PORT: u16 = 8080;
 const CASSANDRA_PORT: u16 = 9042;
 const KAFKA_PORT: u16 = 9092;
 const ELASTICSEARCH_PORT: u16 = 9200;
+const NATS_PORT: u16 = 4222;
 
 fn mssql_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if !matches!(parts.scheme, "sqlserver" | "mssql") {
@@ -922,6 +925,27 @@ fn elasticsearch_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     }
     let entry = network_host(parts.single_host(ConnectionKind::Elasticsearch)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(ELASTICSEARCH_PORT)))
+}
+
+fn nats_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
+    if parts.scheme != "nats" {
+        return Err(PlanError::InvalidUri("the scheme is not nats://"));
+    }
+    // The driver checks the certificate against the name in the URI, which a tunnel makes `127.0.0.1`: TLS goes through one only
+    // when the user turned the check off (`tls_verify=false`).
+    let tls = parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "tls" | "tls_first") && is_truthy(&pair.value));
+    let verified = !parts.pairs().iter().any(|pair| pair.key == "tls_verify" && !is_truthy(&pair.value));
+    if tls && verified {
+        return Err(PlanError::TlsUnsupported(ConnectionKind::Nats));
+    }
+    // The other servers of `servers=` are dialled directly, outside the tunnel.
+    if parts.pairs().iter().any(|pair| pair.key == "servers" && !pair.value.trim().is_empty()) {
+        return Err(PlanError::UnsafeUri(
+            "`servers=` lists other servers that the driver would dial directly, outside the tunnel: remove it (the connection keeps to the one server)",
+        ));
+    }
+    let entry = network_host(parts.single_host(ConnectionKind::Nats)?)?;
+    Ok(Endpoint::new(entry.name, entry.port.unwrap_or(NATS_PORT)))
 }
 
 fn rewrite_mssql(parts: &Parts<'_>, local: SocketAddr) -> String {
@@ -1596,6 +1620,24 @@ mod tests {
             assert_eq!(refusal(ConnectionKind::Elasticsearch, uri), PlanError::TlsUnsupported(ConnectionKind::Elasticsearch), "{uri}");
         }
         assert_eq!(target(ConnectionKind::Elasticsearch, "elasticsearch://u@es.example.com?secure=true&tls_verify=false").1, 9200);
+    }
+
+    // --- NATS -------------------------------------------------------------------------------
+
+    #[test]
+    fn nats_goes_through_a_tunnel_to_one_server_and_with_tls_only_unverified() {
+        assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com"), ("n.example.com".into(), 4222));
+        assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com:4333").1, 4333);
+        assert_eq!(
+            rewritten(ConnectionKind::Nats, "nats://u:p@n.example.com?auth=password&name=tablex"),
+            "nats://u:p@127.0.0.1:40001?auth=password&name=tablex"
+        );
+        assert!(matches!(refusal(ConnectionKind::Nats, "redis://u@h"), PlanError::InvalidUri(_)));
+        for uri in ["nats://n.example.com?tls=true", "nats://n.example.com?secure=true", "nats://n.example.com?tls_first=true&ca_cert=%2Fca.pem", "nats://n.example.com?tls=true&tls_verify=true"] {
+            assert_eq!(refusal(ConnectionKind::Nats, uri), PlanError::TlsUnsupported(ConnectionKind::Nats), "{uri}");
+        }
+        assert_eq!(target(ConnectionKind::Nats, "nats://n.example.com?tls=true&tls_verify=false").1, 4222);
+        assert!(matches!(refusal(ConnectionKind::Nats, "nats://n.example.com?servers=b:4222"), PlanError::UnsafeUri(_)));
     }
 
     // --- Db2 --------------------------------------------------------------------------------
