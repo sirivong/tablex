@@ -24,6 +24,7 @@ pub const DB_TYPE_FIREBIRD: &str = "firebird";
 pub const DB_TYPE_TRINO: &str = "trino";
 pub const DB_TYPE_CASSANDRA: &str = "cassandra";
 pub const DB_TYPE_ELASTICSEARCH: &str = "elasticsearch";
+pub const DB_TYPE_KAFKA: &str = "kafka";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -67,12 +68,13 @@ pub enum ConnectionKind {
     Trino,
     Cassandra,
     Elasticsearch,
+    Kafka,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -88,6 +90,7 @@ impl ConnectionKind {
         Self::Trino,
         Self::Cassandra,
         Self::Elasticsearch,
+        Self::Kafka,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -107,6 +110,7 @@ impl ConnectionKind {
             DB_TYPE_TRINO => Some(Self::Trino),
             DB_TYPE_CASSANDRA => Some(Self::Cassandra),
             DB_TYPE_ELASTICSEARCH => Some(Self::Elasticsearch),
+            DB_TYPE_KAFKA => Some(Self::Kafka),
             _ => None,
         }
     }
@@ -129,6 +133,7 @@ impl ConnectionKind {
             Self::Trino => "trino",
             Self::Cassandra => "cassandra",
             Self::Elasticsearch => "elasticsearch",
+            Self::Kafka => "kafka",
         }
     }
 
@@ -152,6 +157,7 @@ impl ConnectionKind {
             Self::Trino => DB_TYPE_TRINO,
             Self::Cassandra => DB_TYPE_CASSANDRA,
             Self::Elasticsearch => DB_TYPE_ELASTICSEARCH,
+            Self::Kafka => DB_TYPE_KAFKA,
         }
     }
 
@@ -173,6 +179,7 @@ impl ConnectionKind {
                 | Self::Trino
                 | Self::Cassandra
                 | Self::Elasticsearch
+                | Self::Kafka
         )
     }
 
@@ -515,7 +522,7 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
     if let Some(scheme) = file_database_scheme(&uri) {
         return Ok(format!("{scheme}{}", &uri[scheme.len()..]));
     }
-    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) {
+    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) || is_kafka_uri(&uri) {
         if let Some(error) = unencoded_password_error(&uri) {
             return Err(error.to_string());
         }
@@ -548,7 +555,7 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
 
 /// The URI options (lowercase) that [`public_connection_uri`] keeps: routing and TLS choices, never
 /// a secret.
-pub const SHAREABLE_OPTIONS: [&str; 35] = [
+pub const SHAREABLE_OPTIONS: [&str; 40] = [
     "authsource",
     "authmechanism",
     "replicaset",
@@ -591,6 +598,13 @@ pub const SHAREABLE_OPTIONS: [&str; 35] = [
     // Elasticsearch and OpenSearch: whether the system indices are listed; the API key is not here (see
     // `public_connection_uri_keeping`).
     "system_indices",
+    // Kafka: how the clients sign in (the mechanism, never the credentials), the client certificate files, the client id and whether the
+    // internal topics are listed (`ca_cert`, `tls` and `tls_verify` are above).
+    "sasl",
+    "client_cert",
+    "client_key",
+    "client_id",
+    "show_internal",
 ];
 
 /// A shareable URI: no userinfo password, secret-valued query option, or fragment.
@@ -1053,7 +1067,7 @@ pub fn runtime_uri(uri: &str, password: &str) -> Result<String, String> {
     if password.is_empty() {
         return Ok(uri);
     }
-    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) {
+    if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) || is_kafka_uri(&uri) {
         let (authority_start, authority_end) = mongodb_authority_bounds(&uri)?;
         let authority = &uri[authority_start..authority_end];
         let encoded_password = encode_mongodb_password(password)?;
@@ -1112,6 +1126,12 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         }
         return mongodb_authority_bounds(uri).map(|_| ());
     }
+    if kind == ConnectionKind::Kafka && is_kafka_uri(uri) {
+        if has_unencoded_kafka_password(uri) {
+            return Err(KAFKA_PASSWORD_ENCODING.to_string());
+        }
+        return mongodb_authority_bounds(uri).map(|_| ());
+    }
     if kind == ConnectionKind::Mongodb && is_mongodb_uri(uri) {
         if has_unencoded_mongodb_password(uri) {
             return Err(MONGODB_PASSWORD_ENCODING.to_string());
@@ -1139,6 +1159,7 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Trino => scheme == "trino",
         ConnectionKind::Cassandra => scheme == "cassandra",
         ConnectionKind::Elasticsearch => matches!(scheme, "elasticsearch" | "opensearch"),
+        ConnectionKind::Kafka => scheme == "kafka",
     };
     if !scheme_ok {
         return Err(format!(
@@ -1168,6 +1189,11 @@ fn is_mongodb_uri(uri: &str) -> bool {
 /// `cassandra://`, whose host list (`h1:9042,h2:9042`) the `url` crate cannot read: the authority is cut as text, as MongoDB's is.
 fn is_cassandra_uri(uri: &str) -> bool {
     uri.get(..12).is_some_and(|scheme| scheme.eq_ignore_ascii_case("cassandra://"))
+}
+
+/// `kafka://`, whose bootstrap list (`b1:9092,b2:9092`) the `url` crate cannot read either: the authority is cut as text.
+fn is_kafka_uri(uri: &str) -> bool {
+    uri.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("kafka://"))
 }
 
 fn mongodb_authority_bounds(uri: &str) -> Result<(usize, usize), String> {
@@ -1200,6 +1226,10 @@ pub const MONGODB_PASSWORD_ENCODING: &str =
 pub const CASSANDRA_PASSWORD_ENCODING: &str =
     "The password has a / ? or # that must be percent-encoded (%2F, %3F, %23) in a Cassandra URI";
 
+/// What a Kafka URI with an unencoded `/`, `?` or `#` in its password is refused with.
+pub const KAFKA_PASSWORD_ENCODING: &str =
+    "The password has a / ? or # that must be percent-encoded (%2F, %3F, %23) in a Kafka URI";
+
 /// A MongoDB URI whose password holds a `/` or `#` that ended the authority early: the authority
 /// has no `@`, and one follows before the query (`mongodb://admin:pa/ss@db/app`), so the rest of
 /// the password would be saved, shown and exported as part of the path. What came first has to
@@ -1215,12 +1245,19 @@ pub fn has_unencoded_cassandra_password(uri: &str) -> bool {
     is_cassandra_uri(uri) && password_ended_the_authority(uri, true)
 }
 
+/// The same for a `kafka://` URI.
+pub fn has_unencoded_kafka_password(uri: &str) -> bool {
+    is_kafka_uri(uri) && password_ended_the_authority(uri, true)
+}
+
 /// The refusal for a URI whose password ended its authority early, `None` for any other URI.
 pub fn unencoded_password_error(uri: &str) -> Option<&'static str> {
     if has_unencoded_mongodb_password(uri) {
         Some(MONGODB_PASSWORD_ENCODING)
     } else if has_unencoded_cassandra_password(uri) {
         Some(CASSANDRA_PASSWORD_ENCODING)
+    } else if has_unencoded_kafka_password(uri) {
+        Some(KAFKA_PASSWORD_ENCODING)
     } else {
         None
     }
@@ -1497,7 +1534,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 22] = [
+const URI_MARKERS: [&str; 23] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1518,6 +1555,7 @@ const URI_MARKERS: [&str; 22] = [
     "cassandra://",
     "elasticsearch://",
     "opensearch://",
+    "kafka://",
     "http://",
     "https://",
 ];

@@ -559,7 +559,7 @@ pub fn endpoint_of(uri: &str) -> Option<String> {
     let database = if scheme.eq_ignore_ascii_case("firebird") {
         let path = path.replace("%5C", "/").replace("%5c", "/");
         path.rsplit('/').find(|part| !part.is_empty()).unwrap_or_default().to_owned()
-    } else if scheme.eq_ignore_ascii_case("elasticsearch") || scheme.eq_ignore_ascii_case("opensearch") {
+    } else if scheme.eq_ignore_ascii_case("elasticsearch") || scheme.eq_ignore_ascii_case("opensearch") || scheme.eq_ignore_ascii_case("kafka") {
         // The path is the prefix the cluster is served under, not a database: the cluster is the one database.
         String::new()
     } else {
@@ -2978,11 +2978,12 @@ mod tests {
                 | ConnectionKind::Firebird
                 | ConnectionKind::Trino
                 | ConnectionKind::Cassandra
-                | ConnectionKind::Elasticsearch => engine_agent::Language::Sql,
+                | ConnectionKind::Elasticsearch
+                | ConnectionKind::Kafka => engine_agent::Language::Sql,
             }
         }
         let settings = ProfileSettings::default();
-        assert_eq!(ConnectionKind::ALL.len(), 15);
+        assert_eq!(ConnectionKind::ALL.len(), 16);
         for kind in ConnectionKind::ALL {
             let unsupported = NOT_SERVED_BY_AGENTS.iter().find(|(listed, _)| *listed == kind);
             let mapped = engine_agent::ConnectionKind::from_driver_id(kind.driver_id());

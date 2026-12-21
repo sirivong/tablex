@@ -92,6 +92,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
+        ConnectionKind::Kafka => "Kafka",
     }
 }
 
@@ -214,6 +215,15 @@ impl TunnelPlan {
             ConnectionKind::Cassandra => cassandra_target(&parts)?,
             ConnectionKind::Elasticsearch => elasticsearch_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
+            // Every bootstrap server is forwarded (the cluster hands out the addresses of its other brokers, which are only
+            // reached when they are listed here too): see `kafka_targets`.
+            ConnectionKind::Kafka => {
+                let mut targets = kafka_targets(&parts)?;
+                if let (Some(remote), [only]) = (remote, targets.as_mut_slice()) {
+                    *only = remote.clone();
+                }
+                return Ok(Self { kind, uri: uri.to_owned(), targets });
+            }
         };
         Ok(Self {
             kind,
@@ -229,6 +239,9 @@ impl TunnelPlan {
 
     /// The URI the driver connects with: `local[i]` is where `targets()[i]` is reachable.
     pub fn rewrite(&self, local: &[SocketAddr]) -> Result<String, PlanError> {
+        if self.kind == ConnectionKind::Kafka {
+            return rewrite_kafka(&Parts::parse(&self.uri)?, &self.targets, local);
+        }
         let [address] = local else {
             return Err(PlanError::InvalidUri(
                 "one local address per forwarded endpoint",
@@ -249,6 +262,8 @@ impl TunnelPlan {
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
                 return Err(PlanError::NoNetworkEndpoint(self.kind))
             }
+            // Rewritten above: it forwards several endpoints.
+            ConnectionKind::Kafka => return Err(PlanError::RewriteMismatch),
         };
         verify_forward(self.kind, &rewritten, *address)?;
         Ok(rewritten)
@@ -746,6 +761,7 @@ const DB2_PORT: u16 = 50000;
 const FIREBIRD_PORT: u16 = 3050;
 const TRINO_PORT: u16 = 8080;
 const CASSANDRA_PORT: u16 = 9042;
+const KAFKA_PORT: u16 = 9092;
 const ELASTICSEARCH_PORT: u16 = 9200;
 
 fn mssql_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
@@ -842,6 +858,55 @@ fn cassandra_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     // The cluster is not discovered through one forwarded port: the driver pins a single loopback contact point.
     let entry = network_host(parts.single_host(ConnectionKind::Cassandra)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(CASSANDRA_PORT)))
+}
+
+/// The bootstrap servers of a `kafka://` URI, each one an endpoint to forward. A Kafka broker answers a client with the addresses
+/// of the brokers that lead its partitions; the driver sends the dial of each address that is in the bootstrap list (and only
+/// those) to the local forward of it (`route=`), and checks the certificate for the name the broker advertises, so TLS works too. A
+/// cluster is reached through a tunnel only when its brokers are all listed.
+fn kafka_targets(parts: &Parts<'_>) -> Result<Vec<Endpoint>, PlanError> {
+    if parts.scheme != "kafka" {
+        return Err(PlanError::InvalidUri("the scheme is not kafka://"));
+    }
+    if parts.pairs().iter().any(|pair| pair.key == "route") {
+        return Err(PlanError::UnsafeUri("`route` is set by the tunnel itself: remove it from the URI"));
+    }
+    let entries = parts.host_entries()?;
+    if entries.is_empty() {
+        return Err(PlanError::NoHost);
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            let entry = network_host(Some(entry))?;
+            Ok(Endpoint::new(entry.name, entry.port.unwrap_or(KAFKA_PORT)))
+        })
+        .collect()
+}
+
+/// The URI the Kafka driver connects with: the local forwards as bootstrap servers, and one `route=real>local` for each.
+fn rewrite_kafka(parts: &Parts<'_>, targets: &[Endpoint], local: &[SocketAddr]) -> Result<String, PlanError> {
+    if local.len() != targets.len() {
+        return Err(PlanError::InvalidUri("one local address per forwarded endpoint"));
+    }
+    let mut rebuilt = parts.editable().without(&["route"]);
+    rebuilt.hosts = Some(local.iter().map(address_text).collect::<Vec<_>>().join(","));
+    for (target, address) in targets.iter().zip(local) {
+        let route = format!("{}>{}", format_host_port(&target.host, Some(target.port)), address_text(address));
+        rebuilt = rebuilt.with(&format!("route={}", utf8_percent_encode(&route, QUERY_VALUE)));
+    }
+    let rewritten = rebuilt.build();
+    // Read back: the bootstrap list is the local forwards and nothing else.
+    let read = Parts::parse(&rewritten)?.host_entries()?;
+    let forwards = local.iter().all(|address| read.iter().any(|entry| entry.name == address.ip().to_string() && entry.port == Some(address.port())));
+    if read.len() != local.len() || !forwards {
+        return Err(PlanError::RewriteMismatch);
+    }
+    Ok(rewritten)
+}
+
+fn address_text(address: &SocketAddr) -> String {
+    format_host_port(&address.ip().to_string(), Some(address.port()))
 }
 
 fn elasticsearch_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
@@ -1489,6 +1554,31 @@ mod tests {
         for uri in ["cassandra://u@c.example.com/shop?discovery=false", "cassandra://u@c.example.com/shop?discovery=0&datacenter=dc1"] {
             assert_eq!(target(ConnectionKind::Cassandra, uri).1, 9042, "{uri}");
         }
+    }
+
+    // --- Kafka ------------------------------------------------------------------------------
+
+    #[test]
+    fn kafka_forwards_every_bootstrap_server_and_routes_the_dial_of_each_to_its_forward() {
+        let uri = "kafka://u:p%40ss@b1.example.com,b2.example.com:9093/?sasl=plain&tls=true&show_internal=true";
+        let plan = plan(ConnectionKind::Kafka, uri);
+        assert_eq!(plan.targets(), [Endpoint::new("b1.example.com", 9092), Endpoint::new("b2.example.com", 9093)]);
+        let rewritten = plan.rewrite(&[local(40001), local(40002)]).unwrap();
+        assert_eq!(
+            rewritten,
+            "kafka://u:p%40ss@127.0.0.1:40001,127.0.0.1:40002/?sasl=plain&tls=true&show_internal=true&route=b1.example.com%3A9092%3E127.0.0.1%3A40001&route=b2.example.com%3A9093%3E127.0.0.1%3A40002"
+        );
+        // One forward per target, never more or fewer.
+        assert!(plan.rewrite(&[local(40001)]).is_err());
+        // TLS goes through: the driver checks the name the broker advertises, not the address of the forward.
+        assert!(TunnelPlan::new(ConnectionKind::Kafka, "kafka://b1?tls=true&tls_verify=full", None).is_ok());
+        // A single server with another remote name.
+        let remote = Endpoint::new("kafka.internal", 19092);
+        let one = TunnelPlan::new(ConnectionKind::Kafka, "kafka://b1.example.com", Some(&remote)).unwrap();
+        assert_eq!(one.targets(), [remote]);
+        assert!(matches!(refusal(ConnectionKind::Kafka, "redis://h"), PlanError::InvalidUri(_)));
+        assert!(matches!(refusal(ConnectionKind::Kafka, "kafka://h?route=a%3A1%3Eb%3A2"), PlanError::UnsafeUri(_)));
+        assert_eq!(refusal(ConnectionKind::Kafka, "kafka://"), PlanError::NoHost);
     }
 
     // --- Elasticsearch ----------------------------------------------------------------------

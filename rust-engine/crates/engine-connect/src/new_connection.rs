@@ -134,7 +134,8 @@ pub fn address_key(uri: &str) -> String {
         }
     }
     // A list of contact points (`a:9042,b`) is no URL: its hosts, in the order given, each with its port.
-    if let Some(rest) = lower.strip_prefix("cassandra://") {
+    let default_port = if lower.starts_with("kafka://") { "9092" } else { "9042" };
+    if let Some(rest) = lower.strip_prefix("cassandra://").or_else(|| lower.strip_prefix("kafka://")) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
         let hosts: Vec<String> = hosts
@@ -143,7 +144,7 @@ pub fn address_key(uri: &str) -> String {
                 let named = entry.trim_end_matches('.');
                 let (host, port) = match named.rsplit_once(':') {
                     Some((host, port)) if !host.ends_with(':') && port.bytes().all(|byte| byte.is_ascii_digit()) => (host, port),
-                    _ => (named, "9042"),
+                    _ => (named, default_port),
                 };
                 let host = if is_local_host(host.trim_end_matches('.')) { "localhost" } else { host.trim_end_matches('.') };
                 format!("{host}:{port}")
@@ -378,6 +379,13 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
             (ConnectionKind::Elasticsearch, Tls::Require) => {
                 url.query_pairs_mut().append_pair("secure", "true");
                 Some(("tls_verify", "false"))
+            }
+            // `verify_full` checks the chain and the broker's name (the default of `tls=true`); `require` encrypts and checks the chain only.
+            (ConnectionKind::Kafka, Tls::Disable) => None,
+            (ConnectionKind::Kafka, Tls::VerifyFull) => Some(("tls", "true")),
+            (ConnectionKind::Kafka, Tls::Require) => {
+                url.query_pairs_mut().append_pair("tls", "true");
+                Some(("tls_verify", "ca"))
             }
             (ConnectionKind::Mssql, Tls::Disable) => Some(("encrypt", "false")),
             // `require` encrypts without checking the certificate (SQL Server's own default
