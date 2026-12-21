@@ -1398,10 +1398,12 @@ impl AppRoot {
                             // A long or many-lined conversion (pretty JSON, XML) scrolls inside the chip; the
                             // clipboard gets the whole text.
                             div()
-                                .id(("cell-detail-convert-text", tab_id))
                                 .debug_selector(|| "cell-detail-convert-text".into())
                                 .max_h(px(220.0))
-                                .overflow_y_scroll()
+                                // The panel's body around it is a `Scrollable`, whose `ScrollBounce` takes every
+                                // wheel event over a plain scroll area while the body overflows.
+                                .overflow_y_scrollbar()
+                                .id(("cell-detail-convert-text", tab_id))
                                 .font_family("Menlo")
                                 .text_color(theme::text())
                                 .whitespace_normal()
@@ -1558,6 +1560,9 @@ impl AppRoot {
                         .flex_col()
                         .gap(px(body_gap))
                         .overflow_y_scrollbar()
+                        // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and
+                        // Android: the value's editor would take a gesture that began above it.
+                        .scroll_bounce(true)
                         .child(value)
                         .when_some(self.detail_message(tab_id), |this, error| {
                             this.child(
@@ -1589,6 +1594,8 @@ impl AppRoot {
                         .p(px(body_padding))
                         .px(px(12.0))
                         .overflow_y_scrollbar()
+                        // As above: the value's editor must not take a gesture that began on the metadata.
+                        .scroll_bounce(true)
                         .child(column_title)
                         .child(metadata)
                         .child(value)

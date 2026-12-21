@@ -2762,3 +2762,127 @@ fn the_cell_detail_tab_edits_a_value_with_commit_and_cancel_and_keeps_pending_ed
         assert_eq!(this.workspace.runtime(tab_id).unwrap().pending_edits.len(), 1, "the staged edit stays");
     });
 }
+
+// ---- scrolling the value panel ---------------------------------------------------------------------------------------
+
+/// The Value panel on the right of a window too short for it, on one cell: `text`, or a JSON object of 60 fields on one
+/// line, which the viewer lays out in as many lines (more than its box shows).
+fn long_value_panel(cx: &mut TestAppContext, text: Option<String>) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext, u64) {
+    cx.update(|app| {
+        gpui_component::init(app);
+        crate::theme::init(app);
+    });
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(AppRoot::new_for_test);
+        gpui_component::Root::new(view, window, cx)
+    });
+    let app = cx.cx.read(|app| root.read(app).view().clone().downcast::<AppRoot>().expect("root should contain AppRoot"));
+    let json = text.unwrap_or_else(|| format!("{{{}}}", (0..60).map(|n| format!("\"field{n:02}\":{n}")).collect::<Vec<_>>().join(",")));
+    let tab_id = app.update(cx, |this, _| {
+        let tab_id = this.workspace.open_ran_query_tab("Query");
+        let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new("payload", arrow_schema::DataType::Utf8, true)]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![std::sync::Arc::new(arrow_array::StringArray::from(vec![Some(json)])) as arrow_array::ArrayRef],
+        )
+        .expect("valid test batch");
+        let runtime = this.workspace.runtime_mut(tab_id).expect("query runtime");
+        runtime.grid = GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![std::sync::Arc::new(batch)])));
+        runtime.structure_columns = vec![crate::catalog::CatalogColumn { name: "payload".into(), data_type: "jsonb".into(), nullable: true, ..Default::default() }];
+        this.reset_active_view();
+        this.select_grid_cell(this.active_id(), CellPosition { row: 0, column: 0 });
+        tab_id
+    });
+    // The scroll areas hold a gesture and bounce only while motion is not reduced.
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(520.0)));
+    app.update(cx, |this, cx| this.open_cell_detail_tab(this.active_id(), CellDetailTab::Details, cx));
+    settle(cx);
+    settle(cx);
+    (app, cx, tab_id)
+}
+
+fn detail_packet(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, dy: f32, phase: gpui::TouchPhase) {
+    visual.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+}
+
+/// How far the JSON viewer in the value box has scrolled down.
+fn detail_viewer_scrolled(app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext) -> f32 {
+    app.read_with(visual, |this, cx| {
+        -f32::from(this.av().json_views.cell_value.as_ref().expect("the value viewer").state.read(cx).scroll_offset().y)
+    })
+}
+
+#[gpui::test]
+fn a_gesture_that_began_on_the_value_panel_keeps_scrolling_it_under_the_value_viewer(cx: &mut TestAppContext) {
+    let (app, visual, _tab) = long_value_panel(cx, None);
+    let metadata = visual.debug_bounds("cell-detail-metadata").expect("the metadata");
+    let value_box = visual.debug_bounds("cell-detail-value-box").expect("the value box");
+    let body = visual.debug_bounds("cell-detail-body-content").expect("the body");
+    assert!(value_box.size.height >= gpui::px(64.0), "the box has room for lines");
+    let start = gpui::point(metadata.center().x, metadata.center().y);
+    assert!(!value_box.contains(&start));
+    let before = f32::from(visual.debug_bounds("cell-detail-metadata").unwrap().top());
+    detail_packet(visual, start, 0.0, gpui::TouchPhase::Started);
+    let mut packets = 0;
+    while !visual.debug_bounds("cell-detail-value-box").unwrap().contains(&start) && packets < 40 {
+        detail_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+        packets += 1;
+    }
+    let value_box = visual.debug_bounds("cell-detail-value-box").unwrap();
+    assert!(value_box.contains(&start), "the value box came under the cursor ({packets} packets): {value_box:?} {start:?} {body:?}");
+    for _ in 0..6 {
+        detail_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+    }
+    detail_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
+    let scrolled = before - f32::from(visual.debug_bounds("cell-detail-metadata").unwrap().top());
+    assert!(scrolled > 15.0 * packets as f32 - 1.0, "the panel scrolled with the whole gesture: {scrolled}");
+    assert_eq!(detail_viewer_scrolled(&app, visual), 0.0, "the viewer did not scroll");
+}
+
+#[gpui::test]
+fn a_long_conversion_scrolls_inside_its_chip_even_when_the_panel_scrolls(cx: &mut TestAppContext) {
+    let (app, visual, _tab) = long_value_panel(cx, Some(format!("see https://example.com/a?b=c {}", "word ".repeat(300))));
+    app.update(visual, |this, cx| {
+        this.av_mut().detail_ui.convert.insert(0, crate::cell_value::ConvertKind::UrlEncode);
+        cx.notify();
+    });
+    settle(visual);
+    let text = |visual: &mut gpui::VisualTestContext| visual.debug_bounds("cell-detail-convert-text").expect("the conversion");
+    let chip = |visual: &mut gpui::VisualTestContext| visual.debug_bounds("cell-detail-convert-preview").expect("the chip");
+    // The conversion is cut at its box, and the panel around it scrolls too.
+    assert!(text(visual).size.height > gpui::px(60.0));
+    let body = visual.debug_bounds("cell-detail-body-content").unwrap();
+    let probe = |visual: &mut gpui::VisualTestContext| {
+        let (text, chip) = (text(visual), chip(visual));
+        (f32::from(text.top() - chip.top()), f32::from(chip.top()))
+    };
+    // Bring the chip into view first, from the top of the panel.
+    let top = gpui::point(body.center().x, body.top() + gpui::px(10.0));
+    let mut packets = 0;
+    detail_packet(visual, top, 0.0, gpui::TouchPhase::Started);
+    while chip(visual).top() > body.bottom() - gpui::px(40.0) && packets < 200 {
+        detail_packet(visual, top, -40.0, gpui::TouchPhase::Moved);
+        packets += 1;
+    }
+    detail_packet(visual, top, 0.0, gpui::TouchPhase::Ended);
+    visual.executor().advance_clock(std::time::Duration::from_millis(400));
+    let at = gpui::point(text(visual).center().x, chip(visual).top() + gpui::px(40.0));
+    assert!(body.contains(&at), "the conversion is in view: {at:?} {body:?} {:?} {:?} after {packets}", text(visual), chip(visual));
+    let (inside_before, chip_top_before) = probe(visual);
+    detail_packet(visual, at, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..4 {
+        detail_packet(visual, at, -15.0, gpui::TouchPhase::Moved);
+    }
+    detail_packet(visual, at, 0.0, gpui::TouchPhase::Ended);
+    let (inside, chip_top) = probe(visual);
+    assert!(inside_before - inside > 30.0, "the conversion scrolled: {inside_before} -> {inside}");
+    assert_eq!(chip_top, chip_top_before, "the panel stayed");
+}
