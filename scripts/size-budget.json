@@ -139,6 +139,22 @@
         }
       }
     },
+    "dbengine-kafka": {
+      "targets": {
+        "linux-x86_64": {
+          "binary_max_bytes": 4830000,
+          "compressed_max_bytes": 2048000
+        }
+      },
+      "baseline": {
+        "linux-x86_64": {
+          "date": "2026-12-21",
+          "binary_bytes": 4560720,
+          "compressed_bytes": 1941418,
+          "note": "release profile (CARGO_PROFILE_RELEASE_STRIP=none, then `strip --strip-unneeded` on the Linux .so, as rust-engine/scripts/build-driver.sh does), measured with `size_report.py --package dbengine-kafka --binary <that file> --target linux-x86_64` (rustc 1.100, the Linux build box). The Kafka wire protocol: the codecs of `kafka-protocol` (pure Rust, no librdkafka), our own client over rustls on `ring`, bounded decompression by `flate2`, `snap`, `lz4_flex` and `ruzstd`, and SCRAM, plus the driver kit and Arrow. The budget is ~5% above. macOS (arm64) and Windows are not measured yet: the release job reports the macOS size on its first run (no budget, so it does not fail) and the entry is added from that report."
+        }
+      }
+    },
     "tablex-mcp": {
       "targets": {
         "macos-arm64": {
