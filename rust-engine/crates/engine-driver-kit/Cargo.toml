@@ -10,6 +10,7 @@ arrow-array = { version = "60", features = ["ffi"] }
 arrow-buffer = "60"
 arrow-cast = "60"
 arrow-schema = "60"
+base64 = "0.22"
 engine-driver-api = { path = "../engine-driver-api" }
 engine-ffi-util = { path = "../engine-ffi-util" }
 serde = { version = "1.0", features = ["derive"] }

@@ -2171,6 +2171,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-schema",
+ "base64 0.22.1",
  "engine-driver-api",
  "engine-ffi-util",
  "serde",

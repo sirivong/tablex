@@ -17,6 +17,7 @@ mod backend;
 mod cell_text;
 mod driver;
 mod ffi;
+pub mod kafka;
 mod macros;
 mod operation;
 pub mod psql;
