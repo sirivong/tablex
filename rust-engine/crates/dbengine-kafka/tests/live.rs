@@ -17,6 +17,14 @@
 //!   cargo test -p dbengine-kafka --test live -- --ignored --nocapture --test-threads=1
 //! ```
 //!
+//! The secure tests need a second broker (`TABLEX_KAFKA_CERTS` is the directory of its certificates: `ca.pem`, `client.pem`,
+//! `client.key`; the broker has SASL_SSL on 127.0.0.1:64011 with the user `alice` / `alice-secret` for PLAIN, SCRAM-SHA-256 and
+//! SCRAM-SHA-512, and SSL with a required client certificate on 127.0.0.1:64012; the server certificate names `localhost` and
+//! 127.0.0.1, and the broker advertises `localhost`). It is a KRaft node of `apache/kafka:4.0.0` with a `server.properties` mounted
+//! at `/mnt/shared/config` (PEM keystore and truststore, `listener.name.sasl_ssl.*.sasl.jaas.config` for the three mechanisms,
+//! `listener.name.ssl.ssl.client.auth=required`, the SCRAM credentials added with `kafka-configs.sh`); without the variable those
+//! tests are skipped.
+//!
 //! `TABLEX_KAFKA_CONTAINER` names the container the tests run Kafka's own command line tools in
 //! (a real consumer for the group tests, the producer benchmark for compression and a large
 //! topic; they reach the broker on its `INTERNAL` listener, `localhost:9094`); the tests that need it are skipped without it. `TABLEX_KAFKA_SASL_URL` and
@@ -599,4 +607,137 @@ fn a_scan_of_a_large_topic_reads_only_the_page_and_a_cancel_stops_a_slow_one() {
     assert_eq!((code.as_str(), message.as_str()), ("query.cancelled", "operation cancelled"));
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
     assert_eq!(page(&mut throttled, "SHOW CLUSTER", 0, 10).1.len(), 4);
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn the_contract_of_the_sql_suite_holds_for_paging_limits_cursors_and_the_default_page() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let prefix = format!("txpage_{}_", unique());
+    let topics: Vec<Topic> = (0..7)
+        .map(|n| {
+            let name = format!("{prefix}{n}");
+            run(&mut conn, &format!("CREATE TOPIC {name}"));
+            Topic { ctx: &ctx, name }
+        })
+        .collect();
+    // The navigator pages by cursor: limit 3 gives 3, 3 and 1, in name order, with the cursor of the last empty.
+    let database = ok_nav(&mut conn, json!({"limit": 0})).nodes[0].label.clone();
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for expected in [3, 3, 1] {
+        let request = json!({"database": database, "payload": {"database": database, "schema": "topics", "filter": prefix}, "cursor": cursor, "limit": 3});
+        let page = ok_nav(&mut conn, request);
+        assert_eq!(page.nodes.len(), expected);
+        seen.extend(page.nodes.iter().map(|node| node.label.clone()));
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
+    let mut sorted = seen.clone();
+    sorted.sort();
+    assert_eq!((seen.len(), seen), (7, sorted));
+    // The filter is a case-insensitive substring; a cursor that is no number is refused.
+    let none = ok_nav(&mut conn, json!({"database": database, "payload": {"database": database, "schema": "topics", "filter": "NO-SUCH-TOPIC"}, "limit": 0}));
+    assert!(none.nodes.is_empty());
+    let (code, _, _) = rejected(conn.nav(&json!({"database": database, "payload": {"database": database, "schema": "topics"}, "cursor": "x", "limit": 0})));
+    assert_eq!(code, "navigator.bad_request");
+    // A listing is a page of its own: limit 2 of SHOW TOPICS says more follow, the total is known and a page past the end is empty.
+    let (first, rows) = page(&mut conn, "SHOW TOPICS", 0, 2);
+    assert!(rows.len() == 2 && first.flags.truncated && first.total_count.unwrap() >= 7);
+    let (past, rows) = page(&mut conn, "SHOW TOPICS", 10_000, 2);
+    assert!(rows.is_empty() && !past.flags.truncated);
+    // limit 0 is a page of 200 and a huge limit is capped at 100 000: both are accepted on a small result.
+    assert!(page(&mut conn, "SHOW TOPICS", 0, 0).1.len() >= 7);
+    assert!(page(&mut conn, "SHOW TOPICS", 0, 10_000_000).1.len() >= 7);
+    // A change runs once, at offset 0, and is refused beyond it; a read-only run refuses it; run_to_end takes offset 0.
+    let (code, _, _) = rejected(conn.open_page(&format!("PRODUCE {} VALUE 'v'", topics[0].name), 5, 10, false));
+    assert_eq!(code, "query.not_pageable");
+    let (code, _, _) = rejected(conn.open_page_with(&format!("PRODUCE {} VALUE 'v'", topics[0].name), 0, 10, json!({"read_only": true})));
+    assert_eq!(code, "query.read_only_violation");
+    let (code, _, _) = rejected(conn.open_page_with("SHOW TOPICS", 3, 10, json!({"run_to_end": true})));
+    assert_eq!(code, "query.bad_request");
+    let (code, _, _) = rejected(conn.open_page("SHOW TOPICS; DELETE TOPIC x", 0, 10, true));
+    assert_eq!(code, "query.bad_request");
+    let (code, _, _) = rejected(conn.open_page("SELECT 1", 0, 10, true));
+    assert_eq!(code, "query.bad_request");
+}
+
+fn certs() -> Option<String> {
+    std::env::var("TABLEX_KAFKA_CERTS").ok().filter(|dir| !dir.is_empty())
+}
+
+fn failure(ctx: &Ctx<'_>, uri: &str) -> String {
+    match ctx.connect_to(uri) {
+        Err(Failure::Fail(message) | Failure::Skip(message)) => message,
+        Ok(_) => panic!("{uri} connected"),
+    }
+}
+
+#[test]
+#[ignore = "needs the secure Kafka broker: see the top of this file"]
+fn sasl_plain_and_scram_over_tls_sign_in_and_a_wrong_password_or_name_or_ca_is_said_plainly() {
+    let Some(dir) = certs() else { return eprintln!("TABLEX_KAFKA_CERTS is not set: skipped") };
+    let ctx = load("kafka://127.0.0.1:64011");
+    let tls = format!("tls=true&ca_cert={dir}/ca.pem");
+    for mechanism in ["plain", "scram-sha-256", "scram-sha-512"] {
+        let mut conn = ok(ctx.connect_to(&format!("kafka://alice:alice-secret@127.0.0.1:64011/?sasl={mechanism}&{tls}")));
+        let summary = run(&mut conn, "SHOW CLUSTER");
+        assert_eq!(summary.iter().find(|row| row[0] == "brokers").unwrap()[1], "1", "{mechanism}");
+        // The broker advertises `localhost`: the other requests go there, checked against the name it advertises.
+        let created = format!("txsasl_{}", unique());
+        run(&mut conn, &format!("CREATE TOPIC {created}"));
+        run(&mut conn, &format!("PRODUCE {created} VALUE 'over {mechanism}'"));
+        assert_eq!(page(&mut conn, &format!("CONSUME {created}"), 0, 10).1[0][4], format!("over {mechanism}"));
+        run(&mut conn, &format!("DELETE TOPIC {created}"));
+    }
+    // A wrong password, an unknown user and a mechanism the broker does not offer.
+    for (uri, expected) in [
+        (format!("kafka://alice:wrong@127.0.0.1:64011/?sasl=scram-sha-256&{tls}"), "authentication failed"),
+        (format!("kafka://alice:wrong@127.0.0.1:64011/?sasl=plain&{tls}"), "authentication failed"),
+        (format!("kafka://nobody:alice-secret@127.0.0.1:64011/?sasl=scram-sha-512&{tls}"), "authentication failed"),
+    ] {
+        let message = failure(&ctx, &uri);
+        assert!(message.contains("connect.auth_failed") && message.contains(expected), "{message}");
+        assert!(!message.contains("alice-secret") && !message.contains("wrong"), "the password stays out of the error: {message}");
+    }
+    // No credentials: the broker closes the connection at the first request; plain text to a TLS port is no Kafka.
+    assert!(failure(&ctx, &format!("kafka://127.0.0.1:64011/?{tls}")).contains("connect."));
+    let message = failure(&ctx, "kafka://alice:alice-secret@127.0.0.1:64011/?sasl=plain&connect_timeout=3");
+    assert!(message.contains("connect."), "{message}");
+    // TLS: an unknown CA is refused, `tls_verify=none` accepts it, a wrong name is refused with `full` and accepted with `ca`.
+    let login = "kafka://alice:alice-secret@127.0.0.1:64011/?sasl=plain&tls=true";
+    assert!(failure(&ctx, &format!("{login}&ca_cert={dir}/client.pem")).contains("connect.tls"));
+    ok(ctx.connect_to(&format!("{login}&tls_verify=none")));
+    ok(ctx.connect_to(&format!("{login}&tls_verify=ca&ca_cert={dir}/ca.pem")));
+}
+
+#[test]
+#[ignore = "needs the secure Kafka broker: see the top of this file"]
+fn a_client_certificate_is_needed_where_the_broker_asks_for_one_and_a_route_dials_the_local_address() {
+    let Some(dir) = certs() else { return eprintln!("TABLEX_KAFKA_CERTS is not set: skipped") };
+    let ctx = load("kafka://127.0.0.1:64012");
+    let base = format!("kafka://127.0.0.1:64012/?tls=true&ca_cert={dir}/ca.pem");
+    let mut conn = ok(ctx.connect_to(&format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key")));
+    assert_eq!(run(&mut conn, "SHOW BROKERS").len(), 1);
+    // Without it the handshake fails, and a certificate without its key is refused before any connection.
+    assert!(failure(&ctx, &base).contains("connect."));
+    assert!(failure(&ctx, &format!("{base}&client_cert={dir}/client.pem")).contains("go together"));
+    assert!(failure(&ctx, &format!("{base}&client_cert={dir}/nope.pem&client_key={dir}/client.key")).contains("nope.pem"));
+    // A tunnel: the broker advertises `localhost:64012`, which is dialled at the local forward the route names, and certified for
+    // `localhost`. The bootstrap address is a forward of its own.
+    let routed = format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key&route=localhost%3A64012%3E127.0.0.1%3A64012");
+    let mut conn = ok(ctx.connect_to(&routed));
+    run(&mut conn, "SHOW TOPICS");
+    // A broker the tunnel does not forward is not dialled outside it: with a route for something else, the bootstrap server (a local
+    // forward) answers, and the broker it names, which leads the topic, is refused.
+    let unrouted = format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key&route=other.example%3A9092%3E127.0.0.1%3A1");
+    let mut conn = ok(ctx.connect_to(&unrouted));
+    let name = format!("txroute_{}", unique());
+    run(&mut conn, &format!("CREATE TOPIC {name}"));
+    let (code, _, message) = rejected(conn.open_page(&format!("DESCRIBE TOPIC {name}"), 0, 10, false));
+    assert_eq!(code, "connect.unrouted_broker");
+    assert!(message.contains("localhost:64012") && message.contains("tunnel"), "{message}");
+    let mut direct = ok(ctx.connect_to(&format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key")));
+    run(&mut direct, &format!("DELETE TOPIC {name}"));
 }

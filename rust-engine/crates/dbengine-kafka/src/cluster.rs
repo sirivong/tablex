@@ -117,7 +117,10 @@ impl Cluster {
     }
 
     fn open(&self, host: &str, port: u16, control: &Control<'_>) -> Result<Conn, BackendError> {
-        if self.config.routed() && !self.config.is_routed(host, port) {
+        // With routes (a tunnel) a broker is dialled only where a route sends it, or at an address of the bootstrap list (the local
+        // forwards themselves): any other would be dialled outside the tunnel.
+        let listed = self.config.brokers.iter().any(|(name, listed)| *listed == port && name.eq_ignore_ascii_case(host));
+        if self.config.routed() && !self.config.is_routed(host, port) && !listed {
             return Err(BackendError::with_code(
                 "connect.unrouted_broker",
                 format!(
