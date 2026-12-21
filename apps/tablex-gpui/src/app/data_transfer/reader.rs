@@ -119,7 +119,7 @@ pub(in crate::app) fn key_type_allowed(kind: ConnectionKind, data_type: &str) ->
         // same type (a date needs `DATE '…'`): its pages are read by offset.
         // CQL orders a read by its clustering columns only, so no key can be paged by: its pages are read by offset (the driver keeps the
         // server's paging state between pages).
-        ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Mongodb | ConnectionKind::Redis => false,
+        ConnectionKind::Clickhouse | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Mongodb | ConnectionKind::Redis => false,
     }
 }
 
@@ -575,6 +575,7 @@ impl PageReader {
             ConnectionKind::Trino => SnapshotState::Unavailable("Trino has no snapshot across statements"),
             ConnectionKind::Cassandra => SnapshotState::Unavailable("Cassandra has no snapshot across statements"),
             ConnectionKind::Elasticsearch => SnapshotState::Unavailable("Elasticsearch has no snapshot across requests"),
+            ConnectionKind::Kafka => SnapshotState::Unavailable("Kafka has no snapshot across requests: messages keep arriving"),
             ConnectionKind::Mongodb | ConnectionKind::Redis => SnapshotState::Unavailable("not a SQL connection"),
         }
     }

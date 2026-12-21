@@ -116,6 +116,10 @@ app_text:
     en: "An empty command"
     vi: "Một lệnh trống"
     zh-CN: 空命令
+  kafka_messages_are_not_edited:
+    en: "A Kafka message is never changed in place: produce a new one (right-click the topic > Produce Message)"
+    vi: "Tin nhắn Kafka không bao giờ được sửa tại chỗ: hãy tạo tin mới (chuột phải vào topic > Gửi tin nhắn)"
+    zh-CN: "Kafka 消息不能就地修改：请生成新消息（右键点击主题 > 发送消息）"
   editing_is:
     en: "Editing is"
     vi: "Việc sửa bị"

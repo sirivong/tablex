@@ -82,7 +82,7 @@ fn row_limit(kind: ConnectionKind) -> Option<String> {
         ConnectionKind::Mssql => Some(format!("TOP {SELECT_ROWS}")),
         ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird => Some(format!("FETCH FIRST {SELECT_ROWS} ROWS ONLY")),
         // Not SQL to write rows with: its SELECT is read-only SQL, and the requests that change a document are console requests.
-        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch => None,
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => None,
     }
 }
 

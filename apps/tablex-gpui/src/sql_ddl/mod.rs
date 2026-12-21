@@ -668,7 +668,7 @@ pub fn dialect_for(kind: ConnectionKind) -> Option<&'static dyn DdlDialect> {
         ConnectionKind::Trino => Some(&trino::Trino),
         ConnectionKind::Cassandra => Some(&cassandra::Cassandra),
         // No SQL DDL: an index is made by a request (`PUT idx {...}`), which the create templates write and Show DDL reads back.
-        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch => None,
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => None,
     }
 }
 

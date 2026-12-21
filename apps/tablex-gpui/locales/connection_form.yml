@@ -124,3 +124,27 @@ connection_form:
     en: "A CA certificate is not used when the certificate is not checked: turn the check on, or clear the file"
     vi: "Chứng chỉ CA không được dùng khi không kiểm tra chứng chỉ: bật kiểm tra, hoặc xóa tệp"
     zh-CN: 不检查证书时不会使用 CA 证书：请开启检查，或清除该文件
+  kafka_sasl_none:
+    en: No authentication
+    vi: Không xác thực
+    zh-CN: 无认证
+  kafka_password_encoding:
+    en: "A Kafka password with /, ? or # must be percent-encoded (%2F, %3F, %23) in the URI"
+    vi: "Mật khẩu Kafka có /, ? hoặc # phải được mã hoá phần trăm (%2F, %3F, %23) trong URI"
+    zh-CN: "Kafka 密码中的 /、? 或 # 必须在 URI 中进行百分号编码（%2F、%3F、%23）"
+  kafka_sasl_needs_login:
+    en: "SASL needs a user name and a password"
+    vi: "SASL cần tên người dùng và mật khẩu"
+    zh-CN: "SASL 需要用户名和密码"
+  kafka_login_needs_sasl:
+    en: "A user name and a password need a SASL mechanism: choose PLAIN or SCRAM, or clear them"
+    vi: "Tên người dùng và mật khẩu cần một cơ chế SASL: chọn PLAIN hoặc SCRAM, hoặc xóa chúng"
+    zh-CN: "用户名和密码需要 SASL 机制：请选择 PLAIN 或 SCRAM，或清除它们"
+  kafka_files_need_tls:
+    en: "A CA certificate and a client certificate need TLS: turn on Use TLS, or clear the files"
+    vi: "Chứng chỉ CA và chứng chỉ máy khách cần TLS: bật Dùng TLS, hoặc xóa các tệp"
+    zh-CN: "CA 证书和客户端证书需要 TLS：请开启“使用 TLS”，或清除这些文件"
+  kafka_client_files_together:
+    en: "A client certificate and its key go together: give both files or neither"
+    vi: "Chứng chỉ máy khách và khóa của nó đi cùng nhau: cung cấp cả hai tệp hoặc không tệp nào"
+    zh-CN: "客户端证书和密钥须同时提供：两个文件都填或都不填"

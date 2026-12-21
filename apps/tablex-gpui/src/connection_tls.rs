@@ -74,7 +74,8 @@ impl TlsFamily {
             | ConnectionKind::Firebird
             | ConnectionKind::Trino
             | ConnectionKind::Cassandra
-            | ConnectionKind::Elasticsearch => None,
+            | ConnectionKind::Elasticsearch
+            | ConnectionKind::Kafka => None,
         }
     }
 

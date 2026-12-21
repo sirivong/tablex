@@ -170,6 +170,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
+        ConnectionKind::Kafka => "Apache Kafka",
     }
 }
 
@@ -515,7 +516,7 @@ impl ImportedConnection {
                         ConnectionKind::Mysql | ConnectionKind::Mariadb => {
                             form.uri_options = "ssl-mode=REQUIRED".into()
                         }
-                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => form.secure = true,
+                        ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => form.secure = true,
                         ConnectionKind::Mssql => {
                             form.uri_options = if self.trust_certificate { "encrypt=true&trustServerCertificate=true" } else { "encrypt=true" }.into()
                         }
@@ -846,6 +847,7 @@ const PRODUCTS: &[Product] = &[
     product("scylla", "ScyllaDB", Some(ConnectionKind::Cassandra)),
     product("bigquery", "BigQuery", None),
     product("elasticsearch", "Elasticsearch", Some(ConnectionKind::Elasticsearch)),
+    product("kafka", "Apache Kafka", Some(ConnectionKind::Kafka)),
     product("opensearch", "OpenSearch", Some(ConnectionKind::Elasticsearch)),
     product("easysearch", "Easysearch", None),
     product("questdb", "QuestDB", None),

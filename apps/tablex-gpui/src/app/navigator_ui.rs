@@ -292,6 +292,7 @@ pub(super) fn connection_brand_asset(
         crate::connections::ConnectionKind::Trino => Some("icons/trino.svg"),
         crate::connections::ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
         crate::connections::ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
+        crate::connections::ConnectionKind::Kafka => Some("icons/kafka.svg"),
     }
 }
 

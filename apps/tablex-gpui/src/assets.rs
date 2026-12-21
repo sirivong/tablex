@@ -97,6 +97,7 @@ impl AssetSource for Assets {
                 "cassandra.svg",
                 "scylladb.svg",
                 "elasticsearch.svg",
+                "kafka.svg",
                 "opensearch.svg",
                 "cockroachlabs.svg",
                 "cloud-spanner.svg",
@@ -260,6 +261,7 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
         "icons/cassandra.svg" => Some(include_bytes!("../assets/icons/cassandra.svg")),
         "icons/scylladb.svg" => Some(include_bytes!("../assets/icons/scylladb.svg")),
         "icons/elasticsearch.svg" => Some(include_bytes!("../assets/icons/elasticsearch.svg")),
+        "icons/kafka.svg" => Some(include_bytes!("../assets/icons/kafka.svg")),
         "icons/opensearch.svg" => Some(include_bytes!("../assets/icons/opensearch.svg")),
         "icons/cockroachlabs.svg" => Some(include_bytes!("../assets/icons/cockroachlabs.svg")),
         "icons/cloud-spanner.svg" => Some(include_bytes!("../assets/icons/cloud-spanner.svg")),
@@ -479,6 +481,7 @@ mod tests {
         assert!(super::asset("icons/cassandra.svg").is_some());
         assert!(super::asset("icons/scylladb.svg").is_some());
         assert!(super::asset("icons/elasticsearch.svg").is_some());
+        assert!(super::asset("icons/kafka.svg").is_some());
         assert!(super::asset("icons/opensearch.svg").is_some());
         assert!(super::asset("icons/cockroachlabs.svg").is_some());
         assert!(super::asset("icons/cloud-spanner.svg").is_some());
@@ -655,6 +658,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "cassandra.svg"));
         assert!(names.iter().any(|name| name == "scylladb.svg"));
         assert!(names.iter().any(|name| name == "elasticsearch.svg"));
+        assert!(names.iter().any(|name| name == "kafka.svg"));
         assert!(names.iter().any(|name| name == "opensearch.svg"));
         assert!(names.iter().any(|name| name == "cockroachlabs.svg"));
         assert!(names.iter().any(|name| name == "cloud-spanner.svg"));

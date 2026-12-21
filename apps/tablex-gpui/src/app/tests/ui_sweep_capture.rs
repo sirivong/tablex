@@ -475,6 +475,11 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v024-elasticsearch-grid", "result-grid", "populated", sweep_v024_search_grid),
     ("v024-elasticsearch-editing", "result-grid", "pending-edits", sweep_v024_search_editing),
     ("v024-elasticsearch-console", "result-grid", "populated", sweep_v024_search_console),
+    ("v024-kafka-picker", "new-connection", "sample", |c| sweep_v024_kafka_dialog(c, false)),
+    ("v024-kafka-form", "new-connection", "sample", |c| sweep_v024_kafka_dialog(c, true)),
+    ("v024-kafka-sidebar", "connection-tree", "sample", sweep_v024_kafka_sidebar),
+    ("v024-kafka-messages", "result-grid", "populated", sweep_v024_kafka_messages),
+    ("v024-kafka-command", "result-grid", "populated", sweep_v024_kafka_command),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -6011,6 +6016,158 @@ fn sweep_v024_search_console(c: &mut SweepCapture) -> Result<(), String> {
     });
     let editor = sweep_v018_query_editor(c)?;
     c.with_app(|_, window, cx| editor.update(cx, |state, cx| state.set_value("GET orders/_search\n{\n  \"query\": {\"query_string\": {\"query\": \"qty:>1\"}},\n  \"sort\": [{\"qty\": {\"order\": \"desc\"}}]\n}", window, cx)));
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+// ---- 0.1.24: Apache Kafka ----
+
+/// The New Connection picker with the Apache Kafka tile chosen (Message queues), or its form with a URL pasted (bootstrap servers, SASL,
+/// TLS with a CA file and a client certificate, the internal topics).
+fn sweep_v024_kafka_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile("kafka", window, cx));
+    c.settle();
+    let name = c.name.clone();
+    if !form {
+        return c.shot_all(&name);
+    }
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    c.type_text("kafka://ops:s3cret@broker1.example.com:9092,broker2.example.com:9092/?sasl=scram-sha-512&tls=true&ca_cert=%2Fetc%2Fssl%2Fkafka-ca.pem&client_cert=%2Fetc%2Fssl%2Fclient.pem&client_key=%2Fetc%2Fssl%2Fclient.key&show_internal=true");
+    c.shot_all(&name)
+}
+
+/// A Kafka cluster in the sidebar: the cluster is the one database, its schemas are the topics, the consumer groups and the brokers.
+fn sweep_v024_kafka_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{database_child, object_child, object_group_id, schema_child, KindOfObject, LoadedChild, NavigatorState};
+    c.settle();
+    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "MkU3OEVBNTcwNTJENDM2Qg");
+    c.with_app(|this, _, cx| {
+        let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
+        this.saved_connections.insert(
+            0,
+            SavedConnection { id, name: "Kafka orders".into(), uri: "kafka://ops@broker1.example.com:9092?sasl=scram-sha-512&tls=true".into(), kind: ConnectionKind::Kafka, save_password: false, is_pinned: false, disabled: false, ssh_tunnel: false, preset: None },
+        );
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.sync_sidebar_connections(cx);
+        let load = |navigator: &mut NavigatorState, id: &NavigatorNodeId, children: Vec<LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: connection.clone() };
+        load(&mut this.navigator, &root, vec![database_child(&connection, database)]);
+        let database_id = NavigatorNodeId::Database { connection: connection.clone(), database: database.into() };
+        load(&mut this.navigator, &database_id, ["topics", "groups", "brokers"].iter().map(|schema| schema_child(&connection, database, schema)).collect());
+        for (schema, names) in [("topics", vec!["orders", "payments", "shipments"]), ("groups", vec!["billing", "search-indexer"])] {
+            let schema_id = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: schema.into() };
+            this.navigator.toggle_expansion(&schema_id);
+            let objects = names.iter().map(|name| object_child(&connection, database, schema, name, KindOfObject::Table)).collect::<Vec<_>>();
+            load(&mut this.navigator, &object_group_id(&connection, database, schema, ObjectGroup::Tables), objects);
+        }
+        let orders = NavigatorNodeId::Object { connection: connection.clone(), database: database.into(), schema: "topics".into(), object: "orders".into() };
+        this.navigator.select_visible(&orders, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// The fixture's PostgreSQL connection made a Kafka one (the kind decides what the grid, the editing and the menus do).
+fn sweep_make_kafka(c: &mut SweepCapture) {
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Kafka;
+        saved.name = "Kafka orders".into();
+        saved.uri = "kafka://ops@broker1.example.com:9092?sasl=scram-sha-512&tls=true".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    c.settle();
+}
+
+/// The messages of a topic as the driver delivers them, newest first: the partition, the offset, the time, the key, the value (JSON, plain
+/// text or base64) and the headers.
+fn sweep_v024_kafka_batch() -> arrow_array::RecordBatch {
+    use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    let schema = Schema::new(vec![
+        Field::new("partition", DataType::Int32, true),
+        Field::new("offset", DataType::Int64, true),
+        Field::new("timestamp", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        Field::new("key", DataType::Utf8, true),
+        Field::new("value", DataType::Utf8, true),
+        Field::new("headers", DataType::Utf8, true),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from(vec![2, 0, 1, 2, 0, 1])),
+        Arc::new(Int64Array::from(vec![10_482, 10_481, 10_480, 10_479, 10_478, 10_477])),
+        Arc::new(TimestampMillisecondArray::from(vec![1_704_103_205_123, 1_704_103_204_900, 1_704_103_204_100, 1_704_103_203_000, 1_704_103_202_500, 1_704_103_201_000])),
+        Arc::new(StringArray::from(vec![Some("order-8841"), Some("order-8840"), Some("order-8839"), None, Some("order-8837"), Some("order-8836")])),
+        Arc::new(StringArray::from(vec![
+            Some("{\"id\": 8841, \"status\": \"paid\", \"total\": 129.9}"),
+            Some("{\"id\": 8840, \"status\": \"new\", \"total\": 15.0}"),
+            Some("cancelled by the customer"),
+            Some("//4A"),
+            None,
+            Some("{\"id\": 8836, \"status\": \"paid\", \"total\": 42.0}"),
+        ])),
+        Arc::new(StringArray::from(vec![Some("{\"trace\":\"a1b2\"}"), Some("{\"trace\":\"c3d4\"}"), None, None, None, Some("{\"trace\":\"e5f6\"}")])),
+    ];
+    RecordBatch::try_new(Arc::new(schema), columns).expect("a valid batch")
+}
+
+/// The messages of a topic in a grid, with the filter and the start position boxes of its tab.
+fn sweep_v024_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_kafka(c);
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "MkU3OEVBNTcwNTJENDM2Qg".into();
+            target.schema = Some("topics".into());
+            target.collection = "orders".into();
+            target.title = "orders".into();
+            target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
+            target.sql = "CONSUME orders".into();
+            target.table_where = "order-88".into();
+            target.applied_where = "order-88".into();
+            target.table_order_by = "PARTITION 0 FROM OLDEST".into();
+            target.applied_order_by = "PARTITION 0 FROM OLDEST".into();
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_kafka_batch())]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// A command in the editor and its result: the same messages from a hand-written `CONSUME`.
+fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
+    sweep_make_kafka(c);
+    let text = "CONSUME orders FROM OFFSET 10477 PARTITION 1 FILTER 'order'";
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "MkU3OEVBNTcwNTJENDM2Qg".into();
+            target.sql = text.into();
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_kafka_batch())]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    let editor = sweep_v018_query_editor(c)?;
+    c.with_app(|_, window, cx| editor.update(cx, |state, cx| state.set_value(text, window, cx)));
     c.settle();
     let name = c.name.clone();
     c.shot(&name, c.handle)

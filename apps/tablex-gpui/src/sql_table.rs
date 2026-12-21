@@ -53,6 +53,10 @@ pub struct SqlDialect {
     /// `field [ASC|DESC]` terms, and a table tab runs a `GET <index>/_search` request that carries them (which returns the `_id` of each
     /// document, the key an edit addresses; the SQL of both servers cannot select it). Set by a connection's own kind, like `cql`.
     pub search: bool,
+    /// Kafka: the WHERE box takes the text a message must hold (its key or value) and the ORDER BY box where to start reading
+    /// (`FROM OLDEST`, `PARTITION 2 FROM OFFSET 100`, ...), and the table tab of a topic runs a `CONSUME` command with them; a consumer
+    /// group's runs `LAG` and a broker's `SHOW CONFIGS BROKER`. Set by a connection's own kind, like `search`.
+    pub kafka: bool,
 }
 
 impl SqlDialect {
@@ -65,6 +69,7 @@ impl SqlDialect {
         bracket_identifiers: false,
         cql: false,
         search: false,
+        kafka: false,
     };
     pub const SQLITE: Self = Self {
         identifier_quote: '"',
@@ -75,6 +80,7 @@ impl SqlDialect {
         bracket_identifiers: true,
         cql: false,
         search: false,
+        kafka: false,
     };
     pub const MYSQL: Self = Self {
         identifier_quote: '`',
@@ -85,6 +91,7 @@ impl SqlDialect {
         bracket_identifiers: false,
         cql: false,
         search: false,
+        kafka: false,
     };
     /// What the SQL Server driver advertises: `"…"` and `[…]` both name things (the session sets
     /// `QUOTED_IDENTIFIER ON`), a backslash is an ordinary character. Statements the app writes for it
@@ -98,6 +105,7 @@ impl SqlDialect {
         bracket_identifiers: true,
         cql: false,
         search: false,
+        kafka: false,
     };
     /// What the Oracle driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes any operand.
     pub const ORACLE: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
@@ -113,6 +121,8 @@ impl SqlDialect {
     pub const CASSANDRA: Self = Self { like_requires_text_cast: false, cql: true, ..Self::POSTGRES };
     /// What the Elasticsearch driver advertises: `"…"` names, no schemas, `LIKE` takes text only; the fragments of a table tab are not SQL.
     pub const ELASTICSEARCH: Self = Self { search: true, ..Self::POSTGRES };
+    /// What the Kafka driver advertises: `"…"` names, three schemas (topics, groups, brokers); the fragments of a table tab are not SQL.
+    pub const KAFKA: Self = Self { search: true, kafka: true, ..Self::POSTGRES };
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -129,6 +139,7 @@ impl SqlDialect {
             ConnectionKind::Trino => Self::TRINO,
             ConnectionKind::Cassandra => Self::CASSANDRA,
             ConnectionKind::Elasticsearch => Self::ELASTICSEARCH,
+            ConnectionKind::Kafka => Self::KAFKA,
             _ => Self::POSTGRES,
         }
     }
@@ -154,6 +165,7 @@ impl SqlDialect {
             bracket_identifiers: info.bracket_identifiers,
             cql: false,
             search: false,
+            kafka: false,
         }
     }
 
@@ -497,7 +509,7 @@ pub fn normalized_fragments(where_clause: &str, order_by: &str) -> (String, Stri
 /// What is wrong with the text of the WHERE box, as far as can be told without a server: a leading
 /// `WHERE` is not part of it (see [`validate_fragment`]). `None` when it is fine, empty included.
 pub fn where_error(dialect: SqlDialect, text: &str) -> Option<String> {
-    if dialect.search {
+    if dialect.search || dialect.kafka {
         // A Lucene query string: the server reads it, and says what is wrong with it.
         return None;
     }
@@ -506,6 +518,9 @@ pub fn where_error(dialect: SqlDialect, text: &str) -> Option<String> {
 
 /// [`where_error`] for the text of the ORDER BY box.
 pub fn order_by_error(dialect: SqlDialect, text: &str) -> Option<String> {
+    if dialect.kafka {
+        return kafka_position(text).err();
+    }
     if dialect.search {
         return search_sort(strip_order_by(text)).err();
     }
@@ -554,6 +569,10 @@ pub fn build_table_sql(
     if table.is_empty() {
         return Err("No table selected".into());
     }
+    if dialect.kafka {
+        // The boxes are a text to look for and a position, not SQL fragments: no keyword is stripped from them.
+        return kafka_statement(schema, table, where_clause.trim(), order_by.trim());
+    }
     if dialect.search {
         let (where_clause, order_by) = normalized_fragments(where_clause, order_by);
         return search_request(table, &where_clause, &order_by);
@@ -572,6 +591,50 @@ pub fn build_table_sql(
         sql.push_str(order_by);
     }
     Ok(sql)
+}
+
+/// The schemas of a Kafka cluster as the driver's navigator names them.
+pub const KAFKA_GROUPS: &str = "groups";
+pub const KAFKA_BROKERS: &str = "brokers";
+
+/// What the ORDER BY box of a topic's table tab says: where the messages are read from, as the words of a `CONSUME` command
+/// (`PARTITION 2`, `FROM OLDEST`, `FROM OFFSET 100`, `FROM TIMESTAMP '2026-12-01 10:00'`). `Ok` when the command parses.
+pub fn kafka_position(position: &str) -> Result<(), String> {
+    if position.trim().is_empty() {
+        return Ok(());
+    }
+    match engine_driver_kit::kafka::parse(&format!("CONSUME t {position}")) {
+        Ok(engine_driver_kit::kafka::Command::Consume(_)) => Ok(()),
+        Ok(_) => Err("expected PARTITION <n> and FROM NEWEST | OLDEST | OFFSET <n> | TIMESTAMP <time>".into()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The command a table tab of Kafka runs: the messages of a topic (`CONSUME`, with the position of the ORDER BY box and the text of
+/// the WHERE box), the lag of a consumer group (`LAG`) or the configuration of a broker (`SHOW CONFIGS BROKER`), by the schema the table
+/// is in.
+pub fn kafka_statement(schema: Option<&str>, table: &str, filter: &str, position: &str) -> Result<String, String> {
+    use engine_driver_kit::kafka::{quote_name, quote_text};
+    match schema {
+        Some(KAFKA_GROUPS) => Ok(format!("LAG {}", quote_name(table))),
+        Some(KAFKA_BROKERS) => table
+            .parse::<i32>()
+            .map(|id| format!("SHOW CONFIGS BROKER {id}"))
+            .map_err(|_| format!("`{table}` is not a broker id")),
+        _ => {
+            kafka_position(position)?;
+            let mut text = format!("CONSUME {}", quote_name(table));
+            if !position.trim().is_empty() {
+                text.push(' ');
+                text.push_str(position.trim());
+            }
+            if !filter.trim().is_empty() {
+                text.push_str(" FILTER ");
+                text.push_str(&quote_text(filter.trim()));
+            }
+            Ok(text)
+        }
+    }
 }
 
 /// The sort terms of an ORDER BY box of an Elasticsearch or OpenSearch table tab: `field [ASC|DESC]`, a name between `"…"` or `` `…` ``
@@ -1322,6 +1385,33 @@ mod tests {
         };
         assert!(sql(true).starts_with("\"n\"::text LIKE"), "{}", sql(true));
         assert!(sql(false).starts_with("\"n\" LIKE"), "{}", sql(false));
+    }
+
+    #[test]
+    fn a_table_tab_of_kafka_runs_the_command_of_its_schema_with_its_filter_and_position() {
+        let kafka = SqlDialect::KAFKA;
+        assert_eq!(build_table_sql(kafka, Some("topics"), "orders", "", "").unwrap(), "CONSUME orders");
+        // The boxes are a text to look for and a position, not SQL: nothing is stripped or quoted as a name, a quote is doubled.
+        assert_eq!(
+            build_table_sql(kafka, Some("topics"), "my topic", "it's", "PARTITION 1 FROM OFFSET 40").unwrap(),
+            "CONSUME \"my topic\" PARTITION 1 FROM OFFSET 40 FILTER 'it''s'"
+        );
+        // What it builds is what the driver reads back.
+        let built = build_table_sql(kafka, Some("topics"), "t.1", "x", "FROM OLDEST").unwrap();
+        let engine_driver_kit::kafka::Command::Consume(consume) = engine_driver_kit::kafka::parse(&built).unwrap() else { panic!("{built}") };
+        assert_eq!((consume.topic.as_str(), consume.filter.as_deref(), &consume.start), ("t.1", Some("x"), &engine_driver_kit::kafka::Start::Oldest));
+        assert_eq!(build_table_sql(kafka, Some("groups"), "billing", "ignored", "").unwrap(), "LAG billing");
+        assert_eq!(build_table_sql(kafka, Some("brokers"), "2", "", "").unwrap(), "SHOW CONFIGS BROKER 2");
+        assert!(build_table_sql(kafka, Some("brokers"), "x", "", "").is_err());
+        // The position is checked while it is typed.
+        assert_eq!(where_error(kafka, "anything ; goes"), None);
+        assert_eq!(order_by_error(kafka, "PARTITION 2 FROM TIMESTAMP '2026-12-01 10:00'"), None);
+        assert_eq!(order_by_error(kafka, ""), None);
+        for wrong in ["FROM LATER", "created DESC", "PARTITION", "FROM OFFSET -1", "FILTER 'x'; DELETE TOPIC t"] {
+            assert!(order_by_error(kafka, wrong).is_some(), "{wrong}");
+        }
+        assert!(build_table_sql(kafka, Some("topics"), "t", "", "FROM LATER").is_err());
+        assert_eq!(SqlDialect::for_kind(ConnectionKind::Kafka), kafka);
     }
 
     #[test]

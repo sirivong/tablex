@@ -57,7 +57,7 @@ pub(super) fn is_pure_read(sql: &str, lex: &SqlLexOptions) -> bool {
 /// has an explain dialect, CQL, which has none, and Elasticsearch and OpenSearch, whose editor also takes console requests
 /// (`PUT idx`, `DELETE idx`: [`crate::ddl_refresh::search_ddl_targets`] says what they change in the navigator).
 pub(super) fn speaks_sql(kind: ConnectionKind) -> bool {
-    explain_dialect(kind).is_some() || matches!(kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch)
+    explain_dialect(kind).is_some() || matches!(kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka)
 }
 
 /// The explain dialect of a connection kind; `None` for MongoDB, Redis and SQL Server. It also says the connection speaks SQL
@@ -82,7 +82,8 @@ pub(super) fn explain_dialect(kind: ConnectionKind) -> Option<ExplainDialect> {
         // SHOWPLAN_XML is not parsed into a plan tree yet: no Explain for SQL Server.
         // N/A: Elasticsearch and OpenSearch have no plan to draw: `_sql/translate` answers the Query DSL the SQL becomes, and a search's `profile`
         // is a timing tree of Lucene queries, neither of which is a plan of tables and joins.
-        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
+        // N/A: a Kafka command reads or changes a topic, a group or a broker: it has no plan.
+        ConnectionKind::Mssql | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Mongodb | ConnectionKind::Redis => None,
     }
 }
 

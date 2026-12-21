@@ -28,6 +28,30 @@ grid:
     en: "created DESC (a keyword, number or date field)"
     vi: "created DESC (trường keyword, số hoặc ngày)"
     zh-CN: "created DESC（keyword、数字或日期字段）"
+  kafka_filter_label:
+    en: "FILTER"
+    vi: "LỌC"
+    zh-CN: "过滤"
+  kafka_filter_title:
+    en: "Message Filter"
+    vi: "Bộ lọc tin nhắn"
+    zh-CN: "消息过滤"
+  kafka_filter_hint:
+    en: "text in the key or value: order-42"
+    vi: "văn bản trong key hoặc value: order-42"
+    zh-CN: "key 或 value 中的文本：order-42"
+  kafka_position_label:
+    en: "FROM"
+    vi: "TỪ"
+    zh-CN: "起点"
+  kafka_position_title:
+    en: "Start Position"
+    vi: "Vị trí bắt đầu"
+    zh-CN: "起始位置"
+  kafka_position_hint:
+    en: "newest (default) | FROM OLDEST | PARTITION 2 FROM OFFSET 100 | FROM TIMESTAMP '2026-12-01 10:00'"
+    vi: "mới nhất (mặc định) | FROM OLDEST | PARTITION 2 FROM OFFSET 100 | FROM TIMESTAMP '2026-12-01 10:00'"
+    zh-CN: "最新（默认）| FROM OLDEST | PARTITION 2 FROM OFFSET 100 | FROM TIMESTAMP '2026-12-01 10:00'"
   select_a_column:
     en: Select a column
     vi: Chọn một cột

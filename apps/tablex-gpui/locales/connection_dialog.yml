@@ -860,3 +860,27 @@ connection_dialog:
     en: List the indices whose name starts with a dot
     vi: Liệt kê các chỉ mục có tên bắt đầu bằng dấu chấm
     zh-CN: 列出名称以点开头的索引
+  kafka_hosts_hint:
+    en: "Bootstrap servers: one or more brokers separated by commas (broker1, broker2:9093). The port beside it is for the ones that name none. The cluster hands out the addresses of its brokers: through an SSH tunnel every bootstrap server is forwarded, and a broker that is not listed here cannot be reached."
+    vi: "Máy chủ bootstrap: một hoặc nhiều broker ngăn cách bằng dấu phẩy (broker1, broker2:9093). Cổng bên cạnh dành cho những máy chủ không ghi cổng. Cụm trả về địa chỉ các broker của nó: qua đường hầm SSH, mọi máy chủ bootstrap đều được chuyển tiếp, và broker không được liệt kê ở đây sẽ không truy cập được."
+    zh-CN: "引导服务器：一个或多个以逗号分隔的 broker（broker1, broker2:9093）。旁边的端口用于未写端口的主机。集群会返回其 broker 的地址：经 SSH 隧道时每个引导服务器都会被转发，未在此列出的 broker 无法访问。"
+  kafka_sasl:
+    en: Sign in
+    vi: Đăng nhập
+    zh-CN: 登录方式
+  kafka_client_cert:
+    en: Client certificate
+    vi: Chứng chỉ máy khách
+    zh-CN: 客户端证书
+  kafka_client_key:
+    en: Client key
+    vi: Khóa máy khách
+    zh-CN: 客户端密钥
+  kafka_internal_topics:
+    en: Internal topics
+    vi: Topic nội bộ
+    zh-CN: 内部主题
+  kafka_show_internal_label:
+    en: List __consumer_offsets and the other internal topics
+    vi: Liệt kê __consumer_offsets và các topic nội bộ khác
+    zh-CN: 列出 __consumer_offsets 等内部主题

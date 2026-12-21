@@ -279,7 +279,9 @@ pub(in crate::app) fn append_object_items(
 ) -> PopupMenu {
     let menu = append_object_actions(menu, root.clone(), id, after_entries, window, cx);
     // Elasticsearch and OpenSearch: requests in a new tab, for what the SQL DDL of the others does.
-    let (menu, _) = super::search::append_search_items(menu, root.clone(), id, after_entries, cx);
+    let (menu, after_entries) = super::search::append_search_items(menu, root.clone(), id, after_entries, cx);
+    // Kafka: commands in a new tab, for what the SQL DDL of the others does.
+    let (menu, _) = super::kafka::append_kafka_items(menu, root.clone(), id, after_entries, cx);
     // Last, so the entries above keep their places.
     super::super::results::diagram::named::append_diagram_items(menu, root, id, window, cx)
 }

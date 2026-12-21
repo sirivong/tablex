@@ -13,7 +13,7 @@ enum Cover {
     NotApplicable(&'static str),
 }
 
-const EVERY_KIND: [ConnectionKind; 15] = [
+const EVERY_KIND: [ConnectionKind; 16] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -26,6 +26,7 @@ const EVERY_KIND: [ConnectionKind; 15] = [
     ConnectionKind::Trino,
     ConnectionKind::Cassandra,
     ConnectionKind::Elasticsearch,
+    ConnectionKind::Kafka,
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
@@ -47,6 +48,7 @@ fn dashboard_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Trino => Cover::NotApplicable("a coordinator keeps a bounded history of queries and no counter that grows: no rate to chart (the Process List has the queries)"),
         ConnectionKind::Cassandra => Cover::NotApplicable("the counters are JMX and metrics-endpoint values of each node, not a CQL statement a connection can read"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads"),
+        ConnectionKind::Kafka => Cover::NotApplicable("a broker's counters are JMX metrics, which no request of the protocol reads"),
     }
 }
 
@@ -66,6 +68,7 @@ fn process_list_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Sqlite | ConnectionKind::Duckdb => Cover::NotApplicable("runs inside this app: no other session to list or end"),
         ConnectionKind::Cassandra => Cover::NotApplicable("no list of running statements that CQL reads on every version, and no statement that stops one"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the running tasks are nested JSON (`GET _tasks`), not rows of sessions, and a task is stopped by a request of its own"),
+        ConnectionKind::Kafka => Cover::NotApplicable("a cluster has no sessions of clients to list or end: the consumer groups are `SHOW GROUPS`"),
     }
 }
 

@@ -70,6 +70,8 @@ impl Family {
             ConnectionKind::Cassandra => None,
             // N/A: the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads.
             ConnectionKind::Elasticsearch => None,
+            // N/A: a broker's counters are JMX metrics, which no request of the protocol reads.
+            ConnectionKind::Kafka => None,
         }
     }
 

@@ -316,7 +316,7 @@ impl AppRoot {
             truncated: page.flags.truncated,
         };
         let grid = GridState::new(GridContentSource::Arrow(source.clone()));
-        let search = self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch);
+        let search = matches!(self.tab_connection_kind(tab_id), Some(ConnectionKind::Elasticsearch | ConnectionKind::Kafka));
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
             runtime.driver_page_id = None;
             // The driver decides whether another page exists. A search server can cut a reply at a limit of its own (OpenSearch's SQL

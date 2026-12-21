@@ -26,19 +26,23 @@ pub(in crate::app) enum SqlField {
 }
 
 impl SqlField {
-    fn label(self, search: bool) -> std::borrow::Cow<'static, str> {
-        match (self, search) {
-            (Self::Where, false) => "WHERE".into(),
-            (Self::OrderBy, false) => "ORDER BY".into(),
-            (Self::Where, true) => t!("grid.search_query_label"),
-            (Self::OrderBy, true) => t!("grid.search_sort_label"),
+    fn label(self, search: bool, kafka: bool) -> std::borrow::Cow<'static, str> {
+        match (self, search, kafka) {
+            (Self::Where, false, _) => "WHERE".into(),
+            (Self::OrderBy, false, _) => "ORDER BY".into(),
+            (Self::Where, true, true) => t!("grid.kafka_filter_label"),
+            (Self::OrderBy, true, true) => t!("grid.kafka_position_label"),
+            (Self::Where, true, false) => t!("grid.search_query_label"),
+            (Self::OrderBy, true, false) => t!("grid.search_sort_label"),
         }
     }
 
     /// What the empty box suggests. CQL sorts by a clustering column only, and only within one partition: the hint says so (the
     /// catalog marks key columns without telling the partition key from the clustering ones, so no column is named).
-    fn placeholder(self, cql: bool, search: bool) -> std::borrow::Cow<'static, str> {
+    fn placeholder(self, cql: bool, search: bool, kafka: bool) -> std::borrow::Cow<'static, str> {
         match self {
+            Self::Where if kafka => t!("grid.kafka_filter_hint"),
+            Self::OrderBy if kafka => t!("grid.kafka_position_hint"),
             Self::Where if search => t!("grid.search_query_hint"),
             Self::OrderBy if search => t!("grid.search_sort_hint"),
             Self::Where => "id > 10 AND status = 'active'".into(),
@@ -47,12 +51,14 @@ impl SqlField {
         }
     }
 
-    fn title(self, search: bool) -> std::borrow::Cow<'static, str> {
-        match (self, search) {
-            (Self::Where, false) => "WHERE Condition".into(),
-            (Self::OrderBy, false) => "ORDER BY Terms".into(),
-            (Self::Where, true) => t!("grid.search_query_title"),
-            (Self::OrderBy, true) => t!("grid.search_sort_title"),
+    fn title(self, search: bool, kafka: bool) -> std::borrow::Cow<'static, str> {
+        match (self, search, kafka) {
+            (Self::Where, false, _) => "WHERE Condition".into(),
+            (Self::OrderBy, false, _) => "ORDER BY Terms".into(),
+            (Self::Where, true, true) => t!("grid.kafka_filter_title"),
+            (Self::OrderBy, true, true) => t!("grid.kafka_position_title"),
+            (Self::Where, true, false) => t!("grid.search_query_title"),
+            (Self::OrderBy, true, false) => t!("grid.search_sort_title"),
         }
     }
 
@@ -168,7 +174,8 @@ impl AppRoot {
         match advertised {
             Some(info) => Some(SqlDialect {
                 cql: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Cassandra),
-                search: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Elasticsearch),
+                search: saved.is_some_and(|saved| matches!(saved.kind, crate::connections::ConnectionKind::Elasticsearch | crate::connections::ConnectionKind::Kafka)),
+                kafka: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Kafka),
                 ..SqlDialect::from_capabilities(info)
             }),
             None => saved.map(|saved| SqlDialect::for_kind(saved.kind)),
@@ -617,7 +624,10 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = editor.is_some();
-        let search = self.workspace.tab(tab_id).is_some_and(|tab| self.sql_table_dialect(tab).search);
+        let (search, kafka) = self.workspace.tab(tab_id).map_or((false, false), |tab| {
+            let dialect = self.sql_table_dialect(tab);
+            (dialect.search, dialect.kafka)
+        });
         // Enter still goes to the submit while the text is wrong: it says so in the bar.
         let can_run = self.sql_table_can_run(tab_id);
         let execute_tip = match run_block {
@@ -689,7 +699,7 @@ impl AppRoot {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(13.0)).child(field.title(search)))
+                        .child(div().text_size(px(13.0)).child(field.title(search, kafka)))
                         .child(close),
                 )
                 .child(div().h(px(1.0)).w_full().bg(theme::border()))
@@ -861,9 +871,9 @@ impl AppRoot {
             .items_center()
             .child(preview);
 
-        let (cql, search) = {
+        let (cql, search, kafka) = {
             let dialect = self.sql_table_dialect(&tab);
-            (dialect.cql, dialect.search)
+            (dialect.cql, dialect.search, dialect.kafka)
         };
         let run_block_ref = run_block.as_ref();
         let mut field_element = |field: SqlField,
@@ -935,7 +945,7 @@ impl AppRoot {
                             SqlField::Where => theme::accent(),
                             SqlField::OrderBy => theme::warning(),
                         })
-                        .child(field.label(search)),
+                        .child(field.label(search, kafka)),
                 )
                 .child(
                     div()
@@ -960,7 +970,7 @@ impl AppRoot {
                                 cx,
                             )
                             .child(inline_editor(&input, expanded, cx))
-                            .children(empty_hint(&input, field.placeholder(cql, search), field.hint_selector(), cx)),
+                            .children(empty_hint(&input, field.placeholder(cql, search, kafka), field.hint_selector(), cx)),
                         )
                         .when(mark.is_some(), |this| {
                             this.child(
@@ -1132,16 +1142,16 @@ mod placeholder_tests {
     #[test]
     fn the_boxes_of_a_search_table_are_named_from_the_locale_files_and_the_sql_ones_by_their_keywords() {
         let texts = |a: std::borrow::Cow<'static, str>, b: std::borrow::Cow<'static, str>| (a.into_owned(), b.into_owned());
-        assert_eq!(texts(SqlField::Where.label(true), SqlField::OrderBy.label(true)), ("QUERY".to_owned(), "SORT".to_owned()));
-        assert_eq!(texts(SqlField::Where.title(true), SqlField::OrderBy.title(true)), ("Query String".to_owned(), "Sort Terms".to_owned()));
-        assert_eq!(texts(SqlField::Where.label(false), SqlField::OrderBy.title(false)), ("WHERE".to_owned(), "ORDER BY Terms".to_owned()));
+        assert_eq!(texts(SqlField::Where.label(true, false), SqlField::OrderBy.label(true, false)), ("QUERY".to_owned(), "SORT".to_owned()));
+        assert_eq!(texts(SqlField::Where.title(true, false), SqlField::OrderBy.title(true, false)), ("Query String".to_owned(), "Sort Terms".to_owned()));
+        assert_eq!(texts(SqlField::Where.label(false, false), SqlField::OrderBy.title(false, false)), ("WHERE".to_owned(), "ORDER BY Terms".to_owned()));
     }
 
     #[test]
     fn the_order_by_box_of_a_cql_table_says_the_partition_key_must_be_fixed() {
-        let cql = SqlField::OrderBy.placeholder(true, false);
+        let cql = SqlField::OrderBy.placeholder(true, false, false);
         assert!(cql.contains("clustering") && cql.contains("partition key") && cql.contains("WHERE"), "{cql}");
-        assert_eq!(SqlField::OrderBy.placeholder(false, false), "created DESC");
-        assert_eq!(SqlField::Where.placeholder(true, false), SqlField::Where.placeholder(false, false));
+        assert_eq!(SqlField::OrderBy.placeholder(false, false, false), "created DESC");
+        assert_eq!(SqlField::Where.placeholder(true, false, false), SqlField::Where.placeholder(false, false, false));
     }
 }

@@ -268,6 +268,10 @@ impl AppRoot {
     }
 
     pub(super) fn read_only_edit_message(&self, tab_id: u64) -> Option<String> {
+        // A message of a topic is appended and read, never changed in place: a new one is produced from the topic's menu.
+        if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Kafka) {
+            return Some(t!("app_text.kafka_messages_are_not_edited").into_owned());
+        }
         self.read_only_message(tab_id, tstatic!("app_text.editing_is"))
     }
 

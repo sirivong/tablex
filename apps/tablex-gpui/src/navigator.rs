@@ -256,6 +256,8 @@ impl ObjectGroup {
             Some(ConnectionKind::Trino) => &[Tables, Views, MaterializedViews],
             // A keyspace holds tables, materialized views, user-defined types and functions (the aggregates are listed with them); no plain views.
             Some(ConnectionKind::Cassandra) => &[Tables, MaterializedViews, Types, Functions],
+            // The topics, the consumer groups and the brokers are the tables of three schemas: no views, no routines.
+            Some(ConnectionKind::Kafka) => &[Tables],
             // DuckDB's navigator lists tables and views; it has no triggers or routines to browse.
             _ => &[Tables, Views],
         }
@@ -325,7 +327,8 @@ impl TableFolder {
                 | ConnectionKind::Firebird
                 | ConnectionKind::Trino
                 | ConnectionKind::Cassandra
-                | ConnectionKind::Elasticsearch,
+                | ConnectionKind::Elasticsearch
+                | ConnectionKind::Kafka,
             ) => &[Columns],
             _ => &[],
         }
@@ -2849,11 +2852,12 @@ pub fn driver_title(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
+        ConnectionKind::Kafka => "Apache Kafka",
     }
 }
 
 /// The order of the database-type sections.
-const DRIVER_SECTIONS: [ConnectionKind; 15] = [
+const DRIVER_SECTIONS: [ConnectionKind; 16] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -2869,6 +2873,7 @@ const DRIVER_SECTIONS: [ConnectionKind; 15] = [
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
     ConnectionKind::Elasticsearch,
+    ConnectionKind::Kafka,
 ];
 
 pub fn quote_identifier(value: &str) -> String {

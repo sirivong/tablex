@@ -73,7 +73,7 @@ impl Engine {
             ConnectionKind::Trino => Self::Trino,
             // N/A: CQL has no join, no `GROUP BY` over a table, no `OR` and no `OFFSET`: a `SELECT` of one table is the Generate SQL one.
             // Nor has Elasticsearch's SQL a join: a search is a request, not a built query.
-            ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => return None,
+            ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => return None,
         })
     }
 

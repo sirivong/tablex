@@ -566,7 +566,8 @@ fn qp_object_card(kind: ConnectionKind) -> QpObjectCard {
         | ConnectionKind::Firebird
         | ConnectionKind::Trino
         | ConnectionKind::Cassandra
-        | ConnectionKind::Elasticsearch => QpObjectCard::Columns,
+        | ConnectionKind::Elasticsearch
+        | ConnectionKind::Kafka => QpObjectCard::Columns,
         ConnectionKind::Mongodb => QpObjectCard::Collection,
         ConnectionKind::Redis => QpObjectCard::Key,
     }

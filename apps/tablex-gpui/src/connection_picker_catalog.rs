@@ -154,7 +154,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 51] = [
+const CATALOG: [PickerEntry; 52] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -478,6 +478,13 @@ const CATALOG: [PickerEntry; 51] = [
         monogram: "OS",
     },
     PickerEntry {
+        id: "kafka",
+        label: "Apache Kafka",
+        category: PickerCategory::MessageQueues,
+        kind: Some(ConnectionKind::Kafka),
+        monogram: "KA",
+    },
+    PickerEntry {
         id: "ferretdb",
         label: "FerretDB",
         category: PickerCategory::DocsCacheSearch,
@@ -673,6 +680,7 @@ mod tests {
             ("scylladb", PickerCategory::DocsCacheSearch),
             ("cassandra", PickerCategory::DocsCacheSearch),
             ("elasticsearch", PickerCategory::DocsCacheSearch),
+            ("kafka", PickerCategory::MessageQueues),
             ("opensearch", PickerCategory::DocsCacheSearch),
         ] {
             assert!(entries(category).any(|entry| entry.id == id), "{id} in {category:?}");

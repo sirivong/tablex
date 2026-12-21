@@ -77,6 +77,7 @@ pub fn manual_unavailable(kind: ConnectionKind, read_only: bool, in_memory: bool
         ConnectionKind::Trino => Some("Trino tabs run each statement on its own; a connector decides what a transaction can hold, so start one in the script with START TRANSACTION and end it with COMMIT or ROLLBACK."),
         ConnectionKind::Cassandra => Some("CQL has no transactions: a BATCH is its only grouping, and it is not rolled back; each statement of a tab runs on its own."),
         ConnectionKind::Elasticsearch => Some("Elasticsearch and OpenSearch have no transactions: each request is one atomic call, and each statement of a tab runs on its own."),
+        ConnectionKind::Kafka => Some("Kafka has no transactions here: each command of a tab runs on its own."),
         ConnectionKind::Redis => Some("Redis commands run one at a time; there is no commit mode."),
         ConnectionKind::Mongodb => Some("MongoDB tabs do not use SQL transactions."),
         _ if read_only => Some(

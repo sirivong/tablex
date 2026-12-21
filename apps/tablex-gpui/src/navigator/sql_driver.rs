@@ -39,6 +39,7 @@ pub fn is_sql_kind(kind: ConnectionKind) -> bool {
             | ConnectionKind::Trino
             | ConnectionKind::Cassandra
             | ConnectionKind::Elasticsearch
+            | ConnectionKind::Kafka
     )
 }
 

@@ -57,7 +57,7 @@ impl AppRoot {
     pub(in crate::app) fn sql_describe_supported(&self, connection: &str) -> bool {
         let Some(saved) = self.saved_connections.iter().find(|saved| saved.matches_id(connection)) else { return false };
         // Elasticsearch and OpenSearch have no SQL DDL, but `describe_object` answers for their indices: Quick Preview and the Data Dictionary stay.
-        (crate::sql_ddl::dialect_for(saved.kind).is_some() || saved.kind == ConnectionKind::Elasticsearch)
+        (crate::sql_ddl::dialect_for(saved.kind).is_some() || matches!(saved.kind, ConnectionKind::Elasticsearch | ConnectionKind::Kafka))
             && self.driver_capabilities(connection, saved.kind.driver_id()).is_none_or(|capabilities| capabilities.has(engine_driver_api::Capability::MetadataTableProperties))
     }
 
@@ -67,7 +67,7 @@ impl AppRoot {
         // change a column's type, rename a column that is not a key or change a table's key, so a comparison would show differences that
         // cannot be applied, and it has no join, no `OR`, no `LIKE` over a column without an index and no aggregate over groups. Quick
         // Preview and the Data Dictionary only describe tables, and stay.
-        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| !matches!(saved.kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch))
+        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| !matches!(saved.kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka))
             && self.sql_describe_supported(connection)
     }
 

@@ -1,4 +1,4 @@
-use crate::connection_form::{CassandraConsistency, CassandraVerify, ConnectionFormState, FirebirdWireCrypt, RedisMode};
+use crate::connection_form::{CassandraConsistency, CassandraVerify, ConnectionFormState, FirebirdWireCrypt, KafkaSasl, RedisMode};
 use crate::connection_tls::{TlsFamily, TlsMode, TlsSettings};
 use crate::connections::ConnectionKind;
 use crate::agent_access::{agent_select, AgentChoice};
@@ -98,7 +98,7 @@ impl ConfigTab {
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
         if kind.is_file_database() {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
-        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch) {
+        } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
             // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
             // these drivers reads a mode or a client certificate.
             vec![Self::Connection, Self::Tunnel, Self::Advanced, Self::Overrides]
@@ -190,6 +190,13 @@ pub struct ConnectionDialogInputs {
     pub search_api_key: Rc<Cell<bool>>,
     pub search_skip_verify: Rc<Cell<bool>>,
     pub search_system_indices: Rc<Cell<bool>>,
+    /// Kafka: the SASL mechanism (and its `Select`), the files of a client certificate and whether the internal topics are listed.
+    /// TLS is `secure`, how far it is checked `cassandra_verify`, the CA file `ca_cert`, the request timeout `cassandra_request_timeout`.
+    pub kafka_sasl: Rc<Cell<KafkaSasl>>,
+    kafka_sasl_select: Entity<SelectState<Vec<gpui::SharedString>>>,
+    kafka_client_cert: Entity<InputState>,
+    kafka_client_key: Entity<InputState>,
+    pub kafka_show_internal: Rc<Cell<bool>>,
     /// DuckDB: open the file read-only (`?mode=ro`).
     pub read_only: Rc<Cell<bool>>,
     /// The TLS/SSL tab (PostgreSQL, MySQL / MariaDB, MongoDB).
@@ -557,6 +564,16 @@ impl ConnectionDialogInputs {
                 cx,
             )
         });
+        let kafka_sasl_select = cx.new(|cx| {
+            SelectState::new(
+                KafkaSasl::ALL.iter().map(|mode| gpui::SharedString::from(mode.label())).collect::<Vec<_>>(),
+                Some(gpui_component::IndexPath::default().row(KafkaSasl::ALL.iter().position(|mode| *mode == form.kafka_sasl).unwrap_or(0))),
+                window,
+                cx,
+            )
+        });
+        let kafka_client_cert = redis_input(window, cx, &form.kafka_client_cert, t!("connection_dialog.optional_pem_file").into_owned(), false);
+        let kafka_client_key = redis_input(window, cx, &form.kafka_client_key, t!("connection_dialog.optional_pem_file").into_owned(), false);
         let cassandra_datacenter = redis_input(window, cx, &form.cassandra_datacenter, t!("connection_dialog.cassandra_datacenter_placeholder").into_owned(), false);
         let cassandra_request_timeout = redis_input(window, cx, &form.cassandra_request_timeout, t!("connection_dialog.cassandra_request_timeout_placeholder").into_owned(), false);
         let mut this = Self {
@@ -569,6 +586,11 @@ impl ConnectionDialogInputs {
             search_api_key: Rc::new(Cell::new(form.search_api_key)),
             search_skip_verify: Rc::new(Cell::new(form.search_skip_verify)),
             search_system_indices: Rc::new(Cell::new(form.search_system_indices)),
+            kafka_sasl: Rc::new(Cell::new(form.kafka_sasl)),
+            kafka_sasl_select,
+            kafka_client_cert,
+            kafka_client_key,
+            kafka_show_internal: Rc::new(Cell::new(form.kafka_show_internal)),
             firebird_wire_crypt: Rc::new(Cell::new(form.firebird_wire_crypt)),
             firebird_wire_crypt_select,
             firebird_charset,
@@ -918,6 +940,10 @@ impl ConnectionDialogInputs {
         form.search_api_key = self.search_api_key.get();
         form.search_skip_verify = self.search_skip_verify.get();
         form.search_system_indices = self.search_system_indices.get();
+        form.kafka_sasl = self.kafka_sasl.get();
+        form.kafka_client_cert = self.kafka_client_cert.read(cx).value().trim().to_string();
+        form.kafka_client_key = self.kafka_client_key.read(cx).value().trim().to_string();
+        form.kafka_show_internal = self.kafka_show_internal.get();
         form.read_only = self.read_only.get();
         form.tls = self.tls.read(cx);
         form.color_hex = self.color.borrow().clone();
@@ -1114,6 +1140,12 @@ impl ConnectionDialogInputs {
                 "9042",
                 "host1, host2",
             ),
+            ConnectionKind::Kafka => (
+                "kafka://user:password@broker1:9092,broker2:9092/?sasl=scram-sha-256&tls=true",
+                t!("connection_dialog.optional"),
+                "9092",
+                "broker1, broker2",
+            ),
             ConnectionKind::Elasticsearch => (
                 "elasticsearch://user:password@host:9200/prefix?secure=true",
                 t!("connection_dialog.search_prefix_placeholder"),
@@ -1144,6 +1176,7 @@ impl ConnectionDialogInputs {
                 ConnectionKind::Clickhouse => "max_execution_time=30&async_insert=1",
                 ConnectionKind::Trino => "query_max_run_time=5m",
                 ConnectionKind::Cassandra => "page_size=500",
+                ConnectionKind::Kafka => "client_id=tablex",
                 ConnectionKind::Elasticsearch => "system_indices=true",
                 _ => "",
             }
@@ -1411,6 +1444,9 @@ impl ConnectionDialogInputs {
         if kind == ConnectionKind::Cassandra {
             fields = fields.child(self.cassandra_rows());
         }
+        if kind == ConnectionKind::Kafka {
+            fields = fields.child(self.kafka_rows());
+        }
         if kind == ConnectionKind::Redis {
             fields = fields.child(self.redis_tls_rows());
         }
@@ -1423,7 +1459,9 @@ impl ConnectionDialogInputs {
             ));
         }
         fields = fields.child(self.password_rows());
-        fields = fields.child(config_row(
+        let database_row = kind != ConnectionKind::Kafka;
+        if database_row {
+            fields = fields.child(config_row(
             match kind {
                 ConnectionKind::Trino => t!("connection_dialog.trino_catalog"),
                 ConnectionKind::Cassandra => t!("connection_dialog.cassandra_keyspace"),
@@ -1433,6 +1471,7 @@ impl ConnectionDialogInputs {
             "connection-config-database",
             Input::new(&self.database).appearance(true),
         ));
+        }
         if kind == ConnectionKind::Firebird {
             fields = fields.child(self.firebird_rows());
         }
@@ -1631,6 +1670,71 @@ impl ConnectionDialogInputs {
             Input::new(&self.cassandra_request_timeout).appearance(true),
         ))
         .into_any_element()
+    }
+
+    /// Kafka: how the connection signs in (the SASL mechanism: the user and password above are its credentials), TLS (a switch, how far
+    /// the certificate is checked, a CA file and the files of a client certificate), whether the internal topics are listed and the
+    /// request timeout. The host above is a list of bootstrap servers.
+    fn kafka_rows(&self) -> AnyElement {
+        let note = |selector: &'static str, text: String| {
+            div()
+                .debug_selector(move || selector.into())
+                .pl(px(LABEL_WIDTH + 12.0))
+                .text_size(px(11.0))
+                .text_color(theme::text_muted())
+                .child(text)
+        };
+        let tls = Checkbox::new("kafka-tls")
+            .label(ts!("connection_dialog.cassandra_use_tls"))
+            .checked(self.secure.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.secure.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        let internal = Checkbox::new("kafka-show-internal")
+            .label(ts!("connection_dialog.kafka_show_internal_label"))
+            .checked(self.kafka_show_internal.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.kafka_show_internal.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(note("connection-config-kafka-hosts-hint", t!("connection_dialog.kafka_hosts_hint").into_owned()))
+            .child(config_row(
+                t!("connection_dialog.kafka_sasl"),
+                "connection-config-kafka-sasl",
+                div().debug_selector(|| "connection-config-kafka-sasl-select".into()).w(px(220.0)).child(Select::new(&self.kafka_sasl_select)),
+            ))
+            .child(config_row(t!("connection_dialog.secure"), "connection-config-secure", tls));
+        if self.secure.get() {
+            rows = rows
+                .child(config_row(
+                    t!("connection_dialog.cassandra_tls_check"),
+                    "connection-config-kafka-tls-verify",
+                    div().debug_selector(|| "connection-config-kafka-tls-verify-select".into()).w(px(260.0)).child(Select::new(&self.cassandra_verify_select)),
+                ))
+                .child(config_row(t!("connection_dialog.ca_cert"), "connection-config-ca-cert", Input::new(&self.ca_cert).appearance(true)))
+                .child(config_row(t!("connection_dialog.kafka_client_cert"), "connection-config-kafka-client-cert", Input::new(&self.kafka_client_cert).appearance(true)))
+                .child(config_row(t!("connection_dialog.kafka_client_key"), "connection-config-kafka-client-key", Input::new(&self.kafka_client_key).appearance(true)));
+        }
+        rows.child(config_row(t!("connection_dialog.kafka_internal_topics"), "connection-config-kafka-internal", internal))
+            .child(config_row(
+                t!("connection_dialog.cassandra_request_timeout"),
+                "connection-config-kafka-request-timeout",
+                Input::new(&self.cassandra_request_timeout).appearance(true),
+            ))
+            .into_any_element()
     }
 
     /// Firebird: what the database field takes (a path of the server or an alias), the character set, the SQL role and the wire
@@ -2524,6 +2628,8 @@ impl ConnectionDialogInputs {
             &self.firebird_role,
             &self.cassandra_datacenter,
             &self.cassandra_request_timeout,
+            &self.kafka_client_cert,
+            &self.kafka_client_key,
         ] {
             let field_handler = handler.clone();
             subscriptions.push(cx.subscribe(input, move |_, event: &InputEvent, cx| {
@@ -2552,6 +2658,17 @@ impl ConnectionDialogInputs {
                 crypt.set(FirebirdWireCrypt::ALL[row.min(FirebirdWireCrypt::ALL.len() - 1)]);
                 cx.refresh_windows();
                 defer_sync(handle, &crypt_handler, cx, Self::sync_url_from_fields);
+            }
+        }));
+        // The Kafka SASL mechanism: the URL box says it.
+        let sasl = self.kafka_sasl.clone();
+        let sasl_handler = handler.clone();
+        subscriptions.push(cx.subscribe(&self.kafka_sasl_select, move |select, event: &SelectEvent<Vec<gpui::SharedString>>, cx| {
+            if matches!(event, SelectEvent::Confirm(Some(_))) {
+                let row = select.read(cx).selected_index(cx).map_or(0, |index| index.row);
+                sasl.set(KafkaSasl::ALL[row.min(KafkaSasl::ALL.len() - 1)]);
+                cx.refresh_windows();
+                defer_sync(handle, &sasl_handler, cx, Self::sync_url_from_fields);
             }
         }));
         // The Cassandra consistency level and TLS check: the URL box says them.
@@ -2706,6 +2823,25 @@ impl ConnectionDialogInputs {
         replace_input(&self.cassandra_request_timeout, &form.cassandra_request_timeout, window, cx);
     }
 
+    /// The Kafka options of a URL that was read: the SASL mechanism, the client certificate files, the TLS check and the request timeout.
+    fn set_kafka_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
+        if form.kind != ConnectionKind::Kafka {
+            return;
+        }
+        self.kafka_sasl.set(form.kafka_sasl);
+        let at = KafkaSasl::ALL.iter().position(|mode| *mode == form.kafka_sasl).unwrap_or(0);
+        self.kafka_sasl_select
+            .update(cx, |select, cx| select.set_selected_index(Some(gpui_component::IndexPath::default().row(at)), window, cx));
+        self.kafka_show_internal.set(form.kafka_show_internal);
+        self.cassandra_verify.set(form.cassandra_verify);
+        let at = CassandraVerify::ALL.iter().position(|mode| *mode == form.cassandra_verify).unwrap_or(0);
+        self.cassandra_verify_select
+            .update(cx, |select, cx| select.set_selected_index(Some(gpui_component::IndexPath::default().row(at)), window, cx));
+        replace_input(&self.kafka_client_cert, &form.kafka_client_cert, window, cx);
+        replace_input(&self.kafka_client_key, &form.kafka_client_key, window, cx);
+        replace_input(&self.cassandra_request_timeout, &form.cassandra_request_timeout, window, cx);
+    }
+
     /// The Firebird options of a URL that was read: the character set, the role and the wire encryption.
     fn set_firebird_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
         if form.kind != ConnectionKind::Firebird {
@@ -2757,6 +2893,10 @@ impl ConnectionDialogInputs {
             search_api_key: self.search_api_key.get(),
             search_skip_verify: self.search_skip_verify.get(),
             search_system_indices: self.search_system_indices.get(),
+            kafka_sasl: self.kafka_sasl.get(),
+            kafka_client_cert: self.kafka_client_cert.read(cx).value().trim().to_string(),
+            kafka_client_key: self.kafka_client_key.read(cx).value().trim().to_string(),
+            kafka_show_internal: self.kafka_show_internal.get(),
             tls: self.tls.read(cx),
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
@@ -2959,6 +3099,7 @@ impl ConnectionDialogInputs {
                 self.set_redis_mode(&form, window, cx);
                 self.set_firebird_options(&form, window, cx);
                 self.set_cassandra_options(&form, window, cx);
+                self.set_kafka_options(&form, window, cx);
                 self.search_api_key.set(form.search_api_key);
                 self.search_skip_verify.set(form.search_skip_verify);
                 self.search_system_indices.set(form.search_system_indices);
@@ -3968,6 +4109,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Trino => Some("icons/trino.svg"),
         ConnectionKind::Cassandra => Some("icons/cassandra.svg"),
         ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
+        ConnectionKind::Kafka => Some("icons/kafka.svg"),
     }
 }
 
@@ -4055,6 +4197,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Trino => PickerCategory::Analytics,
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
         ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => PickerCategory::DocsCacheSearch,
+        ConnectionKind::Kafka => PickerCategory::MessageQueues,
     }
 }
 
@@ -4096,6 +4239,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Trino => "Trino",
         ConnectionKind::Cassandra => "Cassandra",
         ConnectionKind::Elasticsearch => "Elasticsearch",
+        ConnectionKind::Kafka => "Apache Kafka",
     }
 }
 
@@ -4631,7 +4775,7 @@ mod tests {
             (PickerCategory::Analytics, true),
             (PickerCategory::GraphVector, false),
             (PickerCategory::TimeSeries, true),
-            (PickerCategory::MessageQueues, false),
+            (PickerCategory::MessageQueues, true),
             (PickerCategory::RegistryConfig, false),
         ] {
             assert_eq!(
@@ -6573,6 +6717,65 @@ mod tests {
         pick_redis_mode(cx, "up", 2);
         assert_eq!(inputs.redis_mode.get(), RedisMode::Standalone);
         assert_eq!(text_of(cx, &inputs.uri), "redis://app@cache-1.example.test:6379");
+    }
+
+    /// Opens the Sign in dropdown by a click and picks the entry `steps` below the selected one with the keyboard.
+    fn pick_kafka_sasl(cx: &mut gpui::VisualTestContext, steps: usize) {
+        let select = cx.debug_bounds("connection-config-kafka-sasl-select").expect("the Sign in select is drawn");
+        cx.simulate_click(select.center(), Default::default());
+        settle_dialog(cx);
+        cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(steps)));
+        settle_dialog(cx);
+    }
+
+    #[gpui::test]
+    fn the_kafka_dialog_signs_in_with_the_picked_mechanism_and_writes_the_bootstrap_url(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        let (cx, inputs) = open_form(cx, ConnectionFormState::new(ConnectionKind::Kafka));
+        let drawn = |cx: &mut gpui::VisualTestContext, selector: &'static str| cx.debug_bounds(selector).is_some();
+        type_in(cx, &inputs.host, "b1.example.test, b2.example.test:9093");
+        assert_eq!(inputs.kafka_sasl.get(), KafkaSasl::None);
+        assert!(drawn(cx, "connection-config-kafka-sasl-select") && !drawn(cx, "connection-config-database"));
+        assert_eq!(text_of(cx, &inputs.uri), "kafka://b1.example.test:9092,b2.example.test:9093");
+        // Without a mechanism a login is refused with what to do about it.
+        type_in(cx, &inputs.username, "ops");
+        type_in(cx, &inputs.password, "s3/cret");
+        let form = |cx: &mut gpui::VisualTestContext| cx.read(|app| inputs.read_form(app, ConnectionFormState::new(ConnectionKind::Kafka)));
+        assert_eq!(form(cx).validate().unwrap_err(), t!("connection_form.kafka_login_needs_sasl"));
+        // The dropdown lists None, PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512: three steps down is the last.
+        pick_kafka_sasl(cx, 3);
+        assert_eq!(inputs.kafka_sasl.get(), KafkaSasl::Scram512);
+        assert!(text_of(cx, &inputs.uri).contains("sasl=scram-sha-512"), "{}", text_of(cx, &inputs.uri));
+        assert!(!text_of(cx, &inputs.uri).contains("s3"), "the URL box never shows the password");
+        let ready = form(cx);
+        assert!(ready.validate().is_ok(), "{:?}", ready.validate());
+        assert_eq!(ready.persisted_uri().unwrap(), "kafka://ops@b1.example.test:9092,b2.example.test:9093/?sasl=scram-sha-512");
+        assert_eq!(ready.runtime_uri().unwrap(), "kafka://ops:s3%2Fcret@b1.example.test:9092,b2.example.test:9093/?sasl=scram-sha-512");
+        // Escape dismisses the dropdown and keeps the choice; back up to None.
+        let select = cx.debug_bounds("connection-config-kafka-sasl-select").expect("the select");
+        cx.simulate_click(select.center(), Default::default());
+        settle_dialog(cx);
+        cx.simulate_keystrokes("escape");
+        settle_dialog(cx);
+        assert_eq!(inputs.kafka_sasl.get(), KafkaSasl::Scram512);
+        // TLS shows its rows, and the files of a client certificate go together.
+        assert!(!drawn(cx, "connection-config-kafka-client-cert"));
+        let secure = cx.debug_bounds("connection-config-secure").expect("the TLS row");
+        cx.simulate_click(gpui::point(secure.origin.x + px(LABEL_WIDTH + 12.0 + 40.0), secure.origin.y + secure.size.height / 2.0), Default::default());
+        settle_dialog(cx);
+        assert!(inputs.secure.get() && drawn(cx, "connection-config-kafka-client-cert") && drawn(cx, "connection-config-kafka-client-key") && drawn(cx, "connection-config-ca-cert"));
+        type_in(cx, &inputs.kafka_client_cert, "/etc/ssl/client.pem");
+        assert_eq!(form(cx).validate().unwrap_err(), t!("connection_form.kafka_client_files_together"));
+        type_in(cx, &inputs.kafka_client_key, "/etc/ssl/client.key");
+        let uri = form(cx).persisted_uri().unwrap();
+        assert!(uri.contains("tls=true") && uri.contains("client_cert=%2Fetc%2Fssl%2Fclient.pem") && uri.contains("client_key=%2Fetc%2Fssl%2Fclient.key"), "{uri}");
+        // A URL typed in fills the fields back.
+        type_in(cx, &inputs.uri, "kafka://alice:pw@k1:9094/?sasl=plain&show_internal=true");
+        cx.update(|window, app| inputs.apply_uri_to_fields(window, app).unwrap());
+        settle_dialog(cx);
+        assert_eq!(inputs.kafka_sasl.get(), KafkaSasl::Plain);
+        assert!(inputs.kafka_show_internal.get() && !inputs.secure.get());
+        assert_eq!((text_of(cx, &inputs.host).as_str(), text_of(cx, &inputs.port).as_str(), text_of(cx, &inputs.username).as_str()), ("k1", "9094", "alice"));
     }
 
     #[gpui::test]

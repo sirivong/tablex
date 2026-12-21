@@ -130,6 +130,45 @@ impl CassandraConsistency {
     }
 }
 
+/// How a Kafka connection signs in. Saved as the `sasl` option of the URI (nothing for [`Self::None`]: the brokers take anyone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KafkaSasl {
+    #[default]
+    None,
+    Plain,
+    Scram256,
+    Scram512,
+}
+
+impl KafkaSasl {
+    pub const ALL: [Self; 4] = [Self::None, Self::Plain, Self::Scram256, Self::Scram512];
+
+    /// The value of the URI's `sasl` option (empty for [`Self::None`]).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Plain => "plain",
+            Self::Scram256 => "scram-sha-256",
+            Self::Scram512 => "scram-sha-512",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase().replace('_', "-");
+        Self::ALL.into_iter().find(|mode| !mode.as_str().is_empty() && mode.as_str() == name)
+    }
+
+    /// The mechanism as the brokers name it: a name, not a sentence (the empty choice says so in the language of the interface).
+    pub fn label(self) -> String {
+        match self {
+            Self::None => t!("connection_form.kafka_sasl_none").into_owned(),
+            Self::Plain => "PLAIN".into(),
+            Self::Scram256 => "SCRAM-SHA-256".into(),
+            Self::Scram512 => "SCRAM-SHA-512".into(),
+        }
+    }
+}
+
 /// How far a Cassandra connection checks the server's certificate. Saved as the `tls_verify` option of the URI (nothing for
 /// [`Self::Full`], the driver's default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,8 +208,11 @@ impl CassandraVerify {
     }
 }
 
-/// What a name must have escaped in the userinfo, the keyspace or an option value of a `cassandra://` URI: everything but the
-/// unreserved characters (the driver reads them with a percent-decoder and no more).
+/// The port of a Kafka broker.
+const KAFKA_PORT: &str = "9092";
+
+/// What a name must have escaped in the userinfo, the keyspace or an option value of a `cassandra://` or `kafka://` URI: everything
+/// but the unreserved characters (the drivers read them with a percent-decoder and no more).
 const CASSANDRA_ESCAPE: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
@@ -261,6 +303,13 @@ pub struct ConnectionFormState {
     pub search_api_key: bool,
     pub search_skip_verify: bool,
     pub search_system_indices: bool,
+    /// Kafka: how the connection signs in (`sasl=`; the user and password are the SASL credentials), the client certificate and key
+    /// of a mutual TLS connection, and whether the internal topics are listed. TLS is `secure`, how far it is checked
+    /// `cassandra_verify`, the CA file `ca_cert`, the request timeout `cassandra_request_timeout`.
+    pub kafka_sasl: KafkaSasl,
+    pub kafka_client_cert: String,
+    pub kafka_client_key: String,
+    pub kafka_show_internal: bool,
 }
 
 impl Default for ConnectionFormState {
@@ -307,6 +356,10 @@ impl Default for ConnectionFormState {
             search_api_key: false,
             search_skip_verify: false,
             search_system_indices: false,
+            kafka_sasl: KafkaSasl::default(),
+            kafka_client_cert: String::new(),
+            kafka_client_key: String::new(),
+            kafka_show_internal: false,
         }
     }
 }
@@ -449,12 +502,16 @@ impl ConnectionFormState {
         self.validate_firebird()?;
         self.validate_trino(&uri)?;
         self.validate_cassandra()?;
+        self.validate_kafka()?;
         self.validate_search(&uri)?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
         if self.kind == ConnectionKind::Cassandra && connections::has_unencoded_cassandra_password(&uri) {
             return Err(t!("connection_form.cassandra_password_encoding").into_owned());
+        }
+        if self.kind == ConnectionKind::Kafka && connections::has_unencoded_kafka_password(&uri) {
+            return Err(t!("connection_form.kafka_password_encoding").into_owned());
         }
         connections::validate_uri(self.kind, &uri)?;
         TlsSettings::reject_passphrase(&uri).map_err(|error| error.to_string())?;
@@ -594,6 +651,7 @@ impl ConnectionFormState {
             ConnectionKind::Trino => connections::DB_TYPE_TRINO.to_string(),
             ConnectionKind::Cassandra => connections::DB_TYPE_CASSANDRA.to_string(),
             ConnectionKind::Elasticsearch => connections::DB_TYPE_ELASTICSEARCH.to_string(),
+            ConnectionKind::Kafka => connections::DB_TYPE_KAFKA.to_string(),
         };
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
@@ -661,6 +719,10 @@ impl ConnectionFormState {
 
         if self.kind == ConnectionKind::Cassandra {
             self.parse_cassandra_uri();
+            return;
+        }
+        if self.kind == ConnectionKind::Kafka {
+            self.parse_kafka_uri();
             return;
         }
         let Ok(url) = url::Url::parse(&self.uri) else {
@@ -959,7 +1021,14 @@ impl ConnectionFormState {
 
     /// The contact points of the host field, each with its port (the field's, unless it names its own), or what is wrong with one.
     fn cassandra_entries(&self) -> Result<Vec<String>, String> {
+        self.cassandra_entries_on("")
+    }
+
+    /// [`Self::cassandra_entries`] for a kind whose servers have a port of their own: `default_port` when neither the field nor the
+    /// entry names one (`""`: none, the driver's own).
+    fn cassandra_entries_on(&self, default_port: &str) -> Result<Vec<String>, String> {
         let port = self.port.trim();
+        let port = if port.is_empty() { default_port } else { port };
         if !port.is_empty() && port.parse::<u16>().ok().filter(|port| *port != 0).is_none() {
             return Err(t!("connection_form.port_range").into_owned());
         }
@@ -1121,6 +1190,156 @@ impl ConnectionFormState {
         }
         if !self.secure && !self.ca_cert.trim().is_empty() {
             return Err(t!("connection_form.cassandra_ca_needs_tls").into_owned());
+        }
+        Ok(())
+    }
+
+    /// The URL of a Kafka form: `kafka://user:password@host1:9092,host2:9092/?sasl=...&tls=true&...`, written and read as text like a
+    /// Cassandra one (a list of bootstrap servers with ports is no URL to the `url` crate).
+    fn kafka_uri(&self) -> Result<String, String> {
+        let entries = self.cassandra_entries_on(KAFKA_PORT)?;
+        let mut uri = String::from("kafka://");
+        if !self.username.trim().is_empty() {
+            uri.push_str(&cassandra_escape(self.username.trim()));
+            if !self.password.is_empty() {
+                uri.push(':');
+                uri.push_str(&cassandra_escape(&self.password));
+            }
+            uri.push('@');
+        }
+        uri.push_str(&entries.join(","));
+        let mut options: Vec<String> = Vec::new();
+        if self.kafka_sasl != KafkaSasl::None {
+            options.push(format!("sasl={}", self.kafka_sasl.as_str()));
+        }
+        if self.secure {
+            options.push("tls=true".into());
+            if self.cassandra_verify != CassandraVerify::default() {
+                options.push(format!("tls_verify={}", self.cassandra_verify.as_str()));
+            }
+            for (key, value) in [("ca_cert", &self.ca_cert), ("client_cert", &self.kafka_client_cert), ("client_key", &self.kafka_client_key)] {
+                if !value.trim().is_empty() {
+                    options.push(format!("{key}={}", cassandra_escape(value.trim())));
+                }
+            }
+        }
+        if self.kafka_show_internal {
+            options.push("show_internal=true".into());
+        }
+        if let Some(seconds) = self.cassandra_request_timeout.trim().parse::<u32>().ok().filter(|seconds| *seconds > 0) {
+            options.push(format!("request_timeout={seconds}"));
+        }
+        if let Some(seconds) = self.connect_timeout.trim().parse::<u32>().ok().filter(|seconds| *seconds > 0) {
+            options.push(format!("connect_timeout={seconds}"));
+        }
+        let typed = self.uri_options.trim().trim_start_matches('?');
+        if !typed.is_empty() {
+            options.push(typed.to_owned());
+        }
+        if !options.is_empty() {
+            uri.push_str("/?");
+            uri.push_str(&options.join("&"));
+        }
+        Ok(uri)
+    }
+
+    /// Reads a `kafka://` URL into the fields. A list whose bootstrap servers name different ports has no field for them: the URL
+    /// stays as it is.
+    fn parse_kafka_uri(&mut self) {
+        let text = self.uri.trim().to_owned();
+        let Some(rest) = text.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("kafka://")).map(|_| &text[8..]) else {
+            return;
+        };
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, _path) = before_query.split_once('/').unwrap_or((before_query, ""));
+        let (userinfo, hosts) = authority.rsplit_once('@').map_or((None, authority), |(userinfo, hosts)| (Some(userinfo), hosts));
+        let mut ports: Vec<Option<&str>> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for entry in hosts.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+            let (name, port) = match entry.strip_prefix('[') {
+                Some(inner) => match inner.split_once("]:") {
+                    Some((name, port)) => (format!("[{name}]"), Some(port)),
+                    None => (entry.to_owned(), None),
+                },
+                None => match entry.split_once(':') {
+                    Some((name, port)) => (name.to_owned(), Some(port)),
+                    None => (entry.to_owned(), None),
+                },
+            };
+            names.push(name);
+            ports.push(port);
+        }
+        if names.is_empty() || ports.iter().any(|port| *port != ports[0]) {
+            return;
+        }
+        let (user, password) = match userinfo {
+            Some(userinfo) => match userinfo.split_once(':') {
+                Some((user, password)) => (decode_uri_component(user), Some(decode_uri_component(password))),
+                None => (decode_uri_component(userinfo), None),
+            },
+            None => (String::new(), None),
+        };
+        self.host = names.join(",");
+        self.port = ports[0].unwrap_or_default().to_owned();
+        self.username = user;
+        self.password = password.unwrap_or_default();
+        self.database.clear();
+        self.kafka_sasl = KafkaSasl::None;
+        self.kafka_client_cert.clear();
+        self.kafka_client_key.clear();
+        self.kafka_show_internal = false;
+        self.cassandra_verify = CassandraVerify::default();
+        self.cassandra_request_timeout.clear();
+        self.connect_timeout.clear();
+        self.secure = false;
+        self.ca_cert.clear();
+        let mut kept: Vec<&str> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = decode_uri_component(value);
+            match (key.to_ascii_lowercase().as_str(), value.as_str()) {
+                ("sasl", mechanism) if KafkaSasl::parse(mechanism).is_some() => self.kafka_sasl = KafkaSasl::parse(mechanism).unwrap_or_default(),
+                ("tls", flag) => self.secure = matches!(flag.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                ("tls_verify", mode) if CassandraVerify::parse(mode).is_some() => {
+                    self.cassandra_verify = CassandraVerify::parse(mode).unwrap_or_default();
+                }
+                ("ca_cert", _) => self.ca_cert = value,
+                ("client_cert", _) => self.kafka_client_cert = value,
+                ("client_key", _) => self.kafka_client_key = value,
+                ("show_internal", flag) => self.kafka_show_internal = matches!(flag.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                ("request_timeout", seconds) if seconds.parse::<u32>().is_ok() => self.cassandra_request_timeout = value,
+                ("connect_timeout", seconds) if seconds.parse::<u32>().is_ok() => self.connect_timeout = value,
+                _ => kept.push(pair),
+            }
+        }
+        self.uri_options = kept.join("&");
+        self.use_uri = false;
+    }
+
+    /// A Kafka form names its bootstrap servers rightly, signs in with a user and a password or with neither, and has TLS on for the
+    /// files of a certificate (the driver refuses them without).
+    fn validate_kafka(&self) -> Result<(), String> {
+        if self.kind != ConnectionKind::Kafka || self.use_uri || self.host.trim().is_empty() {
+            return Ok(());
+        }
+        self.cassandra_entries_on(KAFKA_PORT)?;
+        if !self.cassandra_request_timeout.trim().is_empty()
+            && self.cassandra_request_timeout.trim().parse::<u32>().ok().filter(|seconds| (1..=3600).contains(seconds)).is_none()
+        {
+            return Err(t!("connection_form.cassandra_request_timeout_range").into_owned());
+        }
+        if self.kafka_sasl != KafkaSasl::None && (self.username.trim().is_empty() || self.password.is_empty()) {
+            return Err(t!("connection_form.kafka_sasl_needs_login").into_owned());
+        }
+        if self.kafka_sasl == KafkaSasl::None && (!self.username.trim().is_empty() || !self.password.is_empty()) {
+            return Err(t!("connection_form.kafka_login_needs_sasl").into_owned());
+        }
+        if !self.secure && [&self.ca_cert, &self.kafka_client_cert, &self.kafka_client_key].iter().any(|file| !file.trim().is_empty()) {
+            return Err(t!("connection_form.kafka_files_need_tls").into_owned());
+        }
+        if self.kafka_client_cert.trim().is_empty() != self.kafka_client_key.trim().is_empty() {
+            return Err(t!("connection_form.kafka_client_files_together").into_owned());
         }
         Ok(())
     }
@@ -1297,6 +1516,9 @@ impl ConnectionFormState {
         if self.kind == ConnectionKind::Cassandra {
             return self.cassandra_uri();
         }
+        if self.kind == ConnectionKind::Kafka {
+            return self.kafka_uri();
+        }
         let scheme = match self.kind {
             ConnectionKind::Postgres => "postgresql",
             ConnectionKind::Redis if self.secure => "rediss",
@@ -1385,7 +1607,7 @@ impl ConnectionFormState {
     pub(crate) fn userinfo_password(&self) -> Option<String> {
         let uri = self.effective_uri().ok()?;
         // A list of contact points with ports is no URL to the `url` crate: the authority is read as text.
-        if matches!(self.kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra) {
+        if matches!(self.kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra | ConnectionKind::Kafka) {
             let authority_start = uri.find("://")? + 3;
             let authority_end = uri[authority_start..]
                 .find(['/', '?', '#'])
@@ -3049,6 +3271,71 @@ mod tests {
                 None => assert!(result.is_ok(), "{uri}: {result:?}"),
             }
         }
+    }
+
+    /// The Kafka form: a list of bootstrap servers with the form's port for the ones that name none, the SASL mechanism and its
+    /// credentials, TLS with its files, and what the driver refuses is said before the connection is saved.
+    #[test]
+    fn a_kafka_form_writes_and_reads_its_bootstrap_url_and_says_what_the_driver_refuses() {
+        let mut form = ConnectionFormState::new(ConnectionKind::Kafka);
+        form.host = "b1.example.com, b2.example.com:9093".into();
+        assert_eq!(form.generated_uri().unwrap(), "kafka://b1.example.com:9092,b2.example.com:9093");
+        assert!(form.validate().is_ok());
+        form.port = "19092".into();
+        form.username = "ops@x".into();
+        form.password = "p/w?".into();
+        assert_eq!(form.validate().unwrap_err(), t!("connection_form.kafka_login_needs_sasl"));
+        form.kafka_sasl = KafkaSasl::Scram256;
+        form.secure = true;
+        form.cassandra_verify = CassandraVerify::Ca;
+        form.ca_cert = "/etc/ca.pem".into();
+        form.kafka_client_cert = "/c.pem".into();
+        form.kafka_client_key = "/c.key".into();
+        form.kafka_show_internal = true;
+        form.cassandra_request_timeout = "20".into();
+        form.connect_timeout = "5".into();
+        let uri = form.generated_uri().unwrap();
+        assert_eq!(
+            uri,
+            "kafka://ops%40x:p%2Fw%3F@b1.example.com:19092,b2.example.com:9093/?sasl=scram-sha-256&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&client_cert=%2Fc.pem&client_key=%2Fc.key&show_internal=true&request_timeout=20&connect_timeout=5"
+        );
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        assert_eq!(form.persisted_uri().unwrap(), connections::sanitized_uri(&uri).unwrap());
+        assert!(!form.persisted_uri().unwrap().contains("p%2Fw"));
+        assert!(connections::validate_uri(ConnectionKind::Kafka, &uri).is_ok());
+        let runtime = form.runtime_uri().unwrap();
+        assert!(runtime.contains("p%2Fw%3F@"), "{runtime}");
+        assert_eq!(ConnectionKind::from_persisted("kafka"), Some(ConnectionKind::Kafka));
+        // Read back.
+        let mut same = ConnectionFormState::new(ConnectionKind::Kafka);
+        // Bootstrap servers on different ports have no single port field: that URL stays as it is.
+        same.uri = uri.clone();
+        same.parse_uri_fields();
+        assert!(same.host.is_empty(), "{}", same.host);
+        same.uri = uri.replace("b2.example.com:9093", "b2.example.com:19092");
+        same.parse_uri_fields();
+        assert_eq!((same.host.as_str(), same.port.as_str(), same.username.as_str(), same.password.as_str()), ("b1.example.com,b2.example.com", "19092", "ops@x", "p/w?"));
+        assert_eq!((same.kafka_sasl, same.secure, same.cassandra_verify, same.kafka_show_internal), (KafkaSasl::Scram256, true, CassandraVerify::Ca, true));
+        assert_eq!((same.ca_cert.as_str(), same.kafka_client_cert.as_str(), same.kafka_client_key.as_str(), same.cassandra_request_timeout.as_str()), ("/etc/ca.pem", "/c.pem", "/c.key", "20"));
+        // What is refused.
+        let mut bad = ConnectionFormState::new(ConnectionKind::Kafka);
+        bad.host = "b1".into();
+        bad.kafka_sasl = KafkaSasl::Plain;
+        assert_eq!(bad.validate().unwrap_err(), t!("connection_form.kafka_sasl_needs_login"));
+        bad.kafka_sasl = KafkaSasl::None;
+        bad.ca_cert = "/ca.pem".into();
+        assert_eq!(bad.validate().unwrap_err(), t!("connection_form.kafka_files_need_tls"));
+        bad.ca_cert.clear();
+        bad.port = "x".into();
+        assert!(bad.validate().is_err());
+        bad.port.clear();
+        bad.cassandra_request_timeout = "0".into();
+        assert!(bad.validate().is_err());
+        // A URL as typed is checked too: a password that ended the authority early.
+        let mut typed = ConnectionFormState::new(ConnectionKind::Kafka);
+        typed.uri = "kafka://u:pa/ss@b1:9092?sasl=plain".into();
+        typed.use_uri = true;
+        assert!(typed.validate().is_err());
     }
 
     /// A service that takes only TLS (or has it on by default): a new connection to its host is made with TLS, by the form's default
