@@ -223,7 +223,7 @@ class PackagingScriptTests(unittest.TestCase):
         for crate in ("mongo", "postgres", "mysql", "mariadb", "redis"):
             block = re.search(rf"dbengine-{crate}\)\n(.*?);;", registry, re.S).group(1)
             self.assertIn("--features abi-v2", block, crate)
-        for v2_only in ("sqlite", "clickhouse", "duckdb", "mssql", "oracle", "db2", "firebird", "trino", "cassandra", "elasticsearch", "kafka"):
+        for v2_only in ("sqlite", "clickhouse", "duckdb", "mssql", "oracle", "db2", "firebird", "trino", "cassandra", "elasticsearch", "kafka", "nats"):
             block = re.search(rf"dbengine-{v2_only}\)\n(.*?);;", registry, re.S).group(1)
             self.assertNotIn("abi-v2", block, v2_only)
 
@@ -321,6 +321,16 @@ class PackagingScriptTests(unittest.TestCase):
         for script in ("dev-drivers.sh", "build-driver.sh"):
             self.assertIn("kafka", (self.scripts / script).read_text(), script)
 
+    def test_nats_is_registered_and_packaged(self):
+        registry = (self.scripts / "driver-registry.sh").read_text()
+        self.assertRegex(registry, r'ALL_DRIVER_IDS="[^"]*\bnats\b[^"]*"')
+        package = (self.scripts / "package-driver.sh").read_text()
+        block = re.search(r"nats\)\n(.*?);;", package, re.S).group(1)
+        self.assertIn("query.arrow_c_data", block)
+        self.assertIn("query.nats", block)
+        for script in ("dev-drivers.sh", "build-driver.sh"):
+            self.assertIn("nats", (self.scripts / script).read_text(), script)
+
     def test_build_driver_never_lets_cargo_strip_and_uses_strip_x(self):
         build = (self.scripts / "build-driver.sh").read_text()
         self.assertIn("CARGO_PROFILE_RELEASE_STRIP=none", build)
@@ -361,7 +371,7 @@ class SchemaV2Tests(unittest.TestCase):
         expected = {
             "postgresql": "sql", "mysql": "sql", "mariadb": "sql", "sqlite": "sql",
             "mongodb": "nosql", "redis": "key_value", "clickhouse": "analytics", "duckdb": "analytics", "mssql": "sql",
-            "oracle": "sql", "db2": "sql", "firebird": "sql", "trino": "analytics", "cassandra": "nosql", "elasticsearch": "nosql", "kafka": "nosql",
+            "oracle": "sql", "db2": "sql", "firebird": "sql", "trino": "analytics", "cassandra": "nosql", "elasticsearch": "nosql", "kafka": "nosql", "nats": "nosql",
         }
         self.assertEqual({k: v[0] for k, v in dm.DRIVER_META.items()}, expected)
         for driver, category in expected.items():

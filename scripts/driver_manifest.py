@@ -162,6 +162,7 @@ DRIVER_META = {
     "cassandra": ("nosql", "Apache Cassandra and ScyllaDB over the CQL native protocol, with TLS and password authentication."),
     "elasticsearch": ("nosql", "Elasticsearch and OpenSearch over their REST API, with SQL and search requests, TLS, password or API key."),
     "kafka": ("nosql", "Apache Kafka over its wire protocol, with topics, messages, consumer groups and brokers, TLS and SASL PLAIN or SCRAM."),
+    "nats": ("nosql", "NATS and JetStream: streams, key-value buckets, object stores, publish, request and live subscriptions, with TLS, password, token, NKey or credentials file."),
 }
 
 

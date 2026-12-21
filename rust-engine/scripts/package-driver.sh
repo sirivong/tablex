@@ -171,6 +171,9 @@ case "${DRIVER_ID}" in
     kafka)
         REQUIRED_FEATURES='["navigator", "query.sql", "query.arrow_c_data", "operation.cancel", "metadata.table_properties"]'
         ;;
+    nats)
+        REQUIRED_FEATURES='["navigator", "query.arrow_c_data", "query.nats", "operation.cancel"]'
+        ;;
     redis)
         REQUIRED_FEATURES='["navigator", "query.redis_key", "query.redis_command"]'
         ;;
