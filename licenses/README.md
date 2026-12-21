@@ -24,6 +24,7 @@ with the client library of its database, which keeps its own licence:
 | Trino | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
 | Cassandra, ScyllaDB | `scylla`, `scylla-cql`, `scylla-cql-core`, `scylla-macros` (ScyllaDB's Rust CQL driver; `scylla` is vendored in `rust-engine/vendor/scylla`, changed), and what it brings in (`dashmap` MIT, `darling` MIT, `rand_pcg` MIT OR Apache-2.0, `hashbrown` 0.14 MIT OR Apache-2.0) | MIT OR Apache-2.0 |
 | Elasticsearch, OpenSearch | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
+| Kafka | `kafka-protocol` (the codecs of Kafka's wire protocol, generated from its schemas; pure Rust), and what it brings in (`crc` MIT OR Apache-2.0, `crc32c` Apache-2.0 OR MIT, `crc-catalog` MIT OR Apache-2.0, `uuid`, `indexmap`, `bytes`, `anyhow`, `flate2`, `snap` BSD-3-Clause); `lz4_flex` (MIT, the LZ4 frames of messages), `ruzstd` (MIT, the Zstandard frames), `hmac` and `sha2` (SCRAM), `rustls` on `ring` (TLS) | MIT OR Apache-2.0 (`snap` BSD-3-Clause, `lz4_flex` and `ruzstd` MIT) |
 
 ## Vendored code
 
