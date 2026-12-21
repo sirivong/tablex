@@ -101,7 +101,8 @@ fn the_first_request_body_is_exactly_as_designed() {
         "\"messages\"",
     ]
     .iter()
-    .map(|key| text.find(key).unwrap())
+    // The last two are found from the end: a tool's schema may name a value `"messages"` (the kinds of `nats_read`).
+    .map(|key| if matches!(*key, "\"system\"" | "\"messages\"") { text.rfind(key) } else { text.find(key) }.unwrap())
     .collect();
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),

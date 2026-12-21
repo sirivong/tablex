@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 mod ddl;
 mod generate;
 mod local;
+mod nats;
 mod dependencies;
 mod processes;
 mod shell;
@@ -1265,6 +1266,14 @@ impl ToolLayer {
             ToolName::MongoGridfsList => {
                 let request: MongoGridfsListRequest = self.parse(tool, arguments)?;
                 to_value(self.mongo_gridfs_list(request, cancel, trace)?)
+            }
+            ToolName::NatsRead => {
+                let request: NatsReadRequest = self.parse(tool, arguments)?;
+                to_value(self.nats_read(request, cancel, trace)?)
+            }
+            ToolName::NatsWrite => {
+                let request: NatsWriteRequest = self.parse(tool, arguments)?;
+                to_value(self.nats_write(request, cancel, trace)?)
             }
             ToolName::MongoInsert => {
                 Self::refuse_mongo_transaction(&arguments)?;

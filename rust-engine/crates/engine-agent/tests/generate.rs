@@ -113,6 +113,8 @@ fn every_kind_of_connection_answers_or_says_why_not() {
                 let ToolOutcome::Failure(error) = outcome else { unreachable!() };
                 assert!(error.message.contains("not applicable"), "{kind:?}: {}", error.message);
             }
+            // NATS has no tables: the tools of a SQL connection say they are not for it.
+            ConnectionKind::Nats => assert_eq!(code(&outcome), "agent.unsupported", "{kind:?}"),
             _ => {
                 let found = ok(outcome);
                 assert!(found["code"].as_str().unwrap().contains("OrderItems"), "{kind:?}");

@@ -252,7 +252,7 @@ fn every_sql_dialect_reads_its_own_dependency_catalog() {
     assert!(duck.contains("duckdb_views()"), "{duck}");
     let ch = sql_of(&subject(ConnectionKind::ClickHouse, "logs", "events"));
     assert!(ch.contains("system.tables") && ch.contains("dependencies_table") && ch.contains("positionCaseInsensitive"), "{ch}");
-    for kind in [ConnectionKind::MongoDb, ConnectionKind::Redis, ConnectionKind::Cassandra, ConnectionKind::Elasticsearch, ConnectionKind::Kafka] {
+    for kind in [ConnectionKind::MongoDb, ConnectionKind::Redis, ConnectionKind::Cassandra, ConnectionKind::Elasticsearch, ConnectionKind::Kafka, ConnectionKind::Nats] {
         assert!(queries(&subject(kind, "x", "y")).unwrap().is_empty(), "{kind:?}");
     }
 }
@@ -260,7 +260,7 @@ fn every_sql_dialect_reads_its_own_dependency_catalog() {
 #[test]
 fn a_view_also_asks_what_it_uses_and_a_name_with_a_quote_is_refused_not_spliced() {
     for kind in ConnectionKind::ALL {
-        if matches!(kind, ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
+        if matches!(kind, ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats) {
             continue;
         }
         let table = subject(kind, "s", "orders");

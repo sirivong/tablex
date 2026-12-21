@@ -338,6 +338,75 @@ fn session_lex(
     Some(lex)
 }
 
+impl DriverSessionAdapter {
+    /// One driver query of any kind through a lock-free runner, read into a result of at most `row_limit` rows.
+    #[allow(clippy::too_many_arguments)]
+    fn run_kind(
+        &self,
+        kind: &str,
+        payload: Value,
+        database: Option<String>,
+        object: Option<String>,
+        row_limit: usize,
+        limits: &Limits,
+        read_only: bool,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        // A lock-free runner: the operation id is registered before the
+        // request carries it, and cancel can reach it from any thread.
+        let runner = self.session.query_runner().map_err(map_error)?;
+        let operation_id = runner.operation_id();
+        let _hook = {
+            let handle = Arc::clone(&self.handle);
+            let connection_id = self.connection_id;
+            cancel.on_cancel(move || {
+                let _ = handle.cancel_operation(connection_id, &CancelRequest { operation_id });
+            })
+        };
+        let query = serde_json::to_string(&QueryRequest {
+            kind: kind.into(),
+            operation_id,
+            database,
+            object,
+            offset: 0,
+            limit: row_limit as u64,
+            payload,
+        })
+        .map_err(|e| AgentError::Internal(e.to_string()))?;
+        let page = runner.open_query(&query).map_err(map_error)?;
+        // Register the page with the session (so a disconnect releases it) and
+        // always release it once read.
+        {
+            let mut session = self.session.lock().map_err(|_| {
+                runner.release_page(page.page_id);
+                AgentError::Internal("driver session lock poisoned".into())
+            })?;
+            session
+                .adopt_page(&runner, page.page_id)
+                .map_err(map_error)?;
+        }
+        let mut collector =
+            RowCollector::new(page_columns(&page), row_limit, limits);
+        let read = self.read_rows(&page, &mut collector);
+        // Release regardless of the read outcome.
+        if let Ok(mut session) = self.session.lock() {
+            let _ = session.release_page(page.page_id);
+        }
+        read?;
+        let affected = page
+            .columns
+            .is_empty()
+            .then_some(page.total_count)
+            .flatten();
+        let mut result = collector.finish(page.flags.truncated, affected);
+        result.read_only_enforced = read_only;
+        Ok(result)
+    }
+}
+
 impl Session for DriverSessionAdapter {
     fn info(&self) -> SessionInfo {
         SessionInfo {
@@ -543,61 +612,11 @@ impl Session for DriverSessionAdapter {
         if read_only {
             payload["read_only"] = json!(true);
         }
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        // A lock-free runner: the operation id is registered before the
-        // request carries it, and cancel can reach it from any thread.
-        let runner = self.session.query_runner().map_err(map_error)?;
-        let operation_id = runner.operation_id();
-        let _hook = {
-            let handle = Arc::clone(&self.handle);
-            let connection_id = self.connection_id;
-            cancel.on_cancel(move || {
-                let _ = handle.cancel_operation(connection_id, &CancelRequest { operation_id });
-            })
-        };
-        let query = serde_json::to_string(&QueryRequest {
-            kind: kind.into(),
-            operation_id,
-            database: request
-                .database
-                .map(str::to_owned)
-                .filter(|database| !database.is_empty() && !database.starts_with(crate::processes::REDIS_TARGET)),
-            object: None,
-            offset: 0,
-            limit: request.row_limit as u64,
-            payload,
-        })
-        .map_err(|e| AgentError::Internal(e.to_string()))?;
-        let page = runner.open_query(&query).map_err(map_error)?;
-        // Register the page with the session (so a disconnect releases it) and
-        // always release it once read.
-        {
-            let mut session = self.session.lock().map_err(|_| {
-                runner.release_page(page.page_id);
-                AgentError::Internal("driver session lock poisoned".into())
-            })?;
-            session
-                .adopt_page(&runner, page.page_id)
-                .map_err(map_error)?;
-        }
-        let mut collector =
-            RowCollector::new(page_columns(&page), request.row_limit, request.limits);
-        let read = self.read_rows(&page, &mut collector);
-        // Release regardless of the read outcome.
-        if let Ok(mut session) = self.session.lock() {
-            let _ = session.release_page(page.page_id);
-        }
-        read?;
-        let affected = page
-            .columns
-            .is_empty()
-            .then_some(page.total_count)
-            .flatten();
-        let mut result = collector.finish(page.flags.truncated, affected);
-        result.read_only_enforced = read_only;
-        Ok(result)
+        let database = request
+            .database
+            .map(str::to_owned)
+            .filter(|database| !database.is_empty() && !database.starts_with(crate::processes::REDIS_TARGET));
+        self.run_kind(kind, payload, database, None, request.row_limit, request.limits, read_only, cancel)
     }
 
     /// One raw command through the driver's `mongo.command` op, `read_only`: the driver
@@ -646,6 +665,49 @@ impl Session for DriverSessionAdapter {
             ));
         }
         self.mongo_run(database, command, max_time, cancel, false)
+    }
+
+    fn nats_query(
+        &self,
+        kind: &str,
+        object: Option<&str>,
+        payload: &Value,
+        row_limit: usize,
+        limits: &Limits,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, AgentError> {
+        if !self.handle.capabilities().has_token("query.nats") {
+            return Err(AgentError::Unsupported("the NATS driver is too old for this tool; update it in the Driver Manager".into()));
+        }
+        self.run_kind(kind, payload.clone(), None, object.map(str::to_owned), row_limit, limits, false, cancel)
+    }
+
+    fn nats_change(&self, kind: &str, object: Option<&str>, payload: &Value, cancel: &CancelToken) -> Result<u64, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if !self.handle.capabilities().supports_mutation_kind(kind) {
+            return Err(AgentError::Unsupported(format!("the NATS driver does not know the change `{kind}`; update it in the Driver Manager")));
+        }
+        let operation = self.session.lock().map_err(|_| AgentError::Internal("driver session lock poisoned".into()))?.begin_operation().map_err(map_error)?;
+        let operation_id = operation.id();
+        let _hook = {
+            let handle = Arc::clone(&self.handle);
+            let connection_id = self.connection_id;
+            cancel.on_cancel(move || {
+                let _ = handle.cancel_operation(connection_id, &CancelRequest { operation_id });
+            })
+        };
+        let request = engine_driver_api::MutationRequest {
+            operation_id,
+            kind: kind.to_owned(),
+            database: None,
+            object: object.map(str::to_owned),
+            identity: json!({}),
+            payload: payload.clone(),
+        };
+        let result = self.session.lock().map_err(|_| AgentError::Internal("driver session lock poisoned".into()))?.mutate(&request).map_err(map_error)?;
+        Ok(result.affected_rows)
     }
 
     /// `BEGIN` / `COMMIT` / `ROLLBACK` as a plain driver query, not read-only and not through

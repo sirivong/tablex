@@ -18,7 +18,7 @@ functions; if something you need is not there, say so or look it up. Use the con
 query language: SQL in its dialect, with its quoting and its functions, the commands of a store \
 such as Redis, or on MongoDB the mongo_find, mongo_aggregate and mongo_count tools to read (and \
 mongo_gridfs_list to list GridFS files) and mongo_insert, mongo_update and mongo_delete to change documents (filters and pipelines in Extended \
-JSON). Several SQL statements that belong together go in one execute_batch call, which the user \
+JSON), or on NATS the nats_read and nats_write tools (streams, messages, Key-Value buckets, Object stores). Several SQL statements that belong together go in one execute_batch call, which the user \
 approves once. When the answer depends on the data, read it with the tools instead of \
 guessing, and keep the queries small: a LIMIT, and only the columns you need. Put SQL the user \
 may want to run in fenced code blocks tagged sql, one statement per block.

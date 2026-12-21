@@ -109,7 +109,7 @@ fn names(layer: &ToolLayer) -> Vec<&'static str> {
 #[test]
 fn the_tools_exist_only_on_a_layer_with_an_app() {
     let without = layer(AgentAccess::ReadWrite, None);
-    assert_eq!(names(&without).len(), 20);
+    assert_eq!(names(&without).len(), 22);
     for tool in ["open_table", "execute_and_show"] {
         assert!(!names(&without).contains(&tool));
         assert_eq!(
@@ -119,11 +119,11 @@ fn the_tools_exist_only_on_a_layer_with_an_app() {
     }
     let app = FakeApp::new();
     let with = layer(AgentAccess::ReadWrite, Some(&app));
-    assert_eq!(names(&with).len(), 22);
-    assert_eq!(&names(&with)[20..], ["open_table", "execute_and_show"]);
+    assert_eq!(names(&with).len(), 24);
+    assert_eq!(&names(&with)[22..], ["open_table", "execute_and_show"]);
     // With transactions too, in either order.
     let both = layer(AgentAccess::ReadWrite, Some(&app)).with_transactions();
-    assert_eq!(names(&both).len(), 25);
+    assert_eq!(names(&both).len(), 27);
     assert!(app.shown.lock().unwrap().is_empty());
 }
 

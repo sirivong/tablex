@@ -135,7 +135,7 @@ fn add_args() -> Value {
 fn the_tools_exist_only_on_a_layer_with_an_admin() {
     let without = rig(Some(AgentAccess::Read), ApprovalDecision::Approve, false);
     let names: Vec<_> = without.layer.tools().iter().map(|tool| tool.name).collect();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 22);
     for tool in ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"] {
         assert!(!names.contains(&tool), "{tool}");
         assert_eq!(code(&without.layer.call(tool, json!({"connection_id": PG, "name": "x", "kind": "sqlite"}))), "agent.unknown_tool");
@@ -143,7 +143,7 @@ fn the_tools_exist_only_on_a_layer_with_an_admin() {
     let with = rig(Some(AgentAccess::Read), ApprovalDecision::Approve, true);
     let names: Vec<_> = with.layer.tools().iter().map(|tool| tool.name).collect();
     assert_eq!(
-        &names[20..],
+        &names[22..],
         ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
     );
     assert!(with.admin.calls().is_empty());

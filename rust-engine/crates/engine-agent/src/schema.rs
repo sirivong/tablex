@@ -846,6 +846,77 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             output_schema: mongo_write_output(),
             example: json!({"connection_id": "c3", "database": "shop", "collection": "orders", "filter": {"status": "cancelled"}, "many": true}),
         },
+        ToolName::NatsRead => ToolSpec {
+            name: tool.as_str(),
+            description: "Read a NATS server (core NATS, JetStream, Key-Value buckets and Object stores). Read-only: browsing reads \
+                through an ephemeral consumer that is deleted again, so nothing is left on the server. Needs access `read` or more. \
+                `kind` is `info` (the server, its version, JetStream usage and limits), `streams`, `buckets` or `stores` (one row each), \
+                `stream_info` (the configuration, state and cluster of the stream `name`), `consumers` (of the stream `name`), `messages` \
+                (of the stream `name`: `start` is `last` (default, the newest, oldest first), `first`, `seq` (with `seq`) or `time` (with \
+                `time`, RFC 3339 or unix milliseconds); `subject` filters, wildcards allowed; `before_seq` pages back from the newest), \
+                `keys` (the live keys of the bucket `name` with their values; `subject` is a key pattern such as `app.*`; \
+                `include_deleted` adds deleted and purged ones), `key` (one key of the bucket with its value, revision and operation), \
+                `key_history` (every revision of a key) and `objects` (the objects of the store `name`: size, modified, digest). \
+                Payloads come as text: JSON stays JSON (`format` says json, text or base64). At most 1000 rows (default 200) and a total \
+                size limit are returned; check `truncated`.",
+            input_schema: object(
+                vec![
+                    connection,
+                    ("kind", string_enum(&["info", "streams", "buckets", "stores", "stream_info", "consumers", "messages", "keys", "key", "key_history", "objects"], "What to read.")),
+                    ("name", string("The stream, bucket or object store.")),
+                    ("subject", string("`messages`: a subject filter (`orders.*`, `orders.>`). `keys`: a key pattern.")),
+                    ("key", string("`key` and `key_history`: the key.")),
+                    ("start", string_enum(&["last", "first", "seq", "time"], "`messages`: where to start (default `last`).")),
+                    ("seq", integer("`messages` with `start` seq: the stream sequence to start at.")),
+                    ("time", string("`messages` with `start` time: RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds.")),
+                    ("before_seq", integer("`messages` with `start` last: only the messages before this sequence (the page before the newest one).")),
+                    ("include_deleted", boolean("`keys`: also list the keys whose last operation is a delete or a purge.")),
+                    ("limit", integer("Rows to return (default 200, at most 1000).")),
+                ],
+                &["connection_id", "kind"],
+            ),
+            output_schema: statement_output(),
+            example: json!({"connection_id": "c5", "kind": "messages", "name": "orders", "subject": "orders.paid", "limit": 20}),
+        },
+        ToolName::NatsWrite => ToolSpec {
+            name: tool.as_str(),
+            description: concat!("Change a NATS server. Needs access `read_write` and the user's permission to change data through this \
+                front end; the user is asked to approve the exact change before anything is sent. A refusal or a decline is final for this \
+                request: do not retry it or reword it to get around it, tell the user instead. `kind` is `publish` (`subject`, `data`, \
+                `headers`; `jetstream` true waits for a stream to store it), `kv_put` (`name` bucket, `key`, `data`), `kv_create_bucket`, \
+                `object_create_store`, `stream_create` and `consumer_create` (`config` is the server's own JSON, e.g. {\"subjects\": \
+                [\"orders.>\"], \"storage\": \"file\"}; a bucket takes `history`, `max_age_secs`, `max_bytes`, `storage`, `replicas`), and the \
+                changes that delete or overwrite data, which need `dangerous` true and are put to the user as dangerous: `kv_delete`, \
+                `kv_purge` (with the key's history), `stream_purge` (all of the stream, or the messages of `subject`), \
+                `stream_delete_message` (`seq`), `stream_update` (`config`), `stream_delete`, `consumer_delete` (`item` is the consumer), \
+                `kv_delete_bucket`, `object_delete` (`item` is the object) and `object_delete_store`. File uploads and downloads of an \
+                object store are not offered. The result has the rows affected (messages purged, or 1).", refusal_text!()),
+            input_schema: object(
+                vec![
+                    connection,
+                    ("kind", string_enum(&["publish", "kv_put", "kv_delete", "kv_purge", "stream_create", "stream_update", "stream_delete", "stream_purge", "stream_delete_message", "consumer_create", "consumer_delete", "kv_create_bucket", "kv_delete_bucket", "object_delete", "object_create_store", "object_delete_store"], "What to change.")),
+                    ("name", string("The stream, bucket or object store.")),
+                    ("subject", string("`publish`: the subject to send to (no wildcards). `stream_purge`: only the messages of this subject.")),
+                    ("key", string("The key of a bucket.")),
+                    ("data", string("The message body or the value, as text.")),
+                    ("headers", document("`publish`: message headers, {\"Name\": \"value\"}.")),
+                    ("seq", integer("`stream_delete_message`: the stream sequence of the message.")),
+                    ("item", string("`consumer_delete`: the consumer. `object_delete`: the object.")),
+                    ("config", document("A stream or consumer configuration (the server's JSON), or the options of a bucket or a store.")),
+                    ("jetstream", boolean("`publish`: wait for a stream to store the message.")),
+                    ("dangerous", boolean("Allow a change that deletes or overwrites data; the user is asked to approve it as a dangerous change.")),
+                ],
+                &["connection_id", "kind"],
+            ),
+            output_schema: object(
+                vec![
+                    ("affected", integer("What the change did: messages purged, or 1.")),
+                    ("elapsed_ms", integer("Time the change took.")),
+                ],
+                &["affected", "elapsed_ms"],
+            ),
+            example: json!({"connection_id": "c5", "kind": "kv_put", "name": "cfg", "key": "app.theme", "data": "dark"}),
+        },
         ToolName::ListRoutines => ToolSpec {
             name: tool.as_str(),
             description: "List the functions, procedures, triggers or events of a namespace, sorted by name. \
@@ -1989,7 +2060,7 @@ mod tests {
                     // one, and they are never sent as strict tools (see `strict_tools`).
                     let free_form = node["type"] == "object"
                         && node.get("properties").is_none()
-                        && (spec.name.starts_with("mongo_") || spec.name == "get_agent_settings");
+                        && (spec.name.starts_with("mongo_") || spec.name == "nats_write" || spec.name == "get_agent_settings");
                     if free_form {
                         assert!(node.get("additionalProperties").is_none(), "{} {label} {path}", spec.name);
                     } else if node["type"] == "object" {
@@ -2039,6 +2110,8 @@ mod tests {
                 "mongo_insert",
                 "mongo_update",
                 "mongo_delete",
+                "nats_read",
+                "nats_write",
                 "list_routines",
                 "get_routine_source",
                 "begin_transaction",
@@ -2066,20 +2139,20 @@ mod tests {
         );
         // Off by default: neither the tools nor `transaction_id` exist for the model.
         let plain = tool_specs_for(false, false, false, false, false);
-        assert_eq!(plain.len(), 20);
-        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 23);
+        assert_eq!(plain.len(), 22);
+        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 25);
         let with_app: Vec<_> = tool_specs_for(false, true, false, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_app.len(), 22);
-        assert_eq!(&with_app[20..], ["open_table", "execute_and_show"]);
+        assert_eq!(with_app.len(), 24);
+        assert_eq!(&with_app[22..], ["open_table", "execute_and_show"]);
         let with_admin: Vec<_> = tool_specs_for(false, false, true, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_admin.len(), 25);
+        assert_eq!(with_admin.len(), 27);
         assert_eq!(
-            &with_admin[20..],
+            &with_admin[22..],
             ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
         );
         let with_server: Vec<_> = tool_specs_for(false, false, false, false, true).iter().map(|spec| spec.name).collect();
-        assert_eq!(&with_server[20..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
-        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 41);
+        assert_eq!(&with_server[22..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
+        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 43);
         let execute = plain.iter().find(|spec| spec.name == "execute_query").unwrap();
         assert!(execute.input_schema["properties"].get("transaction_id").is_none());
         assert!(!execute.description.contains("transaction"));
@@ -2130,6 +2203,8 @@ mod tests {
                 ToolName::MongoInsert => parses::<MongoInsertRequest>(example),
                 ToolName::MongoUpdate => parses::<MongoUpdateRequest>(example),
                 ToolName::MongoDelete => parses::<MongoDeleteRequest>(example),
+                ToolName::NatsRead => parses::<NatsReadRequest>(example),
+                ToolName::NatsWrite => parses::<NatsWriteRequest>(example),
                 ToolName::ListRoutines => parses::<ListRoutinesRequest>(example),
                 ToolName::GetRoutineSource => parses::<GetRoutineSourceRequest>(example),
                 ToolName::BeginTransaction => parses::<ConnectionRequest>(example),
@@ -2450,6 +2525,41 @@ mod tests {
                     filter: Map::new(),
                     many: Some(true),
                     allow_all: Some(true),
+                })
+                .unwrap(),
+            ),
+            (
+                ToolName::NatsRead,
+                serde_json::to_value(NatsReadRequest {
+                    connection_id: "c".into(),
+                    kind: "messages".into(),
+                    name: Some("orders".into()),
+                    subject: Some("orders.*".into()),
+                    key: Some("k".into()),
+                    start: Some("seq".into()),
+                    seq: Some(1),
+                    time: Some("2024-05-01T12:00:00Z".into()),
+                    before_seq: Some(9),
+                    include_deleted: Some(true),
+                    limit: Some(1),
+                })
+                .unwrap(),
+            ),
+            (
+                ToolName::NatsWrite,
+                serde_json::to_value(NatsWriteRequest {
+                    connection_id: "c".into(),
+                    kind: "publish".into(),
+                    name: Some("orders".into()),
+                    subject: Some("orders.new".into()),
+                    key: Some("k".into()),
+                    data: Some("{}".into()),
+                    headers: Some(Map::new()),
+                    seq: Some(1),
+                    item: Some("x".into()),
+                    config: Some(Map::new()),
+                    jetstream: Some(true),
+                    dangerous: Some(true),
                 })
                 .unwrap(),
             ),

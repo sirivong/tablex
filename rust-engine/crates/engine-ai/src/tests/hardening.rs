@@ -1042,6 +1042,7 @@ fn the_tool_schemas_stay_inside_the_strict_tool_limits() {
         "mongo_insert",
         "mongo_update",
         "mongo_delete",
+        "nats_write",
     ] {
         let index = tools.iter().position(|tool| tool.name == name).unwrap();
         assert!(!strict[index], "{name} is not strict");

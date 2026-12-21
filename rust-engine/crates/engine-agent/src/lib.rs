@@ -54,6 +54,7 @@ mod lock_timeout;
 mod mongo;
 mod mongo_filter;
 mod mongo_shell;
+mod nats;
 mod server_sql;
 pub mod processes;
 pub mod stats;

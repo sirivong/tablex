@@ -233,6 +233,8 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         ConnectionKind::Elasticsearch => &[],
         // A command of the Kafka language is no SQL: it has no function to call.
         ConnectionKind::Kafka => &[],
+        // No SQL at all: a NATS connection is read and changed through `nats_read` and `nats_write`.
+        ConnectionKind::Nats => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,

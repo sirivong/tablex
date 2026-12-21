@@ -55,6 +55,9 @@ pub(crate) fn not_available(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Kafka => Some(
             "Kafka reports its load through JMX metrics of each broker, not through a request a single connection can answer: `SHOW CLUSTER`, `SHOW BROKERS` and `LAG <group>` (execute_query) are what the connection can read",
         ),
+        ConnectionKind::Nats => Some(
+            "a NATS server reports its load on its monitoring endpoint (`/varz`, HTTP), not through the protocol: `nats_read` with kind `info` has the server and JetStream usage",
+        ),
         _ => None,
     }
 }

@@ -42,13 +42,15 @@ pub enum ConnectionKind {
     Elasticsearch,
     /// Apache Kafka (driver id `kafka`): a text language of commands over topics, consumer groups and brokers (`engine_driver_kit::kafka`).
     Kafka,
+    /// NATS (driver id `nats`): JetStream streams, Key-Value buckets and Object stores, and core publish/request.
+    Nats,
 }
 
 impl ConnectionKind {
     /// Every kind, in declaration order. The test that walks the app's own connection kinds
     /// (`engine-connect`) maps each of them to one of these, so a kind added to the app cannot be
     /// forgotten here.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::PostgreSql,
         Self::MySql,
         Self::MariaDb,
@@ -65,6 +67,7 @@ impl ConnectionKind {
         Self::Cassandra,
         Self::Elasticsearch,
         Self::Kafka,
+        Self::Nats,
     ];
 
     pub const fn driver_id(self) -> &'static str {
@@ -85,6 +88,7 @@ impl ConnectionKind {
             Self::Cassandra => "cassandra",
             Self::Elasticsearch => "elasticsearch",
             Self::Kafka => "kafka",
+            Self::Nats => "nats",
         }
     }
 
@@ -106,6 +110,7 @@ impl ConnectionKind {
             "cassandra" => Self::Cassandra,
             "elasticsearch" => Self::Elasticsearch,
             "kafka" => Self::Kafka,
+            "nats" => Self::Nats,
             _ => return None,
         })
     }
@@ -129,6 +134,8 @@ impl ConnectionKind {
             | Self::Kafka => Language::Sql,
             Self::Redis => Language::Redis,
             Self::MongoDb => Language::Mongo,
+            // Read and changed through `nats_read` and `nats_write`: no statement text.
+            Self::Nats => Language::Other,
         }
     }
 
@@ -152,7 +159,7 @@ impl ConnectionKind {
             Self::Elasticsearch => SqlLexOptions::elasticsearch(),
             // Quotes and comments as the Kafka language writes them: `'..'` text, `"..` names, `--` and `/* */` comments.
             Self::Kafka => SqlLexOptions::postgres(),
-            Self::MongoDb | Self::Redis => return None,
+            Self::MongoDb | Self::Redis | Self::Nats => return None,
         })
     }
 
@@ -194,6 +201,7 @@ impl ConnectionKind {
             Self::Cassandra => "Cassandra",
             Self::Elasticsearch => "Elasticsearch",
             Self::Kafka => "Kafka",
+            Self::Nats => "NATS",
         }
     }
 }
@@ -626,6 +634,32 @@ pub trait Session: Send + Sync {
         Err(AgentError::Unsupported(
             "this session cannot write to MongoDB".into(),
         ))
+    }
+
+    /// One read of a NATS server (`nats_read`): the driver's query `kind` (`nats.messages`), the stream, bucket or store it is
+    /// about, and its payload; at most `row_limit` rows within the byte limits (`agent.unsupported` by default).
+    fn nats_query(
+        &self,
+        _kind: &str,
+        _object: Option<&str>,
+        _payload: &serde_json::Value,
+        _row_limit: usize,
+        _limits: &Limits,
+        _cancel: &CancelToken,
+    ) -> Result<QueryResult, AgentError> {
+        Err(AgentError::Unsupported("this session cannot read NATS".into()))
+    }
+
+    /// One change of a NATS server (`nats_write`): the driver's mutation `kind`, its object and payload; the rows it affected
+    /// (`agent.unsupported` by default). The tool layer calls it only after the change was approved.
+    fn nats_change(
+        &self,
+        _kind: &str,
+        _object: Option<&str>,
+        _payload: &serde_json::Value,
+        _cancel: &CancelToken,
+    ) -> Result<u64, AgentError> {
+        Err(AgentError::Unsupported("this session cannot change NATS".into()))
     }
 
     /// Begins, commits or rolls back a transaction on this session (`agent.unsupported` by

@@ -5,7 +5,7 @@
 use crate::access::{AgentAccess, ConnectionTypeInfo};
 use crate::cancel::CancelToken;
 use crate::error::AgentError;
-use crate::limits::RowCollector;
+use crate::limits::{Limits, RowCollector};
 use crate::ports::{
     ApprovalDecision, ConnectionCatalog, ConnectionInfo, ConnectionKind, Node, NodeLevel, NodePage,
     NodeQuery, Revision, RoutinePage, RoutineQuery, RunRequest, Session, SessionInfo, SessionProvider, TableRef,
@@ -227,6 +227,10 @@ pub struct FakeSession {
     /// For each of `mongo_commands`: it came through `mongo_write` (not the read-only
     /// `mongo_command`).
     pub mongo_writes: Mutex<Vec<bool>>,
+    /// Every NATS read that reached the session, in order: the driver's query kind, the object and the payload.
+    pub nats_reads: Mutex<Vec<(String, Option<String>, Value)>>,
+    /// Every NATS change that reached the session, in order: the driver's mutation kind, the object and the payload.
+    pub nats_changes: Mutex<Vec<(String, Option<String>, Value)>>,
 }
 
 impl FakeSession {
@@ -261,6 +265,8 @@ impl FakeSession {
             mongo_commands: Mutex::new(Vec::new()),
             mongo_max_times: Mutex::new(Vec::new()),
             mongo_writes: Mutex::new(Vec::new()),
+            nats_reads: Mutex::new(Vec::new()),
+            nats_changes: Mutex::new(Vec::new()),
         }
     }
 
@@ -497,6 +503,35 @@ impl Session for FakeSession {
         cancel: &CancelToken,
     ) -> Result<Value, AgentError> {
         self.mongo_run(database, command, max_time, cancel, true)
+    }
+
+    fn nats_query(
+        &self,
+        kind: &str,
+        object: Option<&str>,
+        payload: &Value,
+        row_limit: usize,
+        _limits: &Limits,
+        _cancel: &CancelToken,
+    ) -> Result<QueryResult, AgentError> {
+        lock(&self.nats_reads).push((kind.to_owned(), object.map(str::to_owned), payload.clone()));
+        Ok(QueryResult {
+            columns: vec![ResultColumn { name: "name".into(), data_type: "text".into() }],
+            rows: vec![vec![kind.to_owned()]],
+            row_count: 1,
+            truncated: false,
+            truncation: None,
+            cells_truncated: 0,
+            affected_rows: None,
+            row_limit,
+            read_only_enforced: false,
+            elapsed_ms: 1,
+        })
+    }
+
+    fn nats_change(&self, kind: &str, object: Option<&str>, payload: &Value, _cancel: &CancelToken) -> Result<u64, AgentError> {
+        lock(&self.nats_changes).push((kind.to_owned(), object.map(str::to_owned), payload.clone()));
+        Ok(1)
     }
 
     fn control(&self, action: TxControl, cancel: &CancelToken) -> Result<(), AgentError> {

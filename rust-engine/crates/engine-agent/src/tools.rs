@@ -35,6 +35,8 @@ pub enum ToolName {
     MongoInsert,
     MongoUpdate,
     MongoDelete,
+    NatsRead,
+    NatsWrite,
     ListRoutines,
     GetRoutineSource,
     BeginTransaction,
@@ -61,7 +63,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::ListConnections,
         Self::OpenSession,
         Self::CloseSession,
@@ -80,6 +82,8 @@ impl ToolName {
         Self::MongoInsert,
         Self::MongoUpdate,
         Self::MongoDelete,
+        Self::NatsRead,
+        Self::NatsWrite,
         Self::ListRoutines,
         Self::GetRoutineSource,
         Self::BeginTransaction,
@@ -208,6 +212,8 @@ impl ToolName {
             Self::MongoInsert => "mongo_insert",
             Self::MongoUpdate => "mongo_update",
             Self::MongoDelete => "mongo_delete",
+            Self::NatsRead => "nats_read",
+            Self::NatsWrite => "nats_write",
             Self::ListRoutines => "list_routines",
             Self::GetRoutineSource => "get_routine_source",
             Self::BeginTransaction => "begin_transaction",
@@ -282,6 +288,7 @@ impl ToolName {
             | Self::MongoAggregate
             | Self::MongoCount
             | Self::MongoGridfsList
+            | Self::NatsRead
             | Self::ListProcesses
             | Self::ObjectDependencies
             // The history of the connections the agent may read (one, or all of them).
@@ -291,6 +298,7 @@ impl ToolName {
             Self::MongoInsert
             | Self::MongoUpdate
             | Self::MongoDelete
+            | Self::NatsWrite
             | Self::BeginTransaction
             | Self::KillProcess => AgentAccess::ReadWrite,
             // They name a transaction, not a connection: the layer checks the transaction's
@@ -338,6 +346,7 @@ impl ToolName {
             | Self::MongoAggregate
             | Self::MongoCount
             | Self::MongoGridfsList
+            | Self::NatsRead
             | Self::ListRoutines
             | Self::GetRoutineSource
             | Self::ListProcesses
@@ -355,6 +364,8 @@ impl ToolName {
             Self::MongoInsert => hints(false, false, false, true),
             Self::MongoUpdate => hints(false, true, false, true),
             Self::MongoDelete => hints(false, true, true, true),
+            // A change may delete or purge.
+            Self::NatsWrite => hints(false, true, false, true),
             Self::BeginTransaction => hints(false, false, false, true),
             // Makes the changes final.
             Self::CommitTransaction => hints(false, true, false, true),
@@ -946,6 +957,83 @@ pub struct MongoCountRequest {
     pub collection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<Map<String, Value>>,
+}
+
+/// `nats_read`: one read of a NATS server. `kind` is `info`, `streams`, `buckets`, `stores`, `stream_info`, `consumers`, `messages`,
+/// `keys`, `key`, `key_history` or `objects`; `name` is the stream, bucket or store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NatsReadRequest {
+    pub connection_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `messages`: a subject filter (wildcards allowed). `keys`: a key pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// `key` and `key_history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// `messages`: `last` (default, the newest), `first`, `seq` or `time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// RFC 3339 time or unix milliseconds, with `start` `time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    /// `messages` with `start` `last`: only the messages before this sequence (the page before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// `nats_write`: one change of a NATS server. `kind` is `publish`, `kv_put`, `kv_delete`, `kv_purge`, `stream_create`, `stream_update`,
+/// `stream_delete`, `stream_purge`, `stream_delete_message`, `consumer_create`, `consumer_delete`, `kv_create_bucket`, `kv_delete_bucket`,
+/// `object_delete`, `object_create_store` or `object_delete_store`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NatsWriteRequest {
+    pub connection_id: String,
+    pub kind: String,
+    /// The stream, bucket or store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `publish`: the subject. `stream_purge`: only the messages of this subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The message body or the value, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// `consumer_delete`: the consumer. `object_delete`: the object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// A stream or consumer configuration (the server's JSON), or the options of a bucket or a store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<Map<String, Value>>,
+    /// `publish`: wait for a stream to store the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jetstream: Option<bool>,
+    /// Allow a change that deletes or overwrites data; the user is asked about it as a dangerous change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangerous: Option<bool>,
+}
+
+/// Result of `nats_write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatsWriteResult {
+    /// What the change did: messages purged, or 1.
+    pub affected: u64,
+    pub elapsed_ms: u64,
 }
 
 /// `mongo_gridfs_list`: the GridFS buckets of a database and a page of the files of one of them.
@@ -1633,11 +1721,11 @@ mod hint_tests {
         let hints = |name: &str| ToolName::parse(name).unwrap().hints();
         let read = |name: &str| (hints(name).read_only, hints(name).open_world);
         assert_eq!(read("list_connections"), (true, false));
-        for name in ["list_tables", "describe_table", "get_schema_context", "explain_query", "mongo_find", "mongo_aggregate", "mongo_count", "mongo_gridfs_list"] {
+        for name in ["list_tables", "describe_table", "get_schema_context", "explain_query", "mongo_find", "mongo_aggregate", "mongo_count", "mongo_gridfs_list", "nats_read"] {
             assert_eq!(read(name), (true, true), "{name}");
         }
         // A statement may be anything, so the SQL tools are the worst case.
-        for name in ["execute_query", "execute_batch", "execute_redis_command", "mongo_update", "mongo_delete", "commit_transaction", "remove_connection"] {
+        for name in ["execute_query", "execute_batch", "execute_redis_command", "mongo_update", "mongo_delete", "nats_write", "commit_transaction", "remove_connection"] {
             let hint = hints(name);
             assert!(!hint.read_only && hint.destructive, "{name}");
         }
