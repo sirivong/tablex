@@ -73,6 +73,8 @@ pub(in crate::app) struct WidgetState {
     uses: Option<Vec<String>>,
     /// The run in flight.
     run: Option<RunHandle>,
+    /// Where the rows of a table view are scrolled to.
+    table_scroll: gpui::UniformListScrollHandle,
 }
 
 struct RunHandle {
@@ -82,7 +84,7 @@ struct RunHandle {
 
 impl WidgetState {
     fn new() -> Self {
-        Self { status: Status::Idle, data: None, scene: None, uses: None, run: None }
+        Self { status: Status::Idle, data: None, scene: None, uses: None, run: None, table_scroll: gpui::UniformListScrollHandle::new() }
     }
 }
 
@@ -729,6 +731,12 @@ impl UserDashboardView {
         (self.scheduler.running(), self.scheduler.waiting())
     }
 
+    /// Test seam: where the rows of a widget's table are scrolled to.
+    #[cfg(test)]
+    pub(in crate::app) fn table_scroll_for_test(&self, id: &str) -> gpui::UniformListScrollHandle {
+        self.widgets.get(id).map(|state| state.table_scroll.clone()).unwrap_or_default()
+    }
+
     /// The test window is never the active one: tests say what the window is.
     #[cfg(test)]
     pub(in crate::app) fn window_active_for_test(&mut self, active: bool) {
@@ -994,6 +1002,7 @@ impl UserDashboardView {
         let names: Vec<String> = data.source.columns().iter().map(|column| column.name.clone()).collect();
         let rows = data.rows;
         let widget_id = id.to_owned();
+        let scroll = self.widgets.get(id).map(|state| state.table_scroll.clone()).unwrap_or_default();
         let list = gpui::uniform_list(
             SharedString::from(format!("udash-table-{id}")),
             rows,
@@ -1020,7 +1029,11 @@ impl UserDashboardView {
                     .collect()
             }),
         )
+        .track_scroll(&scroll)
         .size_full();
+        // The page around the tiles is a `Scrollable`, whose `ScrollBounce` takes every wheel event over a plain scroll
+        // area; wrapped in one too, the table takes part in who owns a gesture.
+        let list = gpui_base::ScrollBounce::new(SharedString::from(format!("udash-table-bounce-{id}")), &scroll, list);
         let selector = format!("udash-table-{id}");
         div()
             .debug_selector(move || selector.clone())
@@ -1168,10 +1181,12 @@ impl Render for UserDashboardView {
             }))
             .child(
                 div()
-                    .id(("udash-scroll", tab_id))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    // The official scroll area: a gesture that began on the page stays with it while a table passes
+                    // under the cursor (nested plain scroll areas would both scroll).
+                    .overflow_y_scrollbar()
+                    .id(("udash-scroll", tab_id))
                     .child(
                         div()
                             .id(("udash-grid", tab_id))

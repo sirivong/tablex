@@ -494,6 +494,93 @@ fn the_dashboard_exports_as_svg_and_png_with_every_widget(cx: &mut TestAppContex
     assert_eq!(&png[1..4], b"PNG");
 }
 
+// ---- scrolling the page with a table in it -----------------------------------------------------------------------------
+
+/// A dashboard page taller than the window with one table of 200 rows low on it, and where the table and the page are.
+fn page_with_a_table(
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext, gpui::Entity<UserDashboardView>, String) {
+    let (app, visual, _) = dash_app(cx);
+    let runner: Runner = Arc::new(move |job: Job| Ok(WidgetData::new(&job.widget, big_batch(200), &[None, None, None, None, None], false, 1, 1024, &job.cancelled)));
+    app.update(visual, |this, _| this.user_dashboards.runner = Some(runner));
+    // The scroll areas hold a gesture and bounce only while motion is not reduced (the test app reduces it).
+    visual.update(|_, cx| cx.set_reduce_motion(false));
+    visual.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(560.0)));
+    let mut dashboard = Dashboard::new("Tall");
+    let mut table = widget("Rows", "SELECT x FROM t", "table", 0, 3);
+    table.layout.w = 12;
+    table.layout.h = 6;
+    dashboard.widgets.push(table);
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    let id = view.read_with(visual, |view, _| view.dashboard().widgets[0].id.clone());
+    (app, visual, view, id)
+}
+
+fn udash_packet(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, dy: f32, phase: gpui::TouchPhase) {
+    visual.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+}
+
+/// How far the page (the grid of tiles) and the table have scrolled down.
+fn udash_scrolled(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, id: &str) -> (f32, f32) {
+    let grid_top = f32::from(visual.debug_bounds("udash-grid").expect("the grid of tiles").top());
+    let table = app.read_with(visual, |this, cx| {
+        let view = this.user_dashboards.views.values().next().cloned().expect("a dashboard tab is open");
+        let view = view.read(cx);
+        -f32::from(view.table_scroll_for_test(id).0.borrow().base_handle.offset().y)
+    });
+    // The page started where the first gesture found it; a test compares two readings.
+    (-grid_top, table)
+}
+
+#[gpui::test]
+fn a_gesture_that_began_on_the_page_keeps_scrolling_the_page_under_a_table(cx: &mut TestAppContext) {
+    let (app, visual, _view, id) = page_with_a_table(cx);
+    let table = visual.debug_bounds(Box::leak(format!("udash-table-{id}").into_boxed_str())).expect("the table");
+    // Above the table, in the empty rows of the grid.
+    let start = gpui::point(table.center().x, table.top() - gpui::px(10.0));
+    let (page_before, _) = udash_scrolled(&app, visual, &id);
+    udash_packet(visual, start, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..12 {
+        udash_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+    }
+    let table = visual.debug_bounds(Box::leak(format!("udash-table-{id}").into_boxed_str())).expect("the table");
+    assert!(table.contains(&start), "the table moved under the cursor: {table:?} {start:?}");
+    let (page, rows) = udash_scrolled(&app, visual, &id);
+    // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the table
+    // takes the gesture as it passes under the cursor.
+    if gpui_base::ScrollBounce::enabled_by_default() {
+        assert!(page - page_before > 150.0, "the page scrolled with the whole gesture: {}", page - page_before);
+        assert_eq!(rows, 0.0, "the table did not scroll");
+    } else {
+        assert!(page - page_before >= 30.0, "the page scrolled until the table came under the cursor");
+        assert!(rows > 0.0, "and the table took it from there");
+    }
+    udash_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
+}
+
+#[gpui::test]
+fn a_gesture_that_begins_on_a_table_scrolls_the_table_and_not_the_page(cx: &mut TestAppContext) {
+    let (app, visual, _view, id) = page_with_a_table(cx);
+    let table = visual.debug_bounds(Box::leak(format!("udash-table-{id}").into_boxed_str())).expect("the table");
+    let at = table.center();
+    let (page_before, _) = udash_scrolled(&app, visual, &id);
+    udash_packet(visual, at, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..4 {
+        udash_packet(visual, at, -15.0, gpui::TouchPhase::Moved);
+    }
+    udash_packet(visual, at, 0.0, gpui::TouchPhase::Ended);
+    let (page, rows) = udash_scrolled(&app, visual, &id);
+    assert!(rows > 30.0, "the table scrolled: {rows}");
+    assert_eq!(page, page_before, "the page stayed");
+}
+
 // ---- the measurement: 12 widgets of 10,000 rows ---------------------------------------------------------------------
 
 fn big_batch(rows: usize) -> RecordBatch {

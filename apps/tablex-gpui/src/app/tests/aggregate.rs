@@ -2263,3 +2263,167 @@ fn a_failed_preview_stops_alerting_once_a_preview_succeeds_but_a_run_failure_sta
     agg_flush(visual);
     assert_eq!(agg_attention(&app, visual).as_deref(), Some("run exploded"), "a preview never clears a Run failure");
 }
+
+// ---- scrolling the stage list --------------------------------------------------------------------------
+
+/// A pipeline of three stages whose editors hold more lines than they show, in a window too short for the
+/// cards: the list scrolls and so do the editors.
+fn agg_long_stages_app(
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext, Vec<u64>) {
+    let (app, visual) = agg_stages_app(cx);
+    // The scroll areas hold a gesture and bounce only while motion is not reduced (the test app reduces it).
+    visual.update(|_, cx| cx.set_reduce_motion(false));
+    visual.simulate_resize(gpui::size(gpui::px(1700.0), gpui::px(700.0)));
+    settle(visual);
+    settle(visual);
+    let ids = agg_stage_ids(&app, visual);
+    let fields: String = (0..400).map(|n| format!("f{n:03}: 1, ")).collect();
+    let bodies: Vec<_> = app.read_with(visual, |this, _| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        let ui = this.aggregate_ui.tab(tab).unwrap();
+        ids.iter().map(|id| ui.stages[id].body.clone()).collect()
+    });
+    for body in bodies {
+        visual.update(|window, cx| {
+            body.update(cx, |state, cx| state.set_value(format!("{{ {fields} }}"), window, cx))
+        });
+    }
+    agg_flush(visual);
+    settle(visual);
+    (app, visual, ids)
+}
+
+/// How far the editor of a stage card has scrolled down (a positive number).
+fn agg_stage_editor_scrolled(
+    app: &gpui::Entity<AppRoot>,
+    visual: &gpui::VisualTestContext,
+    stage: u64,
+) -> f32 {
+    app.read_with(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        let body = this.aggregate_ui.tab(tab).unwrap().stages[&stage].body.clone();
+        -f32::from(body.read(cx).scroll_offset().y)
+    })
+}
+
+/// One packet of a trackpad gesture: pixel deltas, touch phases.
+fn agg_gesture_packet(
+    visual: &mut gpui::VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    dy: f32,
+    phase: gpui::TouchPhase,
+) {
+    visual.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+}
+
+/// Where the first card's top is: it moves up by what the list scrolled.
+fn agg_list_top(visual: &mut gpui::VisualTestContext, first: u64) -> f32 {
+    f32::from(agg_bounds(visual, format!("agg-stage-{first}")).expect("the first card").top())
+}
+
+/// A gesture that began between two cards, in the column `inner` ("body", the editors, or "docs", the outputs),
+/// scrolls the list until the second card's `inner` is under the cursor, and goes on scrolling the list.
+fn agg_gesture_from_the_gap_into(cx: &mut TestAppContext, inner: &str) {
+    let (app, visual, ids) = agg_long_stages_app(cx);
+    let first_card = agg_bounds(visual, format!("agg-stage-{}", ids[0])).expect("first card");
+    let second_card = agg_bounds(visual, format!("agg-stage-{}", ids[1])).expect("second card");
+    let second_inner = agg_bounds(visual, format!("agg-stage-{inner}-{}", ids[1])).expect("the second card's area");
+    let start = gpui::point(second_inner.center().x, (first_card.bottom() + second_card.top()) / 2.0);
+    assert!(!second_inner.contains(&start), "the gesture starts outside the area");
+    let top_before = agg_list_top(visual, ids[0]);
+
+    agg_gesture_packet(visual, start, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..12 {
+        agg_gesture_packet(visual, start, -15.0, gpui::TouchPhase::Moved);
+    }
+    let scrolled = top_before - agg_list_top(visual, ids[0]);
+    let second_inner = agg_bounds(visual, format!("agg-stage-{inner}-{}", ids[1])).expect("the second card's area");
+    assert!(second_inner.contains(&start), "the second card's area moved under the cursor: {second_inner:?} {start:?}");
+    let inner_scrolled = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| {
+        if inner == "body" {
+            agg_stage_editor_scrolled(app, visual, ids[1])
+        } else {
+            agg_stage_output_scrolled(app, visual, ids[1])
+        }
+    };
+    // Latching is the scroll area's bounce: where the platform has none (not macOS, iOS or Android) the area
+    // does not hold the gesture and the area under the cursor takes it as it passes.
+    if gpui_base::ScrollBounce::enabled_by_default() {
+        assert!(scrolled > 150.0, "the list scrolled with the whole gesture: {scrolled}");
+        assert_eq!(inner_scrolled(&app, visual), 0.0, "the area under the cursor did not scroll");
+    } else {
+        assert!(scrolled >= 60.0, "the list scrolled until an area came under the cursor: {scrolled}");
+    }
+    agg_gesture_packet(visual, start, 0.0, gpui::TouchPhase::Ended);
+}
+
+#[gpui::test]
+fn a_scroll_gesture_that_began_on_the_stage_list_keeps_scrolling_it_under_an_editor(cx: &mut TestAppContext) {
+    agg_gesture_from_the_gap_into(cx, "body");
+}
+
+#[gpui::test]
+fn a_scroll_gesture_that_began_on_the_stage_list_keeps_scrolling_it_under_an_output(cx: &mut TestAppContext) {
+    agg_gesture_from_the_gap_into(cx, "docs");
+}
+
+#[gpui::test]
+fn a_scroll_gesture_that_begins_on_a_stage_editor_scrolls_the_editor(cx: &mut TestAppContext) {
+    let (app, visual, ids) = agg_long_stages_app(cx);
+    let body = agg_bounds(visual, format!("agg-stage-body-{}", ids[0])).expect("first editor");
+    let at = body.center();
+    let top_before = agg_list_top(visual, ids[0]);
+    agg_gesture_packet(visual, at, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..4 {
+        agg_gesture_packet(visual, at, -15.0, gpui::TouchPhase::Moved);
+    }
+    agg_gesture_packet(visual, at, 0.0, gpui::TouchPhase::Ended);
+    assert!(agg_stage_editor_scrolled(&app, visual, ids[0]) > 30.0, "the editor scrolled");
+    assert_eq!(agg_list_top(visual, ids[0]), top_before, "the list stayed");
+}
+
+/// How far the List view of a stage card's output has scrolled down.
+fn agg_stage_output_scrolled(
+    app: &gpui::Entity<AppRoot>,
+    visual: &gpui::VisualTestContext,
+    stage: u64,
+) -> f32 {
+    app.read_with(visual, |this, _| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        let slot = this.aggregate_ui.tab(tab).unwrap().slot(super::aggregate::SlotKey::Stage(stage)).unwrap();
+        -f32::from(slot.list_scroll.0.borrow().base_handle.offset().y)
+    })
+}
+
+#[gpui::test]
+fn a_scroll_gesture_over_a_stage_output_scrolls_the_output_and_not_the_list(cx: &mut TestAppContext) {
+    let (app, visual, ids) = agg_long_stages_app(cx);
+    let docs = agg_bounds(visual, format!("agg-stage-docs-{}", ids[0])).expect("the sample's documents");
+    let at = docs.center();
+    let top_before = agg_list_top(visual, ids[0]);
+    agg_gesture_packet(visual, at, 0.0, gpui::TouchPhase::Started);
+    for _ in 0..4 {
+        agg_gesture_packet(visual, at, -15.0, gpui::TouchPhase::Moved);
+    }
+    agg_gesture_packet(visual, at, 0.0, gpui::TouchPhase::Ended);
+    assert!(agg_stage_output_scrolled(&app, visual, ids[0]) > 30.0, "the output scrolled");
+    assert_eq!(agg_list_top(visual, ids[0]), top_before, "the list stayed");
+    // A mouse wheel (lines) too.
+    visual.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+        ..Default::default()
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(agg_stage_output_scrolled(&app, visual, ids[0]) > 60.0, "the wheel scrolled the output on");
+    assert_eq!(agg_list_top(visual, ids[0]), top_before, "the list stayed");
+}

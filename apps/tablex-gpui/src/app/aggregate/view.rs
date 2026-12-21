@@ -1162,9 +1162,15 @@ impl AppRoot {
             .and_then(|ui| ui.slot(key))
             .map(|slot| slot.expanded.clone())
             .unwrap_or_default();
+        let scroll = self
+            .aggregate_ui
+            .tab(tab_id)
+            .and_then(|ui| ui.slot(key))
+            .map(|slot| slot.list_scroll.clone())
+            .unwrap_or_default();
         let count = rows.len();
         let list = uniform_list(
-            gpui::ElementId::Name(gpui::SharedString::from(id)),
+            gpui::ElementId::Name(gpui::SharedString::from(id.clone())),
             count,
             cx.processor(move |_this, range: Range<usize>, _window, cx| {
                 #[cfg(test)]
@@ -1272,7 +1278,11 @@ impl AppRoot {
                     .collect()
             }),
         )
+        .track_scroll(&scroll)
         .size_full();
+        // The stage list around the cards is a `Scrollable`, whose `ScrollBounce` takes every wheel event over a
+        // plain scroll area; wrapped in one too, the list takes part in who owns a gesture.
+        let list = gpui_base::ScrollBounce::new(gpui::SharedString::from(format!("{id}-bounce")), &scroll, list);
         div()
             .debug_selector(move || selector.to_string())
             .size_full()
@@ -1319,12 +1329,14 @@ impl AppRoot {
         .absolute()
         .size_full();
         let mut list = div()
-            .id(("agg-stages", tab_id))
             .debug_selector(|| "agg-stages".into())
             .flex()
             .flex_col()
             .p(px(12.0))
-            .overflow_y_scroll()
+            // The official scroll area: a gesture that began on the list stays with it while a card's
+            // editor or output passes under the cursor (a plain scroll div hands it to them).
+            .overflow_y_scrollbar()
+            .id(("agg-stages", tab_id))
             .size_full();
         if total == 0 {
             list = list.child(

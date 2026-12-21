@@ -66,6 +66,8 @@ pub(super) struct PreviewSlot {
     pub(super) json: Option<results::json_view::JsonViewer>,
     /// The Table view of the sample (made when that view is shown).
     pub(super) table: Option<stage_output::SampleTableView>,
+    /// The scroll position of the List view (a stage card's list sits in the scrolling stage list).
+    pub(super) list_scroll: gpui::UniformListScrollHandle,
 }
 
 impl PreviewSlot {
@@ -80,6 +82,7 @@ impl PreviewSlot {
             elapsed_ms: None,
             json: None,
             table: None,
+            list_scroll: gpui::UniformListScrollHandle::new(),
         }
     }
 
