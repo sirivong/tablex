@@ -155,6 +155,22 @@
         }
       }
     },
+    "dbengine-nats": {
+      "targets": {
+        "linux-x86_64": {
+          "binary_max_bytes": 8780000,
+          "compressed_max_bytes": 3540000
+        }
+      },
+      "baseline": {
+        "linux-x86_64": {
+          "date": "2026-12-21",
+          "binary_bytes": 8357112,
+          "compressed_bytes": 3370000,
+          "note": "release profile (CARGO_PROFILE_RELEASE_STRIP=none, then the strip of rust-engine/scripts/build-driver.sh), measured with `size_report.py --package dbengine-nats --binary <that file> --target linux-x86_64` (rustc 1.100, the Linux build box). The official async-nats client (rustls on ring, JetStream with its key-value and object stores, NKey authentication; no micro-services, no WebSocket) plus the driver kit, Arrow and a tokio runtime. The budget is ~5% above. macOS (arm64) and Windows are not measured yet: the release job reports the macOS size on its first run (no budget, so it does not fail) and the entry is added from that report."
+        }
+      }
+    },
     "tablex-mcp": {
       "targets": {
         "macos-arm64": {
