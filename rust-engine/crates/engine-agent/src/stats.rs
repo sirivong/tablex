@@ -52,6 +52,9 @@ pub(crate) fn not_available(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Elasticsearch => Some(
             "Elasticsearch and OpenSearch report their load as nested JSON (`GET _cluster/stats`, `GET _nodes/stats`), not as rows a statistics table can show: send that request with execute_query",
         ),
+        ConnectionKind::Kafka => Some(
+            "Kafka reports its load through JMX metrics of each broker, not through a request a single connection can answer: `SHOW CLUSTER`, `SHOW BROKERS` and `LAG <group>` (execute_query) are what the connection can read",
+        ),
         _ => None,
     }
 }

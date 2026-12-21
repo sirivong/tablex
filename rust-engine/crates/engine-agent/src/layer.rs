@@ -2577,6 +2577,11 @@ impl ToolLayer {
             trace.secrets.clone_from(&slot.secrets);
         }
         Self::require_sql(&slot, ToolName::ExecuteBatch)?;
+        if slot.info.kind == ConnectionKind::Kafka {
+            return Err(AgentError::Unsupported(
+                "Kafka runs one command per call (it has no transaction and no script): send each with execute_query".into(),
+            ));
+        }
         if slot.info.kind == ConnectionKind::Elasticsearch {
             return Err(AgentError::Unsupported(
                 "Elasticsearch and OpenSearch run one SQL statement or one console request per call (a request's JSON body is no text a script can be split in, and neither server has a transaction): send each with execute_query"
@@ -2992,12 +2997,14 @@ impl ToolLayer {
         let (slot, _pinned) = self.session_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::ExplainQuery)?;
         Self::require_locked_file_access(&slot, ToolName::ExplainQuery)?;
-        if matches!(slot.info.kind, ConnectionKind::Mssql | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Elasticsearch) {
+        if matches!(slot.info.kind, ConnectionKind::Mssql | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
             return Err(AgentError::Unsupported(format!(
                 "explain_query is not available on {} connections: {}",
                 slot.info.kind.display_name(),
                 if slot.info.kind == ConnectionKind::Mssql {
                     "the server shows a plan only through SET SHOWPLAN, which is session state an agent may not set"
+                } else if slot.info.kind == ConnectionKind::Kafka {
+                    "a command of the Kafka language has no plan: it reads or changes a topic, a group or a broker"
                 } else if slot.info.kind == ConnectionKind::Elasticsearch {
                     "the server has no plan statement: `POST _sql/translate` answers the Query DSL a statement becomes, and a search's `profile` is a timing tree of Lucene queries"
                 } else if slot.info.kind == ConnectionKind::Firebird {

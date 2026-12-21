@@ -89,7 +89,7 @@ pub(crate) fn modes(kind: ConnectionKind) -> &'static [KillMode] {
         // `system.runtime.kill_query` stops a query: Trino has no session to end (the client keeps its own).
         Trino => &[Cancel],
         // No portable list of running statements, and no statement that stops one (see `not_applicable`).
-        Sqlite | DuckDb | Cassandra | Elasticsearch => &[],
+        Sqlite | DuckDb | Cassandra | Elasticsearch | Kafka => &[],
     }
 }
 
@@ -104,6 +104,9 @@ pub(crate) fn not_applicable(kind: ConnectionKind) -> Option<&'static str> {
         ),
         ConnectionKind::Elasticsearch => Some(
             "Elasticsearch and OpenSearch list the running tasks as nested JSON (`GET _tasks?detailed=true`), not as rows of sessions: send that request with execute_query, and ask the user to stop one",
+        ),
+        ConnectionKind::Kafka => Some(
+            "Kafka has no sessions of clients to list or end: the consumer groups and their members are what `SHOW GROUPS` and `DESCRIBE GROUP <id>` answer with execute_query",
         ),
         _ => None,
     }
@@ -219,7 +222,7 @@ pub(crate) fn list_sql(kind: ConnectionKind, database: Option<&str>) -> Result<O
                  FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') ORDER BY created"
             )
         }
-        ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => {
+        ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka => {
             return Ok(None)
         }
     }))
@@ -573,9 +576,9 @@ mod tests {
     fn every_sql_engine_has_a_list_that_answers_nine_columns_and_the_others_say_why() {
         for kind in ConnectionKind::ALL {
             let sql = list_sql(kind, None).unwrap();
-            let sql_engine = !matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch);
+            let sql_engine = !matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::MongoDb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka);
             assert_eq!(sql.is_some(), sql_engine, "{kind:?}");
-            if matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch) {
+            if matches!(kind, ConnectionKind::Sqlite | ConnectionKind::DuckDb | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
                 assert!(not_applicable(kind).is_some());
             }
             // Nine selected expressions: eight commas at the top level of the select list.

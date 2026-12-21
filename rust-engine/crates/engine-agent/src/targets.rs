@@ -66,7 +66,7 @@ pub(crate) fn is_production_write(
     }
     let mut targets = Targets::default();
     // The endpoint of an Elasticsearch connection ends in a path prefix, not a database: the cluster is the database.
-    let own = if info.kind == ConnectionKind::Elasticsearch { None } else { endpoint_database(info.endpoint.as_deref()) };
+    let own = if matches!(info.kind, ConnectionKind::Elasticsearch | ConnectionKind::Kafka) { None } else { endpoint_database(info.endpoint.as_deref()) };
     targets.add(current.or(own).or(listed));
     if language == Language::Sql {
         for statement in statements {
@@ -142,6 +142,10 @@ fn identifier(sql: &str, token: &SqlToken) -> Option<String> {
 pub(crate) fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlLexOptions>, targets: &mut Targets) {
     // A console request names the indices it writes to in its path and its body; a pattern, date math or an unreadable body names
     // an unknown one.
+    // A Kafka command names a topic or a group, never a database: the cluster is the one database.
+    if kind == ConnectionKind::Kafka {
+        return;
+    }
     if kind == ConnectionKind::Elasticsearch {
         match crate::elasticsearch::Request::parse(sql) {
             Ok(request) if crate::elasticsearch::is_console(sql) => {

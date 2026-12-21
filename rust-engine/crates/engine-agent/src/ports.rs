@@ -40,13 +40,15 @@ pub enum ConnectionKind {
     Cassandra,
     /// Elasticsearch and OpenSearch (driver id `elasticsearch`): SQL and console requests over a cluster of indices.
     Elasticsearch,
+    /// Apache Kafka (driver id `kafka`): a text language of commands over topics, consumer groups and brokers (`engine_driver_kit::kafka`).
+    Kafka,
 }
 
 impl ConnectionKind {
     /// Every kind, in declaration order. The test that walks the app's own connection kinds
     /// (`engine-connect`) maps each of them to one of these, so a kind added to the app cannot be
     /// forgotten here.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::PostgreSql,
         Self::MySql,
         Self::MariaDb,
@@ -62,6 +64,7 @@ impl ConnectionKind {
         Self::Trino,
         Self::Cassandra,
         Self::Elasticsearch,
+        Self::Kafka,
     ];
 
     pub const fn driver_id(self) -> &'static str {
@@ -81,6 +84,7 @@ impl ConnectionKind {
             Self::Trino => "trino",
             Self::Cassandra => "cassandra",
             Self::Elasticsearch => "elasticsearch",
+            Self::Kafka => "kafka",
         }
     }
 
@@ -101,6 +105,7 @@ impl ConnectionKind {
             "trino" => Self::Trino,
             "cassandra" => Self::Cassandra,
             "elasticsearch" => Self::Elasticsearch,
+            "kafka" => Self::Kafka,
             _ => return None,
         })
     }
@@ -120,7 +125,8 @@ impl ConnectionKind {
             | Self::Firebird
             | Self::Trino
             | Self::Cassandra
-            | Self::Elasticsearch => Language::Sql,
+            | Self::Elasticsearch
+            | Self::Kafka => Language::Sql,
             Self::Redis => Language::Redis,
             Self::MongoDb => Language::Mongo,
         }
@@ -144,6 +150,8 @@ impl ConnectionKind {
             Self::Trino => SqlLexOptions::trino(),
             Self::Cassandra => SqlLexOptions::cassandra(),
             Self::Elasticsearch => SqlLexOptions::elasticsearch(),
+            // Quotes and comments as the Kafka language writes them: `'..'` text, `"..` names, `--` and `/* */` comments.
+            Self::Kafka => SqlLexOptions::postgres(),
             Self::MongoDb | Self::Redis => return None,
         })
     }
@@ -151,7 +159,7 @@ impl ConnectionKind {
     /// The engine keeps a transaction on the one session that began it, so `begin_transaction`
     /// can give an agent a session of its own (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL
     /// Server, Oracle, Db2, Firebird). ClickHouse, MongoDB and Redis have none that fits, nor has Trino (a transaction
-    /// is the client's, and many connectors take none), Cassandra (CQL has no transaction) or Elasticsearch and OpenSearch (a request is one atomic call).
+    /// is the client's, and many connectors take none), Cassandra (CQL has no transaction), Elasticsearch and OpenSearch (a request is one atomic call) or Kafka (a command is one request).
     pub const fn supports_transactions(self) -> bool {
         matches!(
             self,
@@ -185,6 +193,7 @@ impl ConnectionKind {
             Self::Trino => "Trino",
             Self::Cassandra => "Cassandra",
             Self::Elasticsearch => "Elasticsearch",
+            Self::Kafka => "Kafka",
         }
     }
 }

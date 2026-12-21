@@ -44,6 +44,7 @@ pub mod dependencies;
 pub mod driver_session;
 mod duckdb;
 pub mod elasticsearch;
+pub mod kafka;
 pub mod error;
 pub mod functions;
 pub mod history_mask;

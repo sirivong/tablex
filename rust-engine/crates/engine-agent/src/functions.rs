@@ -231,6 +231,8 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         // The SQL of both servers has no function that reaches a file or another server; a console request is judged by
         // its path (`elasticsearch`).
         ConnectionKind::Elasticsearch => &[],
+        // A command of the Kafka language is no SQL: it has no function to call.
+        ConnectionKind::Kafka => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,

@@ -148,6 +148,10 @@ pub fn classify_sql(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) ->
     if kind == ConnectionKind::Elasticsearch && crate::elasticsearch::is_console(sql) {
         return crate::elasticsearch::classify(sql);
     }
+    // A Kafka command is no SQL: the language has its own parser (`engine_driver_kit::kafka`).
+    if kind == ConnectionKind::Kafka {
+        return crate::kafka::classify(sql);
+    }
     // DuckDB rewrites some Unicode spaces to ASCII ones before it reads the text, and the lexer
     // takes them for word bytes: the text is judged as DuckDB reads it, and an agent never needs
     // such a character in code, so a text that has one is refused (it can only hide what the
