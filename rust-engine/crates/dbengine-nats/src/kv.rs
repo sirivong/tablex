@@ -1,0 +1,112 @@
+//! `nats.kv_keys` and `nats.kv_history`: the entries of a Key-Value bucket.
+//!
+//! A bucket is the stream `KV_<bucket>`; a key `k` is the subject `$KV.<bucket>.k`, a revision is
+//! the stream sequence of its message, and a delete or purge is a message with the header
+//! `KV-Operation`. The list is the last message of every subject (one pass of a consumer that
+//! starts at "last per subject"), so the values arrive with the keys and no key is read twice.
+//!
+//! * `nats.kv_keys` (`object` is the bucket): `payload.filter` is a key pattern (`app.*`,
+//!   `app.>`), `payload.include_deleted` keeps the keys whose last operation is a delete or a
+//!   purge. Columns `key`, `value`, `format`, `revision`, `created`, `operation` (`PUT`, `DEL`,
+//!   `PURGE`) and `size`.
+//! * `nats.kv_history`: `payload.key`; every revision the bucket still holds, oldest first,
+//!   with the same columns.
+
+use crate::browse::{read, Msg, Read, Start};
+use crate::payload::describe;
+use crate::table::{Cell, Kind, Table};
+use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
+use engine_driver_kit::api::QueryRequest;
+use engine_driver_kit::{BackendError, QueryOutput};
+
+fn bucket_of(request: &QueryRequest) -> Result<&str, BackendError> {
+    request.object.as_deref().map(str::trim).filter(|name| !name.is_empty()).ok_or_else(|| bad_request("`object` names the bucket"))
+}
+
+pub(crate) fn stream_of(bucket: &str) -> String {
+    format!("{}{bucket}", crate::navigator::KV_PREFIX)
+}
+
+/// `PUT`, `DEL` or `PURGE`: the operation header of an entry.
+pub(crate) fn operation_of(message: &Msg) -> &'static str {
+    match message.headers.as_ref().and_then(|headers| headers.get("KV-Operation")).map(|value| value.as_str()) {
+        Some("DEL") => "DEL",
+        Some("PURGE") => "PURGE",
+        _ => "PUT",
+    }
+}
+
+fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
+    let prefix = format!("$KV.{bucket}.");
+    let mut table = Table::new(&[
+        ("key", Kind::Text),
+        ("value", Kind::Text),
+        ("format", Kind::Text),
+        ("revision", Kind::Int),
+        ("created", Kind::Time),
+        ("operation", Kind::Text),
+        ("size", Kind::Int),
+    ]);
+    for entry in entries {
+        let key = entry.subject.strip_prefix(&prefix).unwrap_or(&entry.subject).to_owned();
+        let operation = operation_of(entry);
+        let (value, format) = if operation == "PUT" { describe(&entry.data) } else { (String::new(), "text") };
+        table.push(vec![
+            key.into(),
+            if operation == "PUT" { value.into() } else { Cell::Null },
+            format.into(),
+            entry.seq.into(),
+            Cell::Time(entry.time_us),
+            operation.into(),
+            entry.data.len().into(),
+        ]);
+    }
+    table
+}
+
+pub(crate) async fn keys(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
+    let bucket = bucket_of(request)?;
+    let payload = payload_of(request);
+    let filter = format!("$KV.{bucket}.{}", text_of(payload, "filter").unwrap_or(">"));
+    let include_deleted = payload.get("include_deleted").and_then(serde_json::Value::as_bool) == Some(true);
+    let stream = stream_of(bucket);
+    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, take: page_rows(request.limit) as usize }).await?;
+    let entries: Vec<Msg> = page.messages.into_iter().filter(|entry| include_deleted || crate::kv::operation_of(entry) == "PUT").collect();
+    output(entry_table(bucket, &entries), None, page.more, PageSource::Kv(bucket.to_owned()))
+}
+
+pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
+    let bucket = bucket_of(request)?;
+    let key = text_of(payload_of(request), "key").ok_or_else(|| bad_request("`key` names the key"))?;
+    let stream = stream_of(bucket);
+    let filter = format!("$KV.{bucket}.{key}");
+    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, take: page_rows(request.limit) as usize }).await?;
+    output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::cast::AsArray;
+
+    fn entry(seq: u64, subject: &str, operation: Option<&str>, data: &[u8]) -> Msg {
+        let headers = operation.map(|operation| {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert("KV-Operation", operation);
+            headers
+        });
+        Msg { seq, subject: subject.into(), time_us: 10, headers, data: data.to_vec() }
+    }
+
+    #[test]
+    fn a_row_has_the_key_without_the_subject_prefix_and_the_operation() {
+        let batch = entry_table("cfg", &[entry(3, "$KV.cfg.app.name", None, b"x"), entry(4, "$KV.cfg.app.old", Some("DEL"), b""), entry(5, "$KV.cfg.gone", Some("PURGE"), b"")])
+            .finish()
+            .unwrap();
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "app.name");
+        assert_eq!(batch.column(1).as_string::<i32>().value(0), "x");
+        assert_eq!(batch.column(5).as_string::<i32>().value(1), "DEL");
+        assert_eq!(batch.column(5).as_string::<i32>().value(2), "PURGE");
+        assert!(batch.column(1).is_null(1), "a deleted key has no value");
+    }
+}

@@ -35,6 +35,7 @@ members = [
     "crates/dbengine-cassandra",
     "crates/dbengine-elasticsearch",
     "crates/dbengine-kafka",
+    "crates/dbengine-nats",
     "crates/dbengine",
 ]
 

@@ -1,0 +1,40 @@
+[package]
+name = "dbengine-nats"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
+# minAppVersion): the NATS driver is new in 0.1.24.
+[package.metadata.tablex]
+min-app-version = "0.1.24"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "dbengine_nats"
+
+[dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = "60"
+# The official client (Apache-2.0): rustls on ring (no aws-lc), JetStream with its key-value and
+# object stores, NKey and credentials-file authentication. No micro-services and no WebSocket.
+async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "kv", "object-store", "nkeys", "crypto", "nuid", "server_2_10", "server_2_11"] }
+base64 = "0.22"
+bytes = "1"
+engine-driver-kit = { path = "../engine-driver-kit" }
+engine-ffi-util = { path = "../engine-ffi-util", features = ["runtime"] }
+futures-util = "0.3"
+nuid = "0.5"
+percent-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "fs"] }
+url = "2"
+
+[dev-dependencies]
+engine-driver-conformance = { path = "../engine-driver-conformance" }
+engine-driver-api = { path = "../engine-driver-api" }
+engine-driver-host = { path = "../engine-driver-host" }
+tempfile = "3.14"

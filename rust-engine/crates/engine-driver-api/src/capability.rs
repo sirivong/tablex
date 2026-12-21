@@ -43,6 +43,8 @@ capabilities! {
     QuerySql => "query.sql",
     QueryArrowCData => "query.arrow_c_data",
     QueryPageLease => "query.page_lease",
+    // NATS: the query kinds `nats.*` (the driver's own list), the mutation kinds are `mutation.<kind>` tokens of the driver.
+    QueryNats => "query.nats",
     QueryMongoFind => "query.mongo_find",
     QueryMongoScript => "query.mongo_script",
     QueryMongoAggregate => "query.mongo_aggregate",
@@ -248,7 +250,7 @@ mod tests {
             assert_eq!(token.parse::<Capability>(), Ok(capability));
             assert_eq!(capability.to_string(), token);
         }
-        assert_eq!(Capability::ALL.len(), 56);
+        assert_eq!(Capability::ALL.len(), 57);
     }
 
     #[test]
