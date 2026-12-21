@@ -1,0 +1,602 @@
+//! Live tests against a dedicated single-node Kafka (never a real cluster: the tests create and
+//! delete topics and groups, and one fills a topic with 300 000 messages). They run only with
+//! `TABLEX_KAFKA_URL` set and are `#[ignore]`d like the other drivers' live tests:
+//!
+//! ```text
+//! docker run -d --name tablex-live-kafka-plain -p 127.0.0.1:64000:9092 \
+//!   -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+//!   -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,INTERNAL://:9094 \
+//!   -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:64000,INTERNAL://localhost:9094 \
+//!   -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+//!   -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT \
+//!   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+//!   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+//!   -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+//!   apache/kafka:4.0.0
+//! TABLEX_KAFKA_URL='kafka://127.0.0.1:64000' TABLEX_KAFKA_CONTAINER=tablex-live-kafka-plain \
+//!   cargo test -p dbengine-kafka --test live -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! `TABLEX_KAFKA_CONTAINER` names the container the tests run Kafka's own command line tools in
+//! (a real consumer for the group tests, the producer benchmark for compression and a large
+//! topic; they reach the broker on its `INTERNAL` listener, `localhost:9094`); the tests that need it are skipped without it. `TABLEX_KAFKA_SASL_URL` and
+//! `TABLEX_KAFKA_TLS_URL` (see the tests at the end) point at brokers with SCRAM and with TLS.
+
+use engine_driver_api::QueryPage;
+use engine_driver_conformance::build_release_dylib;
+use engine_driver_conformance::harness::{Conn, Ctx, Failure};
+use engine_driver_conformance::{MutationTarget, Scratch, SqlFixture};
+use engine_driver_host::LoaderError;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The harness wants a SQL fixture to load a driver; nothing of it is used (no scratch, no admin).
+struct Bare;
+
+impl SqlFixture for Bare {
+    fn label(&self) -> &str {
+        "kafka"
+    }
+    fn driver_id(&self) -> &str {
+        "kafka"
+    }
+    fn identifier_quote(&self) -> &str {
+        "\""
+    }
+    fn supports_schemas(&self) -> bool {
+        true
+    }
+    fn current_database_query(&self) -> String {
+        "SHOW CLUSTER".into()
+    }
+    fn create_scratch(&self, _: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn drop_scratch(&self, _: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn create_tables(&self, _: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn table(&self, _: &Scratch, table: &str) -> String {
+        table.to_owned()
+    }
+    fn numbers(&self, _: u64) -> String {
+        "SHOW TOPICS".into()
+    }
+    fn slow_query(&self, _: u32) -> String {
+        "SHOW TOPICS".into()
+    }
+    fn backend_id_query(&self) -> String {
+        "SHOW CLUSTER".into()
+    }
+    fn interrupt_backend_statement(&self, _: &str) -> String {
+        "SHOW CLUSTER".into()
+    }
+    fn write_statements(&self, _: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn write_returning_statements(&self, _: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn grant_statement(&self, _: &Scratch) -> String {
+        "SHOW CLUSTER".into()
+    }
+    fn navigator_tables_request(&self, _: &Scratch) -> Value {
+        json!({})
+    }
+    fn object_ref(&self, _: &Scratch, table: &str) -> engine_driver_api::sql::SqlObjectRef {
+        engine_driver_api::sql::SqlObjectRef { database: None, schema: None, object: table.to_owned() }
+    }
+    fn mutation_target(&self, _: &Scratch, table: &str) -> MutationTarget {
+        MutationTarget { database: None, object: table.to_owned(), identity: json!({}) }
+    }
+    fn drop_database(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn url() -> String {
+    std::env::var("TABLEX_KAFKA_URL").expect("set TABLEX_KAFKA_URL (see the top of this file)")
+}
+
+fn container() -> Option<String> {
+    std::env::var("TABLEX_KAFKA_CONTAINER").ok().filter(|name| !name.is_empty())
+}
+
+fn load(uri: &str) -> Ctx<'static> {
+    let dylib = build_release_dylib(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"), "dbengine_kafka", &[])
+        .expect("build the driver");
+    Ctx::load_bare(&dylib, uri, &Bare).expect("load the driver")
+}
+
+fn ok<T>(result: Result<T, Failure>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(Failure::Fail(message) | Failure::Skip(message)) => panic!("{message}"),
+    }
+}
+
+/// `(code, retryable, message)` of a rejected call.
+fn rejected<T: std::fmt::Debug>(result: Result<T, LoaderError>) -> (String, bool, String) {
+    match result {
+        Err(LoaderError::DriverRejected { code, message, retryable }) => (code, retryable, message),
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{}_{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn cells(conn: &mut Conn<'_>, page: &QueryPage) -> Vec<Vec<String>> {
+    let columns = page.columns.len() as u64;
+    let mut rows = vec![vec![String::new(); page.columns.len()]; page.row_count as usize];
+    if page.row_count > 0 && columns > 0 {
+        let batch = conn.session.render_cell_batch(page.page_id, 0, page.row_count, 0, columns).expect("render");
+        for index in 0..batch.cell_count() {
+            if let Some(cell) = batch.cell(index) {
+                rows[cell.row as usize][cell.column as usize] = cell.text;
+            }
+        }
+    }
+    rows
+}
+
+/// Rows of a command (confirmed, so a change runs) as text.
+fn run(conn: &mut Conn<'_>, text: &str) -> Vec<Vec<String>> {
+    let page = conn.open_page(text, 0, 1000, true).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+    cells(conn, &page)
+}
+
+fn page(conn: &mut Conn<'_>, text: &str, offset: u64, limit: u64) -> (QueryPage, Vec<Vec<String>>) {
+    let page = conn.open_page(text, offset, limit, false).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+    let rows = cells(conn, &page);
+    (page, rows)
+}
+
+/// A topic the test deletes first and last.
+struct Topic<'a> {
+    ctx: &'a Ctx<'a>,
+    name: String,
+}
+
+impl<'a> Topic<'a> {
+    fn new(ctx: &'a Ctx<'a>, conn: &mut Conn<'_>, partitions: u32, extra: &str) -> Self {
+        let name = format!("txlive_{}", unique());
+        run(conn, &format!("CREATE TOPIC {name} PARTITIONS {partitions} {extra}"));
+        // The topic is visible in the metadata of every broker a moment after it was created.
+        Self { ctx, name }
+    }
+}
+
+impl Drop for Topic<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut conn) = self.ctx.connect() {
+            let _ = conn.exec(&format!("DELETE TOPIC {}", self.name));
+        }
+    }
+}
+
+/// A child process that is killed when the test ends, however it ends (a left-over `docker exec` would keep the file descriptors of
+/// the test run open).
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn docker(container: &str, args: &[&str]) -> std::process::Output {
+    Command::new("docker").arg("exec").arg(container).args(args).output().expect("docker")
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn the_cluster_has_an_id_a_controller_and_its_brokers() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let summary = run(&mut conn, "SHOW CLUSTER");
+    let value = |name: &str| summary.iter().find(|row| row[0] == name).map(|row| row[1].clone()).unwrap_or_else(|| panic!("{name} in {summary:?}"));
+    assert!(!value("cluster_id").is_empty());
+    assert_eq!(value("brokers"), "1");
+    assert!(value("controller").starts_with("1 ("), "{}", value("controller"));
+    assert!(value("version").starts_with("Kafka "), "{}", value("version"));
+    let brokers = run(&mut conn, "SHOW BROKERS");
+    assert_eq!(brokers.len(), 1);
+    assert_eq!((brokers[0][0].as_str(), brokers[0][4].as_str()), ("1", "true"));
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn a_wrong_address_or_an_unknown_parameter_fails_the_connect() {
+    let ctx = load(&url());
+    for (uri, expected) in [
+        ("kafka://127.0.0.1:1?connect_timeout=2", "cannot connect to 127.0.0.1:1"),
+        ("kafka://127.0.0.1:1?acks=all", "acks"),
+        ("redis://127.0.0.1:64000", "kafka://"),
+    ] {
+        match ctx.connect_to(uri) {
+            Err(Failure::Fail(message) | Failure::Skip(message)) => assert!(message.contains(expected), "{uri}: {message}"),
+            Ok(_) => panic!("{uri} connected"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn topics_are_created_changed_and_deleted_with_their_safeguards() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 3, "CONFIG 'retention.ms' = '86400000', 'cleanup.policy' = 'compact'");
+    let name = &topic.name;
+    let listed = run(&mut conn, "SHOW TOPICS");
+    assert!(listed.iter().any(|row| row[0] == *name && row[1] == "3"), "{listed:?}");
+    // The internal topics are hidden.
+    assert!(!listed.iter().any(|row| row[0].starts_with("__")), "{listed:?}");
+    let partitions = run(&mut conn, &format!("DESCRIBE TOPIC {name}"));
+    assert_eq!(partitions.len(), 3);
+    assert_eq!((partitions[0][0].as_str(), partitions[0][2].as_str(), partitions[0][3].as_str()), ("0", "1", "1"));
+    let configs = run(&mut conn, &format!("SHOW CONFIGS TOPIC {name}"));
+    let config = |key: &str| configs.iter().find(|row| row[0] == key).cloned().unwrap_or_else(|| panic!("{key}"));
+    assert_eq!(config("retention.ms")[1], "86400000");
+    assert_eq!(config("retention.ms")[2], "DYNAMIC_TOPIC_CONFIG");
+    assert_eq!(config("cleanup.policy")[1], "compact");
+    // More partitions, never fewer.
+    run(&mut conn, &format!("ALTER TOPIC {name} ADD PARTITIONS TO 5"));
+    assert_eq!(run(&mut conn, &format!("DESCRIBE TOPIC {name}")).len(), 5);
+    let (code, _, message) = rejected(conn.open_page(&format!("ALTER TOPIC {name} ADD PARTITIONS TO 2"), 0, 10, true));
+    assert_eq!(code, "query.bad_request");
+    assert!(message.contains("larger"), "{message}");
+    // Configs: set, reset.
+    run(&mut conn, &format!("ALTER TOPIC {name} SET CONFIG 'retention.ms' = '1000'"));
+    let after = run(&mut conn, &format!("SHOW CONFIGS TOPIC {name}"));
+    assert_eq!(after.iter().find(|row| row[0] == "retention.ms").unwrap()[1], "1000");
+    run(&mut conn, &format!("ALTER TOPIC {name} RESET CONFIG 'retention.ms'"));
+    let reset = run(&mut conn, &format!("SHOW CONFIGS TOPIC {name}"));
+    assert_eq!(reset.iter().find(|row| row[0] == "retention.ms").unwrap()[2], "DEFAULT_CONFIG");
+    // Creating it again is an error the broker names.
+    let (code, _, _) = rejected(conn.open_page(&format!("CREATE TOPIC {name}"), 0, 10, true));
+    assert_eq!(code, "kafka.topic_already_exists");
+    // Deleting needs the confirmation, and a read-only connection refuses it.
+    let (code, _, _) = rejected(conn.open_page(&format!("DELETE TOPIC {name}"), 0, 10, false));
+    assert_eq!(code, "query.confirmation_required");
+    let (code, _, _) = rejected(conn.open_page_with(&format!("DELETE TOPIC {name}"), 0, 10, json!({"read_only": true, "confirmed": true})));
+    assert_eq!(code, "query.read_only_violation");
+    assert!(run(&mut conn, "SHOW TOPICS").iter().any(|row| row[0] == *name));
+    run(&mut conn, &format!("DELETE TOPIC {name}"));
+    for _ in 0..50 {
+        if !run(&mut conn, "SHOW TOPICS").iter().any(|row| row[0] == *name) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the topic is still listed");
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn messages_are_produced_and_browsed_newest_first_with_paging_filters_and_positions() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 1, "");
+    let name = &topic.name;
+    for n in 0..25 {
+        run(&mut conn, &format!("PRODUCE {name} KEY 'k{n}' VALUE '{{\"n\": {n}, \"even\": {}}}' HEADER 'seq' = '{n}'", n % 2 == 0));
+    }
+    // The newest first, 10 rows a page; the page says whether more follow.
+    let (first, rows) = page(&mut conn, &format!("CONSUME {name}"), 0, 10);
+    assert_eq!(rows.len(), 10);
+    assert_eq!((rows[0][0].as_str(), rows[0][1].as_str(), rows[0][3].as_str()), ("0", "24", "k24"));
+    assert!(first.flags.truncated);
+    assert_eq!(first.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["partition", "offset", "timestamp", "key", "value", "headers"]);
+    assert_eq!(first.columns[1].data_type, "bigint");
+    assert_eq!(first.columns[2].data_type, "timestamp");
+    assert_eq!(rows[0][4], r#"{"n": 24, "even": true}"#);
+    assert_eq!(rows[0][5], r#"{"seq":"24"}"#);
+    assert_eq!(first.total_count, Some(25));
+    let (_, third) = page(&mut conn, &format!("CONSUME {name}"), 20, 10);
+    assert_eq!(third.iter().map(|row| row[1].clone()).collect::<Vec<_>>(), ["4", "3", "2", "1", "0"]);
+    let (last, _) = page(&mut conn, &format!("CONSUME {name}"), 20, 10);
+    assert!(!last.flags.truncated);
+    // Oldest first, from an offset, from a time.
+    let (_, oldest) = page(&mut conn, &format!("CONSUME {name} FROM OLDEST"), 0, 3);
+    assert_eq!(oldest.iter().map(|row| row[1].clone()).collect::<Vec<_>>(), ["0", "1", "2"]);
+    let (_, from_offset) = page(&mut conn, &format!("CONSUME {name} FROM OFFSET 22"), 0, 100);
+    assert_eq!(from_offset.iter().map(|row| row[1].clone()).collect::<Vec<_>>(), ["22", "23", "24"]);
+    let (_, past) = page(&mut conn, &format!("CONSUME {name} FROM OFFSET 9999"), 0, 100);
+    assert!(past.is_empty());
+    let (_, future) = page(&mut conn, &format!("CONSUME {name} FROM TIMESTAMP '2100-01-01'"), 0, 100);
+    assert!(future.is_empty());
+    let (_, all) = page(&mut conn, &format!("CONSUME {name} FROM TIMESTAMP '1971-01-01'"), 0, 100);
+    assert_eq!(all.len(), 25);
+    // A text filter on the key and the value, newest first.
+    let (_, matched) = page(&mut conn, &format!("CONSUME {name} FILTER 'K1'"), 0, 100);
+    assert_eq!(matched.iter().map(|row| row[3].clone()).collect::<Vec<_>>(), ["k19", "k18", "k17", "k16", "k15", "k14", "k13", "k12", "k11", "k10", "k1"]);
+    let (_, by_value) = page(&mut conn, &format!("CONSUME {name} FILTER '\"n\": 7,'"), 0, 100);
+    assert_eq!(by_value.len(), 1);
+    // A partition that is not there.
+    let (code, _, message) = rejected(conn.open_page(&format!("CONSUME {name} PARTITION 4"), 0, 10, false));
+    assert_eq!(code, "query.bad_request");
+    assert!(message.contains("no partition 4"), "{message}");
+    let (code, _, _) = rejected(conn.open_page("CONSUME txlive_no_such_topic", 0, 10, false));
+    assert_eq!(code, "kafka.unknown_topic_or_partition");
+    // The value of a JSON message is pretty in the detail panel, and a binary one is base64.
+    let json_row = conn.session.inspect_row(first.page_id, 0).expect("inspect");
+    let value = json_row.fields.iter().find(|field| field.name == "value").unwrap();
+    assert_eq!(value.native_type, "json");
+    assert!(value.display_text.contains("\n  \"n\": 24"), "{}", value.display_text);
+    run(&mut conn, &format!("PRODUCE {name} KEY 'bin' VALUE BASE64 '/wA='"));
+    let (binary, rows) = page(&mut conn, &format!("CONSUME {name} FILTER 'bin'"), 0, 10);
+    assert_eq!(rows[0][4], "/wA=");
+    let fields = conn.session.inspect_row(binary.page_id, 0).expect("inspect");
+    assert_eq!(fields.fields.iter().find(|field| field.name == "value").unwrap().native_type, "base64");
+    // A record with no value is a tombstone: NULL.
+    run(&mut conn, &format!("PRODUCE {name} KEY 'gone'"));
+    let (_, tombstone) = page(&mut conn, &format!("CONSUME {name} FILTER 'gone'"), 0, 10);
+    assert_eq!(tombstone.len(), 1);
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn messages_of_several_partitions_interleave_by_time_and_a_partition_can_be_chosen() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 3, "");
+    let name = &topic.name;
+    for n in 0..30 {
+        run(&mut conn, &format!("PRODUCE {name} PARTITION {} VALUE 'm{n}'", n % 3));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (_, newest) = page(&mut conn, &format!("CONSUME {name}"), 0, 7);
+    assert_eq!(newest.iter().map(|row| row[4].clone()).collect::<Vec<_>>(), ["m29", "m28", "m27", "m26", "m25", "m24", "m23"]);
+    let (_, second) = page(&mut conn, &format!("CONSUME {name}"), 7, 7);
+    assert_eq!(second.first().map(|row| row[4].as_str()), Some("m22"));
+    let (_, one) = page(&mut conn, &format!("CONSUME {name} PARTITION 1 FROM OLDEST"), 0, 100);
+    assert_eq!(one.len(), 10);
+    assert!(one.iter().all(|row| row[0] == "1"));
+    // The same key always lands on the same partition.
+    for _ in 0..4 {
+        run(&mut conn, &format!("PRODUCE {name} KEY 'same' VALUE 'x'"));
+    }
+    let (_, same) = page(&mut conn, &format!("CONSUME {name} FILTER 'same'"), 0, 100);
+    assert_eq!(same.len(), 4);
+    assert!(same.iter().all(|row| row[0] == same[0][0]));
+    let described = run(&mut conn, &format!("DESCRIBE TOPIC {name}"));
+    assert_eq!(described.iter().map(|row| row[6].parse::<i64>().unwrap()).sum::<i64>(), 34);
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn a_group_with_no_member_has_lag_and_its_offsets_can_be_reset_then_deleted() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 2, "");
+    let name = &topic.name;
+    for n in 0..20 {
+        run(&mut conn, &format!("PRODUCE {name} PARTITION {} VALUE 'm{n}'", n % 2));
+    }
+    let group = format!("txlive_group_{}", unique());
+    // A reset to an offset is the group's first commit.
+    let reset = run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} PARTITION 0 TO OFFSET 4"));
+    assert_eq!(reset, [[name.as_str(), "0", "NULL", "4"]]);
+    run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} PARTITION 1 TO OFFSET 10"));
+    let lag = run(&mut conn, &format!("LAG {group}"));
+    assert_eq!(lag.len(), 3, "{lag:?}");
+    assert_eq!((lag[0][1].as_str(), lag[0][2].as_str(), lag[0][3].as_str(), lag[0][4].as_str()), ("0", "4", "10", "6"));
+    assert_eq!((lag[1][1].as_str(), lag[1][4].as_str()), ("1", "0"));
+    assert_eq!((lag[2][0].as_str(), lag[2][4].as_str()), ("(total)", "6"));
+    let groups = run(&mut conn, "SHOW GROUPS");
+    let listed = groups.iter().find(|row| row[0] == group).unwrap_or_else(|| panic!("{groups:?}"));
+    assert_eq!((listed[1].as_str(), listed[2].as_str()), ("Empty", ""));
+    let described = run(&mut conn, &format!("DESCRIBE GROUP {group}"));
+    assert_eq!((described[0][0].as_str(), described.len()), ("Empty", 1));
+    // Earliest, latest, a time.
+    let earliest = run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} TO EARLIEST"));
+    assert_eq!(earliest.iter().map(|row| row[3].clone()).collect::<Vec<_>>(), ["0", "0"]);
+    assert_eq!(earliest[0][2], "4");
+    let latest = run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} TO LATEST"));
+    assert_eq!(latest.iter().map(|row| row[3].clone()).collect::<Vec<_>>(), ["10", "10"]);
+    let by_time = run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} TO TIMESTAMP '1971-01-01'"));
+    assert_eq!(by_time.iter().map(|row| row[3].clone()).collect::<Vec<_>>(), ["0", "0"]);
+    let (_, _, message) = rejected(conn.open_page(&format!("RESET GROUP {group} TOPIC {name} TO OFFSET 99"), 0, 10, true));
+    assert!(message.contains("outside partition"), "{message}");
+    // Moving offsets is dangerous: it needs the confirmation.
+    let (code, _, _) = rejected(conn.open_page(&format!("RESET GROUP {group} TOPIC {name} TO LATEST"), 0, 10, false));
+    assert_eq!(code, "query.confirmation_required");
+    run(&mut conn, &format!("DELETE GROUP {group}"));
+    assert!(!run(&mut conn, "SHOW GROUPS").iter().any(|row| row[0] == group));
+}
+
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn a_group_with_a_consumer_has_members_an_assignment_and_refuses_a_reset() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 2, "");
+    let name = &topic.name;
+    for n in 0..10 {
+        run(&mut conn, &format!("PRODUCE {name} PARTITION {} VALUE 'm{n}'", n % 2));
+    }
+    let group = format!("txlive_member_{}", unique());
+    // One real consumer reads three messages and commits.
+    let mut consumer = Reaped(Command::new("docker")
+        .args(["exec", &container, "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "localhost:9094", "--topic", name, "--group", &group, "--from-beginning", "--max-messages", "11"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("docker"));
+    let started = Instant::now();
+    let mut stable = false;
+    while started.elapsed() < Duration::from_secs(40) {
+        let rows = run(&mut conn, &format!("DESCRIBE GROUP {group}"));
+        if rows.first().is_some_and(|row| row[0] == "Stable" && !row[4].is_empty()) {
+            let member = &rows[0];
+            assert_eq!(member[1], "consumer");
+            assert!(member[5].contains("console-consumer"), "{member:?}");
+            assert!(member[7].starts_with(&format!("{name}[")), "{member:?}");
+            stable = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(stable, "the consumer never joined the group");
+    // It has read everything: no lag, and its client is named on each partition.
+    let mut caught_up = false;
+    for _ in 0..40 {
+        let lag = run(&mut conn, &format!("LAG {group}"));
+        if lag.len() == 3 && lag[2][4] == "0" && lag[0][2] == "5" {
+            assert!(lag[0][5].contains("console-consumer"), "{lag:?}");
+            caught_up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(caught_up, "the group never committed");
+    let (code, _, message) = rejected(conn.open_page(&format!("RESET GROUP {group} TOPIC {name} TO EARLIEST"), 0, 10, true));
+    assert_eq!(code, "kafka.group_not_empty");
+    assert!(message.contains("stop its consumers"), "{message}");
+    // It stops after its eleventh message (it leaves the group then): send it.
+    run(&mut conn, &format!("PRODUCE {name} PARTITION 0 VALUE 'last'"));
+    let _ = consumer.0.wait();
+    // Once the consumer left, the reset runs, and what is behind shows as lag.
+    for _ in 0..60 {
+        if run(&mut conn, &format!("DESCRIBE GROUP {group}"))[0][0] == "Empty" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    run(&mut conn, &format!("RESET GROUP {group} TOPIC {name} TO EARLIEST"));
+    assert_eq!(run(&mut conn, &format!("LAG {group}")).last().unwrap()[4], "11");
+    run(&mut conn, &format!("DELETE GROUP {group}"));
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn the_navigator_lists_the_cluster_its_schemas_topics_groups_brokers_and_columns() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 2, "");
+    let name = &topic.name;
+    let databases = ok_nav(&mut conn, json!({"limit": 0}));
+    assert_eq!(databases.nodes.len(), 1);
+    assert_eq!(databases.nodes[0].kind, "database");
+    let database = databases.nodes[0].label.clone();
+    let schemas = ok_nav(&mut conn, json!({"database": database, "payload": {"database": database}, "limit": 0}));
+    assert_eq!(schemas.nodes.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["topics", "groups", "brokers"]);
+    assert!(schemas.nodes.iter().all(|node| node.kind == "schema"));
+    let request = |schema: &str, extra: Value| {
+        let mut payload = json!({"database": database, "schema": schema});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"database": database, "payload": payload, "limit": 0})
+    };
+    let topics = ok_nav(&mut conn, request("topics", json!({})));
+    let node = topics.nodes.iter().find(|node| node.label == *name).expect("the topic");
+    assert_eq!((node.kind.as_str(), node.subtitle.as_deref()), ("table", Some("2 partitions")));
+    assert_eq!(node.payload, json!({"database": database, "schema": "topics", "object": name}));
+    assert!(node.actions.contains(&"describe".to_owned()));
+    assert!(!topics.nodes.iter().any(|node| node.label.starts_with("__")), "internal topics are hidden");
+    let internal = ok_nav(&mut conn, request("topics", json!({"system": true})));
+    assert!(internal.nodes.iter().any(|node| node.label == "__consumer_offsets"));
+    let filtered = ok_nav(&mut conn, request("topics", json!({"filter": name.to_uppercase()})));
+    assert_eq!(filtered.nodes.len(), 1);
+    let limited = ok_nav(&mut conn, json!({"database": database, "payload": {"database": database, "schema": "topics", "filter": "txlive_"}, "limit": 1}));
+    assert!(limited.nodes.len() == 1 || limited.next_cursor.is_none());
+    let brokers = ok_nav(&mut conn, request("brokers", json!({})));
+    assert_eq!(brokers.nodes.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["1"]);
+    assert!(ok_nav(&mut conn, request("topics", json!({"kind": "function"}))).nodes.is_empty());
+    let columns = ok_nav(&mut conn, request("topics", json!({"object": name})));
+    assert_eq!(columns.nodes.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["partition", "offset", "timestamp", "key", "value", "headers"]);
+    assert!(columns.nodes.iter().all(|node| node.kind == "column"));
+    // The properties of a topic: the columns, the key of a message and the command that makes it.
+    let properties = conn.describe(&json!({"database": database, "schema": "topics", "object": name})).expect("describe");
+    assert_eq!(properties["columns"].as_array().unwrap().len(), 6);
+    assert_eq!(properties["keys"][0]["columns"], json!(["partition", "offset"]));
+    let ddl = properties["ddl"].as_str().expect("ddl");
+    assert!(ddl.starts_with(&format!("CREATE TOPIC {name} PARTITIONS 2 REPLICATION 1")), "{ddl}");
+    let (code, _, _) = rejected(conn.describe(&json!({"database": database, "schema": "queues", "object": "x"})));
+    assert_eq!(code, "describe.bad_request");
+    let (code, _, _) = rejected(conn.describe(&json!({"database": database, "schema": "topics", "object": "x", "kind": "function"})));
+    assert_eq!(code, "describe.bad_request");
+}
+
+fn ok_nav(conn: &mut Conn<'_>, request: Value) -> engine_driver_api::NavigatorPage {
+    conn.nav(&request).unwrap_or_else(|error| panic!("{request}: {error}"))
+}
+
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn compressed_messages_of_every_codec_are_read() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 1, "");
+    let name = &topic.name;
+    for codec in ["gzip", "snappy", "lz4", "zstd"] {
+        let output = docker(
+            &container,
+            &["/opt/kafka/bin/kafka-producer-perf-test.sh", "--topic", name, "--num-records", "100", "--record-size", "200", "--throughput", "-1", "--producer-props", "bootstrap.servers=localhost:9094", &format!("compression.type={codec}"), "linger.ms=50"],
+        );
+        assert!(output.status.success(), "{codec}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let (_, rows) = page(&mut conn, &format!("CONSUME {name} FROM OLDEST"), 0, 1000);
+    assert_eq!(rows.len(), 400);
+    assert!(rows.iter().all(|row| row[4].len() == 200), "{:?}", rows.iter().find(|row| row[4].len() != 200));
+    assert_eq!(rows.last().unwrap()[1], "399");
+}
+
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn a_scan_of_a_large_topic_reads_only_the_page_and_a_cancel_stops_a_slow_one() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 3, "");
+    let name = &topic.name;
+    let output = docker(
+        &container,
+        &["/opt/kafka/bin/kafka-producer-perf-test.sh", "--topic", name, "--num-records", "300000", "--record-size", "1000", "--throughput", "-1", "--producer-props", "bootstrap.servers=localhost:9094"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    // The newest page reads only the page.
+    let started = Instant::now();
+    let (first, rows) = page(&mut conn, &format!("CONSUME {name}"), 0, 200);
+    assert_eq!(rows.len(), 200);
+    assert!(first.flags.truncated);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(first.total_count, Some(300_000));
+    // A filter nothing matches reads the whole topic and finds nothing: not cut, nothing more to show.
+    let (none, rows) = page(&mut conn, &format!("CONSUME {name} FILTER 'no-such-text'"), 0, 10);
+    assert!(rows.is_empty() && !none.flags.truncated);
+    // A page deeper than one request reads is refused with the way out.
+    let (code, _, message) = rejected(conn.open_page(&format!("CONSUME {name}"), 200_000, 200, false));
+    assert_eq!(code, "query.not_pageable");
+    assert!(message.contains("FROM OFFSET"), "{message}");
+    // A broker that throttles the client (a byte-rate quota of 2 MB/s on its id) makes the same
+    // scan slow: it is cancelled at once, the connection stays good, and the quota goes away.
+    let alter = |args: &[&str]| {
+        let mut all = vec!["/opt/kafka/bin/kafka-configs.sh", "--bootstrap-server", "localhost:9094", "--alter", "--entity-type", "clients", "--entity-name", "tablex-cancel-test"];
+        all.extend_from_slice(args);
+        let output = docker(&container, &all);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    alter(&["--add-config", "consumer_byte_rate=2097152"]);
+    let slow = load(&format!("{}?client_id=tablex-cancel-test", url()));
+    let mut throttled = ok(slow.connect());
+    let running = ok(throttled.spawn_query(&format!("CONSUME {name} FILTER 'no-such-text'")));
+    std::thread::sleep(Duration::from_millis(1500));
+    let asked = Instant::now();
+    throttled.cancel(running.operation.id()).expect("cancel");
+    let result = throttled.join(running, Duration::from_secs(30));
+    alter(&["--delete-config", "consumer_byte_rate"]);
+    let (code, _, message) = rejected(result);
+    assert_eq!((code.as_str(), message.as_str()), ("query.cancelled", "operation cancelled"));
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    assert_eq!(page(&mut throttled, "SHOW CLUSTER", 0, 10).1.len(), 4);
+}

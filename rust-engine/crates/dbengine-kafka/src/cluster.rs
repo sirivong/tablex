@@ -1,0 +1,769 @@
+//! The cluster as a client sees it: the bootstrap servers, the brokers the metadata names, one
+//! connection to each as it is needed, and the requests of the browser and the admin tools routed
+//! to the broker that answers them (a partition's leader, a group's coordinator, any broker).
+//!
+//! Nothing here keeps a thread or a timer: the owner calls it, under the connection's lock.
+
+use crate::config::Config;
+use crate::records::{self, Message};
+use crate::wire::{check, Conn, Control};
+use bytes::Bytes;
+use engine_driver_kit::BackendError;
+use kafka_protocol::messages::{
+    ApiKey, BrokerId, CreatePartitionsRequest, CreateTopicsRequest, DeleteGroupsRequest, DeleteTopicsRequest,
+    DescribeClusterRequest, DescribeConfigsRequest, DescribeGroupsRequest, FetchRequest, FindCoordinatorRequest,
+    GroupId, IncrementalAlterConfigsRequest, ListGroupsRequest, ListOffsetsRequest, MetadataRequest,
+    OffsetCommitRequest, OffsetFetchRequest, ProduceRequest, TopicName,
+};
+use kafka_protocol::protocol::StrBytes;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Bytes a fetch asks a partition for at most (and the whole reply for).
+pub(crate) const FETCH_BYTES: i32 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Broker {
+    pub id: i32,
+    pub host: String,
+    pub port: u16,
+    pub rack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionMeta {
+    pub index: i32,
+    pub leader: i32,
+    pub replicas: Vec<i32>,
+    pub isr: Vec<i32>,
+    pub error: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicMeta {
+    pub name: String,
+    pub internal: bool,
+    pub error: i16,
+    pub partitions: Vec<PartitionMeta>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Metadata {
+    pub cluster_id: Option<String>,
+    pub controller: i32,
+    pub brokers: Vec<Broker>,
+    pub topics: Vec<TopicMeta>,
+}
+
+impl Metadata {
+    pub(crate) fn topic(&self, name: &str) -> Option<&TopicMeta> {
+        self.topics.iter().find(|topic| topic.name == name)
+    }
+
+    pub(crate) fn broker(&self, id: i32) -> Option<&Broker> {
+        self.brokers.iter().find(|broker| broker.id == id)
+    }
+}
+
+/// One partition's answer to a fetch.
+pub(crate) struct Fetched {
+    pub messages: Vec<Message>,
+    pub log_start: i64,
+    /// Where the next fetch starts.
+    pub next: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigEntry {
+    pub name: String,
+    pub value: Option<String>,
+    pub read_only: bool,
+    pub source: i8,
+    pub sensitive: bool,
+}
+
+pub(crate) const RESOURCE_TOPIC: i8 = 2;
+pub(crate) const RESOURCE_BROKER: i8 = 4;
+
+pub(crate) struct Cluster {
+    config: Arc<Config>,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    /// Open connections by broker id; the bootstrap ones are under `bootstrap`.
+    conns: HashMap<i32, Conn>,
+    bootstrap: Option<Conn>,
+    /// The brokers of the last metadata reply.
+    brokers: HashMap<i32, (String, u16)>,
+}
+
+fn utf8(bytes: &StrBytes) -> String {
+    bytes.as_str().to_owned()
+}
+
+fn topic_name(name: &str) -> TopicName {
+    TopicName(StrBytes::from_string(name.to_owned()))
+}
+
+fn str_bytes(text: &str) -> StrBytes {
+    StrBytes::from_string(text.to_owned())
+}
+
+impl Cluster {
+    pub(crate) fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
+        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new() }
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn open(&self, host: &str, port: u16, control: &Control<'_>) -> Result<Conn, BackendError> {
+        if self.config.routed() && !self.config.is_routed(host, port) {
+            return Err(BackendError::with_code(
+                "connect.unrouted_broker",
+                format!(
+                    "the broker advertises {host}:{port}, which the SSH tunnel does not forward: add it to the bootstrap servers of the connection"
+                ),
+            ));
+        }
+        Conn::open(&self.config, self.tls.as_ref(), host, port, control)
+    }
+
+    /// A connection to a broker of the bootstrap list (or, failing that, to one the metadata named).
+    fn bootstrap_conn(&mut self, control: &Control<'_>) -> Result<&mut Conn, BackendError> {
+        if self.bootstrap.as_ref().is_some_and(|conn| conn.broken) {
+            self.bootstrap = None;
+        }
+        if self.bootstrap.is_none() {
+            let mut candidates: Vec<(String, u16)> = self.config.brokers.clone();
+            candidates.extend(self.brokers.values().cloned());
+            let mut last = None;
+            for (host, port) in candidates {
+                control.check()?;
+                match self.open(&host, port, control) {
+                    Ok(conn) => {
+                        self.bootstrap = Some(conn);
+                        last = None;
+                        break;
+                    }
+                    // A wrong password is the same on every broker: say it at once.
+                    Err(error) if error.code.as_deref() == Some("connect.auth_failed") => return Err(error),
+                    Err(error) => last = Some(error),
+                }
+            }
+            if let Some(error) = last {
+                return Err(error);
+            }
+        }
+        Ok(self.bootstrap.as_mut().expect("opened above"))
+    }
+
+    fn broker_conn(&mut self, id: i32, control: &Control<'_>) -> Result<&mut Conn, BackendError> {
+        if self.conns.get(&id).is_some_and(|conn| conn.broken) {
+            self.conns.remove(&id);
+        }
+        if !self.conns.contains_key(&id) {
+            let (host, port) = self
+                .brokers
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| BackendError::with_code("kafka.unknown_broker", format!("broker {id} is not in the cluster metadata")))?;
+            let conn = self.open(&host, port, control)?;
+            self.conns.insert(id, conn);
+        }
+        Ok(self.conns.get_mut(&id).expect("inserted above"))
+    }
+
+    /// A request to whichever broker is at hand.
+    pub(crate) fn call_any<R: kafka_protocol::protocol::Request>(
+        &mut self,
+        request: &R,
+        cap: i16,
+        control: &Control<'_>,
+    ) -> Result<R::Response, BackendError> {
+        let conn = self.bootstrap_conn(control)?;
+        conn.call(request, cap, control)
+    }
+
+    pub(crate) fn call_broker<R: kafka_protocol::protocol::Request>(
+        &mut self,
+        id: i32,
+        request: &R,
+        cap: i16,
+        control: &Control<'_>,
+    ) -> Result<R::Response, BackendError> {
+        let conn = self.broker_conn(id, control)?;
+        conn.call(request, cap, control)
+    }
+
+    /// The metadata of `topics` (every topic for `None`); the brokers of the reply become the
+    /// ones later requests are routed to.
+    pub(crate) fn metadata(&mut self, topics: Option<&[String]>, control: &Control<'_>) -> Result<Metadata, BackendError> {
+        let mut request = MetadataRequest::default();
+        request.allow_auto_topic_creation = false;
+        request.topics = topics.map(|names| {
+            names
+                .iter()
+                .map(|name| {
+                    let mut topic = kafka_protocol::messages::metadata_request::MetadataRequestTopic::default();
+                    topic.name = Some(topic_name(name));
+                    topic
+                })
+                .collect()
+        });
+        let response = self.call_any(&request, 9, control)?;
+        check(response.error_code, "Metadata", None).ok();
+        let brokers: Vec<Broker> = response
+            .brokers
+            .iter()
+            .map(|broker| Broker {
+                id: broker.node_id.0,
+                host: utf8(&broker.host),
+                port: u16::try_from(broker.port).unwrap_or(0),
+                rack: broker.rack.as_ref().map(utf8),
+            })
+            .collect();
+        self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
+        // Connections to brokers that left the cluster (or changed address) are dropped.
+        self.conns.retain(|id, conn| self.brokers.get(id).is_some_and(|(host, port)| *host == conn.host && *port == conn.port));
+        let topics = response
+            .topics
+            .iter()
+            .filter_map(|topic| {
+                Some(TopicMeta {
+                    name: utf8(&topic.name.as_ref()?.0),
+                    internal: topic.is_internal,
+                    error: topic.error_code,
+                    partitions: topic
+                        .partitions
+                        .iter()
+                        .map(|partition| PartitionMeta {
+                            index: partition.partition_index,
+                            leader: partition.leader_id.0,
+                            replicas: partition.replica_nodes.iter().map(|id| id.0).collect(),
+                            isr: partition.isr_nodes.iter().map(|id| id.0).collect(),
+                            error: partition.error_code,
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+        Ok(Metadata {
+            cluster_id: response.cluster_id.as_ref().map(utf8),
+            controller: response.controller_id.0,
+            brokers,
+            topics,
+        })
+    }
+
+    /// The metadata of one topic, or an error that says it does not exist.
+    pub(crate) fn topic_meta(&mut self, topic: &str, control: &Control<'_>) -> Result<(Metadata, TopicMeta), BackendError> {
+        let metadata = self.metadata(Some(&[topic.to_owned()]), control)?;
+        let found = metadata.topic(topic).cloned();
+        match found {
+            Some(found) if found.error == 0 => Ok((metadata, found)),
+            Some(found) => Err(check(found.error, &format!("topic `{topic}`"), None).unwrap_err()),
+            None => Err(BackendError::with_code("kafka.unknown_topic_or_partition", format!("topic `{topic}` does not exist"))),
+        }
+    }
+
+    /// `(partition -> offset)` for `partitions` of `topic` at `timestamp` (-2 earliest, -1 latest, or
+    /// a time in milliseconds). An offset of -1 says no message is at or after the time.
+    pub(crate) fn list_offsets(
+        &mut self,
+        topic: &TopicMeta,
+        partitions: &[i32],
+        timestamp: i64,
+        control: &Control<'_>,
+    ) -> Result<BTreeMap<i32, i64>, BackendError> {
+        let mut by_leader: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+        for index in partitions {
+            let partition = topic
+                .partitions
+                .iter()
+                .find(|partition| partition.index == *index)
+                .ok_or_else(|| BackendError::with_code("kafka.unknown_topic_or_partition", format!("topic `{}` has no partition {index}", topic.name)))?;
+            by_leader.entry(partition.leader).or_default().push(*index);
+        }
+        let mut offsets = BTreeMap::new();
+        for (leader, indexes) in by_leader {
+            if leader < 0 {
+                return Err(BackendError::with_code(
+                    "kafka.leader_not_available",
+                    format!("partition {} of `{}` has no leader", indexes[0], topic.name),
+                )
+                .retryable());
+            }
+            let mut request = ListOffsetsRequest::default();
+            request.replica_id = BrokerId(-1);
+            request.isolation_level = 0;
+            let mut entry = kafka_protocol::messages::list_offsets_request::ListOffsetsTopic::default();
+            entry.name = topic_name(&topic.name);
+            entry.partitions = indexes
+                .iter()
+                .map(|index| {
+                    let mut partition = kafka_protocol::messages::list_offsets_request::ListOffsetsPartition::default();
+                    partition.partition_index = *index;
+                    partition.current_leader_epoch = -1;
+                    partition.timestamp = timestamp;
+                    partition
+                })
+                .collect();
+            request.topics = vec![entry];
+            let response = self.call_broker(leader, &request, 6, control)?;
+            for answer in response.topics.iter().flat_map(|topic| &topic.partitions) {
+                check(answer.error_code, &format!("ListOffsets {}:{}", topic.name, answer.partition_index), None)?;
+                offsets.insert(answer.partition_index, answer.offset);
+            }
+        }
+        Ok(offsets)
+    }
+
+    /// One fetch of `partition` from `offset` on, up to `max_bytes`.
+    pub(crate) fn fetch(
+        &mut self,
+        topic: &TopicMeta,
+        partition: i32,
+        offset: i64,
+        max_bytes: i32,
+        control: &Control<'_>,
+    ) -> Result<Fetched, BackendError> {
+        let leader = topic
+            .partitions
+            .iter()
+            .find(|candidate| candidate.index == partition)
+            .map(|partition| partition.leader)
+            .ok_or_else(|| BackendError::with_code("kafka.unknown_topic_or_partition", format!("topic `{}` has no partition {partition}", topic.name)))?;
+        if leader < 0 {
+            return Err(BackendError::with_code("kafka.leader_not_available", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
+        }
+        let mut request = FetchRequest::default();
+        request.replica_id = BrokerId(-1);
+        request.max_wait_ms = 500;
+        request.min_bytes = 1;
+        request.max_bytes = max_bytes;
+        request.isolation_level = 0;
+        request.session_id = 0;
+        request.session_epoch = -1;
+        let mut entry = kafka_protocol::messages::fetch_request::FetchTopic::default();
+        entry.topic = topic_name(&topic.name);
+        let mut part = kafka_protocol::messages::fetch_request::FetchPartition::default();
+        part.partition = partition;
+        part.current_leader_epoch = -1;
+        part.fetch_offset = offset;
+        part.last_fetched_epoch = -1;
+        part.log_start_offset = -1;
+        part.partition_max_bytes = max_bytes;
+        entry.partitions = vec![part];
+        request.topics = vec![entry];
+        // A broker that throttles the client (a byte-rate quota) answers a fetch with no data and says how long to wait.
+        let started = std::time::Instant::now();
+        let data = loop {
+            let response = self.call_broker(leader, &request, 11, control)?;
+            check(response.error_code, "Fetch", None)?;
+            let throttle = u64::try_from(response.throttle_time_ms).unwrap_or(0);
+            let found = response.responses.into_iter().flat_map(|topic| topic.partitions).find(|data| data.partition_index == partition);
+            match found {
+                Some(data) => break data,
+                None if throttle > 0 && started.elapsed() < control.timeout => {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(throttle.min(10_000));
+                    while std::time::Instant::now() < until {
+                        control.check()?;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                None => return Err(BackendError::with_code("connect.protocol", "the broker's fetch reply does not hold the partition")),
+            }
+        };
+        check(data.error_code, &format!("Fetch {}:{partition}", topic.name), None)?;
+        let raw = data.records.unwrap_or_default();
+        let decoded = records::decode(raw, partition, offset)?;
+        let last = decoded.messages.last().map(|message| message.offset + 1);
+        let next = decoded.next.into_iter().chain(last).max().unwrap_or(offset).max(offset);
+        Ok(Fetched { messages: decoded.messages, log_start: data.log_start_offset, next })
+    }
+
+    /// Writes one record to `partition` of `topic`; the offset it got.
+    pub(crate) fn produce(
+        &mut self,
+        topic: &TopicMeta,
+        partition: i32,
+        batch: Bytes,
+        control: &Control<'_>,
+    ) -> Result<i64, BackendError> {
+        let leader = topic
+            .partitions
+            .iter()
+            .find(|candidate| candidate.index == partition)
+            .map(|partition| partition.leader)
+            .ok_or_else(|| BackendError::with_code("kafka.unknown_topic_or_partition", format!("topic `{}` has no partition {partition}", topic.name)))?;
+        if leader < 0 {
+            return Err(BackendError::with_code("kafka.leader_not_available", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
+        }
+        let mut request = ProduceRequest::default();
+        request.acks = -1;
+        request.timeout_ms = i32::try_from(self.config.request_timeout.as_millis().min(30_000)).unwrap_or(30_000);
+        let mut entry = kafka_protocol::messages::produce_request::TopicProduceData::default();
+        entry.name = topic_name(&topic.name);
+        let mut data = kafka_protocol::messages::produce_request::PartitionProduceData::default();
+        data.index = partition;
+        data.records = Some(batch);
+        entry.partition_data = vec![data];
+        request.topic_data = vec![entry];
+        let response = self.call_broker(leader, &request, 7, control)?;
+        let answer = response
+            .responses
+            .into_iter()
+            .flat_map(|topic| topic.partition_responses)
+            .find(|answer| answer.index == partition)
+            .ok_or_else(|| BackendError::with_code("connect.protocol", "the broker's produce reply does not hold the partition"))?;
+        let message = answer.error_message.as_ref().map(utf8);
+        check(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
+        Ok(answer.base_offset)
+    }
+
+    pub(crate) fn create_topic(
+        &mut self,
+        name: &str,
+        partitions: i32,
+        replication: i16,
+        configs: &[(String, String)],
+        control: &Control<'_>,
+    ) -> Result<(), BackendError> {
+        let mut topic = kafka_protocol::messages::create_topics_request::CreatableTopic::default();
+        topic.name = topic_name(name);
+        topic.num_partitions = partitions;
+        topic.replication_factor = replication;
+        topic.configs = configs
+            .iter()
+            .map(|(key, value)| {
+                let mut config = kafka_protocol::messages::create_topics_request::CreatableTopicConfig::default();
+                config.name = str_bytes(key);
+                config.value = Some(str_bytes(value));
+                config
+            })
+            .collect();
+        let mut request = CreateTopicsRequest::default();
+        request.topics = vec![topic];
+        request.timeout_ms = 30_000;
+        let response = self.call_any(&request, 5, control)?;
+        for result in response.topics {
+            let message = result.error_message.as_ref().map(utf8);
+            check(result.error_code, &format!("CreateTopics {name}"), message.as_deref())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_topic(&mut self, name: &str, control: &Control<'_>) -> Result<(), BackendError> {
+        let mut request = DeleteTopicsRequest::default();
+        request.topic_names = vec![topic_name(name)];
+        request.timeout_ms = 30_000;
+        let response = self.call_any(&request, 4, control)?;
+        for result in response.responses {
+            let message = result.error_message.as_ref().map(utf8);
+            check(result.error_code, &format!("DeleteTopics {name}"), message.as_deref())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_partitions(&mut self, name: &str, total: i32, control: &Control<'_>) -> Result<(), BackendError> {
+        let mut topic = kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic::default();
+        topic.name = topic_name(name);
+        topic.count = total;
+        topic.assignments = None;
+        let mut request = CreatePartitionsRequest::default();
+        request.topics = vec![topic];
+        request.timeout_ms = 30_000;
+        let response = self.call_any(&request, 2, control)?;
+        for result in response.results {
+            let message = result.error_message.as_ref().map(utf8);
+            check(result.error_code, &format!("CreatePartitions {name}"), message.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// The configuration of a topic (`RESOURCE_TOPIC`) or of a broker (`RESOURCE_BROKER`, by id).
+    pub(crate) fn describe_configs(&mut self, resource: i8, name: &str, control: &Control<'_>) -> Result<Vec<ConfigEntry>, BackendError> {
+        let mut entry = kafka_protocol::messages::describe_configs_request::DescribeConfigsResource::default();
+        entry.resource_type = resource;
+        entry.resource_name = str_bytes(name);
+        entry.configuration_keys = None;
+        let mut request = DescribeConfigsRequest::default();
+        request.resources = vec![entry];
+        let response = if resource == RESOURCE_BROKER {
+            // A broker's own configuration is answered by that broker.
+            match name.parse::<i32>().ok().filter(|id| self.brokers.contains_key(id)) {
+                Some(id) => self.call_broker(id, &request, 4, control)?,
+                None => self.call_any(&request, 4, control)?,
+            }
+        } else {
+            self.call_any(&request, 4, control)?
+        };
+        let mut entries = Vec::new();
+        for result in response.results {
+            let message = result.error_message.as_ref().map(utf8);
+            check(result.error_code, &format!("DescribeConfigs {name}"), message.as_deref())?;
+            entries.extend(result.configs.into_iter().map(|config| ConfigEntry {
+                name: utf8(&config.name),
+                value: config.value.as_ref().map(utf8),
+                read_only: config.read_only,
+                source: config.config_source,
+                sensitive: config.is_sensitive,
+            }));
+        }
+        Ok(entries)
+    }
+
+    /// `(name, Some(value))` sets a topic config, `(name, None)` removes it (back to the default).
+    pub(crate) fn alter_topic_configs(&mut self, topic: &str, changes: &[(String, Option<String>)], control: &Control<'_>) -> Result<(), BackendError> {
+        let mut resource = kafka_protocol::messages::incremental_alter_configs_request::AlterConfigsResource::default();
+        resource.resource_type = RESOURCE_TOPIC;
+        resource.resource_name = str_bytes(topic);
+        resource.configs = changes
+            .iter()
+            .map(|(name, value)| {
+                let mut config = kafka_protocol::messages::incremental_alter_configs_request::AlterableConfig::default();
+                config.name = str_bytes(name);
+                // 0 SET, 1 DELETE.
+                config.config_operation = if value.is_some() { 0 } else { 1 };
+                config.value = value.as_deref().map(str_bytes);
+                config
+            })
+            .collect();
+        let mut request = IncrementalAlterConfigsRequest::default();
+        request.resources = vec![resource];
+        let response = self.call_any(&request, 1, control)?;
+        for result in response.responses {
+            let message = result.error_message.as_ref().map(utf8);
+            check(result.error_code, &format!("AlterConfigs {topic}"), message.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Cluster id, controller and brokers by `DescribeCluster`, or by the metadata of a broker too old to know it.
+    pub(crate) fn describe_cluster(&mut self, control: &Control<'_>) -> Result<Metadata, BackendError> {
+        let has = self.bootstrap_conn(control)?.supports(ApiKey::DescribeCluster as i16);
+        if has {
+            let mut request = DescribeClusterRequest::default();
+            request.include_cluster_authorized_operations = false;
+            if let Ok(response) = self.call_any(&request, 0, control) {
+                if response.error_code == 0 {
+                    let brokers: Vec<Broker> = response
+                        .brokers
+                        .iter()
+                        .map(|broker| Broker {
+                            id: broker.broker_id.0,
+                            host: utf8(&broker.host),
+                            port: u16::try_from(broker.port).unwrap_or(0),
+                            rack: broker.rack.as_ref().map(utf8),
+                        })
+                        .collect();
+                    self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
+                    return Ok(Metadata {
+                        cluster_id: Some(utf8(&response.cluster_id)),
+                        controller: response.controller_id.0,
+                        brokers,
+                        topics: Vec::new(),
+                    });
+                }
+            }
+        }
+        self.metadata(Some(&[]), control)
+    }
+
+    /// The version of the broker as far as the protocol tells: the newest `Fetch` it speaks.
+    pub(crate) fn protocol_hint(&mut self, control: &Control<'_>) -> Result<String, BackendError> {
+        let conn = self.bootstrap_conn(control)?;
+        Ok(version_hint(conn.max_version(ApiKey::Fetch as i16), conn.max_version(ApiKey::DescribeCluster as i16).is_some()))
+    }
+
+    /// The id of the broker that coordinates `group`.
+    fn coordinator(&mut self, group: &str, control: &Control<'_>) -> Result<i32, BackendError> {
+        let mut request = FindCoordinatorRequest::default();
+        request.key = str_bytes(group);
+        request.key_type = 0;
+        let response = self.call_any(&request, 3, control)?;
+        let message = response.error_message.as_ref().map(utf8);
+        check(response.error_code, &format!("FindCoordinator {group}"), message.as_deref())?;
+        // The coordinator may be a broker the metadata has not named yet.
+        self.brokers.entry(response.node_id.0).or_insert_with(|| (utf8(&response.host), u16::try_from(response.port).unwrap_or(0)));
+        Ok(response.node_id.0)
+    }
+
+    /// `(group id, protocol type, state)` of every group of every broker.
+    pub(crate) fn list_groups(&mut self, metadata: &Metadata, control: &Control<'_>) -> Result<Vec<(String, String, String)>, BackendError> {
+        let mut groups: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let request = ListGroupsRequest::default();
+        let mut asked = 0;
+        for broker in &metadata.brokers {
+            self.brokers.entry(broker.id).or_insert_with(|| (broker.host.clone(), broker.port));
+            match self.call_broker(broker.id, &request, 4, control) {
+                Ok(response) => {
+                    asked += 1;
+                    check(response.error_code, &format!("ListGroups on broker {}", broker.id), None)?;
+                    for group in response.groups {
+                        groups.insert(utf8(&group.group_id.0), (utf8(&group.protocol_type), utf8(&group.group_state)));
+                    }
+                }
+                Err(error) if error.code.as_deref() == Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED) => return Err(error),
+                // A broker that is down hides its groups; the others are still listed.
+                Err(error) if asked > 0 || metadata.brokers.len() > 1 => {
+                    let _ = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(groups.into_iter().map(|(id, (protocol, state))| (id, protocol, state)).collect())
+    }
+
+    pub(crate) fn describe_group(&mut self, group: &str, control: &Control<'_>) -> Result<Group, BackendError> {
+        let coordinator = self.coordinator(group, control)?;
+        let mut request = DescribeGroupsRequest::default();
+        request.groups = vec![GroupId(str_bytes(group))];
+        let response = self.call_broker(coordinator, &request, 5, control)?;
+        let described = response
+            .groups
+            .into_iter()
+            .next()
+            .ok_or_else(|| BackendError::with_code("connect.protocol", "the broker described no group"))?;
+        let message = described.error_message.as_ref().map(utf8);
+        check(described.error_code, &format!("DescribeGroups {group}"), message.as_deref())?;
+        Ok(Group {
+            state: utf8(&described.group_state),
+            protocol_type: utf8(&described.protocol_type),
+            protocol: utf8(&described.protocol_data),
+            coordinator,
+            members: described
+                .members
+                .iter()
+                .map(|member| GroupMember {
+                    id: utf8(&member.member_id),
+                    client_id: utf8(&member.client_id),
+                    host: utf8(&member.client_host),
+                    assignment: records::assignment(&member.member_assignment),
+                })
+                .collect(),
+        })
+    }
+
+    /// `(topic, partition, committed offset)` of everything `group` committed.
+    pub(crate) fn committed(&mut self, group: &str, control: &Control<'_>) -> Result<Vec<(String, i32, i64)>, BackendError> {
+        let coordinator = self.coordinator(group, control)?;
+        let mut request = OffsetFetchRequest::default();
+        request.group_id = GroupId(str_bytes(group));
+        request.topics = None;
+        let response = self.call_broker(coordinator, &request, 7, control)?;
+        check(response.error_code, &format!("OffsetFetch {group}"), None)?;
+        let mut committed = Vec::new();
+        for topic in response.topics {
+            for partition in topic.partitions {
+                check(partition.error_code, &format!("OffsetFetch {group}"), None)?;
+                if partition.committed_offset >= 0 {
+                    committed.push((utf8(&topic.name.0), partition.partition_index, partition.committed_offset));
+                }
+            }
+        }
+        Ok(committed)
+    }
+
+    /// Commits `offsets` (`(topic, partition, offset)`) for a group that has no member: that is the
+    /// only time the coordinator takes a commit that is no member's.
+    pub(crate) fn commit(&mut self, group: &str, offsets: &[(String, i32, i64)], control: &Control<'_>) -> Result<(), BackendError> {
+        let coordinator = self.coordinator(group, control)?;
+        let mut by_topic: BTreeMap<&str, Vec<(i32, i64)>> = BTreeMap::new();
+        for (topic, partition, offset) in offsets {
+            by_topic.entry(topic).or_default().push((*partition, *offset));
+        }
+        let mut request = OffsetCommitRequest::default();
+        request.group_id = GroupId(str_bytes(group));
+        request.generation_id_or_member_epoch = -1;
+        request.member_id = StrBytes::from_static_str("");
+        request.group_instance_id = None;
+        request.retention_time_ms = -1;
+        request.topics = by_topic
+            .into_iter()
+            .map(|(topic, partitions)| {
+                let mut entry = kafka_protocol::messages::offset_commit_request::OffsetCommitRequestTopic::default();
+                entry.name = topic_name(topic);
+                entry.partitions = partitions
+                    .into_iter()
+                    .map(|(index, offset)| {
+                        let mut partition = kafka_protocol::messages::offset_commit_request::OffsetCommitRequestPartition::default();
+                        partition.partition_index = index;
+                        partition.committed_offset = offset;
+                        partition.committed_leader_epoch = -1;
+                        partition.committed_metadata = None;
+                        partition
+                    })
+                    .collect();
+                entry
+            })
+            .collect();
+        let response = self.call_broker(coordinator, &request, 7, control)?;
+        for topic in response.topics {
+            for partition in topic.partitions {
+                check(partition.error_code, &format!("OffsetCommit {group} {}:{}", topic.name.0.as_str(), partition.partition_index), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_group(&mut self, group: &str, control: &Control<'_>) -> Result<(), BackendError> {
+        let coordinator = self.coordinator(group, control)?;
+        let mut request = DeleteGroupsRequest::default();
+        request.groups_names = vec![GroupId(str_bytes(group))];
+        let response = self.call_broker(coordinator, &request, 2, control)?;
+        for result in response.results {
+            check(result.error_code, &format!("DeleteGroups {group}"), None)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a broker's protocol range says about its version, for the cluster summary: `Fetch` v11 is
+/// Kafka 2.3, v12 2.7, v13 3.0 (topic ids), v16 3.7, v17 4.0 (the API keys of a Kafka release only
+/// grow, so this is a lower bound).
+pub(crate) fn version_hint(fetch_max: Option<i16>, has_describe_cluster: bool) -> String {
+    let release = match fetch_max {
+        None => return "unknown".to_owned(),
+        Some(v) if v >= 18 => "4.1 or newer",
+        Some(17) => "4.0",
+        Some(16) => "3.7 to 3.9",
+        Some(15) => "3.5 to 3.6",
+        Some(13..=14) => "3.0 to 3.4",
+        Some(12) => "2.7 to 2.8",
+        Some(11) => "2.3 to 2.6",
+        Some(_) => "older than 2.3",
+    };
+    let _ = has_describe_cluster;
+    format!("Kafka {release}")
+}
+
+pub(crate) struct GroupMember {
+    pub id: String,
+    pub client_id: String,
+    pub host: String,
+    /// `(topic, partitions)` the member was assigned.
+    pub assignment: Vec<(String, Vec<i32>)>,
+}
+
+pub(crate) struct Group {
+    pub state: String,
+    pub protocol_type: String,
+    pub protocol: String,
+    pub coordinator: i32,
+    pub members: Vec<GroupMember>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_protocol_range_names_the_release_of_the_broker() {
+        assert_eq!(version_hint(Some(17), true), "Kafka 4.0");
+        assert_eq!(version_hint(Some(11), false), "Kafka 2.3 to 2.6");
+        assert_eq!(version_hint(Some(4), false), "Kafka older than 2.3");
+        assert_eq!(version_hint(None, false), "unknown");
+        assert_eq!(version_hint(Some(20), true), "Kafka 4.1 or newer");
+    }
+}

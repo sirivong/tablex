@@ -1,0 +1,460 @@
+//! One connection to one broker: TCP (or TLS), the framing of the protocol, `ApiVersions`, SASL and
+//! the request/response round trip. The messages are `kafka-protocol`'s; everything around them
+//! is here.
+//!
+//! The socket has a short read timeout and every wait loops over it, looking at the deadline of
+//! the request and at the cancel flag of the operation (`Control`): a cancel or a dead broker
+//! never holds the thread for longer than a poll.
+
+use crate::config::{Config, Mechanism};
+use crate::sasl::{self, Scram};
+use bytes::{Bytes, BytesMut};
+use engine_driver_kit::BackendError;
+use kafka_protocol::error::ParseResponseErrorCode;
+use kafka_protocol::messages::{
+    ApiVersionsRequest, ApiVersionsResponse, RequestHeader, ResponseHeader, SaslAuthenticateRequest,
+    SaslAuthenticateResponse, SaslHandshakeRequest,
+};
+use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How often a blocked read looks at the deadline and the cancel flag.
+const POLL: Duration = Duration::from_millis(100);
+/// No frame is larger than this (a fetch reply is bounded by what the request asks for).
+const MAX_FRAME: usize = 256 * 1024 * 1024;
+
+pub(crate) fn cancelled() -> BackendError {
+    BackendError::with_code(engine_driver_kit::api::sql::codes::QUERY_CANCELLED, "operation cancelled")
+}
+
+/// What stops a wait: the cancel of the operation and the deadline of the request.
+pub(crate) struct Control<'a> {
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub timeout: Duration,
+}
+
+impl Control<'_> {
+    pub(crate) fn check(&self) -> Result<(), BackendError> {
+        if (self.cancelled)() {
+            return Err(cancelled());
+        }
+        Ok(())
+    }
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// The text of a protocol error code, `None` for 0.
+pub(crate) fn error_name(code: i16) -> Option<String> {
+    code.err().map(|error| error.to_string())
+}
+
+/// `Err` for a non-zero error code, naming what the request was for.
+pub(crate) fn check(code: i16, what: &str, detail: Option<&str>) -> Result<(), BackendError> {
+    match code.err() {
+        None => Ok(()),
+        Some(error) => {
+            let mut error = BackendError::with_code(
+                format!("kafka.{}", snake(&error.to_string())),
+                match detail.filter(|detail| !detail.is_empty()) {
+                    Some(detail) => format!("{what}: {error}: {detail}"),
+                    None => format!("{what}: {error}"),
+                },
+            );
+            if code.err().is_some_and(|error| error.is_retriable()) {
+                error = error.retryable();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `UnknownTopicOrPartition` -> `unknown_topic_or_partition`.
+fn snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (index, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn io_failed(what: &str, error: &std::io::Error) -> BackendError {
+    BackendError::with_code("connect.io", format!("{what}: {error}")).retryable()
+}
+
+pub(crate) struct Conn {
+    stream: Stream,
+    correlation: i32,
+    client_id: StrBytes,
+    versions: HashMap<i16, (i16, i16)>,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// Set once a request failed half way: the stream may hold the rest of a reply.
+    pub(crate) broken: bool,
+}
+
+impl Conn {
+    /// Connects to `host:port` as a broker advertises it (the config's routes decide where the
+    /// socket really goes), negotiates the versions and authenticates.
+    pub(crate) fn open(
+        config: &Config,
+        tls: Option<&Arc<ClientConfig>>,
+        host: &str,
+        port: u16,
+        control: &Control<'_>,
+    ) -> Result<Self, BackendError> {
+        let (dial_host, dial_port) = config.dial(host, port);
+        let started = Instant::now();
+        let addresses: Vec<_> = (dial_host.as_str(), dial_port)
+            .to_socket_addrs()
+            .map_err(|error| io_failed(&format!("cannot resolve {dial_host}"), &error))?
+            .collect();
+        let mut last = None;
+        let mut socket = None;
+        for address in addresses {
+            control.check()?;
+            let left = config.connect_timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(200));
+            match TcpStream::connect_timeout(&address, left) {
+                Ok(stream) => {
+                    socket = Some(stream);
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        let socket = socket.ok_or_else(|| match last {
+            Some(error) => io_failed(&format!("cannot connect to {dial_host}:{dial_port}"), &error),
+            None => BackendError::with_code("connect.io", format!("{dial_host} has no address")),
+        })?;
+        let _ = socket.set_nodelay(true);
+        socket
+            .set_read_timeout(Some(POLL))
+            .and_then(|()| socket.set_write_timeout(Some(config.request_timeout)))
+            .map_err(|error| io_failed("cannot set the socket timeouts", &error))?;
+        let stream = match tls {
+            None => Stream::Plain(socket),
+            Some(client) => {
+                // The certificate is checked for the name the broker advertises, not for the
+                // address of a route.
+                let name = ServerName::try_from(host.to_owned())
+                    .map_err(|_| BackendError::with_code("connect.tls_config", format!("`{host}` is not a valid TLS server name")))?;
+                let connection = ClientConnection::new(Arc::clone(client), name)
+                    .map_err(|error| BackendError::with_code("connect.tls", error.to_string()))?;
+                Stream::Tls(Box::new(StreamOwned::new(connection, socket)))
+            }
+        };
+        let mut conn = Self {
+            stream,
+            correlation: 0,
+            client_id: StrBytes::from_string(config.client_id.clone()),
+            versions: HashMap::new(),
+            host: host.to_owned(),
+            port,
+            broken: false,
+        };
+        let deadline = Control { cancelled: control.cancelled, timeout: config.connect_timeout };
+        conn.finish_tls(&deadline)?;
+        conn.negotiate(&deadline)?;
+        if let Some(sasl) = &config.sasl {
+            conn.authenticate(sasl.mechanism, &sasl.user, &sasl.password, control)?;
+        }
+        Ok(conn)
+    }
+
+    /// Completes the TLS handshake (the first read or write would too, but a failure belongs to
+    /// the connect, with the certificate's complaint in it).
+    fn finish_tls(&mut self, control: &Control<'_>) -> Result<(), BackendError> {
+        let Stream::Tls(stream) = &mut self.stream else { return Ok(()) };
+        let deadline = Instant::now() + control.timeout;
+        while stream.conn.is_handshaking() {
+            match stream.conn.complete_io(&mut stream.sock) {
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                    control.check()?;
+                    if Instant::now() >= deadline {
+                        return Err(BackendError::with_code("connect.tls", "the TLS handshake timed out").retryable());
+                    }
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    return Err(BackendError::with_code("connect.tls", format!("the TLS handshake failed: {text}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        let result = self.stream.write_all(bytes).and_then(|()| self.stream.flush());
+        result.map_err(|error| {
+            self.broken = true;
+            io_failed("cannot send to the broker", &error)
+        })
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8], deadline: Instant, control: &Control<'_>) -> Result<(), BackendError> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    self.broken = true;
+                    return Err(BackendError::with_code("connect.io", "the broker closed the connection").retryable());
+                }
+                Ok(count) => filled += count,
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                    if (control.cancelled)() {
+                        self.broken = true;
+                        return Err(cancelled());
+                    }
+                    if Instant::now() >= deadline {
+                        self.broken = true;
+                        return Err(BackendError::with_code("query.timeout", "the broker did not answer in time").retryable());
+                    }
+                }
+                Err(error) => {
+                    self.broken = true;
+                    return Err(io_failed("cannot read from the broker", &error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One frame: `size`, then the bytes that follow.
+    fn read_frame(&mut self, control: &Control<'_>) -> Result<Bytes, BackendError> {
+        let deadline = Instant::now() + control.timeout;
+        let mut size = [0u8; 4];
+        self.read_exact(&mut size, deadline, control)?;
+        let size = i32::from_be_bytes(size);
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|size| *size <= MAX_FRAME)
+            .ok_or_else(|| {
+                self.broken = true;
+                BackendError::with_code("connect.protocol", format!("the broker sent a frame of {size} bytes (is it a Kafka broker, and is TLS on when it should be?)"))
+            })?;
+        let mut body = vec![0u8; size];
+        self.read_exact(&mut body, deadline, control)?;
+        Ok(Bytes::from(body))
+    }
+
+    fn send<R: Request>(&mut self, request: &R, version: i16) -> Result<i32, BackendError> {
+        self.correlation = self.correlation.wrapping_add(1);
+        let header = RequestHeader::default()
+            .with_request_api_key(R::KEY)
+            .with_request_api_version(version)
+            .with_correlation_id(self.correlation)
+            .with_client_id(Some(self.client_id.clone()));
+        let mut frame = BytesMut::with_capacity(256);
+        frame.extend_from_slice(&[0; 4]);
+        header
+            .encode(&mut frame, R::header_version(version))
+            .and_then(|()| request.encode(&mut frame, version))
+            .map_err(|error| BackendError::with_code("kafka.encode", format!("cannot encode a request: {error}")))?;
+        let size = i32::try_from(frame.len() - 4)
+            .map_err(|_| BackendError::with_code("kafka.encode", "the request is too large"))?;
+        frame[..4].copy_from_slice(&size.to_be_bytes());
+        self.write_all(&frame)?;
+        Ok(self.correlation)
+    }
+
+    /// The reply of the request `correlation` as bytes after the response header.
+    fn receive<R: Request>(&mut self, correlation: i32, version: i16, control: &Control<'_>) -> Result<Bytes, BackendError> {
+        let mut frame = self.read_frame(control)?;
+        let header = ResponseHeader::decode(&mut frame, <R::Response as HeaderVersion>::header_version(version))
+            .map_err(|error| BackendError::with_code("connect.protocol", format!("cannot read a response header: {error}")))?;
+        if header.correlation_id != correlation {
+            self.broken = true;
+            return Err(BackendError::with_code(
+                "connect.protocol",
+                format!("the broker answered request {} to request {correlation}", header.correlation_id),
+            ));
+        }
+        Ok(frame)
+    }
+
+    /// The version to speak for `R`: the highest one both sides know, up to `cap`.
+    fn version_of<R: Request>(&self, cap: i16) -> Result<i16, BackendError> {
+        let (low, high) = self.versions.get(&R::KEY).copied().ok_or_else(|| {
+            BackendError::with_code(
+                "kafka.unsupported",
+                format!("the broker {}:{} does not support this request (API key {})", self.host, self.port, R::KEY),
+            )
+        })?;
+        let version = cap.min(high).min(R::VERSIONS.max);
+        if version < low.max(R::VERSIONS.min) {
+            return Err(BackendError::with_code(
+                "kafka.unsupported",
+                format!("the broker {}:{} speaks versions {low} to {high} of API {}, which this client does not", self.host, self.port, R::KEY),
+            ));
+        }
+        Ok(version)
+    }
+
+    /// Sends `request` and waits for its reply. `cap` is the newest version this call uses.
+    pub(crate) fn call<R: Request>(&mut self, request: &R, cap: i16, control: &Control<'_>) -> Result<R::Response, BackendError> {
+        control.check()?;
+        let version = self.version_of::<R>(cap)?;
+        let correlation = self.send(request, version)?;
+        let mut body = self.receive::<R>(correlation, version, control)?;
+        <R::Response as Decodable>::decode(&mut body, version)
+            .map_err(|error| BackendError::with_code("connect.protocol", format!("cannot read a response: {error}")))
+    }
+
+    /// `ApiVersions`: a broker that does not know v3 answers in the v0 format with error 35, and
+    /// is asked again in it.
+    fn negotiate(&mut self, control: &Control<'_>) -> Result<(), BackendError> {
+        let mut request = ApiVersionsRequest::default();
+        request.client_software_name = StrBytes::from_static_str("tablex");
+        request.client_software_version = StrBytes::from_static_str(env!("CARGO_PKG_VERSION"));
+        let mut version = 3;
+        loop {
+            let correlation = self.send(&request, version)?;
+            let mut body = self.receive::<ApiVersionsRequest>(correlation, version, control)?;
+            let answer = body.clone();
+            let response = ApiVersionsResponse::decode(&mut body, version);
+            let unsupported = match &response {
+                Ok(response) => response.error_code == 35,
+                // An unsupported version answers in the v0 format: its error code is the first field.
+                Err(_) => answer.len() >= 2 && i16::from_be_bytes([answer[0], answer[1]]) == 35,
+            };
+            if unsupported && version > 0 {
+                version = 0;
+                continue;
+            }
+            let response = response.map_err(|error| {
+                BackendError::with_code("connect.protocol", format!("cannot read the API versions: {error}"))
+            })?;
+            check(response.error_code, "ApiVersions", None)?;
+            self.versions = response
+                .api_keys
+                .iter()
+                .map(|api| (api.api_key, (api.min_version, api.max_version)))
+                .collect();
+            return Ok(());
+        }
+    }
+
+    /// The version range the broker speaks for an API, for the cluster summary.
+    pub(crate) fn supports(&self, key: i16) -> bool {
+        self.versions.contains_key(&key)
+    }
+
+    /// The highest version of an API the broker has.
+    pub(crate) fn max_version(&self, key: i16) -> Option<i16> {
+        self.versions.get(&key).map(|(_, high)| *high)
+    }
+
+    fn authenticate(&mut self, mechanism: Mechanism, user: &str, password: &str, control: &Control<'_>) -> Result<(), BackendError> {
+        let handshake = self.call(
+            &SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str(mechanism.wire_name())),
+            1,
+            control,
+        )?;
+        if handshake.error_code != 0 {
+            let offered: Vec<&str> = handshake.mechanisms.iter().map(|name| name.as_str()).collect();
+            return Err(BackendError::with_code(
+                "connect.auth_failed",
+                format!("the broker does not offer {} (it offers {})", mechanism.wire_name(), offered.join(", ")),
+            ));
+        }
+        let round = |conn: &mut Self, bytes: Vec<u8>| -> Result<Bytes, BackendError> {
+            let reply: SaslAuthenticateResponse =
+                conn.call(&SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(bytes)), 2, control)?;
+            if reply.error_code != 0 {
+                let message = reply.error_message.as_ref().map(|message| message.as_str().to_owned()).unwrap_or_default();
+                return Err(BackendError::with_code(
+                    "connect.auth_failed",
+                    format!("authentication failed ({}){}", error_name(reply.error_code).unwrap_or_default(), if message.is_empty() { String::new() } else { format!(": {message}") }),
+                ));
+            }
+            Ok(reply.auth_bytes)
+        };
+        match mechanism {
+            Mechanism::Plain => {
+                round(self, sasl::plain(user, password))?;
+            }
+            Mechanism::Scram256 | Mechanism::Scram512 => {
+                let mut nonce = [0u8; 18];
+                rustls::crypto::ring::default_provider()
+                    .secure_random
+                    .fill(&mut nonce)
+                    .map_err(|_| BackendError::with_code("connect.auth_failed", "no random numbers for the SCRAM nonce"))?;
+                let nonce = {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD_NO_PAD.encode(nonce).replace(['+', '/'], "x")
+                };
+                let mut scram = Scram::new(mechanism, user, password, nonce);
+                let server_first = round(self, scram.first())?;
+                let client_final = scram.respond(&server_first)?;
+                let server_final = round(self, client_final)?;
+                scram.verify(&server_final)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_become_named_codes_that_say_whether_to_retry() {
+        let error = check(3, "Fetch orders", None).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("kafka.unknown_topic_or_partition"));
+        assert!(error.retryable && error.message.starts_with("Fetch orders: UnknownTopicOrPartition"), "{}", error.message);
+        let error = check(36, "CreateTopics a", Some("already there")).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("kafka.topic_already_exists"));
+        assert!(!error.retryable && error.message.ends_with("already there"));
+        assert!(check(0, "x", None).is_ok());
+        assert_eq!(error_name(0), None);
+    }
+
+    #[test]
+    fn camel_case_becomes_snake_case() {
+        assert_eq!(snake("NotLeaderOrFollower"), "not_leader_or_follower");
+        assert!(snake("Unknown error code: 1000").starts_with("unknown"));
+    }
+}
