@@ -200,11 +200,14 @@ dependencies there, `explain_query` and `execute_batch` are refused, and there i
 On NATS (`nats://`, core NATS and JetStream) the SQL tools do not apply: `nats_read` reads and `nats_write` changes. `nats_read` needs access `read`
 and has the kinds `info` (the server, its version, the usage and limits of JetStream), `streams`, `buckets`, `stores`, `stream_info`,
 `consumers`, `messages` (the newest page, or from the first, a sequence or a time; a subject filter with wildcards; browsing reads through an
-ephemeral consumer that is deleted again, so nothing is left behind), `keys`, `key`, `key_history` and `objects`. `nats_write` needs `read_write`
-and is put to the user as the exact change before anything is sent: `publish`, `kv_put`, `stream_create`, `consumer_create`,
-`kv_create_bucket` and `object_create_store` are plain changes; `kv_delete`, `kv_purge`, `stream_purge`, `stream_delete_message`,
-`stream_update`, `stream_delete`, `consumer_delete`, `kv_delete_bucket`, `object_delete` and `object_delete_store` need `dangerous: true`,
-are put to the user as dangerous changes, and are never run on a production connection. File uploads and downloads of an object store are not
+ephemeral consumer that is deleted again, and a work-queue or interest stream message by message with no consumer at all, so nothing is
+consumed and nothing is left behind), `keys` (`after_seq`, the last row's revision, asks for the next page), `key`, `key_history` and
+`objects`. `nats_write` needs `read_write`; a field a kind does not use is refused. Whether a change is asked about first depends on the
+connection's approval level (by default only dangerous ones are), and the question shows the exact change: `publish`, `kv_put`,
+`stream_create`, `consumer_create`, `kv_create_bucket` and `object_create_store` are plain changes; `kv_delete`, `kv_purge`,
+`stream_purge`, `stream_delete_message`, `stream_update`, `stream_delete`, `consumer_delete`, `kv_delete_bucket`, `object_delete`,
+`object_delete_store` and a `stream_create` with `mirror`, `sources` or `republish` need `dangerous: true`, are dangerous changes, and are
+never run on a production connection. File uploads and downloads of an object store are not
 offered (they would read or write files of the machine the agent runs on). `list_processes` and `server_stats` say why they do not apply
 (the monitoring endpoint is HTTP, not the protocol); `get_ddl`, `object_dependencies` and `generate_code` are for SQL connections.
 
