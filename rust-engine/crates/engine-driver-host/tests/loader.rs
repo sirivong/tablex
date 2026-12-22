@@ -779,14 +779,25 @@ fn build_real_mongo_driver() -> PathBuf {
 }
 
 fn cargo_build_mongo(target_dir: &Path) -> PathBuf {
-    let build = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("scripts")
-        .join("build-mongo-driver.sh");
-    let output = Command::new("bash")
-        .arg(build)
-        .env("CARGO", env!("CARGO"))
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // The script only adds the macOS SDK choice. Not run on Windows, where `bash` is first of all the
+    // launcher of WSL, which has no distribution on most machines.
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new(env!("CARGO"));
+        command
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(engine.join("Cargo.toml"))
+            .args(["-p", "dbengine-mongo", "--release", "--features", "abi-v2"]);
+        command
+    } else {
+        let mut command = Command::new("bash");
+        command
+            .arg(engine.join("scripts").join("build-mongo-driver.sh"))
+            .env("CARGO", env!("CARGO"));
+        command
+    };
+    let output = command
         .arg("--target-dir")
         .arg(target_dir)
         .output()
@@ -803,8 +814,8 @@ fn cargo_build_mongo(target_dir: &Path) -> PathBuf {
 
 #[test]
 fn loads_real_mongo_driver_and_validates_capabilities() {
-    // The driver is built by a bash script.
-    if Command::new("bash").arg("--version").output().is_err() {
+    // The driver is built by a bash script, except on Windows.
+    if cfg!(unix) && Command::new("bash").arg("--version").output().is_err() {
         eprintln!("bash not found; skipped");
         return;
     }

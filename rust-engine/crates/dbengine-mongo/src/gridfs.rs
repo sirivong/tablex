@@ -552,13 +552,15 @@ mod tests {
 
     #[test]
     fn a_write_on_a_read_only_request_is_refused_before_any_server_is_asked() {
+        // Absolute on the system the test runs on: `/tmp/a` is not on Windows.
+        let file = std::env::temp_dir().join("a").to_string_lossy().into_owned();
         let write = |action: serde_json::Value, read_only: bool| {
             let mut json = serde_json::json!({ "database": "d", "read_only": read_only });
             json.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());
             request(json).unwrap().check()
         };
         for action in [
-            serde_json::json!({ "action": "upload", "source": "/tmp/a", "filename": "a" }),
+            serde_json::json!({ "action": "upload", "source": file, "filename": "a" }),
             serde_json::json!({ "action": "delete", "ids": ["a"] }),
             serde_json::json!({ "action": "rename", "id": "a", "new_name": "b" }),
         ] {
@@ -567,7 +569,7 @@ mod tests {
         }
         // Reading is never refused.
         assert!(write(serde_json::json!({ "action": "list" }), true).is_ok());
-        assert!(write(serde_json::json!({ "action": "download", "id": "a", "destination": "/tmp/a" }), true).is_ok());
+        assert!(write(serde_json::json!({ "action": "download", "id": "a", "destination": file }), true).is_ok());
     }
 
     #[test]
