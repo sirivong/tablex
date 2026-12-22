@@ -104,7 +104,8 @@ pub struct NatsCanceller {
 
 /// Runs `future` on the driver runtime for the operation `id`: it ends with `<area>.cancelled` as
 /// soon as the host cancels `id`, and with `operation.timeout` after `timeout`. A timeout of a
-/// read can be repeated (`retryable`); a write may have been applied, so it cannot.
+/// read can be repeated (`retryable`); a write (or a request, which a service may have acted on)
+/// may have been applied, so it cannot.
 pub(crate) async fn guarded<T>(
     connection: &NatsConn,
     id: OperationId,
@@ -126,11 +127,12 @@ pub(crate) async fn guarded<T>(
     let area = if write { "mutation" } else { "query" };
     tokio::select! {
         outcome = tokio::time::timeout(timeout, future) => outcome.unwrap_or_else(|_| {
-            let error = BackendError::with_code(
-                "operation.timeout",
-                format!("NATS did not answer within {}s", timeout.as_secs()),
-            );
-            Err(if write { error } else { error.retryable() })
+            let text = format!("NATS did not answer within {}s", timeout.as_secs());
+            Err(if write {
+                BackendError::with_code("operation.timeout", format!("{text}; the change may have been applied"))
+            } else {
+                BackendError::with_code("operation.timeout", text).retryable()
+            })
         }),
         () = wait_for_cancel => Err(BackendError::with_code(
             if write { "mutation.cancelled" } else { "query.cancelled" },

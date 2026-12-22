@@ -3,7 +3,8 @@
 //! `payload` of `nats.request`: `subject`, `data` (text) or `data_base64`, `headers` (an object),
 //! `timeout_ms` (default 5000, from 100 to 60 000). One row: `subject` (of the reply),
 //! `headers`, `size`, `format`, `data` and `elapsed_ms`. No responder on the subject is
-//! `query.no_responders`, silence for the timeout is `operation.timeout`.
+//! `query.no_responders`, silence for the timeout is `operation.timeout` (not retryable: a
+//! service may have acted on it).
 
 use crate::payload::{bytes_of, describe, header_map, headers_text};
 use crate::table::{Kind, Table};
@@ -62,7 +63,8 @@ pub(crate) async fn request(connection: &NatsConn, request: &QueryRequest) -> Re
     let started = Instant::now();
     let reply = connection.client.send_request(subject.to_owned(), outgoing).await.map_err(|error| match error.kind() {
         RequestErrorKind::NoResponders => BackendError::with_code("query.no_responders", format!("nothing is listening on `{subject}` (no responders)")),
-        RequestErrorKind::TimedOut => BackendError::with_code("operation.timeout", format!("no reply from `{subject}` within {} ms", timeout.as_millis())).retryable(),
+        // Not retryable: a service may have acted on the request and not answered.
+        RequestErrorKind::TimedOut => BackendError::with_code("operation.timeout", format!("no reply from `{subject}` within {} ms; it may have been handled", timeout.as_millis())),
         _ => crate::js::request_error(&error, "request"),
     })?;
     let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);

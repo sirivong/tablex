@@ -292,12 +292,12 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
                 "kv_put" => {
                     let value = bytes_of(payload).map_err(bad)?;
                     match payload.get("revision").and_then(Value::as_u64) {
-                        Some(revision) => store.update(key, value.into(), revision).await.map(|_| ()).map_err(|error| bad(format!("the key `{key}` changed since it was read (or cannot be written): {error}")))?,
-                        None => store.put(key, value.into()).await.map(|_| ()).map_err(|error| bad(format!("cannot write `{key}`: {error}")))?,
+                        Some(revision) => store.update(key, value.into(), revision).await.map(|_| ()).map_err(|error| failed(format!("the key `{key}` changed since it was read (or cannot be written)"), &error))?,
+                        None => store.put(key, value.into()).await.map(|_| ()).map_err(|error| failed(format!("cannot write `{key}`"), &error))?,
                     }
                 }
-                "kv_delete" => store.delete(key).await.map_err(|error| bad(format!("cannot delete `{key}`: {error}")))?,
-                _ => store.purge(key).await.map_err(|error| bad(format!("cannot purge `{key}`: {error}")))?,
+                "kv_delete" => store.delete(key).await.map_err(|error| failed(format!("cannot delete `{key}`"), &error))?,
+                _ => store.purge(key).await.map_err(|error| failed(format!("cannot purge `{key}`"), &error))?,
             }
             Ok(1)
         }
@@ -320,12 +320,12 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
                 num_replicas: replicas(&config)?,
                 ..Default::default()
             };
-            jetstream::new(connection.client.clone()).create_key_value(settings).await.map_err(|error| bad(format!("cannot create the bucket `{bucket}`: {error}")))?;
+            jetstream::new(connection.client.clone()).create_key_value(settings).await.map_err(|error| failed(format!("cannot create the bucket `{bucket}`"), &error))?;
             Ok(1)
         }
         "kv_delete_bucket" => {
             let bucket = bucket_name(object(request, "bucket")?, "bucket")?;
-            jetstream::new(connection.client.clone()).delete_key_value(bucket).await.map_err(|error| bad(format!("cannot delete the bucket `{bucket}`: {error}")))?;
+            jetstream::new(connection.client.clone()).delete_key_value(bucket).await.map_err(|error| failed(format!("cannot delete the bucket `{bucket}`"), &error))?;
             Ok(1)
         }
         "object_put" => {
@@ -338,13 +338,13 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
                 description: text_of(payload, "description").map(str::to_owned),
                 ..Default::default()
             };
-            store.put(metadata, &mut file).await.map_err(|error| bad(format!("cannot upload `{name}`: {error}")))?;
+            store.put(metadata, &mut file).await.map_err(|error| failed(format!("cannot upload `{name}`"), &error))?;
             Ok(1)
         }
         "object_delete" => {
             let store = crate::objects::open_store(connection, bucket_name(object(request, "store")?, "store")?).await.map_err(as_mutation)?;
             let name = exact("name").ok_or_else(|| bad("`name` names the object"))?;
-            store.delete(name).await.map_err(|error| bad(format!("cannot delete `{name}`: {error}")))?;
+            store.delete(name).await.map_err(|error| failed(format!("cannot delete `{name}`"), &error))?;
             Ok(1)
         }
         "object_create_store" => {
@@ -361,15 +361,36 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
                 compression: config.get("compression").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
-            jetstream::new(connection.client.clone()).create_object_store(settings).await.map_err(|error| bad(format!("cannot create the object store `{name}`: {error}")))?;
+            jetstream::new(connection.client.clone()).create_object_store(settings).await.map_err(|error| failed(format!("cannot create the object store `{name}`"), &error))?;
             Ok(1)
         }
         "object_delete_store" => {
             let name = bucket_name(object(request, "store")?, "store")?;
-            jetstream::new(connection.client.clone()).delete_object_store(name).await.map_err(|error| bad(format!("cannot delete the object store `{name}`: {error}")))?;
+            jetstream::new(connection.client.clone()).delete_object_store(name).await.map_err(|error| failed(format!("cannot delete the object store `{name}`"), &error))?;
             Ok(1)
         }
         _ => unreachable!("every kind of KINDS is handled above"),
+    }
+}
+
+/// Whether the failure left the change unanswered: a timeout or a lost connection, anywhere down the chain.
+fn unanswered(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |link| link.source()).any(|link| {
+        let text = link.to_string();
+        text.contains("timed out") || text.contains("broken pipe")
+    })
+}
+
+fn may_have_been_applied(what: String) -> BackendError {
+    BackendError::with_code("operation.timeout", format!("{what}; the change may have been applied"))
+}
+
+/// A change that failed. With no answer from the server nothing says whether it was applied.
+fn failed(what: String, error: &(dyn std::error::Error + 'static)) -> BackendError {
+    if unanswered(error) {
+        may_have_been_applied(format!("{what}: no answer from the server ({error})"))
+    } else {
+        bad(format!("{what}: {error}"))
     }
 }
 
@@ -380,7 +401,9 @@ fn as_mutation(error: BackendError) -> BackendError {
         Some("query.not_found") => "mutation.not_found",
         Some("query.bad_request") => "mutation.bad_request",
         Some("query.permission_denied") => "mutation.permission_denied",
-        Some("operation.timeout") => return error,
+        // A change that got no answer is not one to send again.
+        Some("operation.timeout") if error.message.ends_with("may have been applied") => return error,
+        Some("operation.timeout") => return may_have_been_applied(error.message),
         _ => "mutation.failed",
     };
     BackendError::with_code(code, error.message)
@@ -401,9 +424,10 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
             Some(headers) => context.publish_with_headers(subject.to_owned(), headers, data.into()).await,
             None => context.publish(subject.to_owned(), data.into()).await,
         }
-        .map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
-        ack.await.map_err(|error| bad(format!("no stream stored `{subject}`: {error}")))?;
-        return Ok(1);
+        .map_err(|error| failed(format!("cannot publish to `{subject}`"), &error))?;
+        let ack = ack.await.map_err(|error| failed(format!("no stream stored `{subject}`"), &error))?;
+        // The stream already had a message with this `Nats-Msg-Id` and kept it instead.
+        return Ok(u64::from(!ack.duplicate));
     }
     let client = &connection.client;
     let sent = match (headers, reply) {
@@ -511,6 +535,19 @@ mod tests {
         assert!(check(json!({"deliver_\u{17f}ubject": "$JS.API.x"})).is_err());
         assert!(check(json!({"republish": {"src": "a.>", "dest": "copy.a.>"}, "deliver_subject": "push.a", "metadata": {"Any Key": "x"}})).is_ok());
     }
+
+    #[test]
+    fn a_change_with_no_answer_may_have_been_applied_and_is_not_retried() {
+        let timed_out = std::io::Error::other("request timed out: no responses");
+        let error = failed("cannot write `a`".into(), &timed_out);
+        assert_eq!(error.code.as_deref(), Some("operation.timeout"));
+        assert!(error.message.contains("may have been applied") && !error.retryable, "{}", error.message);
+        let refused = failed("cannot write `a`".into(), &std::io::Error::other("wrong last sequence"));
+        assert_eq!(refused.code.as_deref(), Some("mutation.bad_request"));
+        let api = as_mutation(BackendError::with_code("operation.timeout", "JetStream: no answer in time").retryable());
+        assert!(api.message.contains("may have been applied") && !api.retryable, "{}", api.message);
+    }
+
     #[test]
     fn every_kind_is_distinct() {
         let mut kinds = KINDS.to_vec();
