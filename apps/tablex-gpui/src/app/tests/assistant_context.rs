@@ -745,6 +745,7 @@ fn a_refused_image_comes_back_so_it_can_be_removed_and_the_message_sent_again(
     )));
     assert_eq!(composer_value(&app, visual), "what is this?");
     assert_eq!(chips(&app, visual), ["shot.png"]);
+    assert!(!shown(visual, "assistant-drop-images"), "no earlier image to leave out");
 
     click(visual, "assistant-chip-remove-0".into());
     click(visual, "assistant-send".into());
@@ -1149,4 +1150,50 @@ fn a_refused_answer_gives_the_attachments_back(cx: &mut TestAppContext) {
     )));
     assert_eq!(chips(&app, visual), ["q.sql"]);
     assert_eq!(composer_value(&app, visual), "run this");
+}
+
+/// A model that takes no images, after earlier messages had some: the error offers to leave those
+/// out, and what was given back to the composer goes with the click.
+#[gpui::test]
+fn earlier_images_can_be_left_out_when_the_provider_refuses_them(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let mut refusal = super::assistant::scripted::failure("this model does not support images");
+    refusal.status = Some(400);
+    let (app, visual, armed) = mention_app(
+        cx,
+        vec![
+            say("A cat."),
+            Step::Fail(engine_ai::ProviderError::BadRequest(refusal)),
+            say("ok"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    drop_on_panel(visual, &[write(&dir, "first.png", &png(64))]);
+    wait_read(&app, visual);
+    keys(visual, "enter");
+    wait_chat(visual, "the first answer", |visual| !is_running(&app, visual));
+
+    drop_on_panel(visual, &[write(&dir, "second.png", &png(64))]);
+    wait_read(&app, visual);
+    typed(visual, "and this?");
+    keys(visual, "enter");
+    wait_chat(visual, "the refusal", |visual| {
+        !is_running(&app, visual) && shown(visual, "assistant-drop-images")
+    });
+    assert_eq!(chips(&app, visual), ["second.png"]);
+
+    click(visual, "assistant-drop-images".into());
+    wait_chat(visual, "the answer", |visual| {
+        !is_running(&app, visual) && armed.provider.calls() == 3
+    });
+    assert!(chips(&app, visual).is_empty(), "it was sent");
+    assert_eq!(composer_value(&app, visual), "");
+    assert!(!shown(visual, "assistant-drop-images"));
+    let requests = armed.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    // The same messages; only the form says the first image is left out.
+    assert_eq!(requests[2], requests[1]);
+    let forms = armed.provider.request_text.lock().unwrap();
+    assert!(forms[1].contains("images_left_out_before: 0"), "{}", forms[1].len());
+    assert!(forms[2].contains("images_left_out_before: 2"));
 }

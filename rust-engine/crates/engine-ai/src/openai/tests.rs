@@ -756,7 +756,7 @@ fn the_history_form_is_not_consulted() {
     let messages = golden_conversation();
     let plain = request("gpt-4o", &messages, &[]);
     let mut odd = plain;
-    odd.history = HistoryForm { drop_thinking_before: 99, notes_in_user_turn: true };
+    odd.history = HistoryForm { drop_thinking_before: 99, notes_in_user_turn: true, ..HistoryForm::default() };
     ask_in(&rig.provider, &plain, &CancelToken::new()).ok();
     ask_in(&rig.provider, &odd, &CancelToken::new()).ok();
     assert_eq!(body_of(&rig.transport, 0), body_of(&rig.transport, 1));

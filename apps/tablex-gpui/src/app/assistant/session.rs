@@ -14,7 +14,9 @@
 use super::approval::{Question, APPROVAL_DELAY};
 use super::attach::Attachment;
 use super::mention::Mention;
-use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, FileChip, Transcript, Update};
+use super::model::{
+    ChatError, ChatItem, ChatNotice, ErrorAction, ErrorKind, FileChip, Transcript, Update,
+};
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
 use engine_agent::{AgentAccess, CancelToken};
@@ -184,6 +186,8 @@ pub struct ChatSession {
     /// A message with attachments that failed and will not be sent again by itself: the composer
     /// takes it back, so an image the model does not take can be removed.
     returned: Option<Outgoing>,
+    /// Where "send without earlier images" draws the line, for the error that offers it.
+    images_end: usize,
     /// "Keep conversations on this computer" holds for this chat right now (the setting is on,
     /// there is a place to keep them, the connection exists). Decided when a run ENDS: turning it
     /// off under a run in flight keeps that run's conversation off disk.
@@ -254,6 +258,7 @@ impl ChatSession {
             epoch: 0,
             draft_generation: 0,
             returned: None,
+            images_end: 0,
             keeping: true,
             pinned: false,
             too_large: false,
@@ -633,6 +638,34 @@ impl ChatSession {
         self.draft_generation = generation;
     }
 
+    /// The message a retry would send again.
+    pub(super) fn retry_message(&self) -> Option<Outgoing> {
+        match &self.retry_plan {
+            Some(RetryPlan::Resend(message)) => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::retry`] for a model that refused the images of earlier messages: they are sent as
+    /// their placeholders from now on. Returns whether it started.
+    pub fn retry_without_images(&mut self, setup: RunSetup, cx: &mut Context<Self>) -> bool {
+        if !self.can_retry() {
+            return false;
+        }
+        let Some(conversation) = self.conversation.as_mut() else {
+            return false;
+        };
+        conversation.leave_out_images_before(self.images_end);
+        self.returned = None;
+        if !self.retry(setup, cx) {
+            return false;
+        }
+        self.transcript.push(ChatItem::Notice(ChatNotice::Other(
+            t!("assistant.images_left_out").into_owned(),
+        )));
+        true
+    }
+
     /// Drops the conversation and starts over on `scope` (the active tab's connection and
     /// namespace). A run in flight is cancelled without waiting.
     pub fn new_chat(
@@ -935,12 +968,29 @@ impl ChatSession {
     fn finish(&mut self, done: Finished, cx: &mut Context<Self>) {
         self.transcript.settle_steps();
         self.transcript.note_rows_changed(&done.conversation);
+        // A provider that refuses the request while earlier messages still send images may be
+        // one whose model takes none: the error then offers to leave them out.
+        let kept = self.run.as_ref().is_none_or(|run| run.sends.is_none()) || done.input_kept;
+        let images_end = if kept {
+            done.conversation.newest_input().unwrap_or(0)
+        } else {
+            done.conversation.messages().len()
+        };
+        let mut result = done.result;
+        if let Err(error) = &mut result {
+            if matches!(error.kind, ErrorKind::BadRequest | ErrorKind::TooLarge)
+                && done.conversation.has_images_before(images_end)
+            {
+                error.action = Some(ErrorAction::DropImages);
+                self.images_end = images_end;
+            }
+        }
         self.conversation = Some(done.conversation);
         // The run says whether its message is in the conversation; Retry follows that.
         let sent = self.run.as_ref().and_then(|run| run.sends.clone());
         if let Some(message) = sent {
             // A refused answer offers no Retry either.
-            let no_retry = match &done.result {
+            let no_retry = match &result {
                 Err(error) => error.action != Some(ErrorAction::Retry),
                 Ok(summary) => matches!(summary.reason, DoneReason::Refused { .. }),
             };
@@ -972,7 +1022,7 @@ impl ChatSession {
         // After this the run (and the task running this very call) is dropped; it has returned.
         let store = self.run.take().and_then(|run| run.store.clone());
         self.keep(done.saved, store, cx);
-        if let Err(error) = done.result {
+        if let Err(error) = result {
             self.fail(error, cx);
         }
     }

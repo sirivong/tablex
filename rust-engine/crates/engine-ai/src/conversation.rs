@@ -108,11 +108,12 @@ pub(crate) enum Part<'a> {
 
 impl Attached {
     /// The pieces the addition is sent as: an image that is sent is named in a line before it.
-    fn parts(&self) -> [Option<Part<'_>>; 2] {
+    /// Without `images` an image is its placeholder.
+    fn parts(&self, images: bool) -> [Option<Part<'_>>; 2] {
         let label = match self {
             Self::Image {
                 name, data: Some(_), ..
-            } => Some(Part::Text(format!("Image file {}:", Scope::quote(name)).into())),
+            } if images => Some(Part::Text(format!("Image file {}:", Scope::quote(name)).into())),
             _ => None,
         };
         let content = match self {
@@ -121,7 +122,7 @@ impl Attached {
                 media_type,
                 data: Some(data),
                 ..
-            } => Part::Image { media_type, data },
+            } if images => Part::Image { media_type, data },
             Self::Image { name, .. } => Part::Text(
                 format!(
                     "(An image named {} was attached here. It was not kept, so it cannot be seen.)",
@@ -140,7 +141,7 @@ impl UserBlock {
     }
 
     /// The pieces the block is sent as, in order: what was added goes before what was typed.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+    pub(crate) fn parts(&self, images: bool) -> impl Iterator<Item = Part<'_>> {
         let (added, own): (&[Attached], _) = match self {
             Self::Text { text } => (&[], Some(Part::Text(text.into()))),
             Self::ToolResult {
@@ -162,7 +163,7 @@ impl UserBlock {
         };
         added
             .iter()
-            .flat_map(|added| added.parts().into_iter().flatten())
+            .flat_map(move |added| added.parts(images).into_iter().flatten())
             .chain(own)
     }
 }
@@ -207,6 +208,14 @@ pub struct HistoryForm {
     /// follow, for a model that does not take `system` messages in the conversation.
     #[serde(default)]
     pub notes_in_user_turn: bool,
+    /// Send the images of the user messages below this index as their placeholder, for a model
+    /// that takes none (see [`Conversation::leave_out_images_before`]). `0`: all are sent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub images_left_out_before: usize,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 /// What the provider adds to [`HistoryForm`] when it writes assistant content back.
@@ -500,6 +509,8 @@ struct StoredForm {
     drop_thinking_before: usize,
     #[serde(default)]
     notes_in_user_turn: bool,
+    #[serde(default)]
+    images_left_out_before: usize,
 }
 
 impl StoredForm {
@@ -514,6 +525,7 @@ impl StoredForm {
                 self.drop_thinking_before
             },
             notes_in_user_turn: self.notes_in_user_turn,
+            images_left_out_before: self.images_left_out_before,
         }
     }
 }
@@ -661,6 +673,38 @@ impl Conversation {
         if self.messages.is_empty() {
             self.effort = Some(effort);
         }
+    }
+
+    /// The newest message the user wrote something in (not one of tool results alone).
+    pub fn newest_input(&self) -> Option<usize> {
+        self.messages.iter().rposition(|message| {
+            matches!(message, Message::User { content } if content.iter().any(|block| !block.is_tool_result()))
+        })
+    }
+
+    /// Whether a request still sends the bytes of an image of a message below `end`.
+    pub fn has_images_before(&self, end: usize) -> bool {
+        let start = self.form.images_left_out_before.min(end);
+        self.messages
+            .get(start..end.min(self.messages.len()))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content } => Some(content),
+                _ => None,
+            })
+            .flatten()
+            .any(|block| {
+                matches!(block, UserBlock::Input { attached, .. }
+                    if attached.iter().any(|added| matches!(added, Attached::Image { data: Some(_), .. })))
+            })
+    }
+
+    /// From now on the images of the messages below `end` are sent as their placeholders, for a
+    /// model that takes none. No message changes; the boundary is stored like the others of
+    /// [`HistoryForm`].
+    pub fn leave_out_images_before(&mut self, end: usize) {
+        self.form.images_left_out_before = self.form.images_left_out_before.max(end);
     }
 
     pub(crate) fn set_form(&mut self, form: HistoryForm) {

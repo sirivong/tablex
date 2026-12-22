@@ -194,7 +194,8 @@ impl Serialize for Messages<'_> {
                         Some(Message::System { content }) => Some(content.as_str()),
                         _ => None,
                     };
-                    write_user(&mut seq, content, note)?;
+                    let images = index >= request.history.images_left_out_before;
+                    write_user(&mut seq, content, note, images)?;
                 }
                 Message::Assistant { content } => write_assistant(&mut seq, content)?,
                 // A note that follows a user message went out with it; any other is dropped.
@@ -209,11 +210,12 @@ fn write_user<S: SerializeSeq>(
     seq: &mut S,
     content: &[UserBlock],
     note: Option<&str>,
+    send_images: bool,
 ) -> Result<(), S::Error> {
     // The user message's content in order: texts that follow each other are one part.
     let mut pieces: Vec<ContentPart<'_>> = Vec::new();
     let mut images = false;
-    for part in content.iter().flat_map(UserBlock::parts) {
+    for part in content.iter().flat_map(|block| block.parts(send_images)) {
         match part {
             Part::ToolResult {
                 tool_use_id,

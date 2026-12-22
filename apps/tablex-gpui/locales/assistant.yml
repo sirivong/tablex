@@ -1068,3 +1068,11 @@ assistant:
     en: "No fields found: %{names}"
     vi: "Không tìm thấy trường nào: %{names}"
     zh-CN: "未找到任何字段：%{names}"
+  send_without_images:
+    en: "Send without earlier images"
+    vi: "Gửi lại, bỏ các ảnh trước đó"
+    zh-CN: "不带之前的图片发送"
+  images_left_out:
+    en: "Earlier images are no longer sent in this chat."
+    vi: "Từ giờ cuộc trò chuyện này không gửi các ảnh trước đó nữa."
+    zh-CN: "此对话不再发送之前的图片。"

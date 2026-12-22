@@ -1048,6 +1048,31 @@ impl AssistantPanel {
         cx.notify();
     }
 
+    /// "Send without earlier images". The failed message may have been given back to the
+    /// composer: untouched, it goes out of there, since it is being sent.
+    fn retry_without_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let resent = self.chat.read(cx).retry_message();
+        let started = self
+            .root
+            .update(cx, |root, cx| root.assistant_retry_without_images(cx))
+            .unwrap_or(false);
+        let Some(message) = resent.filter(|_| started) else {
+            return;
+        };
+        let text = message
+            .composed
+            .as_ref()
+            .map_or(message.text.as_str(), |content| content.text().as_ref());
+        let untouched = !self.draft.files.is_empty()
+            && self.draft.files.as_slice() == &*message.files
+            && self.composer.read(cx).value() == text;
+        if untouched {
+            self.clear_draft(cx);
+            self.composer
+                .update(cx, |composer, cx| composer.set_value("", window, cx));
+        }
+    }
+
     /// The `(database, name)` of each table a send would take along (tests).
     #[cfg(test)]
     pub fn mentions_for_test(&mut self, cx: &mut Context<Self>) -> Vec<(String, String)> {
@@ -1758,7 +1783,7 @@ impl AssistantPanel {
                 // on the item the chat would retry.
                 let action = error.action.filter(|action| match action {
                     ErrorAction::OpenSettings => true,
-                    ErrorAction::Retry => retry_item == Some(ix),
+                    ErrorAction::Retry | ErrorAction::DropImages => retry_item == Some(ix),
                 });
                 div()
                     .id(("assistant-row", ix))
@@ -1798,6 +1823,13 @@ impl AssistantPanel {
                                     this.with_root(cx, |root, cx| {
                                         root.assistant_retry(cx);
                                     });
+                                })),
+                            ErrorAction::DropImages => Button::new(("assistant-error-action", ix))
+                                .debug_selector(|| "assistant-drop-images".into())
+                                .label(t!("assistant.send_without_images"))
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.retry_without_images(window, cx);
                                 })),
                         })
                     })

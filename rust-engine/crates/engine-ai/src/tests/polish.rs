@@ -346,6 +346,7 @@ fn the_new_form_round_trips_and_a_missing_form_is_the_default() {
     let form = HistoryForm {
         drop_thinking_before: 6,
         notes_in_user_turn: true,
+        images_left_out_before: 4,
     };
     let json = serde_json::to_string(&form).unwrap();
     assert_eq!(serde_json::from_str::<HistoryForm>(&json).unwrap(), form);

@@ -56,6 +56,7 @@ impl Serialize for Body<'_> {
                 drop_thinking_before: self.request.history.drop_thinking_before,
                 keep_fallback: self.wire.fallbacks,
                 notes_in_user_turn: self.request.history.notes_in_user_turn,
+                images_left_out_before: self.request.history.images_left_out_before,
             },
         )?;
         map.end()
@@ -268,6 +269,7 @@ struct Messages<'a> {
     drop_thinking_before: usize,
     keep_fallback: bool,
     notes_in_user_turn: bool,
+    images_left_out_before: usize,
 }
 
 impl Serialize for Messages<'_> {
@@ -294,6 +296,7 @@ impl Serialize for Messages<'_> {
                     keep_fallback: self.keep_fallback,
                 },
                 cache_last: Some(index) == marked,
+                images: index >= self.images_left_out_before,
             })?;
         }
         seq.end()
@@ -305,6 +308,7 @@ struct ApiMessage<'a> {
     reminder: Option<&'a str>,
     echo: EchoForm,
     cache_last: bool,
+    images: bool,
 }
 
 impl Serialize for ApiMessage<'_> {
@@ -319,6 +323,7 @@ impl Serialize for ApiMessage<'_> {
                         blocks: content,
                         reminder: self.reminder,
                         cache_last: self.cache_last,
+                        images: self.images,
                     },
                 )?;
             }
@@ -347,14 +352,20 @@ struct UserBlocks<'a> {
     blocks: &'a [UserBlock],
     reminder: Option<&'a str>,
     cache_last: bool,
+    images: bool,
 }
 
 impl Serialize for UserBlocks<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let count = self.blocks.iter().flat_map(UserBlock::parts).count();
+        let parts = || {
+            self.blocks
+                .iter()
+                .flat_map(|block| block.parts(self.images))
+        };
+        let count = parts().count();
         let total = count + usize::from(self.reminder.is_some());
         let mut seq = serializer.serialize_seq(Some(total))?;
-        for (index, part) in self.blocks.iter().flat_map(UserBlock::parts).enumerate() {
+        for (index, part) in parts().enumerate() {
             seq.serialize_element(&PartView {
                 part,
                 cache: self.cache_last && index + 1 == total,

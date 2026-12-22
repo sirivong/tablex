@@ -174,6 +174,36 @@ fn an_image_is_stored_by_name_only_and_sent_as_a_placeholder_once_read_back() {
     );
 }
 
+#[test]
+fn images_can_be_left_out_of_the_older_messages_without_touching_them() {
+    let mut harness = Harness::new(vec![
+        text_reply("A cat.").into(),
+        text_reply("Another.").into(),
+        text_reply("Done.").into(),
+    ]);
+    run(&mut harness, "first", vec![image()]);
+    run(&mut harness, "second", vec![image()]);
+    let newest = harness.conversation.newest_input().unwrap();
+    assert_eq!(newest, 2);
+    assert!(harness.conversation.has_images_before(newest));
+    harness.conversation.leave_out_images_before(newest);
+    assert!(!harness.conversation.has_images_before(newest));
+    let messages = harness.conversation.messages().to_vec();
+    run(&mut harness, "third", Vec::new());
+    let placeholder = "(An image named \"a.png\" was attached here. It was not kept, so it cannot be seen.)";
+    assert_eq!(
+        sent(&harness, 2, 0),
+        json!([{"type": "text", "text": placeholder}, {"type": "text", "text": "first"}])
+    );
+    assert_eq!(sent(&harness, 2, 2)[1]["type"], "image", "the newer one is still sent");
+    assert_eq!(harness.conversation.messages()[..4], messages[..]);
+    // The boundary is stored with the conversation, and only when there is one.
+    let stored = serde_json::to_value(&harness.conversation).unwrap();
+    assert_eq!(stored["form"]["images_left_out_before"], json!(2));
+    let read: Conversation = serde_json::from_value(stored).unwrap();
+    assert_eq!(read.form(), harness.conversation.form());
+}
+
 /// What released versions wrote: text and tool results, no `input` block.
 #[test]
 fn a_conversation_stored_by_a_released_version_still_opens() {

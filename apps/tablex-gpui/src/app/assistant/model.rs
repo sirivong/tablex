@@ -154,6 +154,8 @@ pub enum ErrorAction {
     OpenSettings,
     /// Send the same request again.
     Retry,
+    /// Send it again with the images of earlier messages left out (the model takes none).
+    DropImages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,7 +628,11 @@ impl Transcript {
             .len()
             .checked_sub(1 + usize::from(settings_error))?;
         match &self.items[ix] {
-            ChatItem::Error(error) => (error.action == Some(ErrorAction::Retry)).then_some(ix),
+            ChatItem::Error(error) => matches!(
+                error.action,
+                Some(ErrorAction::Retry | ErrorAction::DropImages)
+            )
+            .then_some(ix),
             ChatItem::Notice(
                 ChatNotice::Cancelled
                 | ChatNotice::EmptyAnswer { .. }

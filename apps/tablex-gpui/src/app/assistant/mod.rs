@@ -875,13 +875,26 @@ impl AppRoot {
 
     /// Sends the last request again after an error or a stop.
     pub(super) fn assistant_retry(&mut self, cx: &mut Context<Self>) -> bool {
+        self.assistant_retry_with(ChatSession::retry, cx)
+    }
+
+    /// The same without the images of earlier messages.
+    pub(super) fn assistant_retry_without_images(&mut self, cx: &mut Context<Self>) -> bool {
+        self.assistant_retry_with(ChatSession::retry_without_images, cx)
+    }
+
+    fn assistant_retry_with(
+        &mut self,
+        retry: fn(&mut ChatSession, RunSetup, &mut Context<ChatSession>) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(chat) = self.assistant.chat().cloned() else {
             return false;
         };
         let status = self.assistant_status(chat.read(cx).scope());
         chat.update(cx, |chat, cx| chat.set_status(status, cx));
         match self.assistant_setup() {
-            Ok(setup) => chat.update(cx, |chat, cx| chat.retry(setup, cx)),
+            Ok(setup) => chat.update(cx, |chat, cx| retry(chat, setup, cx)),
             Err(error) => {
                 chat.update(cx, |chat, cx| {
                     chat.fail(ChatError::config(error.to_string()), cx)
