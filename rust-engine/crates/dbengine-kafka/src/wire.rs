@@ -658,7 +658,7 @@ mod tests {
                         return trickle(&mut socket, &mut std::iter::repeat(0));
                     }
                     let mut session = rustls::ServerConnection::new(server).unwrap();
-                    let mut request = |session: &mut rustls::ServerConnection, socket: &mut TcpStream| {
+                    let request = |session: &mut rustls::ServerConnection, socket: &mut TcpStream| {
                         let mut stream = rustls::Stream::new(session, socket);
                         let mut size = [0u8; 4];
                         stream.read_exact(&mut size).ok()?;
