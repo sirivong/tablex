@@ -33,6 +33,8 @@ struct Search<'a> {
     ranks: [Vec<SchemaMatch>; 3],
     total: usize,
     tables_searched: usize,
+    /// A table was listed, matching or not.
+    found_tables: bool,
     /// Something was left unsearched.
     partial: bool,
     notes: Vec<String>,
@@ -47,6 +49,7 @@ impl<'a> Search<'a> {
             ranks: Default::default(),
             total: 0,
             tables_searched: 0,
+            found_tables: false,
             partial: false,
             notes: Vec::new(),
         }
@@ -58,6 +61,7 @@ impl<'a> Search<'a> {
 
     /// A table (`column` `None`) or one of its columns, with its comment.
     fn add(&mut self, schema: Option<&str>, table: &str, column: Option<(&str, &str)>, comment: Option<&str>) {
+        self.found_tables = true;
         let name = column.map_or(table, |(name, _)| name);
         // Masked before the match: a search must not tell what a masked secret holds.
         let comment = comment
@@ -238,6 +242,24 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
     })
 }
 
+/// Whether the server refused the catalog statement or does not know something in it. Any other
+/// failure is one that listing the tables would meet too, or a passing one.
+fn catalog_refused(error: &AgentError) -> bool {
+    const REFUSALS: [&str; 17] = [
+        "permission", "denied", "privilege", "not authorized", "prohibited", "does not exist", "doesn't exist", "no such",
+        "unknown table", "unknown column", "unknown function", "unknown_", "invalid object name", "invalid column name",
+        "invalid identifier", "syntax", "not supported",
+    ];
+    match error {
+        AgentError::Unsupported(_) | AgentError::WriteRefused(_) => true,
+        AgentError::Driver { message, .. } => {
+            let message = message.to_lowercase();
+            REFUSALS.iter().any(|refusal| message.contains(refusal))
+        }
+        _ => false,
+    }
+}
+
 /// A table's name and comment, as the listing has them.
 type Listed = (String, Option<String>);
 
@@ -294,10 +316,23 @@ impl ToolLayer {
             self.search_nats(&mut search, &info, &slot, request.schema.as_deref(), tables, cancel)?;
         } else {
             let database = self.resolve_database(&slot, request.database.clone())?;
+            let schema = request.schema.as_deref().filter(|_| slot.info.supports_schemas);
+            if schema.is_none() && request.schema.is_some() {
+                search.notes.push("`schema` was ignored: this connection has no schemas (`database` names the namespace)".into());
+            }
             if slot.info.language == Language::Mongo {
                 self.search_mongo(&mut search, &info, access, &slot, &database, tables, cancel, trace)?;
-            } else if !self.search_catalog(&mut search, &info, &slot, &database, request.schema.as_deref(), tables, cancel)? {
-                self.search_tables(&mut search, &info, &slot, &database, request.schema.as_deref(), tables, cancel)?;
+            } else if !self.search_catalog(&mut search, &info, &slot, &database, schema, tables, cancel)? {
+                self.search_tables(&mut search, &info, &slot, &database, schema, tables, cancel)?;
+            }
+            // Nothing there at all is more likely a mistyped name than a keyword nothing has.
+            if !search.found_tables && tables.is_none() {
+                let part = |name: &str| format!("`{}`", clean_name(name, MAX_NAME_CHARS));
+                let place = schema.map_or_else(String::new, |schema| format!("schema {} of ", part(schema)));
+                search.unsearched(format!(
+                    "no table or collection was found in {place}database {}: check the names with list_namespaces",
+                    part(&database)
+                ));
             }
         }
         trace.statement = Some(statement);
@@ -324,12 +359,12 @@ impl ToolLayer {
         if slot.info.language != Language::Sql || (kind == ConnectionKind::DuckDb && !slot.info.file_access_locked) {
             return Ok(false);
         }
-        let schema = schema.filter(|_| slot.info.supports_schemas);
         let Some(sql) = catalog_sql(kind, database, schema, tables) else {
             return Ok(false);
         };
-        let run_in = matches!(kind, ConnectionKind::PostgreSql | ConnectionKind::MySql | ConnectionKind::MariaDb | ConnectionKind::ClickHouse | ConnectionKind::Mssql)
-            .then_some(database);
+        // The engines whose catalog is the database's own have to be in it. The others name it in the statement: switching to a
+        // database that is not there would be an error where the answer is that nothing was found.
+        let run_in = matches!(kind, ConnectionKind::PostgreSql | ConnectionKind::Mssql).then_some(database);
         let limits = Limits {
             max_result_bytes: CATALOG_BYTES,
             max_cell_bytes: CATALOG_CELL_BYTES,
@@ -338,8 +373,14 @@ impl ToolLayer {
         };
         let result = match self.run_own_statement_within(info, slot, &sql, run_in, CATALOG_ROWS, &limits, false, cancel) {
             Ok(result) => result,
-            Err(error @ (AgentError::Cancelled | AgentError::Limit(_) | AgentError::NotConnected(_))) => return Err(error),
-            Err(_) => return Ok(false),
+            Err(error) if catalog_refused(&error) => {
+                search.notes.push(format!(
+                    "the database refused the one catalog read, so the tables were listed and described one by one, which is slower: {}",
+                    clean(&slot.masks.redact(&error.to_string()), 200)
+                ));
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
         let mut current: Option<(&str, &str)> = None;
         let mut seen: Vec<&str> = Vec::new();

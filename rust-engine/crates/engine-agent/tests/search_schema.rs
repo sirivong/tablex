@@ -279,3 +279,40 @@ fn kafka_topics_are_matched_by_name_and_never_described() {
     assert_eq!((result["tables_searched"].as_u64(), result["complete"].as_bool()), (Some(1), Some(true)));
     assert!(notes(&result).contains("no declared columns"), "{result}");
 }
+
+#[test]
+fn an_unknown_database_or_schema_is_not_called_complete() {
+    let rig = rig_with(ConnectionKind::Cassandra, AgentAccess::SchemaOnly, |session| session.databases = vec!["shop".into()]);
+    let result = rig.found(json!({"keyword": "email", "database": "shpo"}));
+    assert_eq!(result["complete"], false, "{result}");
+    assert!(notes(&result).contains("found in database `shpo`: check the names with list_namespaces"), "{result}");
+
+    let rig = rig_with(ConnectionKind::PostgreSql, AgentAccess::SchemaOnly, |session| session.info.supports_schemas = true);
+    rig.session.set_behavior(Behavior::Script(Box::new(|_, _| Ok(catalog_rows(&[], false)))));
+    let result = rig.found(json!({"keyword": "email", "schema": "pubic"}));
+    assert_eq!(result["complete"], false, "{result}");
+    assert!(notes(&result).contains("in schema `pubic` of database `main`"), "{result}");
+}
+
+#[test]
+fn schema_on_a_connection_without_schemas_is_ignored_and_said() {
+    let rig = rig(ConnectionKind::Cassandra);
+    *rig.session.tables.lock().unwrap() = vec![table(None, "orders", &[("email", "text", None)])];
+    let result = rig.found(json!({"keyword": "email", "schema": "other"}));
+    assert_eq!(names(&result), ["orders.email"]);
+    assert!(result["matches"][0].get("schema").is_none(), "{result}");
+    assert!(notes(&result).contains("`schema` was ignored"), "{result}");
+}
+
+#[test]
+fn a_passing_failure_of_the_catalog_read_is_an_error_and_a_refusal_is_said() {
+    let rig = rig(ConnectionKind::Sqlite);
+    *rig.session.tables.lock().unwrap() = vec![table(None, "orders", &[("total", "REAL", None)])];
+    rig.session.set_behavior(Behavior::Fail(AgentError::driver("query.failed", "database is locked", true)));
+    let failed = rig.search(json!({"keyword": "total"}));
+    assert_eq!(failed.code(), Some("query.failed"), "{}", failed.to_text());
+    rig.session.set_behavior(Behavior::Fail(AgentError::driver("query.failed", "permission denied for sqlite_master", false)));
+    let result = rig.found(json!({"keyword": "total"}));
+    assert_eq!(names(&result), ["orders.total"]);
+    assert!(notes(&result).contains("listed and described one by one") && notes(&result).contains("permission denied"), "{result}");
+}
