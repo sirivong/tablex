@@ -84,13 +84,14 @@ pub(crate) async fn account_info(connection: &NatsConn) -> Result<Option<Value>,
 }
 
 /// A name that goes into a subject of the API (`STREAM.INFO.<name>`): one token, so a name with a
-/// dot, a wildcard or a space can never address another call.
+/// dot, a wildcard or a space can never address another call. A `$` inside a token changes
+/// nothing (the server's own `$MQTT_…` streams have one).
 pub(crate) fn token<'a>(name: &'a str, what: &str) -> Result<&'a str, BackendError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(BackendError::with_code("query.bad_request", format!("the {what} name is empty")));
     }
-    if name.contains(|c: char| c.is_whitespace() || matches!(c, '.' | '*' | '>' | '/' | '\\' | '$') || c.is_control()) {
+    if name.contains(|c: char| c.is_whitespace() || matches!(c, '.' | '*' | '>' | '/' | '\\') || c.is_control()) {
         return Err(BackendError::with_code(
             "query.bad_request",
             format!("`{name}` is not a valid {what} name (no spaces, dots, wildcards or slashes)"),
@@ -107,7 +108,8 @@ mod tests {
     fn a_name_is_one_subject_token() {
         assert_eq!(token(" orders ", "stream").unwrap(), "orders");
         assert_eq!(token("my-stream_2", "stream").unwrap(), "my-stream_2");
-        for bad in ["", "a.b", "a*", ">", "a b", "a/b", "$JS", "a\nb"] {
+        assert_eq!(token("$MQTT_msgs", "stream").unwrap(), "$MQTT_msgs");
+        for bad in ["", "a.b", "a*", ">", "a b", "a/b", "$JS.API", "a\nb"] {
             assert!(token(bad, "stream").is_err(), "{bad:?}");
         }
     }
