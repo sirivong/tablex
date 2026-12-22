@@ -121,19 +121,18 @@ fn check_database_file_outside(path: &str, owned: &[std::path::PathBuf]) -> Resu
 /// asks for TLS (ClickHouse, Trino; `http` and `https` are those of any URL), and a Sentinel's for
 /// a Redis Sentinel address.
 pub fn default_port(uri: &str) -> u16 {
-    let lower = uri.to_ascii_lowercase();
-    let scheme = lower.split_once("://").map_or("", |(scheme, _)| scheme);
-    // The last of `secure` / `ssl` wins, as the drivers read them.
-    let tls = lower
+    let scheme = uri.split_once("://").map_or(String::new(), |(scheme, _)| scheme.to_ascii_lowercase());
+    // As the drivers read them: the last of `secure` / `ssl` wins, the names in exactly this case, the value in any.
+    let tls = uri
         .split_once('?')
         .and_then(|(_, query)| {
             url::form_urlencoded::parse(query.split('#').next().unwrap_or_default().as_bytes())
                 .filter(|(key, _)| key == "secure" || key == "ssl")
                 .last()
-                .map(|(_, value)| matches!(value.as_ref(), "true" | "1" | "yes" | "on"))
+                .map(|(_, value)| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
         })
         .unwrap_or(false);
-    match scheme {
+    match scheme.as_str() {
         "postgresql" | "postgres" => 5432,
         "mysql" | "mariadb" => 3306,
         "mongodb" | "mongodb+srv" => 27017,
@@ -974,7 +973,11 @@ mod server_tests {
             ("http://h.example.com", 80),
             ("https://h.example.com", 443),
             ("trino://h.example.com", 8080),
-            ("trino://u@h.example.com/tpch?SSL=1", 443),
+            ("trino://u@h.example.com/tpch?ssl=1", 443),
+            ("TRINO://u@h.example.com/tpch?secure=TRUE", 443),
+            // Not the driver's option: its names are lowercase.
+            ("trino://u@h.example.com/tpch?SSL=1", 8080),
+            ("clickhouse://h.example.com?Secure=true", 8123),
             ("elasticsearch://h.example.com?secure=true", 9200),
             ("redis://h.example.com?mode=sentinel&master=m", 26379),
         ] {
