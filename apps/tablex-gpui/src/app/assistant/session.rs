@@ -18,7 +18,7 @@ use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, FileChip, Trans
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
 use engine_agent::{AgentAccess, CancelToken};
-use engine_ai::{Conversation, Scope, Usage};
+use engine_ai::{Conversation, DoneReason, Scope, Usage};
 use gpui::{Context, EventEmitter, SharedString};
 use gpui_component::input::InputContent;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -939,9 +939,12 @@ impl ChatSession {
         // The run says whether its message is in the conversation; Retry follows that.
         let sent = self.run.as_ref().and_then(|run| run.sends.clone());
         if let Some(message) = sent {
-            let given_back = !done.input_kept
-                && !message.files.is_empty()
-                && matches!(&done.result, Err(error) if error.action != Some(ErrorAction::Retry));
+            // A refused answer offers no Retry either.
+            let no_retry = match &done.result {
+                Err(error) => error.action != Some(ErrorAction::Retry),
+                Ok(summary) => matches!(summary.reason, DoneReason::Refused { .. }),
+            };
+            let given_back = !done.input_kept && !message.files.is_empty() && no_retry;
             self.returned = given_back.then(|| message.clone());
             if done.input_kept {
                 self.retry_plan = Some(RetryPlan::Resume);

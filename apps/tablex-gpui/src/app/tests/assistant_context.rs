@@ -1128,3 +1128,23 @@ fn a_returned_message_keeps_its_tokens(cx: &mut TestAppContext) {
     assert_eq!(composer_value(&app, visual), sent);
     assert_eq!(tokens(&app, visual), picked);
 }
+
+#[gpui::test]
+fn a_refused_answer_gives_the_attachments_back(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![Step::Refuse]);
+    let dir = tempfile::tempdir().unwrap();
+    drop_on_panel(visual, &[write(&dir, "q.sql", b"SELECT 1;")]);
+    wait_read(&app, visual);
+    typed(visual, "run this");
+    keys(visual, "enter");
+    wait_chat(visual, "the files back", |visual| {
+        !is_running(&app, visual) && !chips(&app, visual).is_empty()
+    });
+    assert!(items_of(&app, visual).iter().any(|item| matches!(
+        item,
+        ChatItem::Notice(ChatNotice::Declined { .. })
+    )));
+    assert_eq!(chips(&app, visual), ["q.sql"]);
+    assert_eq!(composer_value(&app, visual), "run this");
+}

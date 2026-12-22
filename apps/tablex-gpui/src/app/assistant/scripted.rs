@@ -24,6 +24,9 @@ pub enum Step {
         tools: Vec<(&'static str, &'static str, Value)>,
     },
     Fail(ProviderError),
+    /// The model declines to answer.
+    #[cfg(test)]
+    Refuse,
     /// Text first, then waits for the sender (or the cancel).
     #[cfg(test)]
     Wait {
@@ -131,6 +134,8 @@ impl ChatProvider for Scripted {
             };
             match step {
                 Step::Fail(error) => Err(error),
+                #[cfg(test)]
+                Step::Refuse => Ok(response(Vec::new(), StopReason::Refusal { category: None })),
                 #[cfg(test)]
                 Step::Wait { text, gate } => {
                     on_event(StreamEvent::TextDelta(&text));
