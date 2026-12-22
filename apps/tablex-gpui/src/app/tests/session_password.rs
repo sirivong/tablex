@@ -868,7 +868,24 @@ fn a_kafka_or_nats_secret_that_is_not_saved_is_asked_for_when_it_connects(cx: &m
         settle(visual);
         let asked = app.read_with(visual, |this, _| this.tunnel_ui.opened_dialogs.contains(&"db-password"));
         assert_eq!(asked, secret.is_some(), "{name}");
-        // Whatever opened (the prompt, or the one for the missing driver) is closed before the next.
+        if let Some(secret) = secret {
+            // Typed into the prompt, it is what connects, with no user name added for a token or a seed.
+            let kind = record.db_type.clone();
+            tls_type(visual, "password-prompt-input", secret);
+            click_debug_button(visual, "password-prompt-ok");
+            settle(visual);
+            let saved = SavedConnection::from_record(&record);
+            let typed = app.read_with(visual, |this, _| this.connection_ui.session_passwords.get(&saved.id.to_string())).expect("kept for this run");
+            let uri = engine_connect::records::runtime_uri(&saved.uri, typed.expose()).unwrap();
+            let mut read = ConnectionFormState { kind: saved.kind, uri: uri.clone(), ..Default::default() };
+            read.parse_uri_fields();
+            assert_eq!(read.password, secret, "{name} ({kind})");
+            if matches!(read.nats_auth, crate::connection_form::NatsAuth::Token | crate::connection_form::NatsAuth::NKey) && saved.kind == ConnectionKind::Nats {
+                assert_eq!(read.username, "", "{name}");
+                assert!(uri.contains("auth=token") || uri.contains("auth=nkey"), "{name}");
+            }
+        }
+        // Whatever opened after (the one for the missing driver) is closed before the next.
         visual.simulate_keystrokes("escape");
         settle(visual);
     }

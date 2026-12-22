@@ -10,6 +10,7 @@
 
 use super::connection_ui::runtime_uri_for_form;
 use super::*;
+use crate::connection_form::NatsAuth;
 use crate::connection_dialog::TestStatus;
 use crate::error_log::{Report, Severity};
 use crate::ssh_tunnel::{
@@ -545,11 +546,18 @@ pub(super) fn ssh_label(via: &str) -> String {
     via.strip_suffix(":22").unwrap_or(via).to_owned()
 }
 
-/// Whether the password has to be typed: [`SavedConnection::expects_password`], and a NATS token or NKey seed that is not saved. That
-/// is the connection's password with no user name in its URI to say there is one.
+/// The secret of a NATS connection that signs in with no user name: a token or an NKey seed. It is the connection's password, and the
+/// prompt names it for what it is.
+fn nats_secret(saved: &SavedConnection) -> Option<NatsAuth> {
+    (saved.kind == ConnectionKind::Nats)
+        .then(|| ConnectionFormState::from_saved(saved).nats_auth)
+        .filter(|auth| matches!(auth, NatsAuth::Token | NatsAuth::NKey))
+}
+
+/// Whether the password has to be typed: [`SavedConnection::expects_password`], and a NATS token or seed that is not saved (there
+/// is no user name in its URI to say there is one).
 fn asks_for_password(saved: &SavedConnection) -> bool {
-    saved.expects_password()
-        || (saved.kind == ConnectionKind::Nats && !saved.save_password && ConnectionFormState::from_saved(saved).nats_auth.has_secret())
+    saved.expects_password() || (!saved.save_password && nats_secret(saved).is_some())
 }
 
 impl AppRoot {
@@ -1117,11 +1125,14 @@ impl AppRoot {
         self.with_ui_window(cx, move |window, cx| {
             let input = cx.new(|cx| InputState::new(window, cx).masked(true));
             let keep = Rc::new(Cell::new(false));
-            let label = if wallet {
-                t!("app_dialogs.wallet_password_for", p1 = saved.name).into_owned()
-            } else {
-                t!("app_dialogs.password_for", p1 = saved.name).into_owned()
+            let secret = nats_secret(&saved).filter(|_| !wallet);
+            let (title, label) = match secret {
+                _ if wallet => (t!("app_dialogs.wallet_password_required"), t!("app_dialogs.wallet_password_for", p1 = saved.name)),
+                Some(NatsAuth::Token) => (t!("app_dialogs.token_required"), t!("app_dialogs.token_for", p1 = saved.name)),
+                Some(_) => (t!("app_dialogs.seed_required"), t!("app_dialogs.seed_for", p1 = saved.name)),
+                None => (t!("app_dialogs.password_required"), t!("app_dialogs.password_for", p1 = saved.name)),
             };
+            let (title, label) = (title.into_owned(), label.into_owned());
             let (body_input, body_keep) = (input.clone(), keep.clone());
             let (ok_root, cancel_root) = (root.clone(), root);
             let (ok_input, ok_keep) = (input.clone(), keep.clone());
@@ -1129,7 +1140,7 @@ impl AppRoot {
                 window,
                 cx,
                 Decision {
-                    title: (if wallet { t!("app_dialogs.wallet_password_required") } else { t!("app_dialogs.password_required") }).into(),
+                    title: title.into(),
                     width: 460.0,
                     body: Rc::new(move || {
                         let keep = body_keep.clone();

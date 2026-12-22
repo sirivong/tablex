@@ -52,6 +52,22 @@ app_dialogs:
     en: "Password for %{p1}"
     vi: "Mật khẩu của %{p1}"
     zh-CN: "%{p1} 的密码"
+  token_required:
+    en: "Token required"
+    vi: "Cần token"
+    zh-CN: 需要令牌
+  token_for:
+    en: "Token for %{p1}"
+    vi: "Token của %{p1}"
+    zh-CN: "%{p1} 的令牌"
+  seed_required:
+    en: "NKey seed required"
+    vi: "Cần seed NKey"
+    zh-CN: 需要 NKey 种子
+  seed_for:
+    en: "NKey seed for %{p1}"
+    vi: "Seed NKey của %{p1}"
+    zh-CN: "%{p1} 的 NKey 种子"
   wallet_password_required:
     en: "Wallet password required"
     vi: "Cần mật khẩu của wallet"
