@@ -1459,8 +1459,6 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
     drop_on_panel(visual, &[write(&dir, "own.png", &png(64))]);
     wait_read(&app, visual);
     visual.update(|window, cx| panel.update(cx, |panel, cx| panel.focus_composer(window, cx)));
-    keys(visual, &chord("secondary-a"));
-    keys(visual, "right");
     keys(visual, "enter");
     send_and_wait(&app, visual, &armed, 4);
     assert!(!leaves_out(&armed, 3));
@@ -1498,6 +1496,30 @@ fn a_held_message_keeps_the_files_the_user_attached(cx: &mut TestAppContext) {
     wait_read(&app, visual);
     hold(&app, visual);
     assert_eq!(chips(&app, visual), ["own.png", "more.png"]);
+}
+
+/// Enter sends what is in the box wherever the caret is: the key is not typed into the message
+/// as well. Shift+Enter is still a new line.
+#[gpui::test]
+fn enter_sends_without_a_newline_at_the_caret(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed) = mention_app(cx, vec![say("ok"), say("ok")]);
+    typed(visual, "abcd");
+    keys(visual, "left");
+    keys(visual, "left");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 1);
+    let text = |request| match user_blocks(&armed, request).as_slice() {
+        [engine_ai::UserBlock::Text { text }] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text(0), "abcd");
+    typed(visual, "one");
+    keys(visual, "shift-enter");
+    typed(visual, "two");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    assert_eq!(text(1), "one\ntwo");
 }
 
 /// The retry's rewind takes the line with the failed turn: it is said again, once.
