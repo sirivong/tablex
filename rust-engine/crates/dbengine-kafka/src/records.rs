@@ -6,7 +6,6 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
 use engine_driver_kit::BackendError;
-use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{
     Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType, NO_TIMESTAMP,
 };
@@ -173,11 +172,8 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
                 timestamp: if log_append_time { max_timestamp } else { record.timestamp },
                 key: record.key,
                 value: record.value,
-                headers: record
-                    .headers
-                    .into_iter()
-                    .map(|(name, value)| (name.as_str().to_owned(), value))
-                    .collect(),
+                // Every header, in order; a name that is not UTF-8 is shown as best it can be.
+                headers: record.headers.into_iter().map(|(name, value)| (String::from_utf8_lossy(&name).into_owned(), value)).collect(),
             });
         }
     }
@@ -203,10 +199,7 @@ pub(crate) fn encode(
         timestamp: if timestamp < 0 { NO_TIMESTAMP } else { timestamp },
         key,
         value,
-        headers: headers
-            .iter()
-            .map(|(name, value)| (StrBytes::from_string(name.clone()), Some(value.clone())))
-            .collect(),
+        headers: headers.iter().map(|(name, value)| (Bytes::from(name.clone()), Some(value.clone()))).collect(),
         delete_horizon: false,
     };
     let mut buffer = BytesMut::new();
@@ -403,6 +396,23 @@ mod tests {
         assert_eq!(headers_text(&message.headers).as_deref(), Some(r#"{"trace":"abc"}"#));
         // A fetch from the middle of a batch returns the whole batch: what is before is dropped.
         assert!(decode(Bytes::from(raw.to_vec()), 2, 8).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn repeated_and_binary_header_names_are_kept_in_order_both_ways() {
+        let headers = [("a".to_owned(), Bytes::from_static(b"1")), ("b".to_owned(), Bytes::from_static(b"2")), ("a".to_owned(), Bytes::from_static(b"3"))];
+        let batch = encode(None, None, &headers, 1).unwrap();
+        let read = decode(batch.clone(), 0, 0).unwrap().messages.remove(0).headers;
+        let expect: Vec<(String, Option<Bytes>)> = headers.iter().map(|(name, value)| (name.clone(), Some(value.clone()))).collect();
+        assert_eq!(read, expect);
+        assert_eq!(headers_text(&read).as_deref(), Some(r#"{"a":"1","b":"2","a":"3"}"#));
+        // A header name a producer wrote as raw bytes does not fail the batch.
+        let mut raw = BytesMut::from(&batch[..]);
+        let at = raw.windows(2).position(|pair| pair == [2, b'b']).expect("the name `b`") + 1;
+        raw[at] = 0xff;
+        seal(&mut raw);
+        let read = decode(raw.freeze(), 0, 0).unwrap().messages.remove(0).headers;
+        assert_eq!(read.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["a", "\u{fffd}", "a"]);
     }
 
     #[test]

@@ -12,7 +12,11 @@ copy). The workspace uses it through `[patch.crates-io]` in `rust-engine/Cargo.t
    (`bounded_capacity` in `src/protocol/buf.rs`), and a length past them is an error before the
    allocation (`src/protocol/types.rs`, `src/records.rs`).
 
-2. **Warnings allowed** (`[lints]` in `Cargo.toml`): cargo caps the lints of a registry crate and not
+2. **Record headers are kept as sent** (`Record::headers` in `src/records.rs`): an
+   `IndexMap<StrBytes, _>` kept only the last value of a repeated name, both reading and writing, and
+   one name that is not UTF-8 failed the whole batch. It is now a `Vec<(Bytes, Option<Bytes>)>` in the
+   order of the wire.
+3. **Warnings allowed** (`[lints]` in `Cargo.toml`): cargo caps the lints of a registry crate and not
    of a path one, and the generated code warns in hundreds of places. No source file changed for it.
 
-The first is small and could go upstream; drop this directory and the `[patch]` entry when it does.
+The first two are small and could go upstream; drop this directory and the `[patch]` entry when it does.

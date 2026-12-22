@@ -42,7 +42,6 @@ use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use crc::{Crc, CRC_32_ISO_HDLC};
 use crc32c::crc32c;
-use indexmap::IndexMap;
 
 use crate::protocol::{
     buf::{bounded_capacity, gap, ByteBuf, ByteBufMut},
@@ -181,7 +180,7 @@ pub struct Record {
     /// The payload of the record.
     pub value: Option<Bytes>,
     /// Headers associated with the record's payload.
-    pub headers: IndexMap<StrBytes, Option<Bytes>>,
+    pub headers: Vec<(Bytes, Option<Bytes>)>,
 }
 
 const MAGIC_BYTE_OFFSET: usize = 16;
@@ -893,7 +892,7 @@ impl Record {
         }
         let num_headers = num_headers as usize;
 
-        let mut headers = IndexMap::with_capacity(bounded_capacity::<(StrBytes, Option<Bytes>)>(num_headers, buf.remaining()));
+        let mut headers = Vec::with_capacity(bounded_capacity::<(Bytes, Option<Bytes>)>(num_headers, buf.remaining()));
         for _ in 0..num_headers {
             // Key len
             let key_len: i32 = types::VarInt.decode(buf)?;
@@ -902,7 +901,7 @@ impl Record {
             }
 
             // Key
-            let key = StrBytes::try_from(buf.try_get_bytes(key_len as usize)?)?;
+            let key = buf.try_get_bytes(key_len as usize)?;
 
             // Key len
             let value_len: i32 = types::VarInt.decode(buf)?;
@@ -916,7 +915,7 @@ impl Record {
                 Ordering::Greater => Some(buf.try_get_bytes(value_len as usize)?),
             };
 
-            headers.insert(key, value);
+            headers.push((key, value));
         }
 
         Ok(Self {
@@ -1002,39 +1001,6 @@ mod tests {
         assert_eq!(2, infos.len());
         assert_eq!(2, infos[0].record_count);
         assert_eq!(3, infos[1].record_count);
-    }
-
-    #[test]
-    fn lookup_header_via_u8_slice() {
-        let record = Record {
-            transactional: false,
-            control: false,
-            delete_horizon: false,
-            partition_leader_epoch: 0,
-            producer_id: 0,
-            producer_epoch: 0,
-            sequence: 0,
-            timestamp_type: TimestampType::Creation,
-            offset: Default::default(),
-            timestamp: Default::default(),
-            key: Default::default(),
-            value: Default::default(),
-            headers: [
-                ("some-key".into(), Some("some-value".into())),
-                ("other-header".into(), None),
-            ]
-            .into(),
-        };
-        assert_eq!(
-            Bytes::from("some-value"),
-            record
-                .headers
-                // This relies on `impl Borrow<[u8]> for StrBytes`
-                .get("some-key".as_bytes())
-                .expect("key exists in headers")
-                .as_ref()
-                .expect("value is present")
-        );
     }
 
     #[test]
