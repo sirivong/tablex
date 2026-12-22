@@ -15,6 +15,7 @@ pub(super) mod copy;
 pub(super) mod detail;
 pub(super) mod detail_view;
 pub(super) mod diagram;
+pub(super) mod drag_select;
 pub(super) mod editing;
 pub(super) mod export;
 pub(super) mod find;
@@ -160,6 +161,8 @@ pub(super) struct GridUiState {
     pub(super) frozen: usize,
     pub(super) column_resize: Option<ColumnResizeState>,
     pub(super) selection: std::rc::Rc<std::cell::RefCell<crate::grid::GridSelection>>,
+    /// The left button went down on a cell and is still held (see `drag_select`).
+    pub(super) cell_drag: Option<drag_select::CellDrag>,
     pub(super) inline_edit: Option<editing::InlineCellEdit>,
     pub(super) context_cell: Option<CellPosition>,
     /// Display column of the header that was right-clicked (its menu's target).
@@ -191,6 +194,7 @@ impl Default for GridUiState {
             selection: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::grid::GridSelection::default(),
             )),
+            cell_drag: None,
             inline_edit: None,
             context_cell: None,
             context_header: None,

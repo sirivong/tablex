@@ -884,8 +884,10 @@ impl AppRoot {
                             .borrow_mut()
                             .extend_to(position);
                         this.refresh_cell_detail_target(tab_id, position);
+                        this.begin_cell_drag(tab_id, event.position);
                     } else {
                         this.select_grid_cell(tab_id, position);
+                        this.begin_cell_drag(tab_id, event.position);
                     }
                     this.follow_panel_compare(tab_id, cx);
                     this.notify_tab(tab_id, cx);
@@ -2155,6 +2157,7 @@ impl AppRoot {
                         }
                     }))
                     .map(|grid| super::fk_nav::with_fk_actions(grid, tab_id, cx))
+                    .when(view.grid_ui.cell_drag.is_some(), |grid| grid.child(super::drag_select::cell_drag_listener(tab_id, cx)))
                     .child(
                         div()
                             .id("grid-h-scroll")

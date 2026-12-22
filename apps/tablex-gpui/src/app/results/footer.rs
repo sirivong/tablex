@@ -449,6 +449,9 @@ impl AppRoot {
         // The selected display columns, side by side (picked columns share their rows).
         let selected: Vec<usize> = blocks.iter().flat_map(|block| block.start.column..=block.end.column).collect();
         let (first_row, row_count) = (first.start.row, first.end.row - first.start.row + 1);
+        if view.totals_wait_for_release(selected.len() * row_count) {
+            return None;
+        }
         // How each selected column counts, from its RESOLVED type (a PostgreSQL
         // `numeric` or MySQL `DECIMAL` arrives as text and is exact; a float
         // type makes the result approximate); text-like columns never count,

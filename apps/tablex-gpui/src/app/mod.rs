@@ -1091,6 +1091,7 @@ mod tests {
     use gpui_component::WindowExt;
 
     include!("tests/scrollbar_gutter.rs");
+    include!("tests/drag_select.rs");
     include!("tests/aggregate.rs");
     include!("tests/mongo_builder.rs");
     include!("tests/mongo_builder_live.rs");
