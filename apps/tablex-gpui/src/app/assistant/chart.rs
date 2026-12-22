@@ -458,7 +458,7 @@ impl MarkdownPlugin for ChartBlocks {
         Some(
             MarkdownNode::new(PLUGIN, block)
                 .text(copied)
-                .markdown(format!("```chart\n{}\n```", code.value)),
+                .markdown(super::ask::fenced("chart", &code.value)),
         )
     }
 
@@ -735,6 +735,7 @@ fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_component::text::{MarkdownExtensions, SelectionFormat, TextView, TextViewState};
     use serde_json::{json, Value};
 
     fn block(kind: &str, x: Value, series: Value) -> String {
@@ -952,6 +953,64 @@ mod tests {
             eprintln!("CHART-PARSE {name}: {} bytes, {each:?}", text.len());
             assert!(each < std::time::Duration::from_millis(50), "{name}: {each:?}");
         }
+    }
+
+    struct Selectable(gpui::Entity<TextViewState>, MarkdownExtensions);
+
+    impl gpui::Render for Selectable {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                TextView::new(&self.0)
+                    .selectable(true)
+                    .selection_format(SelectionFormat::Source)
+                    .markdown_extensions(self.1.clone()),
+            )
+        }
+    }
+
+    /// A selection across a block copies it as Markdown that reads back as that block, backtick
+    /// lines in its body and all.
+    #[gpui::test]
+    fn the_copied_markdown_of_a_block_fences_its_own_backticks(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut view = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            // The view makes the copy from the block itself only where a selection starts or ends
+            // on it: from the paragraph above into the block.
+            let text = "top\n\nbefore\n\n~~~chart\n```\n~~~\n\nafter\n\nbottom\n";
+            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            let plugin = ChartBlocks {
+                root: gpui::WeakEntity::new_invalid(),
+                streaming: false,
+            };
+            let host = cx.new(|_| Selectable(state, MarkdownExtensions::default().plugin(plugin)));
+            view = Some(host.clone());
+            gpui_component::Root::new(host, window, cx)
+        });
+        let view = view.expect("the view");
+        let frame = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        };
+        frame(visual);
+        let block = visual
+            .debug_bounds("assistant-chart-invalid")
+            .expect("the block is drawn");
+        let from = gpui::point(block.left() + px(1.0), block.top() - px(20.0));
+        let to = block.center();
+        let button = gpui::MouseButton::Left;
+        visual.simulate_mouse_down(from, button, Default::default());
+        frame(visual);
+        visual.simulate_mouse_move(to, button, Default::default());
+        frame(visual);
+        visual.simulate_mouse_up(to, button, Default::default());
+        frame(visual);
+        let copied = view.read_with(visual, |view, cx| view.0.read(cx).selected_text());
+        assert!(!copied.contains("top") && !copied.contains("after"), "{copied:?}");
+        assert!(copied.contains("````chart\n```\n````"), "{copied:?}");
     }
 
     #[test]
