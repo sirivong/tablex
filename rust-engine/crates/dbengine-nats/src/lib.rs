@@ -470,7 +470,10 @@ impl DriverBackend for NatsBackend {
             let timeout = if request.kind == "object_put" { TRANSFER_TIMEOUT } else { OPERATION_TIMEOUT };
             let object = request.object.as_deref().map(str::trim).filter(|name| !name.is_empty());
             let sent = text_of(&request.payload, "subject").filter(|_| request.kind == "publish");
-            let about = |subject: &str| object.is_some_and(|object| names(subject, object)) || sent == Some(subject);
+            // An upload first asks whether the object is there, and goes on when it may not: only a refusal of the upload ends it.
+            let upload = request.kind == "object_put";
+            let preliminary = |subject: &str| upload && (subject.starts_with("$JS.API.STREAM.MSG.GET.") || subject.starts_with("$JS.API.DIRECT.GET."));
+            let about = |subject: &str| (object.is_some_and(|object| names(subject, object)) && !preliminary(subject)) || sent == Some(subject);
             let change = connection.violations.watched("mutation", about, mutation::run(connection, request));
             let outcome = guarded(connection, active.operation_id(), timeout, true, change).await;
             drop(active);
