@@ -464,31 +464,40 @@ impl ConnectionStore {
                 }),
             }
         }
-        // A host the model may see nothing of answers as one no connection goes to, whatever is saved there.
-        if host.is_some() && targets.iter().all(|target| target.hidden) && skipped.iter().all(|skipped| skipped.hidden) {
-            return Err(AgentError::invalid(NO_SUCH_HOST));
-        }
-        if targets.is_empty() {
-            // Only of the connections the model may see.
+        // By host, with no target the model may see: only what it may see is said, and with nothing of that
+        // it answers as a host no connection goes to, whatever is saved there.
+        if host.is_some() && targets.iter().all(|target| target.hidden) {
             let visible: Vec<String> =
                 skipped.iter().filter(|skipped| !skipped.hidden).map(|skipped| format!("`{}` ({})", skipped.one.name, skipped.one.reason)).collect();
-            return Err(AgentError::invalid(match (&wanted_id, skipped.first()) {
-                (Some(_), Some(skipped)) => format!(
+            return Err(AgentError::invalid(if visible.is_empty() {
+                NO_SUCH_HOST.to_owned()
+            } else {
+                format!("none of the connections to that host can be changed this way: {}", visible.join("; "))
+            }));
+        }
+        // Empty here means one connection was named by its id.
+        if targets.is_empty() {
+            return Err(AgentError::invalid(match skipped.first() {
+                Some(skipped) => format!(
                     "connection `{}` cannot be changed this way: {}",
                     skipped.one.name,
                     if skipped.hidden { HIDDEN_REASON } else { &skipped.one.reason }
                 ),
-                (Some(wanted), None) => format!(
+                None => format!(
                     "`{}` is not a saved connection of tablex (a connection from a project folder is changed in the project's file)",
-                    wanted.chars().take(64).collect::<String>()
+                    wanted_id.unwrap_or_default().chars().take(64).collect::<String>()
                 ),
-                (None, _) => format!("none of the connections to that host can be changed this way: {}", visible.join("; ")),
             }));
         }
         if targets.len() > MAX_UPDATED {
-            return Err(AgentError::invalid(format!(
-                "`host` selects more connections than one call changes ({MAX_UPDATED}): narrow it with `port` or `kind`"
-            )));
+            // A number is said only when the connections the model may see are too many by themselves.
+            return Err(if targets.iter().filter(|target| !target.hidden).count() > MAX_UPDATED {
+                AgentError::invalid(format!(
+                    "`host` selects more connections than one call changes ({MAX_UPDATED}): narrow it with `port` or `kind`"
+                ))
+            } else {
+                Self::not_reviewable(REASON_TOO_LONG, false)
+            });
         }
         targets.sort_by(|a, b| (&a.record.name, &a.record.id).cmp(&(&b.record.name, &b.record.id)));
         Ok(Selection { targets, skipped, user })
@@ -681,6 +690,9 @@ impl ConnectionStore {
         if target.production {
             parts.push("PRODUCTION".to_owned());
         }
+        if target.hidden {
+            parts.push("agent access off".to_owned());
+        }
         parts.push(match user {
             Some(user) => format!("user {old} -> {}", label(user)),
             None => format!("user {old} (unchanged)"),
@@ -691,6 +703,12 @@ impl ConnectionStore {
         } else {
             parts.join(between)
         }
+    }
+
+    /// The line of a connection the question says is left alone.
+    fn skipped_line(skipped: &Skipped, label: &dyn Fn(&str) -> String) -> String {
+        let access = if skipped.hidden { "; agent access off" } else { "" };
+        format!("Not changed: {} ({}{access}).", label(&skipped.one.name), skipped.one.reason)
     }
 
     fn update_title(selection: &Selection) -> String {
@@ -711,21 +729,24 @@ impl ConnectionStore {
         let app = app.notes.iter().chain(&app.statements).map(String::as_str).collect::<Vec<_>>().join("\n");
         match ElicitingApprover::review_problem(&Self::message(plan)).or_else(|| ElicitingApprover::review_problem(&app)) {
             None => Ok(()),
-            Some(reason) => {
-                // The approver's own text is about a statement.
-                let reason = if reason == REASON_TOO_LONG {
-                    "too long to be reviewed (more than 200 lines, 8000 characters in all or 400 in one line)"
-                } else {
-                    reason
-                };
-                let way = if by_id {
-                    "Change it in the tablex app"
-                } else {
-                    "Narrow it with `port` or `kind`, change one connection with `connection_id`, or change it in the tablex app"
-                };
-                Err(AgentError::invalid(format!("the question for this change is {reason}. {way}")))
-            }
+            Some(reason) => Err(Self::not_reviewable(reason, by_id)),
         }
+    }
+
+    /// The refusal of a question that cannot be reviewed. It counts nothing.
+    fn not_reviewable(reason: &str, by_id: bool) -> AgentError {
+        // The approver's own text is about a statement.
+        let reason = if reason == REASON_TOO_LONG {
+            "too long to be reviewed (more than 200 lines, 8000 characters in all or 400 in one line)"
+        } else {
+            reason
+        };
+        let way = if by_id {
+            "Change it in the tablex app"
+        } else {
+            "Narrow it with `port` or `kind`, change one connection with `connection_id`, or change it in the tablex app"
+        };
+        AgentError::invalid(format!("the question for this change is {reason}. {way}"))
     }
 
     const KEPT: &'static str = "Addresses, connection types, access settings and everything else stay as they are.";
@@ -804,8 +825,9 @@ impl ConnectionStore {
                     message.push_str(&Self::target_line(target, selection.user.as_deref(), &label, "\n\n"));
                     message.push_str("\n\n");
                 }
-                for Skipped { one, .. } in &selection.skipped {
-                    message.push_str(&format!("Not changed: {} ({}).\n\n", label(&one.name), one.reason));
+                for skipped in &selection.skipped {
+                    message.push_str(&Self::skipped_line(skipped, &label));
+                    message.push_str("\n\n");
                 }
                 message.push_str(Self::KEPT);
                 if Self::update_has_right_to_left(selection) {
@@ -890,7 +912,7 @@ impl ConnectionStore {
         let name = |text: &str| spell_out(text, false).0;
         if let Plan::Update { selection, .. } = plan {
             let mut notes = vec![format!("{} Nothing is changed unless you approve.", Self::update_title(selection)), Self::password_note(plan)];
-            notes.extend(selection.skipped.iter().map(|Skipped { one, .. }| format!("Not changed: {} ({}).", one.name, one.reason)));
+            notes.extend(selection.skipped.iter().map(|skipped| Self::skipped_line(skipped, &|text| text.to_owned())));
             notes.push(Self::KEPT.to_owned());
             if Self::update_has_right_to_left(selection) {
                 notes.push(Self::RIGHT_TO_LEFT.trim_start().to_owned());

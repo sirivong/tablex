@@ -1202,6 +1202,38 @@ async fn a_host_that_only_hidden_connections_go_to_answers_as_an_unknown_one() {
     saving(&unique("hidden-and-seen"), "postgresql://app@only-hidden.example.test/shop", "postgresql", "development", VISIBLE);
     let both = structured(&call(json!({"host": "only-hidden.example.test", "password": ROTATED})).await);
     assert_eq!(both["connections"].as_array().unwrap().len(), 2, "{both}");
+    // The user is told which of the two agents have no access to.
+    let question = rig.seen.asked().last().unwrap().0.clone();
+    let off: Vec<&str> = question.lines().filter(|line| line.contains("agent access off")).collect();
+    assert!(off.len() == 1 && off[0].contains(&name), "{question}");
+}
+
+#[tokio::test]
+async fn a_host_whose_only_visible_connection_is_skipped_asks_about_no_hidden_one() {
+    let rig = approving().await;
+    let hidden = saving(&unique("beside-hidden"), "nats://app@skipped-only.example.test", "nats", "development", "");
+    let visible = unique("beside-token");
+    saving(&visible, "nats://skipped-only.example.test?auth=token", "nats", "development", VISIBLE);
+    let result = rig.harness.call("update_connection", json!({"host": "skipped-only.example.test", "password": ROTATED})).await;
+    assert_eq!(code(&result), "agent.invalid_arguments", "{}", text(&result));
+    let message = error_message(&result);
+    assert!(message.contains(&visible) && message.contains("token") && !message.contains("beside-hidden"), "{message}");
+    assert!(rig.seen.asked().is_empty());
+    assert_eq!(rig.secret(&hidden.id), None);
+}
+
+#[tokio::test]
+async fn a_refusal_for_size_does_not_count_hidden_connections() {
+    let rig = approving().await;
+    saving(&unique("seen-of-many"), "postgresql://app@crowd.example.test/shop", "postgresql", "development", VISIBLE);
+    for at in 0..40 {
+        saving(&unique(&format!("crowd-{at}")), "postgresql://app@crowd.example.test/shop", "postgresql", "development", "");
+    }
+    let result = rig.harness.call("update_connection", json!({"host": "crowd.example.test", "password": ROTATED})).await;
+    assert_eq!(code(&result), "agent.invalid_arguments", "{}", text(&result));
+    let message = error_message(&result);
+    assert!(message.contains("too long to be reviewed") && !message.contains("(40)") && !message.contains("more connections"), "{message}");
+    assert!(rig.seen.asked().is_empty());
 }
 
 #[tokio::test]
