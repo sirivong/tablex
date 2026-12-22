@@ -269,6 +269,20 @@ fn a_read_only_kafka_connection_runs_the_reads_of_the_command_language_and_refus
         let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
         assert!(message.contains(verb) && message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
     }
+    // Several commands are judged one by one: a write anywhere in the text refuses all of it, with the read-only notice of the app.
+    for (sql, verb) in [
+        ("SHOW TOPICS; DELETE TOPIC t", "DELETE TOPIC"),
+        ("SHOW TOPICS;\nPRODUCE orders VALUE 'a; b';", "PRODUCE"),
+        ("-- first\nLAG g; DESCRIBE TOPIC t; RESET GROUP g TOPIC t TO LATEST", "RESET GROUP"),
+    ] {
+        assert!(gate(&mut rig, sql), "{sql}");
+        let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
+        assert!(message.contains(verb) && message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
+    }
+    // Only reads, several of them, and a `;` inside quotes or a comment: the driver says it runs one command per request.
+    for sql in ["SHOW TOPICS; SHOW GROUPS", "CONSUME t FILTER 'DELETE TOPIC x; y'", "SHOW TOPICS -- ; DELETE TOPIC t"] {
+        assert!(!gate(&mut rig, sql), "{sql}");
+    }
     // A connection that may write leaves the command to the driver.
     give_profile(&rig.app.clone(), rig.visual, &key, typed(DEVELOPMENT));
     assert!(!gate(&mut rig, "PRODUCE orders VALUE 'v'"));

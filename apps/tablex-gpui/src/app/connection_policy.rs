@@ -371,7 +371,7 @@ impl AppRoot {
                         .next()
                         .map_or_else(|| t!("app_text.an_empty_command").into_owned(), str::to_ascii_uppercase)
                 })
-            } else if let Some(write) = self.kafka_write(&connection, sql) {
+            } else if let Some(write) = self.kafka_write(tab_id, &connection, sql) {
                 write
             } else if let Some(write) = self.search_console_write(tab_id, &connection, sql) {
                 write
@@ -389,15 +389,19 @@ impl AppRoot {
         self.ask_execute_confirmation(tab_id, &connection, &effective, sql, then, cx)
     }
 
-    /// For a command of the Kafka language on a Kafka connection: `Some(None)` when it only reads (`CONSUME`, `SHOW`, `DESCRIBE`,
-    /// `LAG`), `Some(Some(verb))` when it changes something; `None` for any other connection. A text that is no command is left to the
-    /// driver, which says what is wrong with it (and refuses it too on a read-only run). SQL's keywords say nothing here.
-    fn kafka_write(&self, connection: &str, text: &str) -> Option<Option<String>> {
+    /// For the commands of the Kafka language on a Kafka connection: `Some(None)` when each only reads (`CONSUME`, `SHOW`, `DESCRIBE`,
+    /// `LAG`), `Some(Some(verb))` for the first that changes something; `None` for any other connection. A text of several commands is
+    /// split where the editor splits a script and judged piece by piece, so `SHOW TOPICS; DELETE TOPIC t` is refused before anything
+    /// runs. A piece that is no command is left to the driver, which says what is wrong with it (and refuses it too on a read-only
+    /// run). SQL's keywords say nothing here.
+    fn kafka_write(&self, tab_id: u64, connection: &str, text: &str) -> Option<Option<String>> {
         self.saved_connections.iter().find(|saved| saved.matches_id(connection)).filter(|saved| saved.kind == ConnectionKind::Kafka)?;
-        Some(match engine_driver_kit::kafka::parse(text) {
+        let ranges = crate::sql_script::statement_ranges(text, &self.sql_lex(tab_id));
+        let pieces: Vec<&str> = if ranges.is_empty() { vec![text] } else { ranges.into_iter().map(|range| &text[range]).collect() };
+        Some(pieces.into_iter().find_map(|piece| match engine_driver_kit::kafka::parse(piece) {
             Ok(command) if command.class() != engine_driver_kit::kafka::Class::Read => Some(command.verb().to_owned()),
             _ => None,
-        })
+        }))
     }
 
     /// For a console request (`GET idx/_search {...}`) on an Elasticsearch or OpenSearch connection: `Some(None)` when it is one of the
