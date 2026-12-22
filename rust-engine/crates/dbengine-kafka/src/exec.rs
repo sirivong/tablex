@@ -290,7 +290,7 @@ fn describe_topic(cluster: &mut Cluster, name: &str, options: &Options, control:
             Cell::Text(join(&partition.isr)),
             low.map_or(Cell::Null, Cell::Int),
             high.map_or(Cell::Null, Cell::Int),
-            low.zip(high).map_or(Cell::Null, |(low, high)| Cell::Int((high - low).max(0))),
+            low.zip(high).map_or(Cell::Null, |(low, high)| Cell::Int(high.saturating_sub(low).max(0))),
         ]);
     }
     Ok(Outcome::paged(table, options))
@@ -384,8 +384,8 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
     for (topic, partition) in &partitions {
         let committed = committed.iter().find(|(t, p, _)| t == topic && p == partition).map(|(_, _, offset)| *offset);
         let end = ends.get(&(topic.clone(), *partition)).copied();
-        let lag = committed.zip(end).map(|(committed, end)| (end - committed).max(0));
-        total += lag.unwrap_or(0);
+        let lag = committed.zip(end).map(|(committed, end)| end.saturating_sub(committed).max(0));
+        total = total.saturating_add(lag.unwrap_or(0));
         let consumer = group
             .members
             .iter()

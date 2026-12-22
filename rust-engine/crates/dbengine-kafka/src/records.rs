@@ -812,6 +812,23 @@ mod tests {
     }
 
     #[test]
+    fn offsets_and_times_past_the_largest_are_an_error_or_capped_not_an_overflow() {
+        let plain = plain_batch(2, false);
+        let mut batch = BytesMut::from(&plain[..]);
+        batch[0..8].copy_from_slice(&i64::MAX.to_be_bytes());
+        // The batch says it ends where it starts, so only the record's own delta goes past.
+        batch[23..27].copy_from_slice(&(-1i32).to_be_bytes());
+        seal(&mut batch);
+        let error = decode(batch.freeze(), 0, 0).unwrap_err();
+        assert!(error.message.contains("largest offset"), "{}", error.message);
+        let mut batch = BytesMut::from(&plain[..]);
+        batch[27..35].copy_from_slice(&i64::MAX.to_be_bytes());
+        seal(&mut batch);
+        let decoded = decode(batch.freeze(), 0, 0).unwrap();
+        assert!(decoded.messages.iter().all(|message| message.timestamp == i64::MAX));
+    }
+
+    #[test]
     fn the_time_of_a_batch_the_broker_stamped_is_the_batch_s_own() {
         let plain = plain_batch(3, false);
         let mut batch = rebatch(&plain, Compression::None, &plain[BATCH_HEADER..], None);

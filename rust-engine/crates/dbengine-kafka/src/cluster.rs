@@ -516,7 +516,7 @@ impl Cluster {
         check(data.error_code, &format!("Fetch {}:{partition}", topic.name), None)?;
         let raw = data.records.unwrap_or_default();
         let decoded = records::decode(raw, partition, floor)?;
-        let last = decoded.messages.last().map(|message| message.offset + 1);
+        let last = decoded.messages.last().map(|message| message.offset.saturating_add(1));
         let next = decoded.next.into_iter().chain(last).max().unwrap_or(offset).max(offset);
         Ok(Fetched { messages: decoded.messages, log_start: data.log_start_offset, next })
     }
