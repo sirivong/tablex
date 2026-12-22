@@ -331,12 +331,14 @@ impl Cluster {
         Ok(offsets)
     }
 
-    /// One fetch of `partition` from `offset` on, up to `max_bytes`.
+    /// One fetch of `partition` from `offset` on, up to `max_bytes`. A reply is whole batches: what they hold at `floor` or after is
+    /// returned.
     pub(crate) fn fetch(
         &mut self,
         topic: &TopicMeta,
         partition: i32,
         offset: i64,
+        floor: i64,
         max_bytes: i32,
         control: &Control<'_>,
     ) -> Result<Fetched, BackendError> {
@@ -389,7 +391,7 @@ impl Cluster {
         };
         check(data.error_code, &format!("Fetch {}:{partition}", topic.name), None)?;
         let raw = data.records.unwrap_or_default();
-        let decoded = records::decode(raw, partition, offset)?;
+        let decoded = records::decode(raw, partition, floor)?;
         let last = decoded.messages.last().map(|message| message.offset + 1);
         let next = decoded.next.into_iter().chain(last).max().unwrap_or(offset).max(offset);
         Ok(Fetched { messages: decoded.messages, log_start: data.log_start_offset, next })

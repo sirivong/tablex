@@ -23,6 +23,7 @@ mod describe;
 mod exec;
 #[cfg(test)]
 mod fake;
+mod merge;
 mod navigator;
 mod query;
 mod records;

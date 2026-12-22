@@ -3,17 +3,18 @@
 //! group, or a line saying what a change did).
 //!
 //! * **Paging**: the host asks for `limit` rows after `offset`. A listing is cut here; a message
-//!   browser reads the messages that can be in the page (`offset + limit + 1` of each partition,
-//!   from the end the order starts at), orders them by time and cuts the page, so the page is
-//!   exact and a deep page costs what the pages before it do. No page reads more than
-//!   [`MAX_WINDOW`] messages of a partition or scans more than [`SCAN_BUDGET`] messages.
-//! * **Order**: newest first (`FROM NEWEST`, the default), otherwise oldest first; messages of
-//!   several partitions interleave by their timestamp.
+//!   browser merges the partitions from the end the order starts at (`merge`), so a deep page
+//!   costs what the pages before it do. No page lies deeper than [`MAX_WINDOW`] messages or looks
+//!   at more than [`SCAN_BUDGET`] bytes; a read that cannot finish returns a short page that says
+//!   more follows.
+//! * **Order**: newest first (`FROM NEWEST`, the default), otherwise oldest first; a partition is
+//!   in offset order and the partitions interleave by their timestamps (`merge`).
 //! * **Nothing is committed**: messages are fetched directly, no consumer group is joined and no
 //!   offset is stored.
 
-use crate::cluster::{Cluster, Metadata, TopicMeta, FETCH_BYTES, RESOURCE_BROKER, RESOURCE_TOPIC};
-use crate::records::{self, Message, Shape};
+use crate::cluster::{Cluster, Fetched, Metadata, TopicMeta, RESOURCE_BROKER, RESOURCE_TOPIC};
+use crate::merge::{self, Log, Page, Query, Range, Stop};
+use crate::records::{self, Shape};
 use crate::table::{Cell, Table, Ty};
 use crate::wire::Control;
 use bytes::Bytes;
@@ -23,12 +24,12 @@ use engine_driver_kit::BackendError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The most messages of one partition a page may need to read.
+/// The deepest message a page may reach.
 pub(crate) const MAX_WINDOW: usize = 100_001;
-/// The most bytes of keys and values one request looks at, matching or not.
+/// The most bytes of records one request looks at, matching or not.
 const SCAN_BUDGET: usize = 256 * 1024 * 1024;
 const _: () = assert!(SCAN_BUDGET <= 256 * 1024 * 1024);
-/// The most bytes of keys and values one request keeps.
+/// The most bytes of records one page holds.
 const KEEP_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) struct Options {
@@ -383,104 +384,6 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
     Ok(Outcome::paged(table, options))
 }
 
-/// Whether a message passes the filter: its key or value text holds it (case-insensitive).
-fn matches(filter: Option<&str>, message: &Message) -> bool {
-    let Some(filter) = filter else { return true };
-    [&message.key, &message.value].into_iter().flatten().any(|bytes| {
-        let (text, _) = records::show(bytes);
-        text.to_lowercase().contains(filter)
-    })
-}
-
-/// What the bookkeeping of one kept message costs beyond its bytes (the struct, its header list, the heap slot).
-const MESSAGE_OVERHEAD: usize = 64;
-
-fn weigh(message: &Message) -> usize {
-    MESSAGE_OVERHEAD
-        + message.key.as_ref().map_or(0, Bytes::len)
-        + message.value.as_ref().map_or(0, Bytes::len)
-        + message.headers.iter().map(|(name, value)| name.len() + value.as_ref().map_or(0, Bytes::len) + MESSAGE_OVERHEAD / 2).sum::<usize>()
-}
-
-/// A message with the key it is ranked by: the page keeps the `want` smallest keys of every partition together.
-struct Ranked {
-    key: (i64, i32, i64),
-    message: Message,
-}
-
-impl PartialEq for Ranked {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-impl Eq for Ranked {}
-impl PartialOrd for Ranked {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Ranked {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key.cmp(&other.key)
-    }
-}
-
-/// The messages a page can show, from every partition, in at most `want` slots: a bounded heap that drops the one that would come last
-/// when a better one arrives, so a topic of any size costs the page and no more. `newest` ranks the latest time first.
-struct Keep {
-    want: usize,
-    newest: bool,
-    heap: std::collections::BinaryHeap<Ranked>,
-    bytes: usize,
-}
-
-impl Keep {
-    fn new(want: usize, newest: bool) -> Self {
-        Self { want, newest, heap: std::collections::BinaryHeap::new(), bytes: 0 }
-    }
-
-    fn rank(&self, message: &Message) -> (i64, i32, i64) {
-        let key = (message.timestamp, message.partition, message.offset);
-        // `!` reverses the order of an integer without overflowing at the smallest one.
-        if self.newest { (!key.0, !key.1, !key.2) } else { key }
-    }
-
-    /// Keeps `message` if it ranks among the best `want`. `Err` when what is kept grows past [`KEEP_BYTES`].
-    fn push(&mut self, message: Message) -> Result<(), BackendError> {
-        let key = self.rank(&message);
-        if self.heap.len() >= self.want && self.heap.peek().is_some_and(|worst| worst.key <= key) {
-            return Ok(());
-        }
-        // A kept message owns its bytes: a slice of the fetch's buffer would keep the whole decompressed frame alive, and the accounting
-        // below counts only what the message holds.
-        let message = Message {
-            key: message.key.map(|bytes| Bytes::copy_from_slice(&bytes)),
-            value: message.value.map(|bytes| Bytes::copy_from_slice(&bytes)),
-            headers: message.headers.into_iter().map(|(name, value)| (name, value.map(|bytes| Bytes::copy_from_slice(&bytes)))).collect(),
-            ..message
-        };
-        self.bytes += weigh(&message);
-        self.heap.push(Ranked { key, message });
-        while self.heap.len() > self.want {
-            if let Some(dropped) = self.heap.pop() {
-                self.bytes -= weigh(&dropped.message);
-            }
-        }
-        if self.bytes > KEEP_BYTES {
-            return Err(BackendError::with_code(
-                "query.reply_too_large",
-                "the messages are too large to show: narrow the range with PARTITION, FROM or FILTER",
-            ));
-        }
-        Ok(())
-    }
-
-    /// The kept messages, best first.
-    fn into_sorted(self) -> Vec<Message> {
-        self.heap.into_sorted_vec().into_iter().map(|ranked| ranked.message).collect()
-    }
-}
-
 /// The offset a ListOffsets answer holds for `partition`: a reply that leaves one out is a broker that does not follow the protocol.
 fn offset_of(offsets: &BTreeMap<i32, i64>, partition: i32, what: &str) -> Result<i64, BackendError> {
     offsets
@@ -489,98 +392,75 @@ fn offset_of(offsets: &BTreeMap<i32, i64>, partition: i32, what: &str) -> Result
         .ok_or_else(|| BackendError::with_code("connect.protocol", format!("the broker's {what} offsets do not hold partition {partition}")))
 }
 
-struct Scan<'a> {
-    topic: &'a TopicMeta,
-    filter: Option<&'a str>,
-    /// Bytes of keys and values still allowed to be looked at.
-    budget: usize,
-    /// The budget ended a read before it had what it was asked for.
-    cut: bool,
-    keep: Keep,
+/// How often a topic with a partition that has no leader is asked about again before it is read without it.
+const LEADER_TRIES: usize = 4;
+
+/// The topic, after waiting a moment for every partition to have a leader (an election just after a broker stopped).
+fn led_topic(cluster: &mut Cluster, name: &str, control: &Control<'_>) -> Result<TopicMeta, BackendError> {
+    let mut tries = 0;
+    loop {
+        let (_, topic) = cluster.topic_meta(name, control)?;
+        if tries == LEADER_TRIES || topic.partitions.iter().all(|partition| partition.leader >= 0) {
+            return Ok(topic);
+        }
+        tries += 1;
+        control.check()?;
+        std::thread::sleep(MOVING_PAUSE);
+    }
 }
 
-impl Scan<'_> {
-    /// Reads `[from, to)` of `partition` forward, keeping the matching messages until `need` of them were found. `max_bytes` is what one
-    /// fetch asks for.
-    fn forward(
-        &mut self,
-        cluster: &mut Cluster,
-        partition: i32,
-        range: (i64, i64),
-        need: usize,
-        max_bytes: i32,
-        control: &Control<'_>,
-    ) -> Result<usize, BackendError> {
-        let (from, to) = range;
-        let (mut position, mut found) = (from, 0usize);
-        let mut moved = false;
-        while position < to && found < need && self.budget > 0 {
-            control.check()?;
-            let fetched = match cluster.fetch(self.topic, partition, position, max_bytes, control) {
-                Ok(fetched) => fetched,
-                // Retention moved the start of the log since it was read: start again where it is now.
-                Err(error) if error.code.as_deref() == Some("kafka.offset_out_of_range") && !moved => {
-                    moved = true;
-                    let low = cluster.list_offsets(self.topic, &[partition], -2, control)?;
-                    position = offset_of(&low, partition, "earliest")?.max(position.saturating_add(1));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if fetched.log_start > position {
-                position = fetched.log_start;
-                continue;
-            }
-            let seen: usize = fetched.messages.iter().map(|message| message.key.as_ref().map_or(0, Bytes::len) + message.value.as_ref().map_or(0, Bytes::len) + 1).sum();
-            self.budget = self.budget.saturating_sub(seen.max(1));
-            for message in fetched.messages {
-                if message.offset >= to {
-                    break;
-                }
-                if matches(self.filter, &message) {
-                    self.keep.push(message)?;
-                    found += 1;
-                    if found >= need {
-                        break;
-                    }
-                }
-            }
-            if fetched.next <= position {
-                break;
-            }
-            position = fetched.next;
-        }
-        self.cut |= position < to && found < need && self.budget == 0;
-        Ok(found)
+struct ClusterLog<'a> {
+    cluster: &'a mut Cluster,
+    topic: &'a TopicMeta,
+    control: &'a Control<'a>,
+}
+
+impl Log for ClusterLog<'_> {
+    fn fetch(&mut self, partition: i32, offset: i64, floor: i64, max_bytes: i32) -> Result<Fetched, BackendError> {
+        self.cluster.fetch(self.topic, partition, offset, floor, max_bytes, self.control)
     }
 
-    /// The last `need` messages of `[from, to)` that match: chunks from the end, each read forward, until enough were found.
-    fn backward(
-        &mut self,
-        cluster: &mut Cluster,
-        partition: i32,
-        range: (i64, i64),
-        need: usize,
-        control: &Control<'_>,
-    ) -> Result<(), BackendError> {
-        let (from, to) = range;
-        let chunk = i64::try_from(need).unwrap_or(i64::MAX).max(1000);
-        // About what a chunk of messages takes, not the most a fetch may: a page of 200 does not read 4 MiB each time.
-        let max_bytes = i32::try_from(chunk.saturating_mul(512)).unwrap_or(i32::MAX).clamp(64 * 1024, FETCH_BYTES);
-        let (mut end, mut found) = (to, 0usize);
-        while end > from && found < need && self.budget > 0 {
-            let start = end.saturating_sub(chunk).max(from);
-            found += self.forward(cluster, partition, (start, end), usize::MAX, max_bytes, control)?;
-            end = start;
-        }
-        self.cut |= end > from && found < need && self.budget == 0;
-        Ok(())
+    fn earliest(&mut self, partition: i32) -> Result<i64, BackendError> {
+        let low = self.cluster.list_offsets(self.topic, &[partition], -2, self.control)?;
+        offset_of(&low, partition, "earliest")
     }
+}
+
+/// The page a message browser shows of what the merge read. A read that stopped early, or a partition that could not be read
+/// (`leaderless`), makes it say that more follows: the host shows a page that is short and says so as cut off. With nothing at all
+/// to show it is an error that says why.
+fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page, BackendError> {
+    let why = match (page.stopped, leaderless) {
+        (Some(Stop::PageBytes), _) if page.messages.is_empty() => {
+            return Err(BackendError::with_code(
+                "query.reply_too_large",
+                "the messages are too large to show: narrow the range with PARTITION, FROM or FILTER",
+            ));
+        }
+        (Some(Stop::Budget), _) => format!(
+            "it looked at the {} MiB one request reads: narrow it with PARTITION, FROM OFFSET or TIMESTAMP, or FILTER",
+            SCAN_BUDGET / 1024 / 1024
+        ),
+        (Some(Stop::NoData(partition)), _) => format!("the broker returned nothing of partition {partition} before the end of its log: try again"),
+        (_, Some(partition)) => format!("partition {partition} has no leader and the others hold no message to show"),
+        (Some(Stop::PageBytes), None) => {
+            page.more = true;
+            return Ok(page);
+        }
+        (None, None) => return Ok(page),
+    };
+    if page.messages.is_empty() {
+        // Past the first page this keeps the page that is shown.
+        let code = if offset > 0 { codes::QUERY_NOT_PAGEABLE } else { "kafka.read_stopped_early" };
+        return Err(BackendError::with_code(code, format!("the read stopped early: {why}")));
+    }
+    page.more = true;
+    Ok(page)
 }
 
 fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
-    let (_, topic) = cluster.topic_meta(&consume.topic, control)?;
-    let partitions: Vec<i32> = match consume.partition {
+    let topic = led_topic(cluster, &consume.topic, control)?;
+    let mut partitions: Vec<i32> = match consume.partition {
         Some(partition) if topic.partitions.iter().any(|candidate| candidate.index == partition) => vec![partition],
         Some(partition) => return Err(bad(format!("topic `{}` has no partition {partition} (it has {})", topic.name, topic.partitions.len()))),
         None => {
@@ -595,6 +475,12 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
             "page {} is deeper than the {MAX_WINDOW} messages one request reads: start nearer with FROM OFFSET or FROM TIMESTAMP, or narrow with PARTITION or FILTER",
             options.offset / options.limit.max(1) + 1
         )));
+    }
+    let led = leaders(&topic);
+    let leaderless = partitions.iter().copied().find(|partition| !led.contains(partition));
+    partitions.retain(|partition| led.contains(partition));
+    if let (Some(partition), true) = (leaderless, partitions.is_empty()) {
+        return Err(BackendError::with_code("kafka.leader_not_available", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
     }
     let low = cluster.list_offsets(&topic, &partitions, -2, control)?;
     let high = cluster.list_offsets(&topic, &partitions, -1, control)?;
@@ -616,24 +502,27 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
             }
         }
     }
-    let filter = consume.filter.as_deref().map(str::to_lowercase);
-    let newest = consume.start == Start::Newest;
-    let mut scan = Scan { topic: &topic, filter: filter.as_deref(), budget: SCAN_BUDGET, cut: false, keep: Keep::new(want, newest) };
-    let mut total = Some(0u64);
+    let mut ranges = Vec::with_capacity(partitions.len());
+    let mut total = 0u64;
     for partition in &partitions {
-        let range = (offset_of(&starts, *partition, "start")?, offset_of(&high, *partition, "latest")?);
-        total = total.map(|sum| sum.saturating_add((range.1 - range.0).max(0) as u64));
-        if newest {
-            scan.backward(cluster, *partition, range, want, control)?;
-        } else {
-            scan.forward(cluster, *partition, range, want, FETCH_BYTES, control)?;
-        }
+        let range = Range { partition: *partition, from: offset_of(&starts, *partition, "start")?, to: offset_of(&high, *partition, "latest")? };
+        total = total.saturating_add((range.to - range.from).max(0) as u64);
+        ranges.push(range);
     }
-    let (cut, kept) = (scan.cut, scan.keep.heap.len());
-    let messages = scan.keep.into_sorted();
-    let truncated = cut || kept > options.offset.saturating_add(options.limit);
-    // A filter hides how many messages match: the count is only known without one.
-    let total = total.filter(|_| consume.filter.is_none());
+    let filter = consume.filter.as_deref().map(str::to_lowercase);
+    let query = Query {
+        newest: consume.start == Start::Newest,
+        filter: filter.as_deref(),
+        skip: options.offset,
+        // A page that misses a partition is one short, which is how the host learns that it is cut off.
+        take: if leaderless.is_some() { options.limit.saturating_sub(1) } else { options.limit },
+        budget: SCAN_BUDGET,
+        page_bytes: KEEP_BYTES,
+    };
+    let page = merge::read(&mut ClusterLog { cluster, topic: &topic, control }, &ranges, &query, control)?;
+    let page = finish(page, leaderless, options.offset)?;
+    // A filter or a missing partition hides how many messages there are.
+    let total = Some(total).filter(|_| consume.filter.is_none() && leaderless.is_none());
     let mut table = Table::new(&[
         ("partition", Ty::Int),
         ("offset", Ty::Long),
@@ -643,7 +532,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         ("headers", Ty::Text),
     ]);
     let mut shapes = Vec::new();
-    for message in messages.into_iter().skip(options.offset).take(options.limit) {
+    for message in page.messages {
         let key = message.key.as_deref().map(records::show);
         let value = message.value.as_deref().map(records::show);
         shapes.push([key.as_ref().map_or(Shape::Text, |(_, shape)| *shape), value.as_ref().map_or(Shape::Text, |(_, shape)| *shape)]);
@@ -656,7 +545,12 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
             Cell::opt_text(records::headers_text(&message.headers)),
         ]);
     }
-    Ok(Outcome { table, truncated, total, shapes: Some(shapes) })
+    Ok(Outcome { table, truncated: page.more, total, shapes: Some(shapes) })
+}
+
+/// The partitions of `topic` that have a leader.
+fn leaders(topic: &TopicMeta) -> BTreeSet<i32> {
+    topic.partitions.iter().filter(|partition| partition.leader >= 0).map(|partition| partition.index).collect()
 }
 
 static NEXT_PARTITION: AtomicUsize = AtomicUsize::new(0);
@@ -870,66 +764,29 @@ mod tests {
         assert_eq!(assignment_text(&[("a".into(), vec![0, 1]), ("b".into(), vec![2])]), "a[0,1]; b[2]");
     }
 
-    fn message(partition: i32, offset: i64, timestamp: i64, value: &str) -> Message {
-        Message { partition, offset, timestamp, key: None, value: Some(Bytes::from(value.to_owned())), headers: Vec::new() }
-    }
-
     #[test]
-    fn the_page_keeps_only_the_messages_it_can_show_from_all_partitions_together() {
-        // Three partitions of 100 messages each, one page of 5 wants 6: memory is 6 messages, not 300.
-        let mut oldest = Keep::new(6, false);
-        let mut newest = Keep::new(6, true);
-        for partition in 0..3 {
-            for offset in 0..100 {
-                for keep in [&mut oldest, &mut newest] {
-                    keep.push(message(partition, offset, i64::from(partition) + offset * 10, "v")).unwrap();
-                }
-            }
+    fn a_read_that_stopped_early_says_more_follows_and_with_nothing_to_show_says_why() {
+        let page = |messages: usize, more: bool, stopped| Page {
+            messages: (0..messages).map(|offset| records::Message { partition: 0, offset: offset as i64, timestamp: 0, key: None, value: None, headers: Vec::new() }).collect(),
+            more,
+            stopped,
+        };
+        // A full read is as the merge said.
+        assert!(!finish(page(2, false, None), None, 0).unwrap().more);
+        // Stopped with rows, or a partition missing with rows: the rows, and more follows.
+        assert!(finish(page(2, false, Some(Stop::Budget)), None, 0).unwrap().more);
+        assert!(finish(page(2, false, None), Some(3), 0).unwrap().more);
+        for (stopped, leaderless, says) in [(Some(Stop::Budget), None, "256 MiB"), (Some(Stop::NoData(4)), None, "partition 4"), (None, Some(3), "partition 3 has no leader")] {
+            let error = finish(page(0, false, stopped), leaderless, 0).err().unwrap();
+            assert_eq!(error.code.as_deref(), Some("kafka.read_stopped_early"));
+            assert!(error.message.contains(says), "{}", error.message);
+            // Past the first page the host keeps the page it shows.
+            assert_eq!(finish(page(0, false, stopped), leaderless, 200).err().unwrap().code.as_deref(), Some(codes::QUERY_NOT_PAGEABLE));
         }
-        assert_eq!((oldest.heap.len(), newest.heap.len()), (6, 6));
-        let key = |messages: Vec<Message>| messages.into_iter().map(|m| (m.timestamp, m.partition, m.offset)).collect::<Vec<_>>();
-        assert_eq!(key(oldest.into_sorted()), [(0, 0, 0), (1, 1, 0), (2, 2, 0), (10, 0, 1), (11, 1, 1), (12, 2, 1)]);
-        assert_eq!(key(newest.into_sorted()), [(992, 2, 99), (991, 1, 99), (990, 0, 99), (982, 2, 98), (981, 1, 98), (980, 0, 98)]);
-        // Equal times are told apart by partition and offset, and the oldest time and offset do not overflow the ranking.
-        let mut keep = Keep::new(2, true);
-        for (partition, offset, time) in [(0, 0, i64::MIN), (1, 0, i64::MIN), (0, 1, i64::MAX), (0, 2, i64::MAX)] {
-            keep.push(message(partition, offset, time, "v")).unwrap();
-        }
-        assert_eq!(key(keep.into_sorted()), [(i64::MAX, 0, 2), (i64::MAX, 0, 1)]);
-    }
-
-    #[test]
-    fn a_kept_message_owns_its_bytes_so_the_frame_it_came_from_can_be_freed() {
-        let frame = Bytes::from(vec![7u8; 1 << 20]);
-        let (first, second) = (frame.slice(10..20), frame.slice(100..130));
-        let mut keep = Keep::new(4, false);
-        keep.push(Message { partition: 0, offset: 0, timestamp: 0, key: Some(first.clone()), value: Some(second.clone()), headers: vec![("h".into(), Some(first.clone()))] }).unwrap();
-        let kept = keep.into_sorted().remove(0);
-        let (key, value) = (kept.key.unwrap(), kept.value.unwrap());
-        assert_eq!((&key[..], &value[..]), (&first[..], &second[..]));
-        // Not slices of the frame: other storage, equal in content.
-        let inside = |bytes: &Bytes| frame.as_ptr() <= bytes.as_ptr() && bytes.as_ptr() < frame.as_ptr().wrapping_add(frame.len());
-        assert!(!inside(&key) && !inside(&value) && !inside(kept.headers[0].1.as_ref().unwrap()));
-    }
-
-    #[test]
-    fn what_the_page_keeps_is_counted_with_its_overhead_and_given_back_when_it_drops() {
-        let mut keep = Keep::new(2, false);
-        keep.push(message(0, 0, 0, "ab")).unwrap();
-        assert_eq!(keep.bytes, MESSAGE_OVERHEAD + 2);
-        keep.push(message(0, 1, 1, "cd")).unwrap();
-        // A message that ranks last is not kept and costs nothing; a better one pushes the last out.
-        keep.push(message(0, 2, 5, "ef")).unwrap();
-        assert_eq!(keep.bytes, 2 * (MESSAGE_OVERHEAD + 2));
-        keep.push(message(0, 3, 0, "gh-longer")).unwrap();
-        assert_eq!(keep.bytes, MESSAGE_OVERHEAD + 2 + MESSAGE_OVERHEAD + 9);
-        // The overhead is part of the bytes: many tiny messages are refused too, where the payloads alone would not add up to the limit.
-        let tiny = Message { partition: 0, offset: 0, timestamp: 0, key: None, value: None, headers: Vec::new() };
-        assert!(weigh(&tiny) >= MESSAGE_OVERHEAD);
-        let mut keep = Keep::new(usize::MAX, false);
-        keep.bytes = KEEP_BYTES - MESSAGE_OVERHEAD;
-        let error = keep.push(tiny).and_then(|()| keep.push(message(1, 1, 1, "x"))).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("query.reply_too_large"));
+        assert_eq!(finish(page(0, false, Some(Stop::PageBytes)), None, 0).err().unwrap().code.as_deref(), Some("query.reply_too_large"));
+        assert!(finish(page(1, false, Some(Stop::PageBytes)), None, 0).unwrap().more);
+        // The end of the list: nothing to show, and no error.
+        assert!(finish(page(0, false, None), None, 400).unwrap().messages.is_empty());
     }
 
     #[test]
