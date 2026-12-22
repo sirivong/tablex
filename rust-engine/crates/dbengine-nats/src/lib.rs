@@ -135,6 +135,15 @@ pub(crate) async fn guarded<T>(
     }
 }
 
+/// A request is a message a service may act on: one that got no answer is not to be sent again unasked.
+fn not_to_be_repeated(error: BackendError) -> BackendError {
+    if error.retryable {
+        BackendError::with_code(error.code.unwrap_or_else(|| "operation.timeout".into()), format!("{}; it may have been handled", error.message))
+    } else {
+        error
+    }
+}
+
 /// Returns when the host cancels the operation `id`.
 async fn cancelled(mut cancel: watch::Receiver<u64>, id: OperationId) {
     loop {
@@ -402,7 +411,10 @@ impl DriverBackend for NatsBackend {
             let sent = text_of(payload_of(request), "subject");
             let about = |subject: &str| object.is_some_and(|object| names(subject, object)) || sent == Some(subject);
             let query = connection.violations.watched("query", about, dispatch_query(connection, request));
-            let outcome = guarded(connection, active.operation_id(), timeout, false, query).await;
+            let mut outcome = guarded(connection, active.operation_id(), timeout, false, query).await;
+            if request.kind == "nats.request" {
+                outcome = outcome.map_err(not_to_be_repeated);
+            }
             drop(active);
             outcome
         })
@@ -527,6 +539,15 @@ mod tests {
         for kind in navigator::NAVIGATOR_KINDS {
             assert!(capabilities.navigator_kinds.iter().any(|k| k == kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_request_that_got_no_answer_is_not_offered_again() {
+        let timeout = BackendError::with_code("operation.timeout", "NATS did not answer within 10s").retryable();
+        let error = not_to_be_repeated(timeout);
+        assert!(!error.retryable && error.message.contains("may have been handled"), "{}", error.message);
+        assert_eq!(error.code.as_deref(), Some("operation.timeout"));
+        assert_eq!(not_to_be_repeated(BackendError::new("no")).message, "no");
     }
 
     #[test]
