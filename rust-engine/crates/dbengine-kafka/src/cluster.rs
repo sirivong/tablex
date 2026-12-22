@@ -474,14 +474,14 @@ impl Cluster {
         Ok(Fetched { messages: decoded.messages, log_start: data.log_start_offset, next })
     }
 
-    /// Writes one record to `partition` of `topic`; the offset it got.
+    /// Writes one record to `partition` of `topic`; the offset it got, and the time the broker stamped it with if the topic does.
     pub(crate) fn produce(
         &mut self,
         topic: &TopicMeta,
         partition: i32,
         batch: Bytes,
         control: &Control<'_>,
-    ) -> Result<i64, BackendError> {
+    ) -> Result<(i64, Option<i64>), BackendError> {
         let leader = topic
             .partitions
             .iter()
@@ -510,7 +510,7 @@ impl Cluster {
             .ok_or_else(|| BackendError::with_code("connect.protocol", "the broker's produce reply does not hold the partition"))?;
         let message = answer.error_message.as_ref().map(utf8);
         check_change(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
-        Ok(answer.base_offset)
+        Ok((answer.base_offset, Some(answer.log_append_time_ms).filter(|millis| *millis >= 0)))
     }
 
     pub(crate) fn create_topic(
@@ -1079,7 +1079,7 @@ mod tests {
             // The leader's connection, then closed: the next request on it finds out.
             cluster.conns.insert(1, Conn::open(&cluster.config.clone(), None, "127.0.0.1", fake.port, control).unwrap());
             cluster.call_broker(1, &MetadataRequest::default(), 9, control).unwrap();
-            assert_eq!(cluster.produce(&topic, 0, Bytes::new(), control).unwrap(), 5);
+            assert_eq!(cluster.produce(&topic, 0, Bytes::new(), control).unwrap(), (5, None));
         });
         assert_eq!(fake.seen().into_iter().filter(|(_, api)| *api == ApiKey::Produce).collect::<Vec<_>>(), [(2, ApiKey::Produce)]);
     }

@@ -9,6 +9,7 @@ use engine_driver_kit::BackendError;
 use kafka_protocol::records::{
     Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType, NO_TIMESTAMP,
 };
+use std::borrow::Cow;
 use std::io::Read;
 
 /// A cell shows at most this many bytes of a key or a value.
@@ -318,31 +319,35 @@ impl Shape {
     }
 }
 
+/// The text of the first [`CELL_LIMIT`] bytes of a key or a value, and whether they are bytes that are no text (base64).
+pub(crate) fn text(bytes: &[u8]) -> (Cow<'_, str>, bool) {
+    let cut = bytes.len() > CELL_LIMIT;
+    let slice = &bytes[..bytes.len().min(CELL_LIMIT)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => (Cow::Borrowed(text), false),
+        // A cut inside a multi-byte character is still text.
+        Err(error) if cut && error.error_len().is_none() => (String::from_utf8_lossy(&slice[..error.valid_up_to()]), false),
+        Err(_) => (Cow::Owned(B64.encode(slice)), true),
+    }
+}
+
 /// The text of `bytes` and what it is: JSON when it is an object or an array that parses, text
 /// when it is UTF-8, base64 otherwise. The text of a value over [`CELL_LIMIT`] ends in a note.
 pub(crate) fn show(bytes: &[u8]) -> (String, Shape) {
-    let (slice, cut) = if bytes.len() > CELL_LIMIT { (&bytes[..CELL_LIMIT], true) } else { (bytes, false) };
-    let note = |text: String| {
-        if cut {
-            format!("{text}… ({} bytes, cut at {CELL_LIMIT})", bytes.len())
-        } else {
-            text
-        }
+    let cut = bytes.len() > CELL_LIMIT;
+    let (text, binary) = text(bytes);
+    let shape = if binary {
+        Shape::Base64
+    } else if !cut && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[')) && serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() {
+        Shape::Json
+    } else {
+        Shape::Text
     };
-    match std::str::from_utf8(slice) {
-        Ok(text) => {
-            let json = !cut
-                && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
-                && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
-            (note(text.to_owned()), if json { Shape::Json } else { Shape::Text })
-        }
-        // A cut inside a multi-byte character is still text.
-        Err(error) if cut && error.error_len().is_none() => {
-            let text = String::from_utf8_lossy(&slice[..error.valid_up_to()]).into_owned();
-            (note(text), Shape::Text)
-        }
-        Err(_) => (note(B64.encode(slice)), Shape::Base64),
+    let mut text = text.into_owned();
+    if cut {
+        text.push_str(&format!("… ({} bytes, cut at {CELL_LIMIT})", bytes.len()));
     }
+    (text, shape)
 }
 
 /// The full value as pretty JSON, when it is JSON; the detail panel shows it.

@@ -82,10 +82,8 @@ pub(crate) fn weigh(message: &Message) -> usize {
 /// Whether a message passes the filter: its key or value text holds it (case-insensitive).
 fn matches(filter: Option<&str>, message: &Message) -> bool {
     let Some(filter) = filter else { return true };
-    [&message.key, &message.value].into_iter().flatten().any(|bytes| {
-        let (text, _) = records::show(bytes);
-        text.to_lowercase().contains(filter)
-    })
+    // What the cell shows, without the note a cut one ends in: that is not the message's text.
+    [&message.key, &message.value].into_iter().flatten().any(|bytes| records::text(bytes).0.to_lowercase().contains(filter))
 }
 
 /// A message of the page owns its bytes: a slice of a fetch would keep the whole decompressed frame alive.
@@ -685,6 +683,16 @@ mod tests {
             assert_eq!(expected.len(), 60);
             assert_eq!(paged(&mut logs, &ranges, newest, None, size, MIB), (expected, None), "newest {newest}");
         }
+    }
+
+    #[test]
+    fn a_filter_reads_the_message_not_the_note_of_a_cut_cell() {
+        let message = |value: Vec<u8>| Message { partition: 0, offset: 0, timestamp: 0, key: None, value: Some(Bytes::from(value)), headers: Vec::new() };
+        let long = message(vec![b'x'; records::CELL_LIMIT + 1]);
+        assert!(matches(Some("xxx"), &long));
+        assert!(!matches(Some("bytes"), &long) && !matches(Some("cut at"), &long));
+        // Binary is found by the base64 the cell shows.
+        assert!(matches(Some("//4a"), &message(vec![0xff, 0xfe, 0])));
     }
 
     #[test]

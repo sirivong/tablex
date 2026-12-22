@@ -337,6 +337,10 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
     cluster.metadata(Some(&[]), control)?;
     let group = cluster.describe_group(name, control)?;
     let committed = cluster.committed(name, control)?;
+    // `Dead` with nothing committed is no group at all: an empty total would read as a group that keeps up.
+    if group.state == "Dead" && committed.is_empty() {
+        return Err(BackendError::with_code("kafka.group_id_not_found", format!("group `{name}` does not exist")));
+    }
     // Every partition the group committed or is assigned.
     let mut partitions: BTreeSet<(String, i32)> = committed.iter().map(|(topic, partition, _)| (topic.clone(), *partition)).collect();
     for member in &group.members {
@@ -592,7 +596,9 @@ fn produce(cluster: &mut Cluster, produce: Produce, control: &Control<'_>) -> Re
     let headers: Vec<(String, Bytes)> = produce.headers.into_iter().map(|(name, value)| (name, Bytes::from(value.into_bytes()))).collect();
     let timestamp = now_millis();
     let batch = records::encode(key, value, &headers, timestamp)?;
-    let offset = cluster.produce(&topic, partition, batch, control)?;
+    let (offset, appended) = cluster.produce(&topic, partition, batch, control)?;
+    // A topic stamped on append (`LogAppendTime`) keeps the broker's time, not the one sent.
+    let timestamp = appended.unwrap_or(timestamp);
     let mut table = Table::new(&[("topic", Ty::Text), ("partition", Ty::Int), ("offset", Ty::Long), ("timestamp", Ty::Time)]);
     table.rows.push(vec![Cell::text(&topic.name), Cell::Int(i64::from(partition)), Cell::Int(offset), Cell::Int(timestamp)]);
     Ok(Outcome::of(table))
