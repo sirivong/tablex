@@ -206,11 +206,11 @@ impl PaginationState {
     }
 
     /// [`Self::set_driver_page_of`] for the kinds whose replies can end short of the page (a search server's SQL size limit, a Kafka
-    /// read that stopped early), where an empty page says the cut too; [`Self::set_driver_page`] for the others, where an empty
-    /// page is just one that lost its rows.
+    /// read that stopped early, which says `truncated`), where an empty page of a search server says the cut too;
+    /// [`Self::set_driver_page`] for the others, where an empty page is just one that lost its rows.
     pub fn set_driver_page_for(&mut self, kind: Option<crate::connections::ConnectionKind>, row_count: usize, total_count: Option<u64>, total_is_exact: bool, truncated: bool) {
         use crate::connections::ConnectionKind;
-        if matches!(kind, Some(ConnectionKind::Elasticsearch | ConnectionKind::Kafka)) {
+        if kind == Some(ConnectionKind::Elasticsearch) || (kind == Some(ConnectionKind::Kafka) && truncated) {
             self.set_driver_page_of(row_count, total_count, total_is_exact, truncated);
         } else {
             self.set_driver_page(total_count, total_is_exact, truncated);
@@ -699,6 +699,18 @@ mod tests {
         pagination.begin_page(1);
         pagination.stop_paging();
         assert_eq!((pagination.page(), pagination.has_next()), (0, false));
+    }
+
+    #[test]
+    fn an_empty_kafka_page_is_cut_only_when_the_read_says_it_stopped() {
+        use crate::connections::ConnectionKind;
+        let mut pagination = PaginationState::new(200);
+        pagination.set_driver_page_for(Some(ConnectionKind::Kafka), 200, None, false, true);
+        pagination.begin_page(1);
+        pagination.set_driver_page_for(Some(ConnectionKind::Kafka), 0, None, false, false);
+        assert!(!pagination.has_next() && !pagination.cut_by_server(), "the end, after a full page");
+        pagination.set_driver_page_for(Some(ConnectionKind::Kafka), 0, None, false, true);
+        assert!(!pagination.has_next() && pagination.cut_by_server() && !pagination.cut_is_a_guess());
     }
 
     #[test]
