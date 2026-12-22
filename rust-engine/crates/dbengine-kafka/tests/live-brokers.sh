@@ -3,10 +3,12 @@
 # and `tablex-live-kafka-secure` (SASL_SSL on 127.0.0.1:64011, SSL with a required client certificate on 127.0.0.1:64012), and
 # prints the environment the tests read. `live-brokers.sh stop` removes them and the certificates.
 #
-# The certificates are made here (a CA, a server certificate that names `localhost` only, a client certificate) in $CERTS
-# (default ~/tablex-kafka-tls/certs). Needs docker, openssl and the `apache/kafka:4.0.0` image.
+# The certificates are made here (a CA, a
+# server certificate that names `localhost` only, a client certificate) under `tablex-live-kafka/` of $TABLEX_KAFKA_TLS_DIR
+# (default ~/tablex-kafka-tls): only that folder, which the script makes, is ever removed. Needs docker, openssl and the
+# `apache/kafka:4.0.0` image.
 set -euo pipefail
-dir="${TABLEX_KAFKA_TLS_DIR:-$HOME/tablex-kafka-tls}"
+dir="${TABLEX_KAFKA_TLS_DIR:-$HOME/tablex-kafka-tls}/tablex-live-kafka"
 if [[ "${1:-}" == stop ]]; then
   docker rm -f tablex-live-kafka-plain tablex-live-kafka-secure >/dev/null 2>&1 || true
   rm -rf "$dir"
