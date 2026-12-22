@@ -379,9 +379,11 @@ pub fn parse_time(text: &str) -> Option<i64> {
     }
     let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
     let mut fields = clock.split(':');
-    let hour = fields.next().filter(|field| !field.is_empty()).map_or(Some(0), |field| field.parse::<i64>().ok())?;
-    let minute = fields.next().map_or(Some(0), |field| field.parse::<i64>().ok())?;
-    let second = fields.next().map_or(Some(0), |field| field.parse::<i64>().ok())?;
+    // Unsigned: `-1:30` is no time of day.
+    let number = |field: &str| field.parse::<u32>().ok().map(i64::from);
+    let hour = fields.next().filter(|field| !field.is_empty()).map_or(Some(0), number)?;
+    let minute = fields.next().map_or(Some(0), number)?;
+    let second = fields.next().map_or(Some(0), number)?;
     if fields.next().is_some() || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
@@ -495,11 +497,17 @@ fn parse_command(p: &mut Parser) -> Result<Command, String> {
                     if index < 0 {
                         return Err("a partition is 0 or more".into());
                     }
-                    produce.partition = Some(index);
+                    if produce.partition.replace(index).is_some() {
+                        return Err("PARTITION twice".into());
+                    }
                 } else if p.keyword("KEY") {
-                    produce.key = Some(p.payload("key")?);
+                    if produce.key.replace(p.payload("key")?).is_some() {
+                        return Err("KEY twice".into());
+                    }
                 } else if p.keyword("VALUE") {
-                    produce.value = Some(p.payload("value")?);
+                    if produce.value.replace(p.payload("value")?).is_some() {
+                        return Err("VALUE twice".into());
+                    }
                 } else if p.keyword("HEADER") {
                     let name = p.text("a header name")?;
                     if !matches!(p.next(), Some(Token::Equals)) {
@@ -678,6 +686,9 @@ mod tests {
         assert_eq!(parse_time("2026-13-01"), None);
         assert_eq!(parse_time("yesterday"), None);
         assert_eq!(parse_time("2026-12-01 25:00"), None);
+        for negative in ["2026-12-01 -1:00", "2026-12-01 10:-30", "2026-12-01 10:30:-1"] {
+            assert_eq!(parse_time(negative), None, "{negative}");
+        }
         // A day the month does not have, and a leap day only in a leap year.
         assert_eq!(parse_time("2026-02-31"), None);
         assert_eq!(parse_time("2026-04-31"), None);
@@ -688,6 +699,15 @@ mod tests {
         assert!(parse("CONSUME t FROM TIMESTAMP -5").is_err());
         assert!(parse("RESET GROUP g TOPIC t TO TIMESTAMP -1").is_err());
         assert!(parse("CONSUME t FROM TIMESTAMP '2026-02-31'").is_err());
+    }
+
+    #[test]
+    fn produce_takes_each_clause_once_but_any_number_of_headers() {
+        for twice in ["PRODUCE t KEY 'a' KEY 'b'", "PRODUCE t VALUE 'a' value 'b'", "PRODUCE t PARTITION 0 PARTITION 1"] {
+            assert!(parse(twice).is_err_and(|reason| reason.ends_with("twice")), "{twice}");
+        }
+        let Command::Produce(produce) = ok("PRODUCE t HEADER 'h' = '1' HEADER 'h' = '2'") else { panic!("a produce") };
+        assert_eq!(produce.headers, [("h".to_owned(), "1".to_owned()), ("h".to_owned(), "2".to_owned())]);
     }
 
     #[test]
