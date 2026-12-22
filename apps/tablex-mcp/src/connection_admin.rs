@@ -47,7 +47,7 @@ use engine_connect::tunnel::profile as tunnel_profile;
 use engine_connect::tunnel::ssh::{plan_for, SshSettings};
 use engine_storage::connection::{self, SavedConnectionRecord};
 
-use crate::approver::{code_span, ConnectionQuestion, ElicitingApprover, CONNECTION_TITLE, MAX_LINE_CHARS};
+use crate::approver::{code_span, ConnectionQuestion, ElicitingApprover, CONNECTION_TITLE, MAX_LINE_CHARS, REASON_TOO_LONG};
 
 /// What a new connection takes from saved connections of the same address (see
 /// [`ConnectionStore::same_address_limits`]).
@@ -569,7 +569,7 @@ impl ConnectionStore {
                     ));
                 }
                 let plan = Plan::Update { selection, password: request.password.clone() };
-                Self::check_reviewable(&plan)?;
+                Self::check_reviewable(&plan, request.connection_id.is_some())?;
                 Ok(plan)
             }
         }
@@ -685,14 +685,25 @@ impl ConnectionStore {
     }
 
     /// The finished question, in both its forms, within the limits of what can be reviewed.
-    fn check_reviewable(plan: &Plan) -> Result<(), AgentError> {
+    fn check_reviewable(plan: &Plan, by_id: bool) -> Result<(), AgentError> {
         let app = Self::app_question(plan);
         let app = app.notes.iter().chain(&app.statements).map(String::as_str).collect::<Vec<_>>().join("\n");
         match ElicitingApprover::review_problem(&Self::message(plan)).or_else(|| ElicitingApprover::review_problem(&app)) {
             None => Ok(()),
-            Some(reason) => Err(AgentError::invalid(format!(
-                "the question for this change is {reason}. Narrow it with `port` or `kind`, change one connection with `connection_id`, or change it in the tablex app"
-            ))),
+            Some(reason) => {
+                // The approver's own text is about a statement.
+                let reason = if reason == REASON_TOO_LONG {
+                    "too long to be reviewed (more than 200 lines, 8000 characters in all or 400 in one line)"
+                } else {
+                    reason
+                };
+                let way = if by_id {
+                    "Change it in the tablex app"
+                } else {
+                    "Narrow it with `port` or `kind`, change one connection with `connection_id`, or change it in the tablex app"
+                };
+                Err(AgentError::invalid(format!("the question for this change is {reason}. {way}")))
+            }
         }
     }
 

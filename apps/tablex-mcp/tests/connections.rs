@@ -1242,3 +1242,18 @@ async fn right_to_left_letters_of_a_gateway_or_a_remote_host_are_announced() {
         assert!(question.contains("right-to-left letters"), "{gateway} {remote}: {question}");
     }
 }
+
+#[tokio::test]
+async fn an_address_too_long_to_be_reviewed_by_id_does_not_suggest_narrowing() {
+    let rig = approving().await;
+    let long = format!("postgresql://app@longer.example.test/shop?application_name={}", "a".repeat(400));
+    let record = saving(&unique("too-long"), &long, "postgresql", "development", VISIBLE);
+    let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&record), "password": ROTATED})).await;
+    assert_eq!(code(&result), "agent.invalid_arguments", "{}", text(&result));
+    let message = error_message(&result);
+    assert!(message.contains("too long to be reviewed") && message.contains("tablex app"), "{message}");
+    for word in ["`port`", "`kind`", "`connection_id`", "smaller parts"] {
+        assert!(!message.contains(word), "{word}: {message}");
+    }
+    assert!(rig.seen.asked().is_empty());
+}
