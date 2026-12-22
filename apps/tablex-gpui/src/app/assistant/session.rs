@@ -20,7 +20,7 @@ use super::model::{
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
 use engine_agent::{AgentAccess, CancelToken};
-use engine_ai::{Conversation, DoneReason, Scope, Usage};
+use engine_ai::{Conversation, DoneReason, Message, Scope, Usage};
 use gpui::{Context, EventEmitter, SharedString};
 use gpui_component::input::InputContent;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -81,6 +81,8 @@ pub struct Outgoing {
     /// The composer's content as it was sent, tokens and all: what is put back if it is given
     /// back.
     pub composed: Option<InputContent>,
+    /// Sent with the images of earlier messages left out, as the refusal of one offered.
+    pub without_earlier_images: bool,
 }
 
 impl From<String> for Outgoing {
@@ -188,6 +190,11 @@ pub struct ChatSession {
     returned: Option<Outgoing>,
     /// Where "send without earlier images" draws the line, for the error that offers it.
     images_end: usize,
+    /// The message being tried goes, and is retried, without the images below this.
+    leave_out: Option<usize>,
+    /// While a run tries that: the boundary as it was and the answers the conversation held. A
+    /// run that gets no answer puts the boundary back.
+    images_undo: Option<(usize, usize)>,
     /// "Keep conversations on this computer" holds for this chat right now (the setting is on,
     /// there is a place to keep them, the connection exists). Decided when a run ENDS: turning it
     /// off under a run in flight keeps that run's conversation off disk.
@@ -259,6 +266,8 @@ impl ChatSession {
             draft_generation: 0,
             returned: None,
             images_end: 0,
+            leave_out: None,
+            images_undo: None,
             keeping: true,
             pinned: false,
             too_large: false,
@@ -530,7 +539,12 @@ impl ChatSession {
             ));
         }
         self.returned = None;
+        let without = message.without_earlier_images;
+        self.leave_out = without.then_some(self.images_end);
         self.start(RunKind::Send(message), setup, cx);
+        if without {
+            self.say_left_out();
+        }
         SendOutcome::Started
     }
 
@@ -638,32 +652,24 @@ impl ChatSession {
         self.draft_generation = generation;
     }
 
-    /// The message a retry would send again.
-    pub(super) fn retry_message(&self) -> Option<Outgoing> {
-        match &self.retry_plan {
-            Some(RetryPlan::Resend(message)) => Some(message.clone()),
-            _ => None,
-        }
-    }
-
     /// [`Self::retry`] for a model that refused the images of earlier messages: they are sent as
-    /// their placeholders from now on. Returns whether it started.
+    /// their placeholders, and stay so if that is answered. Returns whether it started.
     pub fn retry_without_images(&mut self, setup: RunSetup, cx: &mut Context<Self>) -> bool {
         if !self.can_retry() {
             return false;
         }
-        let Some(conversation) = self.conversation.as_mut() else {
-            return false;
-        };
-        conversation.leave_out_images_before(self.images_end);
-        self.returned = None;
+        self.leave_out = Some(self.images_end);
         if !self.retry(setup, cx) {
             return false;
         }
+        self.say_left_out();
+        true
+    }
+
+    fn say_left_out(&mut self) {
         self.transcript.push(ChatItem::Notice(ChatNotice::Other(
             t!("assistant.images_left_out").into_owned(),
         )));
-        true
     }
 
     /// Drops the conversation and starts over on `scope` (the active tab's connection and
@@ -695,6 +701,8 @@ impl ChatSession {
         self.epoch += 1;
         self.draft_generation += 1;
         self.returned = None;
+        self.leave_out = None;
+        self.images_undo = None;
         self.sync_asking(cx);
         cx.notify();
     }
@@ -749,6 +757,8 @@ impl ChatSession {
         self.epoch += 1;
         self.draft_generation += 1;
         self.returned = None;
+        self.leave_out = None;
+        self.images_undo = None;
         self.retry_plan = None;
         self.lowered = false;
         // The status of the chat that was here says nothing about this one.
@@ -844,10 +854,15 @@ impl ChatSession {
         if let Some(message) = &sends {
             self.retry_plan = Some(RetryPlan::Resend(message.clone()));
         }
-        let conversation = self
+        let mut conversation = self
             .conversation
             .take()
             .unwrap_or_else(|| Conversation::new(self.scope.clone()));
+        self.images_undo = self.leave_out.map(|end| {
+            let was = conversation.form().images_left_out_before;
+            conversation.set_images_left_out_before(end);
+            (was, answers_in(&conversation))
+        });
         // The conversation goes into the thread through a slot, so a thread that cannot start
         // gives it back.
         let slot = Arc::new(Mutex::new(Some(conversation)));
@@ -909,6 +924,11 @@ impl ChatSession {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
+            if let (Some((was, _)), Some(conversation)) =
+                (self.images_undo.take(), self.conversation.as_mut())
+            {
+                conversation.set_images_left_out_before(was);
+            }
             self.fail(
                 ChatError::internal(format!("The assistant could not start: {error}.")),
                 cx,
@@ -968,22 +988,31 @@ impl ChatSession {
     fn finish(&mut self, done: Finished, cx: &mut Context<Self>) {
         self.transcript.settle_steps();
         self.transcript.note_rows_changed(&done.conversation);
-        // A provider that refuses the request while earlier messages still send images may be
-        // one whose model takes none: the error then offers to leave them out.
+        let mut conversation = done.conversation;
+        if let Some((was, answers)) = self.images_undo.take() {
+            if answers_in(&conversation) > answers {
+                // Answered without them: they stay out.
+                self.leave_out = None;
+            } else {
+                conversation.set_images_left_out_before(was);
+            }
+        }
+        // A refusal that speaks of images, or of size, while earlier messages still send images:
+        // the error offers to leave them out.
         let kept = self.run.as_ref().is_none_or(|run| run.sends.is_none()) || done.input_kept;
         let images_end = if kept {
-            done.conversation.newest_input().unwrap_or(0)
+            conversation.newest_input().unwrap_or(0)
         } else {
-            done.conversation.messages().len()
+            conversation.messages().len()
         };
         let mut result = done.result;
         if let Err(error) = &mut result {
-            if error.images && done.conversation.has_images_before(images_end) {
+            if error.images && conversation.has_images_before(images_end) {
                 error.action = Some(ErrorAction::DropImages);
                 self.images_end = images_end;
             }
         }
-        self.conversation = Some(done.conversation);
+        self.conversation = Some(conversation);
         // The run says whether its message is in the conversation; Retry follows that.
         let sent = self.run.as_ref().and_then(|run| run.sends.clone());
         if let Some(message) = sent {
@@ -1140,4 +1169,13 @@ impl ChatSession {
         cx.emit(ChatEvent::Failed(error));
         cx.notify();
     }
+}
+
+/// The model's turns a conversation holds.
+fn answers_in(conversation: &Conversation) -> usize {
+    conversation
+        .messages()
+        .iter()
+        .filter(|message| matches!(message, Message::Assistant { .. }))
+        .count()
 }

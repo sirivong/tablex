@@ -1073,6 +1073,6 @@ assistant:
     vi: "Gửi lại, bỏ các ảnh trước đó"
     zh-CN: "不带之前的图片发送"
   images_left_out:
-    en: "Earlier images are no longer sent in this chat."
-    vi: "Từ giờ cuộc trò chuyện này không gửi các ảnh trước đó nữa."
-    zh-CN: "此对话不再发送之前的图片。"
+    en: "Sent without the earlier images. If it is answered, they stay out of this chat."
+    vi: "Đã gửi không kèm các ảnh trước đó. Nếu được trả lời, cuộc trò chuyện này sẽ không gửi chúng nữa."
+    zh-CN: "已不带之前的图片发送。如果得到回答，此对话将不再发送它们。"

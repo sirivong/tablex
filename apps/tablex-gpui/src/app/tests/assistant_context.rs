@@ -1287,3 +1287,127 @@ fn the_list_stands_clear_of_the_composers_focus_ring(cx: &mut TestAppContext) {
     let composer = visual.debug_bounds("assistant-composer").expect("the composer");
     assert_eq!(composer.top() - list.bottom(), gpui::px(4.0), "{list:?} {composer:?}");
 }
+
+/// A first message with an image, answered; then `script` for what follows.
+fn with_an_earlier_image(
+    cx: &mut TestAppContext,
+    mut script: Vec<Step>,
+) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext, Armed, tempfile::TempDir) {
+    script.insert(0, say("A cat."));
+    let (app, visual, armed) = mention_app(cx, script);
+    let dir = tempfile::tempdir().unwrap();
+    drop_on_panel(visual, &[write(&dir, "first.png", &png(64))]);
+    wait_read(&app, visual);
+    keys(visual, "enter");
+    wait_chat(visual, "the first answer", |visual| !is_running(&app, visual));
+    (app, visual, armed, dir)
+}
+
+fn refusal(message: &str) -> Step {
+    let mut failure = super::assistant::scripted::failure(message);
+    failure.status = Some(400);
+    Step::Fail(engine_ai::ProviderError::BadRequest(failure))
+}
+
+/// Whether request `request` said it leaves earlier images out.
+fn leaves_out(armed: &Armed, request: usize) -> bool {
+    !armed.provider.request_text.lock().unwrap()[request].contains("images_left_out_before: 0")
+}
+
+fn send_and_wait(
+    app: &gpui::Entity<AppRoot>,
+    visual: &mut gpui::VisualTestContext,
+    armed: &Armed,
+    calls: usize,
+) {
+    wait_chat(visual, "the run", |visual| {
+        !is_running(app, visual) && armed.provider.calls() == calls
+    });
+    settle(visual);
+}
+
+/// One click is not for good: a request that gets no answer puts the images back.
+#[gpui::test]
+fn images_come_back_when_the_request_without_them_fails_too(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, _dir) = with_an_earlier_image(
+        cx,
+        vec![
+            refusal("images are not supported"),
+            refusal("max_tokens is above the limit"),
+            say("ok"),
+        ],
+    );
+    typed(visual, "and?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    assert!(leaves_out(&armed, 2));
+    // That refusal is about something else: nothing to offer.
+    assert!(!shown(visual, "assistant-drop-images"));
+    typed(visual, "again");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 4);
+    assert!(!leaves_out(&armed, 3), "one click did not leave them out for good");
+}
+
+/// A retry of a message that went without them goes without them too.
+#[gpui::test]
+fn a_retry_after_sending_without_images_still_leaves_them_out(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, _dir) = with_an_earlier_image(
+        cx,
+        vec![
+            refusal("images are not supported"),
+            Step::Fail(engine_ai::ProviderError::RateLimited(
+                super::assistant::scripted::failure("slow down"),
+            )),
+            say("ok"),
+            say("still ok"),
+        ],
+    );
+    typed(visual, "and?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    click(visual, "assistant-retry".into());
+    send_and_wait(&app, visual, &armed, 4);
+    assert!(leaves_out(&armed, 2) && leaves_out(&armed, 3));
+    // Answered: they stay out.
+    typed(visual, "more");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 5);
+    assert!(leaves_out(&armed, 4));
+}
+
+/// The draft that was given back and then changed is what goes, not the message that failed.
+#[gpui::test]
+fn an_edited_draft_is_what_is_sent_without_the_earlier_images(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, dir) =
+        with_an_earlier_image(cx, vec![refusal("images are not supported"), say("ok")]);
+    drop_on_panel(visual, &[write(&dir, "second.png", &png(64))]);
+    wait_read(&app, visual);
+    typed(visual, "and this?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    assert_eq!(chips(&app, visual), ["second.png"]);
+    click(visual, "assistant-chip-remove-0".into());
+    panel_of(&app, visual).update_in_window(visual);
+    keys(visual, &chord("secondary-a"));
+    typed(visual, "words only");
+
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    assert_eq!(
+        user_blocks(&armed, 2),
+        [engine_ai::UserBlock::Text {
+            text: "words only".into()
+        }]
+    );
+    assert!(leaves_out(&armed, 2));
+    assert!(chips(&app, visual).is_empty());
+    assert_eq!(composer_value(&app, visual), "");
+}

@@ -12,6 +12,7 @@
 //! an animated WebP at full size). The provider gets the file's bytes as they are.
 
 use super::panel::AssistantPanel;
+use super::session::Outgoing;
 use super::*;
 use crate::theme;
 use base64::Engine as _;
@@ -368,6 +369,8 @@ pub(super) struct DraftUi {
     pub generation: u64,
     /// The files being dragged over the panel.
     dragged: Option<Vec<PathBuf>>,
+    /// The failed message that was put back in the composer, while what is drafted may be it.
+    pub(super) given_back: Option<Outgoing>,
 }
 
 impl AssistantPanel {
@@ -377,6 +380,7 @@ impl AssistantPanel {
             release(&file, cx);
         }
         self.draft.refused.clear();
+        self.draft.given_back = None;
         // A read still under way was for what goes now: it is not waited for, and its result is
         // dropped.
         self.draft.cleared += 1;

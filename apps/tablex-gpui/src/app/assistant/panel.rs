@@ -566,7 +566,7 @@ impl AssistantPanel {
             window,
             |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                 // Enter sends; Shift+Enter inserts the newline and reports `shift`.
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => this.send(false, window, cx),
                 InputEvent::Change => {
                     this.composer_changed(cx);
                     this.mention_sync(true, window, cx);
@@ -969,7 +969,12 @@ impl AssistantPanel {
 
     // ---- what the user does ---------------------------------------------------------------
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send(
+        &mut self,
+        without_earlier_images: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A line end left at the end is not part of the message.
         let text = self
             .composer
@@ -999,6 +1004,7 @@ impl AssistantPanel {
             text: if blank { String::new() } else { text },
             files: self.draft.files.as_slice().into(),
             composed,
+            without_earlier_images,
         };
         // A message the chat could not take when it was composed goes where its action meant it
         // to, not into whatever the chat is about now. That replaces the chat, which updates this
@@ -1042,31 +1048,37 @@ impl AssistantPanel {
         }
         self.sync_draft(cx);
         self.draft.files = message.files.to_vec();
-        let content = message.composed.unwrap_or_else(|| message.text.into());
+        let content = message
+            .composed
+            .clone()
+            .unwrap_or_else(|| message.text.clone().into());
+        self.draft.given_back = Some(message);
         self.composer
             .update(cx, |composer, cx| composer.set_value(content, window, cx));
         cx.notify();
     }
 
-    /// "Send without earlier images". The failed message may have been given back to the
-    /// composer: untouched, it goes out of there, since it is being sent.
+    /// "Send without earlier images". What was given back to the composer and then changed there
+    /// is what goes; untouched, the failed message itself is sent again.
     fn retry_without_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let resent = self.chat.read(cx).retry_message();
+        let given = self.draft.given_back.as_ref();
+        let untouched = given.map(|message| {
+            let text = message
+                .composed
+                .as_ref()
+                .map_or(message.text.as_str(), |content| content.text().as_ref());
+            self.draft.files.as_slice() == &*message.files && self.composer.read(cx).value() == text
+        });
+        if untouched == Some(false) {
+            self.send(true, window, cx);
+            return;
+        }
         let started = self
             .root
             .update(cx, |root, cx| root.assistant_retry_without_images(cx))
             .unwrap_or(false);
-        let Some(message) = resent.filter(|_| started) else {
-            return;
-        };
-        let text = message
-            .composed
-            .as_ref()
-            .map_or(message.text.as_str(), |content| content.text().as_ref());
-        let untouched = !self.draft.files.is_empty()
-            && self.draft.files.as_slice() == &*message.files
-            && self.composer.read(cx).value() == text;
-        if untouched {
+        // It is being sent: it goes out of the composer.
+        if started && untouched == Some(true) {
             self.clear_draft(cx);
             self.composer
                 .update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -3218,7 +3230,7 @@ impl AssistantPanel {
                             .small()
                             .primary()
                             .disabled(!ready || nothing)
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx)))
                     }),
             )
             .into_any_element()

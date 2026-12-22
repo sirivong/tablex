@@ -209,7 +209,7 @@ pub struct HistoryForm {
     #[serde(default)]
     pub notes_in_user_turn: bool,
     /// Send the images of the user messages below this index as their placeholder, for a model
-    /// that takes none (see [`Conversation::leave_out_images_before`]). `0`: all are sent.
+    /// that takes none (see [`Conversation::set_images_left_out_before`]). `0`: all are sent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub images_left_out_before: usize,
 }
@@ -701,10 +701,10 @@ impl Conversation {
     }
 
     /// From now on the images of the messages below `end` are sent as their placeholders, for a
-    /// model that takes none. No message changes; the boundary is stored like the others of
-    /// [`HistoryForm`].
-    pub fn leave_out_images_before(&mut self, end: usize) {
-        self.form.images_left_out_before = self.form.images_left_out_before.max(end);
+    /// model that takes none; a smaller `end` sends them again. No message changes; the boundary
+    /// is stored like the others of [`HistoryForm`].
+    pub fn set_images_left_out_before(&mut self, end: usize) {
+        self.form.images_left_out_before = end;
     }
 
     pub(crate) fn set_form(&mut self, form: HistoryForm) {

@@ -186,7 +186,7 @@ fn images_can_be_left_out_of_the_older_messages_without_touching_them() {
     let newest = harness.conversation.newest_input().unwrap();
     assert_eq!(newest, 2);
     assert!(harness.conversation.has_images_before(newest));
-    harness.conversation.leave_out_images_before(newest);
+    harness.conversation.set_images_left_out_before(newest);
     assert!(!harness.conversation.has_images_before(newest));
     let messages = harness.conversation.messages().to_vec();
     run(&mut harness, "third", Vec::new());
