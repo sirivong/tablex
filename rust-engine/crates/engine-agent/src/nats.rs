@@ -197,6 +197,10 @@ pub(crate) fn write_plan(request: &NatsWriteRequest) -> Result<WritePlan, AgentE
             let subject = subject_of(text(&request.subject, "subject", kind)?, false, "subject")?;
             let mut payload = json!({"subject": subject, "data": request.data.clone().unwrap_or_default()});
             if let Some(headers) = &request.headers {
+                // On a stream's subject this header deletes messages: that is `stream_purge`, with its own `dangerous` and approval.
+                if headers.keys().any(|name| name.eq_ignore_ascii_case("Nats-Rollup")) {
+                    return Err(invalid("the `Nats-Rollup` header deletes the messages of a stream: use kind `stream_purge`".to_owned()));
+                }
                 payload["headers"] = Value::Object(headers.clone());
             }
             if request.jetstream == Some(true) {
@@ -289,6 +293,8 @@ mod tests {
         let plan = write_plan(&publish).unwrap();
         assert_eq!((plan.dangerous, plan.object, plan.payload), (None, None, json!({"subject": "orders.new", "data": "{}", "jetstream": true})));
         assert!(write_plan(&NatsWriteRequest { subject: Some("orders.*".into()), ..write("publish") }).is_err(), "a message goes to one subject");
+        let rollup = write_plan(&NatsWriteRequest { subject: Some("orders.x".into()), headers: serde_json::from_value(json!({"nats-rollup": "all"})).ok(), dangerous: Some(true), ..write("publish") });
+        assert!(rollup.unwrap_err().to_string().contains("stream_purge"), "a rollup is a purge");
         for api in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS.ACK.x.y"] {
             let refused = write_plan(&NatsWriteRequest { subject: Some(api.into()), data: Some("{}".into()), dangerous: Some(true), ..write("publish") });
             assert!(refused.unwrap_err().to_string().contains("own subjects"), "{api}: even with `dangerous`");
