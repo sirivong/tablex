@@ -2388,6 +2388,56 @@ mod tests {
         assert_eq!(form.persisted_uri().unwrap(), saved.uri);
     }
 
+    /// The password field can be empty when a connection is saved (the saved password could not be read, or is still being read).
+    /// The password then stays, however the address orders its options: a record that lost its flag has its secret deleted.
+    #[test]
+    fn saving_an_edit_without_its_password_read_keeps_the_saved_one_for_every_kind() {
+        let cases = [
+            (ConnectionKind::Postgres, "postgresql://a@h:5432/shop?sslmode=require&application_name=x"),
+            (ConnectionKind::Mysql, "mysql://a@h:3306/shop?ssl-mode=REQUIRED&ssl-ca=%2Fca.pem"),
+            (ConnectionKind::Mariadb, "mariadb://a@h:3306/shop?ssl-ca=%2Fca.pem&ssl-mode=REQUIRED"),
+            (ConnectionKind::Mongodb, "mongodb://a@h:27017/shop?tls=true&authSource=admin"),
+            (ConnectionKind::Redis, "redis://a@h:6379/0"),
+            (ConnectionKind::Clickhouse, "clickhouse://a@h:8443/db?ca_cert=%2Fca.pem&secure=true"),
+            (ConnectionKind::Mssql, "mssql://a@h:1433/shop?trust_cert=true&encrypt=true"),
+            (ConnectionKind::Oracle, "oracle://a@h:2484/svc?wallet=%2Fw&tls=true"),
+            (ConnectionKind::Db2, "db2://a@h:50443/SAMPLE?security=encrypted&tls=true&ca_cert=%2Fca.pem"),
+            (ConnectionKind::Firebird, "firebird://A@h:3050/employee?wire_crypt=required&charset=UTF8"),
+            (ConnectionKind::Trino, "trino://a@h:8443/hive?ca_cert=%2Fca.pem&secure=true"),
+            (ConnectionKind::Cassandra, "cassandra://a@h1:9042,h2:9042/shop?tls=true&consistency=one&datacenter=dc1"),
+            (ConnectionKind::Elasticsearch, "elasticsearch://a@h:9200?tls_verify=false&secure=true"),
+            (ConnectionKind::Elasticsearch, "elasticsearch://h:9200?tls_verify=false&secure=true&api_key="),
+            (ConnectionKind::Elasticsearch, "opensearch://a@h:9200?tls_verify=false&secure=true"),
+            (ConnectionKind::Kafka, "kafka://a@b1:9092,b2:9093?tls=true&sasl=SCRAM-SHA-512"),
+            (ConnectionKind::Nats, "nats://a@h:4222?tls=true&auth=password&servers=h2:4222"),
+            (ConnectionKind::Nats, "nats://h:4222?tls=true&auth=token"),
+            (ConnectionKind::Nats, "nats://h:4222?tls=true&auth=nkey"),
+        ];
+        for (kind, uri) in cases {
+            let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+            let original = SavedConnectionRecord {
+                id: id.to_string(),
+                name: "Saved".into(),
+                uri: uri.into(),
+                db_type: kind.driver_id().into(),
+                color_hex: "#34C759".into(),
+                save_password: true,
+                save_proxy_password: false,
+                network_settings_json: "{}".into(),
+                is_pinned: false,
+                last_connected: None,
+                created_at: 1.0,
+                updated_at: 1.0,
+                connection_type: String::new(),
+                overrides_json: String::new(),
+            };
+            let mut form = ConnectionFormState::from_saved(&SavedConnection::from_record(&original));
+            form.name = "Renamed".into();
+            let record = form.to_record_saving(2.0, Some(&original), true).unwrap_or_else(|error| panic!("{uri}: {error}"));
+            assert!(record.save_password, "{uri} was saved as {}", record.uri);
+        }
+    }
+
     #[test]
     fn editing_postgres_scheme_alias_reuses_saved_password() {
         let saved = SavedConnection {

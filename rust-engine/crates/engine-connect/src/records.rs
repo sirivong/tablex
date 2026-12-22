@@ -1060,7 +1060,17 @@ pub fn persisted_uris_match(kind: ConnectionKind, left: &str, right: &str) -> bo
             return Some(parsed.to_string());
         }
         if kind != ConnectionKind::Postgres {
-            return Some(uri);
+            // The same options in another order lead to the same server (the form does not write them in the order New Connection
+            // does). As text: several hosts are more than the url crate reads. A name given twice keeps its order.
+            let (address, query) = uri.split_once('?').unwrap_or((&uri, ""));
+            let mut options: Vec<&str> = query.split('&').filter(|option| !option.is_empty()).collect();
+            options.sort_by_key(|option| option.split('=').next());
+            // Two names of one driver's scheme.
+            let address = match address.strip_prefix("opensearch://") {
+                Some(rest) if kind == ConnectionKind::Elasticsearch => format!("elasticsearch://{rest}"),
+                _ => address.to_owned(),
+            };
+            return Some(format!("{address}?{}", options.join("&")));
         }
         let mut parsed = url::Url::parse(&uri).ok()?;
         if parsed.scheme() == "postgres" {
@@ -2378,6 +2388,21 @@ mod tests {
             "postgres://alice@localhost/app",
             "postgresql://alice@localhost/app",
         ));
+    }
+
+    #[test]
+    fn the_order_of_the_options_does_not_break_saved_password_reuse() {
+        let same = |kind, left, right| persisted_uris_match(kind, left, right);
+        let search = ConnectionKind::Elasticsearch;
+        assert!(same(search, "elasticsearch://h:9200?tls_verify=false&secure=true&api_key=", "elasticsearch://h:9200?api_key=&tls_verify=false&secure=true"));
+        assert!(same(search, "opensearch://a@h:9200?secure=true", "elasticsearch://a@h:9200?secure=true"));
+        assert!(same(ConnectionKind::Kafka, "kafka://a@b1:9092,b2:9093?tls=true&sasl=PLAIN", "kafka://a@b1:9092,b2:9093?sasl=PLAIN&tls=true"));
+        assert!(same(ConnectionKind::Mysql, "mysql://a@h:3306/shop", "mysql://a@h:3306/shop"));
+        // Another server, user or option is another connection.
+        assert!(!same(search, "elasticsearch://h:9200?secure=true&api_key=", "elasticsearch://other:9200?api_key=&secure=true"));
+        assert!(!same(search, "elasticsearch://h:9200?secure=true&api_key=", "elasticsearch://h:9200?secure=false&api_key="));
+        assert!(!same(ConnectionKind::Kafka, "kafka://a@b1:9092?tls=true", "kafka://b@b1:9092?tls=true"));
+        assert!(!same(ConnectionKind::Nats, "nats://a@h:4222?servers=x&servers=y", "nats://a@h:4222?servers=y&servers=x"));
     }
 
     #[test]
