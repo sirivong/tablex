@@ -509,7 +509,12 @@ fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page
 
 fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
     let kept = (options.offset > 0).then(|| used_again(&mut cluster.kept, consume)).flatten();
-    let topic = led_topic(cluster, &consume.topic, |partition| consume.partition.is_none_or(|one| one == partition), control)?;
+    // A later page waits for the partitions of its ranges: one that was left out before does not hold it up.
+    let asked = |partition| match &kept {
+        Some(kept) => kept.ranges.iter().any(|range| range.partition == partition),
+        None => consume.partition.is_none_or(|one| one == partition),
+    };
+    let topic = led_topic(cluster, &consume.topic, asked, control)?;
     if let Some(partition) = consume.partition {
         if !topic.partitions.iter().any(|candidate| candidate.index == partition) {
             return Err(bad(format!("topic `{}` has no partition {partition} (it has {})", topic.name, topic.partitions.len())));
@@ -1075,6 +1080,18 @@ mod tests {
         let fake = half_led();
         command(&fake, "CONSUME t PARTITION 0").unwrap();
         assert_eq!(fake.count(ApiKey::Metadata), 1, "partition 1 was not asked for");
+        // Nor is it waited for by the pages after the first, which left it out.
+        let fake = half_led();
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        let mut page = |offset| {
+            let options = Options { offset, limit: 1, show_internal: false };
+            run(&mut cluster, engine_driver_kit::kafka::parse("CONSUME t").unwrap(), &options, &control).unwrap();
+            fake.count(ApiKey::Metadata)
+        };
+        let first = page(0);
+        assert_eq!(page(1), first + 1);
         let fake = half_led();
         let started = std::time::Instant::now();
         let error = command(&fake, "CONSUME t PARTITION 1").err().unwrap();
