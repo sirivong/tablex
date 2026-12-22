@@ -75,11 +75,11 @@ uuid = { version = "0.8", features = ["v4"] }
 dirs = "5"
 gpui = { version = "=0.3.0", optional = true }
 gpui_platform = { version = "=0.3.0", optional = true, features = ["font-kit"] }
-gpui-component = { version = "=1.0.0", optional = true }
+gpui-component = { version = "=1.1.0", optional = true }
 # SelectableText: plain text the window-level text selection can select (not re-exported by gpui-component).
-gpui-base = { version = "=1.0.0", optional = true }
+gpui-base = { version = "=1.1.0", optional = true }
 # The shared Lucide icon names, and `icon_assets!` to embed only the icons the app picks (not re-exported by gpui-component).
-gpui-kit-assets = { version = "=1.0.0", optional = true }
+gpui-kit-assets = { version = "=1.1.0", optional = true }
 # The app's own translations (`locales/`), by the crate gpui-component uses for its strings (shared locale and
 # an `extend!` of its keys). `sys-locale` reads the macOS preferred language (already in the tree through gpui).
 rust-i18n = { version = "4.2.2", optional = true }

@@ -957,15 +957,13 @@ fn the_connection_types_page_sets_ask_before_agent_changes_and_never_is_not_offe
     click(visual, "connection-type-changes-select".into());
     visual.simulate_keystrokes("down down down down enter");
     settle(visual);
-    assert_ne!(stored(&draft_of(&app, visual), PRODUCTION).as_deref(), Some("never"), "Never is disabled for Production");
-    // (A row that cannot be confirmed leaves the dropdown open: close it.)
-    visual.simulate_keystrokes("escape");
-    settle(visual);
+    // The keys pass over the disabled Never, to Default at the top again.
+    assert_eq!(shown(&app, visual), Some(None), "Never is disabled for Production");
     click(visual, "connection-type-changes-select".into());
-    visual.simulate_keystrokes("down enter");
+    visual.simulate_keystrokes("down down down enter");
     settle(visual);
     let production = stored(&draft_of(&app, visual), PRODUCTION);
-    assert!(production.is_some() && production.as_deref() != Some("never"), "{production:?}");
+    assert_eq!(production.as_deref(), Some("dangerous"));
     // Another type and back: the select reopens on the saved choice.
     click(visual, format!("connection-type-row-{DEVELOPMENT}"));
     assert_eq!(shown(&app, visual), Some(Some(engine_connect::profile::ApprovalLevel::SchemaAndDangerous)));
@@ -1043,12 +1041,11 @@ fn the_overrides_tab_sets_ask_before_agent_changes_and_the_production_databases_
     click(visual, "override-control-agent.changes".into());
     visual.simulate_keystrokes("down down down down enter");
     settle(visual);
-    assert_ne!(
+    assert_eq!(
         visual.update(|_, cx| inputs.changes_select_value(cx)),
-        Some(Some(engine_connect::profile::ApprovalLevel::Never)),
-        "Never cannot be chosen on a Production connection"
+        Some(None),
+        "Never cannot be chosen on a Production connection: the keys pass over it, to Default again"
     );
-    visual.simulate_keystrokes("escape");
     settle(visual);
 
     // Save: the record carries both, and reopening shows them.

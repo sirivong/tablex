@@ -868,3 +868,36 @@ fn through_the_real_socket_a_click_on_approve_answers_the_client_with_the_apps_p
     assert_eq!(approval_ids(&app, visual), (None, vec![]));
     app.update(visual, |this, _| this.app_channel.stop());
 }
+
+/// A question opens with Cancel focused, and Enter confirms it all the same: once, with the key's
+/// release coming after the dialog is gone.
+#[gpui::test]
+fn enter_confirms_a_question_whose_cancel_button_has_the_focus(cx: &mut TestAppContext) {
+    use gpui_component::WindowExt as _;
+    use std::{cell::Cell, rc::Rc};
+    let (_, visual) = sidebar_test_app(cx);
+    settle(visual);
+    let (confirmed, cancelled) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (ok, cancel) = (confirmed.clone(), cancelled.clone());
+    visual.update(|window, cx| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (ok, cancel) = (ok.clone(), cancel.clone());
+            dialog
+                .title("Drop it?")
+                .confirm()
+                .on_ok(move |_, _, _| {
+                    ok.set(ok.get() + 1);
+                    true
+                })
+                .on_cancel(move |_, _, _| {
+                    cancel.set(cancel.get() + 1);
+                    true
+                })
+        })
+    });
+    settle(visual);
+    press(visual, "enter");
+    settle(visual);
+    assert_eq!((confirmed.get(), cancelled.get()), (1, 0));
+    assert!(!visual.update(|window, cx| window.has_active_dialog(cx)), "the question is closed");
+}

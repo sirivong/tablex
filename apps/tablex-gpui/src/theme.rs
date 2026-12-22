@@ -158,6 +158,20 @@ pub fn resolve(choice: ThemeChoice, system: WindowAppearance) -> ThemeMode {
 pub fn init(cx: &mut App) {
     apply(ThemeMode::Dark, cx);
     register_sql_language();
+    bind_dialog_enter(cx);
+}
+
+/// Enter in a dialog is the dialog's confirm action, whichever of its buttons has the focus.
+///
+/// Since 1.1.0 the kit gives Enter to the focused button instead, and a question opens with Cancel
+/// focused: Enter would close it without doing what it asks. Bound after the kit's own keys, so it
+/// wins over the kit's binding of the same context; an input that takes Enter itself still does.
+fn bind_dialog_enter(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new(
+        "enter",
+        gpui_component::dialog::Confirm { secondary: false },
+        Some("DialogContent"),
+    )]);
 }
 
 /// Makes `mode` the tablex palette and re-derives the component theme from
