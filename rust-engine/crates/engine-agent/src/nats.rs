@@ -318,7 +318,9 @@ pub(crate) fn write_plan(request: &NatsWriteRequest) -> Result<WritePlan, AgentE
         }
         "kv_put" => {
             let key = subject_of(text(&request.key, "key", kind)?, false, "key")?;
-            let mut payload = json!({"key": key, "data": request.data.clone().unwrap_or_default()});
+            // With no value the key would be overwritten by an empty one: that is asked for in so many words.
+            let data = request.data.clone().ok_or_else(|| invalid("`data` is required for kind `kv_put` (an empty text writes an empty value)"))?;
+            let mut payload = json!({"key": key, "data": data});
             if let Some(revision) = counted(request.revision, "revision")? {
                 payload["revision"] = json!(revision);
             }
@@ -462,11 +464,14 @@ mod tests {
             NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), seq: Some(4), ..write("kv_put") },
             NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), revision: Some(0), ..write("kv_put") },
             NatsWriteRequest { name: Some("orders".into()), subject: Some("orders.x".into()), ..write("publish") },
+            NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), ..write("kv_put") },
         ] {
             assert!(write_plan(&request).is_err(), "{request:?}");
         }
         let put = NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), data: Some("x".into()), revision: Some(7), ..write("kv_put") };
         assert_eq!(write_plan(&put).unwrap().payload, json!({"key": "a", "data": "x", "revision": 7}));
+        let empty = NatsWriteRequest { data: Some(String::new()), ..put };
+        assert_eq!(write_plan(&empty).unwrap().payload["data"], "");
         let object = NatsWriteRequest { name: Some("files".into()), item: Some("a\nDELETE nothing".into()), dangerous: Some(true), ..write("object_delete") };
         assert!(!write_plan(&object).unwrap().dangerous.unwrap().contains('\n'));
     }

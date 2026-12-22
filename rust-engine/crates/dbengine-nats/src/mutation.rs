@@ -24,8 +24,9 @@
 //! A payload holds only the parameters of its kind, each with a value of its own type: anything else
 //! is refused, never skipped, so a misspelt or half-given parameter cannot widen a change (a purge
 //! with `keep` as text would be a purge of everything). `seq`, `keep` and `revision` are whole
-//! numbers from 1; `seq` and `keep` do not go together. A configuration cannot make the server send
-//! messages to its own APIs (`republish.dest`, `deliver_subject`).
+//! numbers from 1; `seq` and `keep` do not go together, and `kv_put` needs `data` or `data_base64`
+//! (an empty text is an empty value). A configuration cannot make the server send messages to its own
+//! APIs (`deliver_subject`, `republish.dest`, whose first token is a fixed one).
 //!
 //! The result is the rows affected: messages purged, one for anything else, none for a JetStream
 //! publish the stream already had (`Nats-Msg-Id`). A change that got no answer is `operation.timeout`,
@@ -110,7 +111,8 @@ fn parameters(kind: &str) -> &'static [&'static str] {
 /// Every parameter given is one of the change's and holds a value of its type (see the table at the top).
 fn checked(kind: &str, payload: &Value) -> Result<(), BackendError> {
     let given = match payload {
-        Value::Null => return Ok(()),
+        Value::Null if kind != "kv_put" => return Ok(()),
+        Value::Null => return Err(bad("kv_put needs `key` and `data`")),
         Value::Object(given) => given,
         _ => return Err(bad("the payload is an object")),
     };
@@ -129,6 +131,10 @@ fn checked(kind: &str, payload: &Value) -> Result<(), BackendError> {
         if !valid {
             return Err(bad(format!("`{name}` must be {wanted}")));
         }
+    }
+    // A put with no value would write an empty one over the key: that is asked for in so many words.
+    if kind == "kv_put" && !given.contains_key("data") && !given.contains_key("data_base64") {
+        return Err(bad("kv_put needs `data` or `data_base64` (an empty text writes an empty value)"));
     }
     if given.contains_key("data") && given.contains_key("data_base64") {
         return Err(bad("`data` and `data_base64` do not go together"));
@@ -499,6 +505,9 @@ mod tests {
             ("kv_put", json!({"key": "a", "data_base64": 5})),
             ("kv_put", json!({"key": "a", "data": "x", "data_base64": "eA=="})),
             ("kv_put", json!({"key": "a", "data": null})),
+            ("kv_put", json!({"key": "a"})),
+            ("kv_put", json!({"key": "a", "revision": 3})),
+            ("kv_put", Value::Null),
             ("kv_delete", json!({"key": "a", "revision": 5})),
             ("kv_purge", json!({"keys": "a"})),
             ("kv_delete_bucket", json!({"key": "a"})),
@@ -515,6 +524,7 @@ mod tests {
             ("stream_delete", Value::Null),
             ("stream_purge", json!({"subject": "a.>", "keep": 1})),
             ("kv_put", json!({"key": "a", "data": {"n": 1}, "revision": 7})),
+            ("kv_put", json!({"key": "a", "data": ""})),
             ("publish", json!({"subject": "a", "data": "", "jetstream": false, "headers": {}})),
             ("object_put", json!({"name": "a", "source": "/x", "description": ""})),
         ] {
