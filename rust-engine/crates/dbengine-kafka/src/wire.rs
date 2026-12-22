@@ -208,14 +208,13 @@ impl Conn {
         let Stream::Tls(stream) = &mut self.stream else { return Ok(()) };
         let deadline = Instant::now() + control.timeout;
         while stream.conn.is_handshaking() {
+            control.check()?;
+            if Instant::now() >= deadline {
+                return Err(BackendError::with_code("connect.tls", "the TLS handshake timed out").retryable());
+            }
             match stream.conn.complete_io(&mut stream.sock) {
                 Ok(_) => {}
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    control.check()?;
-                    if Instant::now() >= deadline {
-                        return Err(BackendError::with_code("connect.tls", "the TLS handshake timed out").retryable());
-                    }
-                }
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(error) => {
                     let text = error.to_string();
                     return Err(BackendError::with_code("connect.tls", format!("the TLS handshake failed: {text}")));
@@ -236,22 +235,22 @@ impl Conn {
     fn read_exact(&mut self, buf: &mut [u8], deadline: Instant, control: &Control<'_>) -> Result<(), BackendError> {
         let mut filled = 0;
         while filled < buf.len() {
+            // Looked at on every turn: a peer that keeps sending a little never lets a read time out.
+            if (control.cancelled)() {
+                self.broken = true;
+                return Err(cancelled());
+            }
+            if Instant::now() >= deadline {
+                self.broken = true;
+                return Err(BackendError::with_code("query.timeout", "the broker did not answer in time").retryable());
+            }
             match self.stream.read(&mut buf[filled..]) {
                 Ok(0) => {
                     self.broken = true;
                     return Err(BackendError::with_code("connect.io", "the broker closed the connection").retryable());
                 }
                 Ok(count) => filled += count,
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    if (control.cancelled)() {
-                        self.broken = true;
-                        return Err(cancelled());
-                    }
-                    if Instant::now() >= deadline {
-                        self.broken = true;
-                        return Err(BackendError::with_code("query.timeout", "the broker did not answer in time").retryable());
-                    }
-                }
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(error) => {
                     self.broken = true;
                     return Err(io_failed("cannot read from the broker", &error));
@@ -474,6 +473,31 @@ mod tests {
         // One entry, then a tagged field that claims 4 GiB.
         let error = open_with(&[0, 0, 2, 0, 18, 0, 0, 0, 3, 1, 0, 0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap_err();
         assert_eq!(error.code.as_deref(), Some("connect.protocol"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_reply_that_trickles_in_is_ended_by_the_deadline_and_by_a_cancel() {
+        use crate::fake::{api_versions, serve, Answer};
+        use kafka_protocol::messages::{ApiKey, MetadataRequest};
+        let fake = serve(|seen, _| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            _ => Answer::Trickle,
+        });
+        let config = Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let ask = |control: &Control<'_>| {
+            let never = || false;
+            let mut conn = Conn::open(&config, None, "127.0.0.1", fake.port, &Control { cancelled: &never, timeout: Duration::from_secs(5) }).unwrap();
+            conn.call(&MetadataRequest::default(), 9, control).unwrap_err()
+        };
+        let never = || false;
+        let started = Instant::now();
+        let error = ask(&Control { cancelled: &never, timeout: Duration::from_millis(300) });
+        assert_eq!(error.code.as_deref(), Some("query.timeout"), "{}", error.message);
+        let later = Instant::now() + Duration::from_millis(300);
+        let cancel = move || Instant::now() >= later;
+        let error = ask(&Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
+        assert_eq!(error.code.as_deref(), Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
