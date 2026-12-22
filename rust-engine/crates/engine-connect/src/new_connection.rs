@@ -117,20 +117,38 @@ fn check_database_file_outside(path: &str, owned: &[std::path::PathBuf]) -> Resu
     Ok(canonical)
 }
 
-/// The port a driver dials when the URI writes none.
-fn scheme_port(scheme: &str) -> u16 {
+/// The port the driver dials when `uri` writes none: the scheme's own, or the TLS one when the URI
+/// asks for TLS (ClickHouse, Trino; `http` and `https` are those of any URL), and a Sentinel's for
+/// a Redis Sentinel address.
+pub fn default_port(uri: &str) -> u16 {
+    let lower = uri.to_ascii_lowercase();
+    let scheme = lower.split_once("://").map_or("", |(scheme, _)| scheme);
+    // The last of `secure` / `ssl` wins, as the drivers read them.
+    let tls = lower
+        .split_once('?')
+        .and_then(|(_, query)| {
+            url::form_urlencoded::parse(query.split('#').next().unwrap_or_default().as_bytes())
+                .filter(|(key, _)| key == "secure" || key == "ssl")
+                .last()
+                .map(|(_, value)| matches!(value.as_ref(), "true" | "1" | "yes" | "on"))
+        })
+        .unwrap_or(false);
     match scheme {
         "postgresql" | "postgres" => 5432,
         "mysql" | "mariadb" => 3306,
         "mongodb" | "mongodb+srv" => 27017,
+        "redis" | "rediss" if records::redis_mode_of_uri(uri) == Some("sentinel") => 26379,
         "redis" | "rediss" => 6379,
-        "clickhouse" | "http" => 8123,
-        "https" => 8443,
+        "clickhouse" if tls => 8443,
+        "clickhouse" => 8123,
+        "trino" if tls => 443,
+        "trino" => 8080,
+        "http" => 80,
+        "https" => 443,
         "sqlserver" | "mssql" => 1433,
         "oracle" => 1521,
         "db2" => 50000,
         "firebird" => 3050,
-        "trino" => 8080,
         "cassandra" => 9042,
         "elasticsearch" | "opensearch" => 9200,
         "kafka" => 9092,
@@ -161,8 +179,7 @@ pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     if matches!(scheme.as_str(), "sqlite" | "duckdb") {
         return Vec::new();
     }
-    let sentinel = records::redis_mode_of_uri(uri) == Some("sentinel");
-    let port = if sentinel { 26379 } else { scheme_port(&scheme) };
+    let port = default_port(uri);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
     let mut entries: Vec<String> = hosts.split(',').map(str::to_owned).collect();
@@ -214,7 +231,7 @@ pub fn address_key(uri: &str) -> String {
         }
     }
     // A list of contact points (`a:9042,b`) is no URL: its hosts, in the order given, each with its port.
-    let default_port = if lower.starts_with("kafka://") { "9092" } else { "9042" };
+    let unwritten = default_port(uri).to_string();
     if let Some(rest) = lower.strip_prefix("cassandra://").or_else(|| lower.strip_prefix("kafka://")) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
@@ -224,7 +241,7 @@ pub fn address_key(uri: &str) -> String {
                 let named = entry.trim_end_matches('.');
                 let (host, port) = match named.rsplit_once(':') {
                     Some((host, port)) if !host.ends_with(':') && port.bytes().all(|byte| byte.is_ascii_digit()) => (host, port),
-                    _ => (named, default_port),
+                    _ => (named, unwritten.as_str()),
                 };
                 let host = if is_local_host(host.trim_end_matches('.')) { "localhost" } else { host.trim_end_matches('.') };
                 format!("{host}:{port}")
@@ -239,12 +256,7 @@ pub fn address_key(uri: &str) -> String {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let host = host.trim_end_matches('.').to_owned();
     let host = if is_local_host(&host) { "localhost".to_owned() } else { host };
-    // Trino's own default is 8080, and 443 with TLS.
-    let trino_tls = url.query_pairs().any(|(key, value)| matches!(key.as_ref(), "secure" | "ssl") && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"));
-    let port = url.port().unwrap_or(match url.scheme() {
-        "trino" if trino_tls => 443,
-        scheme => scheme_port(scheme),
-    });
+    let port = url.port().unwrap_or_else(|| default_port(uri));
     format!("{host}:{port}")
 }
 
@@ -952,6 +964,27 @@ mod tests {
 #[cfg(test)]
 mod server_tests {
     use super::*;
+
+    #[test]
+    fn the_port_nobody_wrote_follows_the_scheme_and_its_tls_options() {
+        for (uri, port) in [
+            ("clickhouse://h.example.com", 8123),
+            ("clickhouse://h.example.com?secure=true", 8443),
+            ("clickhouse://h.example.com?ssl=true&secure=false", 8123),
+            ("http://h.example.com", 80),
+            ("https://h.example.com", 443),
+            ("trino://h.example.com", 8080),
+            ("trino://u@h.example.com/tpch?SSL=1", 443),
+            ("elasticsearch://h.example.com?secure=true", 9200),
+            ("redis://h.example.com?mode=sentinel&master=m", 26379),
+        ] {
+            assert_eq!(default_port(uri), port, "{uri}");
+            assert_eq!(servers_of(uri), [("h.example.com".to_owned(), port)], "{uri}");
+            if !uri.starts_with("redis") {
+                assert_eq!(address_key(uri), format!("h.example.com:{port}"), "{uri}");
+            }
+        }
+    }
 
     fn servers(uri: &str) -> Vec<String> {
         servers_of(uri).into_iter().map(|(host, port)| format!("{host} {port}")).collect()
