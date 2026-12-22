@@ -264,3 +264,18 @@ fn nats_names_of_streams_buckets_and_stores_are_searched() {
     assert_eq!(groups, ["streams", "kv", "objects"]);
     assert_eq!(rig.found(json!({"keyword": "streams", "schema": "kv"}))["total_matches"], 1);
 }
+
+#[test]
+fn kafka_topics_are_matched_by_name_and_never_described() {
+    let rig = rig_with(ConnectionKind::Kafka, AgentAccess::SchemaOnly, |session| {
+        session.info.supports_schemas = true;
+        session.schemas = vec!["topics".into()];
+    });
+    *rig.session.tables.lock().unwrap() = vec![table(Some("topics"), "orders.created", &[])];
+    // Describing it would fail: a topic is only listed.
+    rig.session.unreadable.lock().unwrap().push("orders.created".into());
+    let result = rig.found(json!({"keyword": "orders."}));
+    assert_eq!(names(&result), ["orders.created"]);
+    assert_eq!((result["tables_searched"].as_u64(), result["complete"].as_bool()), (Some(1), Some(true)));
+    assert!(notes(&result).contains("no declared columns"), "{result}");
+}
