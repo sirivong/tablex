@@ -264,6 +264,7 @@ pub(crate) async fn poll(connection: &NatsConn, request: &QueryRequest) -> Resul
         added |= start(connection, state, subject, queue.as_deref()).await?;
     }
     if added {
+        // With no answer the subscriptions stand: every later poll looks for a refusal again.
         connection.violations.round_trip(&connection.client).await;
     }
     let refused = state

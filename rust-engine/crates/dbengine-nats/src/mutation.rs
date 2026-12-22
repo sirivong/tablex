@@ -448,9 +448,10 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
     sent.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
     client.flush().await.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
     // Core NATS answers a publish with nothing but a refusal: wait for what the server has to say about it.
-    connection.violations.round_trip(client).await;
+    let answered = connection.violations.round_trip(client).await;
     match connection.violations.published(mark, |refused| refused == subject || Some(refused) == reply) {
         Some(refused) => Err(denied("mutation", "publish to", &refused)),
+        None if !answered => Err(may_have_been_applied(format!("`{subject}` was sent, but the server did not answer"))),
         None => Ok(1),
     }
 }

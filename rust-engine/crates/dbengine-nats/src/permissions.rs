@@ -16,8 +16,8 @@ use tokio::sync::watch;
 const KEPT: usize = 256;
 /// How long the event of a violation may take to be handed over after the reply that followed it.
 const GRACE: Duration = Duration::from_millis(20);
-/// How long [`Violations::round_trip`] waits for the server.
-const ROUND_TRIP: Duration = Duration::from_secs(2);
+/// How long [`Violations::round_trip`] waits for the server: no answer fails a change, so it is as long as an API call's.
+const ROUND_TRIP: Duration = crate::js::API_TIMEOUT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Violation {
@@ -118,11 +118,12 @@ impl Violations {
         })
     }
 
-    async fn wait_published(&self, mark: u64, matches: &impl Fn(&str) -> bool) -> String {
+    /// Returns what `find` finds in the log, as soon as it does.
+    async fn wait_for<T>(&self, find: impl Fn(&Log) -> Option<T>) -> T {
         let mut log = self.log.subscribe();
         loop {
-            if let Some(subject) = Self::find_publish(&log.borrow_and_update(), mark, matches) {
-                return subject;
+            if let Some(found) = find(&log.borrow_and_update()) {
+                return found;
             }
             if log.changed().await.is_err() {
                 return std::future::pending().await;
@@ -142,27 +143,40 @@ impl Violations {
         tokio::select! {
             biased;
             outcome = future => outcome.map_err(|error| self.published(mark, &matches).map_or(error, |subject| refused(&subject))),
-            subject = self.wait_published(mark, &matches) => Err(refused(&subject)),
+            subject = self.wait_for(|log| Self::find_publish(log, mark, &matches)) => Err(refused(&subject)),
         }
     }
 
-    /// Waits until the violations of everything sent before this call are known: the server answers in order, so its answer to one
-    /// more message comes after them. That message goes to a new inbox the client subscribes to for it, so it comes back at once
-    /// whoever else listens; an account that may not publish it is told so, which is an answer too.
-    pub(crate) async fn round_trip(&self, client: &Client) {
+    /// Waits until the violations of everything sent before this call are known: the server answers in order, so its answer to what
+    /// is sent after comes after them. That is a new inbox the client subscribes to and then publishes to: the message comes back, or
+    /// the account is told it may not publish it or may not subscribe to it, and each is an answer. `false`: none came, so nothing is
+    /// known of what was sent before (a half-open connection, a link slower than the wait).
+    pub(crate) async fn round_trip(&self, client: &Client) -> bool {
         let probe = client.new_inbox();
         let mark = self.mark();
-        let Ok(mut echo) = client.subscribe(probe.clone()).await else { return };
+        let Ok(mut echo) = client.subscribe(probe.clone()).await else { return false };
         if client.publish(probe.clone(), Default::default()).await.is_err() {
-            return;
+            return false;
         }
-        let is_probe = |subject: &str| subject == probe;
+        let refused = |log: &Log| Self::find_refusal(log, mark, &probe);
         tokio::select! {
-            _ = tokio::time::timeout(ROUND_TRIP, echo.next()) => {
-                let _ = tokio::time::timeout(GRACE, self.wait_published(mark, &is_probe)).await;
-            }
-            _ = self.wait_published(mark, &is_probe) => {}
+            echoed = tokio::time::timeout(ROUND_TRIP, echo.next()) => match echoed {
+                Ok(Some(_)) => {
+                    // The violations before it are on their way to the log.
+                    tokio::time::sleep(GRACE).await;
+                    true
+                }
+                _ => refused(&self.log.borrow()).is_some(),
+            },
+            () = self.wait_for(refused) => true,
         }
+    }
+
+    /// A violation since `mark` of publishing or subscribing to `subject`.
+    fn find_refusal(log: &Log, mark: u64, subject: &str) -> Option<()> {
+        log.entries.iter().filter(|(number, _)| *number > mark).find_map(|(_, violation)| match violation {
+            Violation::Publish(refused) | Violation::Subscribe { subject: refused, .. } => (refused == subject).then_some(()),
+        })
     }
 }
 
@@ -191,6 +205,16 @@ mod tests {
         assert_eq!(violations.published(before, |subject| names(subject, "orders")), None, "another operation's");
         assert!(violations.published(before, |subject| subject == "$JS.API.STREAM.LIST").is_some());
         assert_eq!(violations.published(violations.mark(), |_| true), None, "an earlier one");
+    }
+
+    #[test]
+    fn a_refused_subscription_of_the_probe_is_an_answer_too() {
+        let violations = Violations::default();
+        let mark = violations.mark();
+        violations.note(&Event::ServerError(ServerError::Other(r#"Permissions Violation for Subscription to "_INBOX.probe""#.into())));
+        assert!(Violations::find_refusal(&violations.log.borrow(), mark, "_INBOX.probe").is_some());
+        assert!(Violations::find_refusal(&violations.log.borrow(), mark, "_INBOX.other").is_none());
+        assert!(Violations::find_refusal(&violations.log.borrow(), violations.mark(), "_INBOX.probe").is_none());
     }
 
     #[test]
