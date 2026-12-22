@@ -594,6 +594,9 @@ pub enum SourceStatus {
     /// The chat's scope names no database or schema to list the tables of.
     Choose,
     Loading,
+    /// The connection is not up (with why the last attempt failed): the list offers to connect,
+    /// and never does by itself.
+    Connect(Option<SharedString>),
     Error(SharedString),
 }
 
@@ -629,8 +632,37 @@ impl AppRoot {
         self.assistant_mention_refresh(true, cx);
     }
 
+    /// The list's "Connect to list tables": connects, and reads the first level.
+    pub(in crate::app) fn assistant_mention_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self
+            .assistant
+            .dock
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.read(cx).mention_scope(cx))
+        else {
+            return;
+        };
+        self.assistant.mention_loads = super::super::completion::MAX_OBJECT_LOADS;
+        let root = NavigatorNodeId::Connection {
+            connection: scope.connection_id.clone(),
+        };
+        // What the last attempt left is asked for again.
+        if matches!(self.navigator.load_state(&root), Some(NodeLoadState::Failed(_))) {
+            self.navigator.reset_node(&root);
+        }
+        match self.navigator.begin_background_load(&root) {
+            Some(request) => {
+                self.assistant.mention_loads -= 1;
+                self.ensure_connected_then_load(request, cx);
+            }
+            None => self.ensure_connected(scope.connection_id, None, cx),
+        }
+        self.assistant_mention_refresh(true, cx);
+    }
+
     /// Hands the open list its tables. With `load`, what the chat's scope lacks is asked for
-    /// through the navigator's loads (connecting when needed, as opening the node would).
+    /// through the navigator's loads, over a connection that is up.
     pub(in crate::app) fn assistant_mention_refresh(
         &mut self,
         load: bool,
@@ -644,11 +676,14 @@ impl AppRoot {
         };
         self.assistant.mention_open = true;
         let connection = scope.connection_id.as_str();
-        let mut loading = false;
-        let mut error: Option<String> = match self.sessions.status(connection) {
-            ConnectionStatus::Failed(why) if !load => Some(why),
-            _ => None,
+        let (connected, connecting, failed) = match self.sessions.status(connection) {
+            ConnectionStatus::Connected => (true, false, None),
+            ConnectionStatus::Connecting => (false, true, None),
+            ConnectionStatus::Failed(why) => (false, false, Some(why)),
+            ConnectionStatus::Disconnected => (false, false, None),
         };
+        let mut loading = false;
+        let mut error: Option<String> = None;
         let loads = super::super::completion::table_loads(
             &self.navigator,
             connection,
@@ -657,12 +692,13 @@ impl AppRoot {
             self.mention_schemas(connection),
         );
         let mut requests = Vec::new();
+        let lacking = !loads.next.is_empty();
         for node in loads.next {
             match self.navigator.load_state(&node) {
                 Some(NodeLoadState::Loading) => loading = true,
                 Some(NodeLoadState::Failed(why)) => error = Some(why.clone()),
                 Some(NodeLoadState::Loaded) => {}
-                None if load => {
+                None if load && connected => {
                     if self.assistant.mention_loads == 0 {
                         continue;
                     }
@@ -672,6 +708,9 @@ impl AppRoot {
                         requests.push(request);
                     }
                 }
+                // A connect under way brings the level once it is up.
+                None if connecting => loading = true,
+                None if !connected => {}
                 None => {
                     error.get_or_insert_with(|| t!("assistant.mention_not_loaded").into_owned());
                 }
@@ -680,18 +719,23 @@ impl AppRoot {
         for request in requests {
             self.ensure_connected_then_load(request, cx);
         }
-        let status = match error {
-            Some(why) => SourceStatus::Error(
-                t!(
-                    "assistant.mention_error",
-                    why = clean(&crate::sessions::redact_secrets(&why), 200)
-                )
-                .into_owned()
-                .into(),
-            ),
-            None if loading => SourceStatus::Loading,
-            None if loads.choose => SourceStatus::Choose,
-            None => SourceStatus::Ready,
+        let worded = |why: String| -> SharedString {
+            t!(
+                "assistant.mention_error",
+                why = clean(&crate::sessions::redact_secrets(&why), 200)
+            )
+            .into_owned()
+            .into()
+        };
+        let status = if lacking && !connected && !connecting {
+            SourceStatus::Connect(failed.or(error).map(worded))
+        } else {
+            match error {
+                Some(why) => SourceStatus::Error(worded(why)),
+                None if loading => SourceStatus::Loading,
+                None if loads.choose => SourceStatus::Choose,
+                None => SourceStatus::Ready,
+            }
         };
         let found = self.assistant_mention_candidates(&scope);
         panel.update(cx, |panel, cx| panel.mention_source(found, status, cx));
@@ -1025,7 +1069,15 @@ impl AssistantPanel {
             let (list, _) = self.mention.list.as_ref()?;
             Some(list.read(cx).delegate().selected?.row)
         }) else {
-            self.dismiss_mention(cx);
+            // With nothing to choose, Enter takes the offer to connect if there is one.
+            if matches!(
+                self.mention.open.as_ref().map(|open| &open.status),
+                Some(SourceStatus::Connect(_))
+            ) {
+                self.mention_connect(cx);
+            } else {
+                self.dismiss_mention(cx);
+            }
             return;
         };
         let Some((token, at)) = self.mention.open.as_ref().and_then(|open| {
@@ -1039,6 +1091,18 @@ impl AssistantPanel {
         self.composer.update(cx, |composer, cx| {
             replace_query(composer, at, token, window, cx);
             composer.focus(window, cx);
+        });
+    }
+
+    fn mention_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.mention.open.as_mut() else {
+            return;
+        };
+        open.status = SourceStatus::Loading;
+        cx.notify();
+        let root = self.root.clone();
+        cx.defer(move |cx| {
+            let _ = root.update(cx, |root, cx| root.assistant_mention_connect(cx));
         });
     }
 
@@ -1061,6 +1125,9 @@ impl AssistantPanel {
                 t!("assistant.mention_choose").into_owned().into(),
                 theme::text_muted(),
             )),
+            SourceStatus::Connect(why) => why
+                .clone()
+                .map(|why| ("assistant-mention-error", why, theme::danger())),
             SourceStatus::Ready if shown == 0 => Some((
                 "assistant-mention-empty",
                 t!("assistant.mention_empty").into_owned().into(),
@@ -1099,6 +1166,20 @@ impl AssistantPanel {
                         .text_size(px(12.0))
                         .text_color(color)
                         .child(text),
+                )
+            })
+            .when(matches!(open.status, SourceStatus::Connect(_)), |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "assistant-mention-connect".into())
+                        .child(
+                            Button::new("assistant-mention-connect-button")
+                                .label(t!("assistant.mention_connect"))
+                                .small()
+                                .ghost()
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| this.mention_connect(cx))),
+                        ),
                 )
             });
         Some(

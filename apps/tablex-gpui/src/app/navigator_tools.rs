@@ -195,6 +195,7 @@ impl AppRoot {
             }
         }
         self.continue_tree_restore(connection, cx);
+        self.assistant_mention_loaded(true, cx);
     }
 
     /// Reopens the remembered nodes of a connected connection that have loaded by now (never

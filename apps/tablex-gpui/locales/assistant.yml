@@ -1060,3 +1060,7 @@ assistant:
     en: "Choose a database or schema to list its tables."
     vi: "Chọn database hoặc schema để liệt kê các bảng."
     zh-CN: "请选择数据库或 schema 以列出其中的表。"
+  mention_connect:
+    en: "Connect to list tables"
+    vi: "Kết nối để liệt kê các bảng"
+    zh-CN: "连接以列出表"

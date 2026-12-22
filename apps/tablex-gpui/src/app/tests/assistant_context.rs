@@ -83,7 +83,19 @@ fn mention_app(
     let (app, visual) = assistant_app(cx);
     let armed = arm(&app, visual, steps, Some("read"), true);
     open_dock(&app, visual);
+    connect(&app, visual);
     (app, visual, armed)
+}
+
+/// The app's own connection to the warehouse comes up, as after opening it in the sidebar.
+fn connect(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) {
+    app.update(visual, |this, cx| {
+        this.ensure_connected(WAREHOUSE.into(), None, cx)
+    });
+    wait_chat(visual, "the connection", |visual| {
+        app.read_with(visual, |this, _| this.sessions.is_connected(WAREHOUSE))
+    });
+    settle(visual);
 }
 
 #[gpui::test]
@@ -1044,4 +1056,47 @@ fn the_loads_of_one_at_sign_are_counted_and_stop_at_the_cap(cx: &mut TestAppCont
     };
     assert!(app.read_with(visual, |this, _| this.navigator.load_state(&database).is_none()));
     assert!(!shown(visual, "assistant-mention-loading"));
+}
+
+/// `@` never connects by itself: the list offers to, by click or by Enter.
+#[gpui::test]
+fn a_connection_that_is_not_up_is_offered_not_made(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = assistant_app(cx);
+    let armed = arm(&app, visual, vec![], Some("read"), true);
+    open_dock(&app, visual);
+    let untouched = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| {
+        app.read_with(visual, |this, _| {
+            !this.sessions.is_connected(WAREHOUSE)
+                && this.navigator.load_state(&warehouse_root()).is_none()
+        })
+    };
+    typed(visual, "@ord");
+    assert!(shown(visual, "assistant-mention-connect"));
+    assert!(!shown(visual, "assistant-mention-loading"));
+    for _ in 0..5 {
+        visual.cx.executor().advance_clock(Duration::from_millis(50));
+        settle(visual);
+    }
+    assert!(untouched(&app, visual), "nothing was connected or loaded");
+
+    click(visual, "assistant-mention-connect".into());
+    wait_rows(&app, visual, "orders");
+    assert!(composer_focused(&app, visual));
+    assert!(!shown(visual, "assistant-mention-connect"));
+    assert_eq!(composer_value(&app, visual), "@ord");
+
+    // By Enter, after the connection was dropped again.
+    keys(visual, "escape");
+    app.update(visual, |this, cx| {
+        this.release_connection(WAREHOUSE, true, cx);
+        this.sessions.disconnect(WAREHOUSE);
+        this.navigator.reset_node(&warehouse_root());
+    });
+    typed(visual, " @");
+    assert!(shown(visual, "assistant-mention-connect"));
+    assert!(untouched(&app, visual));
+    keys(visual, "enter");
+    wait_rows(&app, visual, "orders");
+    assert!(items_of(&app, visual).is_empty() && armed.provider.calls() == 0);
 }
