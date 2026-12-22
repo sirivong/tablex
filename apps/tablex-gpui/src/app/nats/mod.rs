@@ -152,7 +152,11 @@ impl AppRoot {
         self.nats_tabs.insert(tab_id, NatsTab::Browse(view.clone()));
         self.activate_tab_ui(tab_id, cx);
         let source = self.nats_source(connection);
-        view.update(cx, |view, cx| view.start(source, cx));
+        let server = self.nats_server(connection);
+        view.update(cx, |view, cx| {
+            view.on_server(server);
+            view.start(source, cx);
+        });
         cx.notify();
     }
 
@@ -215,12 +219,23 @@ impl AppRoot {
     }
 
     /// The connection is open again: its tabs read again.
+    /// Where the connection leads, as saved: its URI (no password in it) and whether a tunnel carries it.
+    fn nats_server(&self, connection: &str) -> String {
+        self.saved_connections.iter().find(|saved| saved.matches_id(connection)).map(|saved| format!("{} {}", saved.uri, saved.ssh_tunnel)).unwrap_or_default()
+    }
+
     pub(in crate::app) fn nats_connection_reopened(&mut self, connection: &str, cx: &mut Context<Self>) {
         for tab in self.nats_views_of(connection) {
             // Handed over: a view cannot ask the app while the app is being updated.
             let source = self.nats_source(connection);
             match tab {
-                NatsTab::Browse(view) => view.update(cx, |view, cx| view.connection_reopened(source, cx)),
+                NatsTab::Browse(view) => {
+                    let server = self.nats_server(connection);
+                    view.update(cx, |view, cx| {
+                        view.on_server(server);
+                        view.connection_reopened(source, cx);
+                    });
+                }
                 NatsTab::Subscribe(view) => {
                     for subscription in view.update(cx, |view, cx| view.connection_reopened(source, cx)) {
                         self.nats_queue_subscribe_later(view.clone(), subscription, cx);
@@ -519,6 +534,9 @@ impl AppRoot {
             }
             Action::SaveValue => {
                 let Some((key, revision, text)) = view.read(cx).value_edit(cx) else { return };
+                if view.read(cx).value_from_elsewhere() {
+                    return view.update(cx, |view, cx| view.say(t!("nats.value_from_elsewhere", key = key.as_str()).into_owned(), true, cx));
+                }
                 let payload = serde_json::json!({"key": key, "data": text, "revision": revision});
                 self.nats_gate_later(view.clone(), "kv_put", Some(name.clone()), payload, t!("nats.value_saved", key = key.as_str()).into_owned(), t!("nats.save_value").into_owned(), cx);
             }

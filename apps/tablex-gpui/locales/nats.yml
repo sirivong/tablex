@@ -764,6 +764,10 @@ nats:
     en: "Binary data, shown as Base64. It is not edited here."
     vi: "Dữ liệu nhị phân, hiển thị dạng Base64. Không sửa được ở đây."
     zh-CN: "二进制数据，以 Base64 显示。此处不可编辑。"
+  value_from_elsewhere:
+    en: "The connection now leads to another server than the one %{key} was read from: nothing was saved. Copy the text, pick the key again and save it there."
+    vi: "Kết nối nay trỏ tới máy chủ khác với máy chủ đã đọc %{key}: chưa lưu gì. Hãy chép đoạn chữ, chọn lại khoá rồi lưu ở đó."
+    zh-CN: "该连接现在指向的服务器与读取 %{key} 时的不同：未保存任何内容。请复制文本，重新选择该键后再保存。"
   whole_value_gone:
     en: "That message or key is not there any more (it was removed or written again): the value cannot be shown whole"
     vi: "Tin hoặc khoá đó không còn nữa (đã bị xoá hoặc ghi lại): không thể hiện toàn bộ giá trị"

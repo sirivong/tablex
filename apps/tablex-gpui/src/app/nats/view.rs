@@ -132,6 +132,9 @@ pub(in crate::app) struct NatsView {
     /// The connection dropped with a value typed: the detail keeps it, its row gone or not, until another row is picked, the pane
     /// changes or it is saved.
     held: bool,
+    /// The server the tab reads from (see [`Self::on_server`]), and the one a held value was read from.
+    server: String,
+    held_from: String,
     // The controls of the panes.
     start_select: Entity<SelectState<Vec<SharedString>>>,
     start: Start,
@@ -248,6 +251,8 @@ impl NatsView {
             editing: None,
             edited: false,
             held: false,
+            server: String::new(),
+            held_from: String::new(),
             start_select,
             start: Start::Newest,
             start_value,
@@ -703,6 +708,17 @@ impl NatsView {
         Some((key, revision, self.detail_input.read(cx).value().to_string()))
     }
 
+    /// Which server the connection leads to now: told when the tab opens and at each reconnect, before anything is read.
+    pub(in crate::app) fn on_server(&mut self, server: String) {
+        self.server = server;
+    }
+
+    /// Whether the value in the editor was read from another server than the one the connection leads to now: its revision says
+    /// nothing there, so writing it could overwrite a value nobody has seen.
+    pub(in crate::app) fn value_from_elsewhere(&self) -> bool {
+        self.held && self.held_from != self.server
+    }
+
     /// Asks the app to do what a button says. After this update: the app reads and updates the tab, which is being updated now.
     fn ask_app(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let (root, view) = (self.root.clone(), cx.entity());
@@ -827,7 +843,10 @@ impl NatsView {
         self.notice = None;
         self.config = None;
         // A value being typed is not thrown away by a dropped connection or a wake.
-        self.held |= self.edited;
+        if self.edited && !self.held {
+            self.held = true;
+            self.held_from = self.server.clone();
+        }
         if !self.held {
             self.select(None, cx);
         }

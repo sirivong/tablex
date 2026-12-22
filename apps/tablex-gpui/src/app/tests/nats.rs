@@ -962,6 +962,36 @@ fn a_value_being_typed_survives_a_dropped_connection_and_is_saved_at_the_revisio
 }
 
 #[gpui::test]
+fn a_value_typed_on_one_server_is_not_saved_on_another(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Bucket("cfg".into()));
+    rig.wait_rows(2);
+    rig.click("nats-cell-1-0");
+    rig.type_into("nats-detail-value", "light");
+    rig.disconnect();
+    // Another server, where the key happens to be at the same revision.
+    rig.app.update(rig.visual, |this, _| {
+        for saved in this.saved_connections.iter_mut().filter(|saved| saved.matches_id(NC)) {
+            saved.uri = "nats://other.example.com:4222".into();
+        }
+    });
+    let new = nats_server();
+    rig.reconnect(&new);
+    rig.wait_rows(2);
+    rig.click("nats-save-value");
+    settle(rig.visual);
+    assert!(new.lock().unwrap().changes.is_empty(), "nothing is written there");
+    assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("app.theme")));
+    let kept = rig.view().read_with(rig.visual, |view, cx| view.value_edit(cx));
+    assert_eq!(kept.map(|(_, _, text)| text).as_deref(), Some("light"), "the text can still be copied");
+    // The key read from this server can be edited and saved there.
+    rig.click("nats-cell-1-0");
+    rig.type_into("nats-detail-value", "dim");
+    rig.click("nats-save-value");
+    wait_until(rig.visual, "the value to be written", |_| !new.lock().unwrap().changes.is_empty());
+}
+
+#[gpui::test]
 fn a_question_left_open_over_a_disconnect_changes_nothing_when_it_is_answered(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
     rig.open(crate::app::nats::Target::Stream("orders".into()));
