@@ -5,7 +5,6 @@
 //! each message that matches, updated as messages arrive, so a repaint never scans the log.
 //!
 //! The log numbers the messages itself: a session's own `seq` starts at 1 again after a Retry or a reconnect, while the log stays.
-
 //!
 //! The NATS subscription tab keeps its messages in one too (with its own caps): see [`LogMessage`].
 
@@ -56,9 +55,13 @@ fn cost(message: &impl LogMessage) -> usize {
     OVERHEAD + message.size()
 }
 
-/// `text` contains `needle_lower` (already lowercase), ignoring the case of ASCII letters.
+/// `text` contains `needle_lower` (already lowercase), ignoring case. An ASCII needle is compared in place; one with other letters
+/// (Vietnamese) needs the text lowercased, which only a text that has such letters can match.
 pub(in crate::app) fn contains_ci(text: &[u8], needle_lower: &[u8]) -> bool {
-    needle_lower.is_empty() || text.windows(needle_lower.len()).any(|window| window.eq_ignore_ascii_case(needle_lower))
+    if needle_lower.is_ascii() {
+        return needle_lower.is_empty() || text.windows(needle_lower.len()).any(|window| window.eq_ignore_ascii_case(needle_lower));
+    }
+    !text.is_ascii() && String::from_utf8_lossy(text).to_lowercase().contains(&*String::from_utf8_lossy(needle_lower))
 }
 
 pub(in crate::app) struct MessageLog<M = PubMessage> {
@@ -225,6 +228,13 @@ mod tests {
         log.push_all(vec![message(9, "c", "x")], 4);
         log.push_all(vec![message(10, "c", "x")], 4);
         assert_eq!(log.dropped(), 2 + 2 + 4, "two more here and the driver's four");
+    }
+
+    #[test]
+    fn a_filter_ignores_the_case_of_vietnamese_letters_as_of_ascii_ones() {
+        assert!(contains_ci("Đơn hàng MỚI".as_bytes(), "đơn".as_bytes()));
+        assert!(contains_ci("Đơn hàng MỚI".as_bytes(), "mới".as_bytes()));
+        assert!(contains_ci("Đơn HÀNG".as_bytes(), b"ng") && !contains_ci(b"don", "đơn".as_bytes()));
     }
 
     #[test]

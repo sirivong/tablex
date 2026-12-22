@@ -36,7 +36,7 @@ fn local_time(ms: i64) -> String {
 /// like a grid cell.
 fn detail_text(payload: &[u8]) -> String {
     match std::str::from_utf8(payload) {
-        Ok(text) => crate::redis::json_pretty(text).unwrap_or_else(|| text.to_owned()),
+        Ok(text) => crate::value_view::json_pretty(text).unwrap_or_else(|| text.to_owned()),
         Err(_) => crate::redis::display_key(payload),
     }
 }
@@ -924,5 +924,15 @@ impl Render for PubSubView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod detail_tests {
+    #[test]
+    fn a_json_payload_is_laid_out_with_its_numbers_and_keys_as_sent() {
+        let shown = super::detail_text(br#"{"b":1.50,"a":12345678901234567890123}"#);
+        assert!(shown.contains("1.50") && shown.contains("12345678901234567890123"), "{shown}");
+        assert!(shown.find("\"b\"") < shown.find("\"a\""), "{shown}");
     }
 }
