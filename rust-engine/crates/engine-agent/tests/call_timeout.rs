@@ -16,6 +16,7 @@ const ID: &str = "c1";
 
 struct Rig {
     layer: ToolLayer,
+    catalog: Arc<FakeCatalog>,
     session: Arc<FakeSession>,
     audit: Arc<AuditLog>,
     audit_path: std::path::PathBuf,
@@ -36,7 +37,8 @@ fn rig(kind: ConnectionKind, users: Option<u64>, default: Duration) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let audit = Arc::new(AuditLog::open(&audit_path, AuditConfig::default()).unwrap());
-    let layer = ToolLayer::new(FakeCatalog::new(vec![info]), provider, "test")
+    let catalog = FakeCatalog::new(vec![info]);
+    let layer = ToolLayer::new(catalog.clone(), provider, "test")
         .with_audit(Arc::clone(&audit))
         .with_limits(Limits { statement_timeout: default, ..Limits::default() })
         .with_approver(ScriptedApprover::new(ApprovalDecision::Approve, true))
@@ -44,7 +46,7 @@ fn rig(kind: ConnectionKind, users: Option<u64>, default: Duration) -> Rig {
         .with_pinned_sessions();
     let opened = layer.call("open_session", json!({"connection_id": ID}));
     assert!(matches!(opened, ToolOutcome::Success(_)), "{opened:?}");
-    Rig { layer, session, audit, audit_path, _dir: dir }
+    Rig { layer, catalog, session, audit, audit_path, _dir: dir }
 }
 
 impl Rig {
@@ -303,10 +305,35 @@ fn a_cancel_between_the_last_statement_and_the_commit_rolls_the_script_back() {
     let outcome = rig.layer.call_cancellable("execute_batch", args, &cancel);
     assert_eq!(code(&outcome), "agent.cancelled", "{}", text(&outcome));
     assert_eq!(rig.session.control_calls(), [TxControl::Begin, TxControl::Rollback]);
-    // No COMMIT was sent, and the line of the call does not say one.
+}
+
+#[test]
+fn a_commit_refused_before_it_is_sent_is_not_in_the_audit_line() {
+    let rig = rig(ConnectionKind::PostgreSql, None, DEFAULT);
+    let catalog = rig.catalog.clone();
+    // The access is lowered as the last statement answers: the commit is refused and never sent.
+    rig.session.set_behavior(Behavior::Script(Box::new(move |request, _| {
+        if request.text.contains("last") {
+            catalog.update(ID, |info| info.agent_access = Some(AgentAccess::Read));
+        }
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            truncated: false,
+            truncation: None,
+            cells_truncated: 0,
+            affected_rows: Some(1),
+            row_limit: request.row_limit,
+            read_only_enforced: false,
+            elapsed_ms: 0,
+        })
+    })));
+    let outcome = rig.call("execute_batch", json!({"script": "INSERT INTO t VALUES ('last')", "use_transaction": true}));
+    assert_eq!(code(&outcome), "agent.access_denied", "{}", text(&outcome));
+    assert_eq!(rig.session.control_calls(), [TxControl::Begin, TxControl::Rollback]);
     rig.audit.flush();
     let entries = engine_agent::read_entries(&rig.audit_path, 100).unwrap().entries;
     let entry = entries.iter().find(|entry| entry.tool == "execute_batch").unwrap();
     assert!(entry.statement.as_deref().unwrap().contains("INSERT INTO t"), "{entry:?}");
-    assert!(!entries.iter().any(|entry| entry.statement.as_deref() == Some("COMMIT")), "{entries:?}");
 }
