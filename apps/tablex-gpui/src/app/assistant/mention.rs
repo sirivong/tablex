@@ -36,8 +36,6 @@ pub const MAX_ROWS: usize = 50;
 pub const MAX_MENTIONS: usize = 8;
 /// The size of all definitions of one message, in the estimator's units (about tokens).
 pub const DEFINITIONS_BUDGET: usize = 6_000;
-/// Navigator loads one look at the list may start (the next one starts when they end).
-const MAX_LOADS: usize = 8;
 /// How far back on its line an `@` is looked for.
 const MAX_QUERY_BYTES: usize = 200;
 const ROW_HEIGHT: f32 = 26.0;
@@ -593,6 +591,8 @@ pub(super) fn definitions(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceStatus {
     Ready,
+    /// The chat's scope names no database or schema to list the tables of.
+    Choose,
     Loading,
     Error(SharedString),
 }
@@ -622,6 +622,13 @@ impl AppRoot {
         )
     }
 
+    /// A list opened: it may start as many loads as one completion request does, its whole chain
+    /// of levels included.
+    pub(in crate::app) fn assistant_mention_opened(&mut self, cx: &mut Context<Self>) {
+        self.assistant.mention_loads = super::super::completion::MAX_OBJECT_LOADS;
+        self.assistant_mention_refresh(true, cx);
+    }
+
     /// Hands the open list its tables. With `load`, what the chat's scope lacks is asked for
     /// through the navigator's loads (connecting when needed, as opening the node would).
     pub(in crate::app) fn assistant_mention_refresh(
@@ -642,20 +649,25 @@ impl AppRoot {
             ConnectionStatus::Failed(why) if !load => Some(why),
             _ => None,
         };
-        let frontier = super::super::completion::table_frontier(
+        let loads = super::super::completion::table_loads(
             &self.navigator,
             connection,
             scope.database.as_deref(),
             scope.schema.as_deref(),
+            self.mention_schemas(connection),
         );
         let mut requests = Vec::new();
-        for node in frontier.into_iter().take(MAX_LOADS) {
+        for node in loads.next {
             match self.navigator.load_state(&node) {
                 Some(NodeLoadState::Loading) => loading = true,
                 Some(NodeLoadState::Failed(why)) => error = Some(why.clone()),
                 Some(NodeLoadState::Loaded) => {}
                 None if load => {
+                    if self.assistant.mention_loads == 0 {
+                        continue;
+                    }
                     if let Some(request) = self.navigator.begin_background_load(&node) {
+                        self.assistant.mention_loads -= 1;
                         loading = true;
                         requests.push(request);
                     }
@@ -678,6 +690,7 @@ impl AppRoot {
                 .into(),
             ),
             None if loading => SourceStatus::Loading,
+            None if loads.choose => SourceStatus::Choose,
             None => SourceStatus::Ready,
         };
         let found = self.assistant_mention_candidates(&scope);
@@ -866,7 +879,7 @@ impl AssistantPanel {
                 self.mention_rows(window, cx);
                 let root = self.root.clone();
                 cx.defer(move |cx| {
-                    let _ = root.update(cx, |root, cx| root.assistant_mention_refresh(true, cx));
+                    let _ = root.update(cx, |root, cx| root.assistant_mention_opened(cx));
                 });
             }
             _ => self.close_mention(cx),
@@ -1043,6 +1056,11 @@ impl AssistantPanel {
                 theme::text_muted(),
             )),
             SourceStatus::Error(why) => Some(("assistant-mention-error", why.clone(), theme::danger())),
+            SourceStatus::Choose => Some((
+                "assistant-mention-choose",
+                t!("assistant.mention_choose").into_owned().into(),
+                theme::text_muted(),
+            )),
             SourceStatus::Ready if shown == 0 => Some((
                 "assistant-mention-empty",
                 t!("assistant.mention_empty").into_owned().into(),
@@ -1376,7 +1394,7 @@ mod tests {
         );
         let database = crate::navigator::provider_child_id(&root, "db:shop");
         let frontier = |nav: &NavigatorState| {
-            crate::app::completion::table_frontier(nav, CONN, Some("shop"), None)
+            crate::app::completion::table_loads(nav, CONN, Some("shop"), None, false).next
         };
         assert_eq!(frontier(&nav), std::slice::from_ref(&database));
         let mut expand = |id: &NavigatorNodeId, nodes| {

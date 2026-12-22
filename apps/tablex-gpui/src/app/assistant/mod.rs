@@ -225,6 +225,8 @@ pub(super) struct AssistantUi {
     pub(in crate::app) asking: bool,
     /// The composer's `@` list is open: a navigator load that ends makes it again.
     pub(in crate::app) mention_open: bool,
+    /// Navigator loads the open list may still start.
+    pub(in crate::app) mention_loads: usize,
     _chat_events: Option<Subscription>,
     _quit: Option<Subscription>,
     _release: Option<Subscription>,
@@ -277,6 +279,7 @@ impl AssistantUi {
             dock: DockState::default(),
             asking: false,
             mention_open: false,
+            mention_loads: 0,
             _chat_events: None,
             _quit: None,
             _release: None,

@@ -957,3 +957,80 @@ fn redis_and_nats_open_no_list(cx: &mut TestAppContext) {
     wait_chat(visual, "the answer", |visual| !is_running(&app, visual));
     assert_eq!(armed.provider.calls(), 1);
 }
+
+/// A scope with no database, on a server with several: the list says to choose one and reads no
+/// schema of any.
+#[gpui::test]
+fn without_a_database_the_list_says_to_choose_one(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    let chat = chat_of(&app, visual);
+    app.update(visual, |this, cx| {
+        chat.update(cx, |chat, cx| {
+            let scope = engine_ai::Scope {
+                connection_id: WAREHOUSE.into(),
+                database: None,
+                schema: None,
+            };
+            chat.new_chat_pinned(Some(scope), "warehouse", cx)
+        });
+        this.assistant_sync(cx);
+    });
+    settle(visual);
+    panel_of(&app, visual).update_in_window(visual);
+    typed(visual, "@");
+    wait_chat(visual, "the choice", |visual| {
+        shown(visual, "assistant-mention-choose")
+    });
+    assert!(!shown(visual, "assistant-mention-loading"));
+    assert!(!shown(visual, "assistant-mention-row-0"));
+    let schemas_read = app.read_with(visual, |this, _| {
+        ["warehouse", "reporting"]
+            .iter()
+            .filter(|database| {
+                let node = NavigatorNodeId::Database {
+                    connection: WAREHOUSE.into(),
+                    database: (**database).into(),
+                };
+                this.navigator.load_state(&node).is_some()
+            })
+            .count()
+    });
+    assert_eq!(schemas_read, 0);
+}
+
+/// One `@` starts no more loads than one completion request does.
+#[gpui::test]
+fn the_loads_of_one_at_sign_are_counted_and_stop_at_the_cap(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    typed(visual, "@");
+    wait_rows(&app, visual, "orders");
+    // The databases, the schemas of one, and its three object lists.
+    let left = app.read_with(visual, |this, _| this.assistant.mention_loads);
+    assert_eq!(crate::app::completion::MAX_OBJECT_LOADS - left, 5);
+    keys(visual, "escape");
+
+    // A list with nothing left to spend asks for no next level.
+    let request = app.update(visual, |this, _| {
+        this.navigator.reset_node(&warehouse_root());
+        this.navigator
+            .begin_background_load(&warehouse_root())
+            .expect("not loaded")
+    });
+    typed(visual, " @");
+    assert!(shown(visual, "assistant-mention-loading"));
+    app.update(visual, |this, cx| {
+        this.assistant.mention_loads = 0;
+        let generation = this.navigator.load_generation(&request).unwrap();
+        let children = vec![crate::navigator::database_child(WAREHOUSE, "warehouse")];
+        this.apply_navigator_load(&request, generation, Ok(children), cx);
+    });
+    settle(visual);
+    let database = NavigatorNodeId::Database {
+        connection: WAREHOUSE.into(),
+        database: "warehouse".into(),
+    };
+    assert!(app.read_with(visual, |this, _| this.navigator.load_state(&database).is_none()));
+    assert!(!shown(visual, "assistant-mention-loading"));
+}

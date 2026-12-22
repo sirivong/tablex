@@ -481,32 +481,76 @@ impl ObjectNeed {
     }
 }
 
-/// The nodes to load next for the tables of `database` / `schema` of `connection` (the
-/// assistant's `@` list): the first level of the path that is not loaded yet.
-pub(super) fn table_frontier(
+/// What the assistant's `@` list still needs for the tables of a chat's scope.
+pub(super) struct TableLoads {
+    /// The nodes to load next: the first level of the path that is not loaded yet.
+    pub(super) next: Vec<NavigatorNodeId>,
+    /// The scope names no database (of several) or no schema, so nothing below is loaded.
+    pub(super) choose: bool,
+}
+
+/// `database` / `schema`: the chat's; `schemas`: the connection has a schema level (else its one
+/// schema is the database).
+pub(super) fn table_loads(
     nav: &NavigatorState,
     connection: &str,
     database: Option<&str>,
     schema: Option<&str>,
-) -> Vec<NavigatorNodeId> {
+    schemas: bool,
+) -> TableLoads {
     let kind = nav.connection(connection).map(|saved| saved.kind);
-    let database = database.unwrap_or("");
+    let root = NavigatorNodeId::Connection { connection: connection.to_owned() };
+    let Some(children) = nav.loaded_children(&root) else {
+        return TableLoads { next: vec![root], choose: false };
+    };
+    let databases: Vec<&str> = children
+        .iter()
+        .filter_map(|id| match id {
+            NavigatorNodeId::Database { database, .. } => Some(database.as_str()),
+            NavigatorNodeId::Provider { .. } => nav
+                .provider_node(id)
+                .filter(|node| node.kind == "database")
+                .and_then(|node| node.payload.get("database")?.as_str()),
+            _ => None,
+        })
+        .collect();
+    let kafka = kind == Some(ConnectionKind::Kafka);
+    let database = match database.filter(|database| !database.is_empty()) {
+        Some(database) => database,
+        None if databases.len() == 1 => databases[0],
+        // A Kafka cluster is its one "database": nothing to choose.
+        None if kafka => "",
+        // Every database of a server is too much to read for one `@`.
+        None => return TableLoads { next: Vec::new(), choose: databases.len() > 1 },
+    };
+    let chosen = Some(database).filter(|database| !database.is_empty());
     let namespace = match kind {
         Some(ConnectionKind::Kafka) => Some("topics"),
-        // MongoDB has no default: the database is the namespace.
-        _ => default_namespace(kind, schema, database).or(Some(database).filter(|database| !database.is_empty())),
+        // MongoDB: the database is the namespace.
+        Some(ConnectionKind::Mongodb) => chosen,
+        // Firebird's one schema has no name.
+        Some(ConnectionKind::Firebird) => Some(""),
+        _ if !schemas => chosen,
+        // Their session's own schema is not known here.
+        Some(ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Trino) => {
+            schema.filter(|schema| !schema.is_empty())
+        }
+        _ => default_namespace(kind, schema, database),
     };
     let need = ObjectNeed {
         connection: connection.to_owned(),
-        database: if kind == Some(ConnectionKind::Kafka) { String::new() } else { database.to_owned() },
+        database: if kafka { String::new() } else { database.to_owned() },
         default_namespace: None,
         namespaces: namespace.map(|namespace| Some(namespace.to_owned())).into_iter().collect(),
     };
-    need.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views, ObjectGroup::MaterializedViews])
+    TableLoads {
+        next: need.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views, ObjectGroup::MaterializedViews]),
+        choose: namespace.is_none(),
+    }
 }
 
 /// Most nodes the loads that one request starts may total, the chain of levels included.
-const MAX_OBJECT_LOADS: usize = 8;
+pub(super) const MAX_OBJECT_LOADS: usize = 8;
 
 /// What the last request that started background loads waits for.
 struct CompletionWait {

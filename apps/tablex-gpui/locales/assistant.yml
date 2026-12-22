@@ -1056,3 +1056,7 @@ assistant:
     en: "Drop to attach"
     vi: "Thả để đính kèm"
     zh-CN: "拖放以附加"
+  mention_choose:
+    en: "Choose a database or schema to list its tables."
+    vi: "Chọn database hoặc schema để liệt kê các bảng."
+    zh-CN: "请选择数据库或 schema 以列出其中的表。"
