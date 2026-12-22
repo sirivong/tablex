@@ -33,6 +33,12 @@
 //! #     { user: "writer", password: "writer", permissions: {
 //! #         publish: { allow: [">"], deny: ["$JS.API.STREAM.MSG.GET.>", "$JS.API.DIRECT.GET.>"] }, subscribe: { allow: [">"] } } }
 //! #     { user: "nopass", password: "" }
+//! #     { user: "mirrorer", password: "mirrorer", permissions: {
+//! #         publish: { allow: [">"], deny: ["$JS.API.STREAM.INFO.KV_txlive_sealed"] }, subscribe: { allow: [">"] } } }
+//! #     { user: "nodelete", password: "nodelete", permissions: {
+//! #         publish: { allow: [">"], deny: ["$JS.API.CONSUMER.DELETE.>"] }, subscribe: { allow: [">"] } } }
+//! #     { user: "nopurge", password: "nopurge", permissions: {
+//! #         publish: { allow: [">"], deny: ["$JS.API.STREAM.PURGE.>"] }, subscribe: { allow: [">"] } } }
 //! #   ] }
 //! docker run -d --name tablex-live-nats-perm -p 127.0.0.1:63030:4222 -v $DIR:/certs:ro nats:2 -c /certs/perm.conf
 //!
@@ -1828,4 +1834,219 @@ fn a_bucket_that_removes_messages_by_retention_is_listed_without_a_consumer() {
         assert_eq!((column(&consumers, "pending"), column(&consumers, "delivered")), (vec!["3".to_owned()], vec!["0".to_owned()]), "{retention}");
         live.do_("stream_delete", Some(&stream), json!({}));
     }
+}
+
+/// A mirror says whose subjects it holds by what it holds: no other stream has to be asked about, and none that may not be.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_mirrored_bucket_is_listed_without_asking_about_its_origin() {
+    let mut admin = Live::open(&format!("nats://admin:admin@{}:63030", host()));
+    // `mirrorer` may not ask about this one.
+    let sealed = "txlive_sealed";
+    let (origin, top) = (unique(), unique());
+    let _ = admin.mutate("kv_delete_bucket", Some(sealed), json!({}));
+    admin.do_("kv_create_bucket", Some(&origin), json!({"config": {"storage": "memory"}}));
+    admin.do_("kv_put", Some(&origin), json!({"key": "a", "data": "one"}));
+    let mirror = |name: String, of: String| {
+        rt().block_on(async {
+            let context = async_nats::jetstream::new(async_nats::ConnectOptions::with_user_and_password("admin".into(), "admin".into()).connect(format!("{}:63030", host())).await.unwrap());
+            let config = async_nats::jetstream::kv::Config {
+                bucket: name,
+                storage: async_nats::jetstream::stream::StorageType::Memory,
+                mirror: Some(async_nats::jetstream::stream::Source { name: of, ..Default::default() }),
+                ..Default::default()
+            };
+            context.create_key_value(config).await.unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(1000));
+    };
+    mirror(sealed.to_owned(), origin.clone());
+    mirror(top.clone(), format!("KV_{sealed}"));
+    let mut live = Live::open(&format!("nats://mirrorer:mirrorer@{}:63030", host()));
+    let started = Instant::now();
+    let (page, keys) = live.rows("nats.kv_keys", Some(&top), json!({}), 0);
+    assert_eq!((column(&keys, "key"), column(&keys, "value"), page.flags.truncated), (vec!["a".to_owned()], vec!["one".to_owned()], false));
+    let (_, history) = live.rows("nats.kv_history", Some(&top), json!({"key": "a"}), 0);
+    assert_eq!(column(&history, "value"), ["one"]);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    for bucket in [top.as_str(), sealed, origin.as_str()] {
+        admin.do_("kv_delete_bucket", Some(bucket), json!({}));
+    }
+}
+
+/// An account that may not delete consumers leaves them to the server: a page does not wait for each.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_page_back_does_not_wait_for_consumers_it_may_not_delete() {
+    let mut admin = Live::open(&format!("nats://admin:admin@{}:63030", host()));
+    let name = unique();
+    admin.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("ok.{name}.>")], "storage": "memory"}}));
+    // Three matches far below many others: the window is searched for over several counts.
+    for n in 0..3 {
+        publish(&mut admin, &format!("ok.{name}.rare"), &n.to_string());
+    }
+    let client = rt().block_on(async_nats::ConnectOptions::with_user_and_password("admin".into(), "admin".into()).connect(format!("{}:63030", host()))).unwrap();
+    rt().block_on(async {
+        for _ in 0..20_000 {
+            client.publish(format!("ok.{name}.other"), "x".into()).await.unwrap();
+        }
+        client.flush().await.unwrap();
+    });
+    wait_for_messages(&mut admin, &name, 20_003);
+    let mut live = Live::open(&format!("nats://nodelete:nodelete@{}:63030", host()));
+    let started = Instant::now();
+    let (page, rare) = live.rows("nats.messages", Some(&name), json!({"subject": format!("ok.{name}.rare")}), 100);
+    assert_eq!((seqs(&rare), page.flags.truncated), (vec![1, 2, 3], false));
+    // One wait is allowed for the first delete that is refused, and it is refused at once.
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    admin.do_("stream_delete", Some(&name), json!({}));
+}
+
+/// A stream that takes one consumer can still be paged back: a page holds one at a time.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_stream_with_room_for_one_consumer_is_paged_back() {
+    let mut live = Live::open(&plain_uri());
+    let name = unique();
+    live.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("{name}.>")], "storage": "memory", "max_consumers": 1}}));
+    send_many(&format!("{name}.a"), "x", 2_000);
+    wait_for_messages(&mut live, &name, 2_000);
+    for (payload, wanted, more) in [
+        (json!({}), 1_901..=2_000u64, true),
+        (json!({"before_seq": 1_001}), 901..=1_000, true),
+        (json!({"before_seq": 5_000}), 1_901..=2_000, true),
+        (json!({"before_seq": 51}), 1..=50, false),
+    ] {
+        let (page, batch) = live.rows("nats.messages", Some(&name), payload.clone(), 100);
+        assert_eq!((seqs(&batch), page.flags.truncated), (wanted.collect::<Vec<_>>(), more), "{payload}");
+    }
+    live.do_("stream_delete", Some(&name), json!({}));
+}
+
+/// The new version is stored before the old one's chunks are purged: a purge that is refused does not undo the upload.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn an_upload_whose_old_chunks_cannot_be_purged_says_it_was_uploaded() {
+    let mut admin = Live::open(&format!("nats://admin:admin@{}:63030", host()));
+    let store = unique();
+    admin.do_("object_create_store", Some(&store), json!({"config": {"storage": "memory"}}));
+    let folder = std::env::temp_dir().join(format!("tablex-nats-live-purge-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("source");
+    let mut live = Live::open(&format!("nats://nopurge:nopurge@{}:63030", host()));
+    let upload = json!({"name": "a", "source": source.to_string_lossy()});
+    std::fs::write(&source, b"first").unwrap();
+    assert_eq!(live.do_("object_put", Some(&store), upload.clone()), 1);
+    std::fs::write(&source, b"the second version").unwrap();
+    let started = Instant::now();
+    let (code, message) = rejected(live.mutate("object_put", Some(&store), upload).map(|_| ()));
+    assert_eq!(code, "mutation.partial", "{message}");
+    assert!(message.contains("was uploaded") && message.contains("remain"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    let copy = folder.join("copy");
+    admin.rows("nats.object_get", Some(&store), json!({"name": "a", "destination": copy.to_string_lossy()}), 0);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"the second version");
+    std::fs::remove_dir_all(&folder).ok();
+    admin.do_("object_delete_store", Some(&store), json!({}));
+}
+
+/// A key with history, rewritten while it is listed, is one row.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_listing_of_a_busy_bucket_with_history_has_one_row_a_key() {
+    const KEYS: usize = 2_000;
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 2, "storage": "memory"}}));
+    let client = raw(63000);
+    rt().block_on(async {
+        for n in 0..KEYS {
+            client.publish(format!("$KV.{bucket}.k{n:04}"), "0".into()).await.unwrap();
+        }
+        client.flush().await.unwrap();
+    });
+    wait_for_messages(&mut live, &format!("KV_{bucket}"), KEYS);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let (stop, client, bucket) = (Arc::clone(&stop), raw(63000), bucket.clone());
+            rt().spawn(async move {
+                // Not waiting for acknowledgements: keys are rewritten while a listing of them is under way.
+                let mut n = writer * 537;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..32 {
+                        n = (n + 7) % KEYS;
+                        client.publish(format!("$KV.{bucket}.k{n:04}"), "1".into()).await.unwrap();
+                    }
+                    client.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        })
+        .collect();
+    let mut twice = 0;
+    for _ in 0..50 {
+        let (_, batch) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 10_000);
+        let mut keys = column(&batch, "key");
+        let rows = keys.len();
+        keys.sort();
+        keys.dedup();
+        twice += rows - keys.len();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        rt().block_on(writer).unwrap();
+    }
+    assert_eq!(twice, 0, "rows for a key that had one already");
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+/// A page back from the newest sequence while the stream is written: the second count is skipped at first, and what the first one
+/// then over-counts must not have the window creep back a message at a time. Over a slow link, so that more than a window is
+/// written between the look at the stream and the count.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_page_back_from_the_end_of_a_busy_stream_is_quick() {
+    let mut near = Live::open(&plain_uri());
+    let stream = Stream::new(&mut near);
+    let name = stream.name.clone();
+    send_many(&format!("{name}.a"), "x", 2_000);
+    wait_for_messages(&mut near, &name, 2_000);
+    let link = Relay::start(63000, Duration::from_millis(10));
+    let mut far = Live::open(&format!("nats://127.0.0.1:{}", link.port));
+    // Some 200 000 messages a second: thousands in one round trip of the link, where the page's window holds 404.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, client, subject) = (Arc::clone(&stop), raw(63000), format!("{name}.a"));
+        rt().spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
+            // Bounded: a test that waits long must not fill the server.
+            for _ in 0..3_000 {
+                tick.tick().await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                for _ in 0..1_000 {
+                    client.publish(subject.clone(), "y".into()).await.unwrap();
+                }
+                client.flush().await.unwrap();
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let held = |near: &mut Live| stream_value(near, &name, "last_seq").parse::<u64>().unwrap();
+    let written = held(&mut near) - 2_000;
+    let started = Instant::now();
+    // Below a sequence the stream has not reached: the page ends where the stream does when the driver looks at it.
+    let before = 1_000_000_000u64;
+    let (_, batch) = far.rows("nats.messages", Some(&name), json!({"before_seq": before}), 100);
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    rt().block_on(writer).unwrap();
+    eprintln!("a page back from a busy end: {elapsed:?}; {written} written in the first 200 ms, {} by the end", held(&mut near) - 2_000);
+    // Fewer than a window in a round trip would not tell the two apart.
+    assert!(written > 10_000, "the writer is too slow for the test to say anything: {written}");
+    let got = seqs(&batch);
+    assert_eq!(got.len(), 100);
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
