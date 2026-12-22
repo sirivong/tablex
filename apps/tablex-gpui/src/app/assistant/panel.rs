@@ -40,7 +40,7 @@ use gpui_component::alert::Alert;
 use gpui_component::bubble::{Bubble, BubbleVariant};
 use gpui_component::collapsible::Collapsible;
 use gpui_component::input::{
-    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputContent, InputEvent, InputState,
     MoveDown, MoveUp, Textarea, TextareaState,
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -984,10 +984,21 @@ impl AssistantPanel {
             return;
         }
         self.close_mention(cx);
+        // The same text with its tokens (`text` is only cut at the end).
+        let composed = self
+            .composer
+            .read(cx)
+            .tokens()
+            .iter()
+            .try_fold(InputContent::new(text.clone()), |content, span| {
+                content.with_token(span.range(), span.token().clone())
+            })
+            .ok();
         let message = Outgoing {
             mentions: self.mentions_of(&text, cx),
             text: if blank { String::new() } else { text },
             files: self.draft.files.as_slice().into(),
+            composed,
         };
         // A message the chat could not take when it was composed goes where its action meant it
         // to, not into whatever the chat is about now. That replaces the chat, which updates this
@@ -1031,8 +1042,9 @@ impl AssistantPanel {
         }
         self.sync_draft(cx);
         self.draft.files = message.files.to_vec();
+        let content = message.composed.unwrap_or_else(|| message.text.into());
         self.composer
-            .update(cx, |composer, cx| composer.set_value(message.text, window, cx));
+            .update(cx, |composer, cx| composer.set_value(content, window, cx));
         cx.notify();
     }
 

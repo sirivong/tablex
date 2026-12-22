@@ -1100,3 +1100,31 @@ fn a_connection_that_is_not_up_is_offered_not_made(cx: &mut TestAppContext) {
     wait_rows(&app, visual, "orders");
     assert!(items_of(&app, visual).is_empty() && armed.provider.calls() == 0);
 }
+
+/// A message given back to the composer is as it was sent: its picked names are still tokens.
+#[gpui::test]
+fn a_returned_message_keeps_its_tokens(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let mut refusal = super::assistant::scripted::failure("no image input");
+    refusal.status = Some(400);
+    let (app, visual, _armed) = mention_app(
+        cx,
+        vec![Step::Fail(engine_ai::ProviderError::BadRequest(refusal))],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    drop_on_panel(visual, &[write(&dir, "shot.png", &png(64))]);
+    wait_read(&app, visual);
+    typed(visual, "is @ord");
+    wait_rows(&app, visual, "orders");
+    keys(visual, "enter");
+    typed(visual, "in this?");
+    let sent = composer_value(&app, visual);
+    let picked = tokens(&app, visual);
+    assert_eq!(picked.len(), 1);
+    keys(visual, "enter");
+    wait_chat(visual, "the message back", |visual| {
+        !is_running(&app, visual) && !chips(&app, visual).is_empty()
+    });
+    assert_eq!(composer_value(&app, visual), sent);
+    assert_eq!(tokens(&app, visual), picked);
+}

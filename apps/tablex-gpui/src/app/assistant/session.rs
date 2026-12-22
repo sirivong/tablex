@@ -20,6 +20,7 @@ use super::store::{self, ConversationStore, Header, Loaded};
 use engine_agent::{AgentAccess, CancelToken};
 use engine_ai::{Conversation, Scope, Usage};
 use gpui::{Context, EventEmitter, SharedString};
+use gpui_component::input::InputContent;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +76,9 @@ pub struct Outgoing {
     pub mentions: Arc<[Mention]>,
     /// The attached files and images.
     pub files: Arc<[Arc<Attachment>]>,
+    /// The composer's content as it was sent, tokens and all: what is put back if it is given
+    /// back.
+    pub composed: Option<InputContent>,
 }
 
 impl From<String> for Outgoing {
