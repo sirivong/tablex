@@ -21,10 +21,19 @@
 //! | `object_create_store`   | store     | `config`: `description`, `max_age_secs`, `max_bytes`, `storage`, `replicas`, `compression` |
 //! | `object_delete_store`   | store     |                                                                |
 //!
-//! The result is the rows affected: messages purged, one for anything else.
+//! A payload holds only the parameters of its kind, each with a value of its own type: anything else
+//! is refused, never skipped, so a misspelt or half-given parameter cannot widen a change (a purge
+//! with `keep` as text would be a purge of everything). `seq`, `keep` and `revision` are whole
+//! numbers from 1; `seq` and `keep` do not go together. A configuration cannot make the server send
+//! messages to its own APIs (`republish.dest`, `deliver_subject`).
+//!
+//! The result is the rows affected: messages purged, one for anything else, none for a JetStream
+//! publish the stream already had (`Nats-Msg-Id`). A change that got no answer is `operation.timeout`,
+//! never retryable: it may have been applied.
 
-use crate::core::publish_subject;
+use crate::core::{publish_subject, reserved_prefix};
 use crate::payload::{bytes_of, header_map};
+use crate::subscribe::subscription_subject;
 use crate::{js, text_of, NatsConn};
 use async_nats::jetstream::{self, kv, object_store, stream::StorageType};
 use engine_driver_kit::api::MutationRequest;
@@ -82,6 +91,99 @@ fn kv_key(key: &str) -> Result<&str, BackendError> {
     }
 }
 
+/// The parameters a change reads from its payload.
+fn parameters(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "publish" => &["subject", "data", "data_base64", "headers", "reply", "jetstream"],
+        "stream_create" | "stream_update" | "consumer_create" | "kv_create_bucket" | "object_create_store" => &["config"],
+        "stream_purge" => &["subject", "seq", "keep"],
+        "stream_delete_message" => &["seq"],
+        "consumer_delete" | "object_delete" => &["name"],
+        "kv_put" => &["key", "data", "data_base64", "revision"],
+        "kv_delete" | "kv_purge" => &["key"],
+        "object_put" => &["name", "source", "description"],
+        _ => &[],
+    }
+}
+
+/// Every parameter given is one of the change's and holds a value of its type (see the table at the top).
+fn checked(kind: &str, payload: &Value) -> Result<(), BackendError> {
+    let given = match payload {
+        Value::Null => return Ok(()),
+        Value::Object(given) => given,
+        _ => return Err(bad("the payload is an object")),
+    };
+    for (name, value) in given {
+        if !parameters(kind).contains(&name.as_str()) {
+            return Err(bad(format!("`{name}` is not a parameter of {kind}")));
+        }
+        let (valid, wanted) = match name.as_str() {
+            "seq" | "keep" | "revision" => (value.as_u64().is_some_and(|number| number > 0), "a whole number of 1 or more"),
+            "subject" | "key" | "name" | "source" | "reply" => (value.as_str().is_some_and(|text| !text.trim().is_empty()), "a text that is not empty"),
+            "jetstream" => (value.is_boolean(), "true or false"),
+            "headers" | "config" => (value.is_object(), "an object"),
+            "data_base64" | "description" => (value.is_string(), "a text"),
+            _ => (!value.is_null(), "a value"),
+        };
+        if !valid {
+            return Err(bad(format!("`{name}` must be {wanted}")));
+        }
+    }
+    if given.contains_key("data") && given.contains_key("data_base64") {
+        return Err(bad("`data` and `data_base64` do not go together"));
+    }
+    if given.contains_key("seq") && given.contains_key("keep") {
+        return Err(bad("`seq` and `keep` do not go together"));
+    }
+    Ok(())
+}
+
+/// The options of a new bucket or store: only the ones read, each of its type.
+fn settings_are(config: &serde_json::Map<String, Value>, allowed: &[&str]) -> Result<(), BackendError> {
+    for (name, value) in config {
+        if !allowed.contains(&name.as_str()) {
+            return Err(bad(format!("`{name}` is not one of the settings ({})", allowed.join(", "))));
+        }
+        let (valid, wanted) = match name.as_str() {
+            "description" | "storage" => (value.is_string(), "a text"),
+            "compression" => (value.is_boolean(), "true or false"),
+            _ => (value.is_i64(), "a whole number"),
+        };
+        if !valid {
+            return Err(bad(format!("`{name}` must be {wanted}")));
+        }
+    }
+    Ok(())
+}
+
+/// The server reads a configuration's field names whatever their case, so only the lowercase names it documents are taken: what is
+/// checked here is then what the server acts on.
+fn field_names(config: &serde_json::Map<String, Value>) -> Result<(), BackendError> {
+    match config.keys().find(|name| !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')) {
+        Some(name) => Err(bad(format!("`{name}` is not a field of a configuration (they are written in lowercase, as `max_msgs`)"))),
+        None => Ok(()),
+    }
+}
+
+/// A stream or consumer configuration may not make the server send stored messages to its own APIs, where each would be carried out
+/// as a request (a delete, say), nor to a subject whose first token is only known when a message arrives.
+fn server_config(config: &serde_json::Map<String, Value>) -> Result<(), BackendError> {
+    field_names(config)?;
+    if let Some(to) = config.get("deliver_subject").and_then(Value::as_str) {
+        publish_subject(to).map_err(|error| bad(format!("`deliver_subject`: {}", error.message)))?;
+    }
+    if let Some(republish) = config.get("republish").and_then(Value::as_object) {
+        field_names(republish)?;
+        if let Some(to) = republish.get("dest").and_then(Value::as_str) {
+            let first = to.split('.').next().unwrap_or_default();
+            if reserved_prefix(to.trim()).is_some() || first == "*" || first == ">" || first.contains("{{") {
+                return Err(bad(format!("`republish.dest` cannot be `{to}`: it starts with a fixed token, and not one of the server's own subjects")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn config_of(request: &MutationRequest) -> Result<&serde_json::Map<String, Value>, BackendError> {
     request.payload.get("config").and_then(Value::as_object).ok_or_else(|| bad("`config` is missing"))
 }
@@ -123,11 +225,16 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         return Err(BackendError::with_code("mutation.unsupported", format!("NATS does not know the change `{}`", request.kind)));
     }
     let payload = &request.payload;
+    checked(&request.kind, payload)?;
+    // The names of a delete are taken as they are.
+    let exact = |name: &str| payload.get(name).and_then(Value::as_str);
     match request.kind.as_str() {
         "publish" => publish(connection, payload).await,
         "stream_create" | "stream_update" => {
             let name = js::token(object(request, "stream")?, "stream")?;
-            let mut config = Value::Object(config_of(request)?.clone());
+            let config = config_of(request)?;
+            server_config(config)?;
+            let mut config = Value::Object(config.clone());
             config["name"] = json!(name);
             let verb = if request.kind == "stream_create" { "CREATE" } else { "UPDATE" };
             js::api(connection, &format!("STREAM.{verb}.{name}"), Some(&config)).await.map_err(as_mutation)?;
@@ -141,12 +248,12 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         "stream_purge" => {
             let name = js::token(object(request, "stream")?, "stream")?;
             let mut body = serde_json::Map::new();
-            if let Some(subject) = text_of(payload, "subject") {
-                body.insert("filter".into(), json!(subject));
+            if let Some(subject) = exact("subject") {
+                body.insert("filter".into(), json!(subscription_subject(subject)?));
             }
             for key in ["seq", "keep"] {
-                if let Some(value) = payload.get(key).and_then(Value::as_u64) {
-                    body.insert(key.into(), json!(value));
+                if let Some(value) = payload.get(key) {
+                    body.insert(key.into(), value.clone());
                 }
             }
             let reply = js::api(connection, &format!("STREAM.PURGE.{name}"), Some(&Value::Object(body))).await.map_err(as_mutation)?;
@@ -161,6 +268,7 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         "consumer_create" => {
             let stream = js::token(object(request, "stream")?, "stream")?;
             let config = config_of(request)?;
+            server_config(config)?;
             let subject = match (config.get("durable_name").and_then(Value::as_str), config.get("name").and_then(Value::as_str)) {
                 (Some(durable), _) => format!("CONSUMER.DURABLE.CREATE.{stream}.{}", js::token(durable, "consumer")?),
                 (None, Some(name)) => format!("CONSUMER.CREATE.{stream}.{}", js::token(name, "consumer")?),
@@ -178,7 +286,7 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         }
         "kv_put" | "kv_delete" | "kv_purge" => {
             let bucket = bucket_name(object(request, "bucket")?, "bucket")?;
-            let key = kv_key(text_of(payload, "key").ok_or_else(|| bad("`key` names the key"))?)?;
+            let key = kv_key(exact("key").ok_or_else(|| bad("`key` names the key"))?)?;
             let store = jetstream::new(connection.client.clone()).get_key_value(bucket).await.map_err(|error| bad(format!("cannot open the bucket `{bucket}`: {error}")))?;
             match request.kind.as_str() {
                 "kv_put" => {
@@ -196,6 +304,7 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         "kv_create_bucket" => {
             let bucket = bucket_name(object(request, "bucket")?, "bucket")?;
             let config = config_of(request).cloned().unwrap_or_default();
+            settings_are(&config, &["description", "history", "max_age_secs", "max_bytes", "max_value_size", "storage", "replicas"])?;
             let history = whole(&config, "history", 1)?;
             if !(1..=64).contains(&history) {
                 return Err(bad("`history` is 1 to 64"));
@@ -221,8 +330,8 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         }
         "object_put" => {
             let store = crate::objects::open_store(connection, bucket_name(object(request, "store")?, "store")?).await.map_err(as_mutation)?;
-            let name = text_of(payload, "name").ok_or_else(|| bad("`name` names the object"))?;
-            let source = text_of(payload, "source").ok_or_else(|| bad("`source` names the file to upload"))?;
+            let name = exact("name").ok_or_else(|| bad("`name` names the object"))?;
+            let source = exact("source").ok_or_else(|| bad("`source` names the file to upload"))?;
             let mut file = tokio::fs::File::open(source).await.map_err(|error| bad(format!("cannot read {source}: {error}")))?;
             let metadata = object_store::ObjectMetadata {
                 name: name.to_owned(),
@@ -234,13 +343,14 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
         }
         "object_delete" => {
             let store = crate::objects::open_store(connection, bucket_name(object(request, "store")?, "store")?).await.map_err(as_mutation)?;
-            let name = text_of(payload, "name").ok_or_else(|| bad("`name` names the object"))?;
+            let name = exact("name").ok_or_else(|| bad("`name` names the object"))?;
             store.delete(name).await.map_err(|error| bad(format!("cannot delete `{name}`: {error}")))?;
             Ok(1)
         }
         "object_create_store" => {
             let name = bucket_name(object(request, "store")?, "store")?;
             let config = config_of(request).cloned().unwrap_or_default();
+            settings_are(&config, &["description", "max_age_secs", "max_bytes", "storage", "replicas", "compression"])?;
             let settings = object_store::Config {
                 bucket: name.to_owned(),
                 description: config.get("description").and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned),
@@ -335,6 +445,72 @@ mod tests {
         assert_eq!(whole(&config(json!({"history": 5})), "history", 1).unwrap(), 5);
     }
 
+    #[test]
+    fn a_parameter_that_is_not_the_changes_or_not_valid_is_refused() {
+        for (kind, payload) in [
+            ("stream_purge", json!({"keep": "100"})),
+            ("stream_purge", json!({"seq": "50"})),
+            ("stream_purge", json!({"seq": 0})),
+            ("stream_purge", json!({"keep": 0})),
+            ("stream_purge", json!({"keep": -1})),
+            ("stream_purge", json!({"keep": null})),
+            ("stream_purge", json!({"subject": ""})),
+            ("stream_purge", json!({"subject": "  "})),
+            ("stream_purge", json!({"subject": ["a"]})),
+            ("stream_purge", json!({"filter": "a"})),
+            ("stream_purge", json!({"seq": 5, "keep": 5})),
+            ("stream_purge", json!([])),
+            ("stream_delete", json!({"subject": "a"})),
+            ("stream_delete_message", json!({"seq": "5"})),
+            ("kv_put", json!({"key": "a", "data": "x", "revision": "5"})),
+            ("kv_put", json!({"key": "a", "data": "x", "revision": 0})),
+            ("kv_put", json!({"key": "a", "data_base64": 5})),
+            ("kv_put", json!({"key": "a", "data": "x", "data_base64": "eA=="})),
+            ("kv_put", json!({"key": "a", "data": null})),
+            ("kv_delete", json!({"key": "a", "revision": 5})),
+            ("kv_purge", json!({"keys": "a"})),
+            ("kv_delete_bucket", json!({"key": "a"})),
+            ("consumer_delete", json!({"name": 5})),
+            ("object_delete", json!({"name": ""})),
+            ("publish", json!({"subject": "a", "jetstream": "true"})),
+            ("publish", json!({"subject": "a", "headers": "A: 1"})),
+            ("publish", json!({"subject": "a", "reply": ""})),
+        ] {
+            assert!(checked(kind, &payload).is_err(), "{kind} {payload}");
+        }
+        for (kind, payload) in [
+            ("stream_delete", json!({})),
+            ("stream_delete", Value::Null),
+            ("stream_purge", json!({"subject": "a.>", "keep": 1})),
+            ("kv_put", json!({"key": "a", "data": {"n": 1}, "revision": 7})),
+            ("publish", json!({"subject": "a", "data": "", "jetstream": false, "headers": {}})),
+            ("object_put", json!({"name": "a", "source": "/x", "description": ""})),
+        ] {
+            assert!(checked(kind, &payload).is_ok(), "{kind} {payload}");
+        }
+        let config = |value: Value| value.as_object().unwrap().clone();
+        assert!(settings_are(&config(json!({"history": 5, "storage": "file"})), &["history", "storage"]).is_ok());
+        for bad in [json!({"histroy": 5}), json!({"history": "5"}), json!({"storage": 1}), json!({"history": null})] {
+            assert!(settings_are(&config(bad.clone()), &["history", "storage"]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_cannot_send_messages_to_the_servers_own_apis() {
+        let check = |value: Value| server_config(value.as_object().unwrap());
+        for dest in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS", "*.API.x", ">", "{{wildcard(1)}}.API.x"] {
+            assert!(check(json!({"republish": {"src": "a.>", "dest": dest}})).is_err(), "{dest}");
+        }
+        for dest in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "a.*", "a b"] {
+            assert!(check(json!({"deliver_subject": dest})).is_err(), "{dest}");
+        }
+        // The server reads `Republish` and `DEST` as the fields they are.
+        assert!(check(json!({"Republish": {"dest": "$JS.API.x"}})).is_err());
+        assert!(check(json!({"republish": {"Dest": "$JS.API.x"}})).is_err());
+        assert!(check(json!({"Deliver_Subject": "$JS.API.x"})).is_err());
+        assert!(check(json!({"deliver_\u{17f}ubject": "$JS.API.x"})).is_err());
+        assert!(check(json!({"republish": {"src": "a.>", "dest": "copy.a.>"}, "deliver_subject": "push.a", "metadata": {"Any Key": "x"}})).is_ok());
+    }
     #[test]
     fn every_kind_is_distinct() {
         let mut kinds = KINDS.to_vec();

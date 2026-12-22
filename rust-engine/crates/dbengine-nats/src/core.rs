@@ -25,6 +25,11 @@ pub(crate) fn request_timeout(payload: &serde_json::Value) -> Duration {
 /// request that names one is refused whatever it carries.
 const RESERVED: [&str; 4] = ["$JS.", "$KV.", "$O.", "$SYS."];
 
+/// The server's own prefix `subject` is under, if any.
+pub(crate) fn reserved_prefix(subject: &str) -> Option<&'static str> {
+    RESERVED.into_iter().find(|prefix| subject.starts_with(*prefix) || subject == prefix.trim_end_matches('.'))
+}
+
 /// A subject a message can be sent to: tokens separated by dots, no wildcards, no whitespace, not one of the server's own APIs.
 pub(crate) fn publish_subject(subject: &str) -> Result<&str, BackendError> {
     let subject = subject.trim();
@@ -37,7 +42,7 @@ pub(crate) fn publish_subject(subject: &str) -> Result<&str, BackendError> {
     if subject.split('.').any(|token| token == "*" || token == ">") {
         return Err(bad_request("a message is sent to one subject: wildcards (`*`, `>`) are for subscribing"));
     }
-    if let Some(prefix) = RESERVED.iter().find(|prefix| subject.starts_with(**prefix) || subject == prefix.trim_end_matches('.')) {
+    if let Some(prefix) = reserved_prefix(subject) {
         return Err(bad_request(format!(
             "`{subject}` is one of the server's own subjects (`{prefix}…`): streams, buckets and stores are changed by their own changes, which are approved as what they are"
         )));
