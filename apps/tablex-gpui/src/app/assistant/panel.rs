@@ -1887,6 +1887,7 @@ impl AssistantPanel {
             .as_ref()
             .and_then(|approval| approval.name_input.as_ref().map(|(input, _)| input.clone()));
         let name_missing = question.needs_name() && !question.name_confirmed();
+        let blocked = !view.end_seen || name_missing;
         // "Run" looks off only for a reason the card says (the end of the statement is below: `below`). The short
         // delay after the card appears (see `APPROVAL_DELAY`) ignores a click without greying the button.
         // The box grows with the statement (a wrapped line counts as the rows it fills at the
@@ -2146,10 +2147,12 @@ impl AssistantPanel {
                             .label(if dangerous { t!("assistant.run_anyway") } else { t!("assistant.run") })
                             .small()
                             // A solid danger fill: the tinted one of the stock danger button is pale in Light and reads as a
-                            // disabled button, and this one is the irreversible choice of the card.
-                            .when(dangerous, |button| button.custom(solid_danger(cx)).bg(theme::danger()))
+                            // disabled button, and this one is the irreversible choice of the card. While it is disabled the
+                            // component's own pale fill stays: its muted label cannot be read on the solid one.
+                            .when(dangerous, |button| button.custom(solid_danger(cx)))
+                            .when(dangerous && !blocked, |button| button.bg(theme::danger()))
                             .when(!dangerous, |button| button.primary())
-                            .disabled(!view.end_seen || name_missing)
+                            .disabled(blocked)
                             .on_click(cx.listener({
                                 let question = question.clone();
                                 move |this, event: &ClickEvent, window, cx| {
