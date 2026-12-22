@@ -640,8 +640,13 @@ async fn read_again(stream: &Stream, subjects: Vec<String>, full: bool, upto: u6
 async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool, listed: &mut Vec<Msg>) -> Result<Option<u64>, BackendError> {
     let mut walker = Walker::new(stream, Some(subject), from.saturating_add(1));
     let mut seen = from;
+    let one_key = !subject.contains(['*', '>']);
     // Bounded: a bucket that is written all the time has a newer message at every ask.
     for _ in 0..CATCH_UP {
+        // One key, once listed, leaves nothing that could have been left out, however often it is written.
+        if one_key && !listed.is_empty() {
+            return Ok(None);
+        }
         let Some(raw) = walker.next().await? else { return Ok(None) };
         let sequence = raw.sequence;
         let entry = Msg::stored(raw, full);

@@ -1173,9 +1173,12 @@ fn a_key_rewritten_while_it_is_listed_stays_listed() {
     let writer = {
         let (stop, client, subject) = (Arc::clone(&stop), raw(63000), format!("$KV.{bucket}.a"));
         rt().spawn(async move {
-            let context = async_nats::jetstream::new(client);
+            // Without waiting for acknowledgements: the key is written faster than it can be read.
             while !stop.load(Ordering::Relaxed) {
-                context.publish(subject.clone(), "1".into()).await.unwrap().await.unwrap();
+                for _ in 0..64 {
+                    client.publish(subject.clone(), "1".into()).await.unwrap();
+                }
+                client.flush().await.unwrap();
             }
         })
     };
@@ -1185,10 +1188,11 @@ fn a_key_rewritten_while_it_is_listed_stays_listed() {
         if !column(&keys, "key").contains(&"a".to_owned()) && !page.flags.truncated {
             missing += 1;
         }
-        let (_, one) = live.rows("nats.kv_keys", Some(&bucket), json!({"filter": "a", "full": true}), 1);
+        let (page, one) = live.rows("nats.kv_keys", Some(&bucket), json!({"filter": "a", "full": true}), 1);
         if one.num_rows() == 0 {
             missing += 1;
         }
+        assert!(!page.flags.truncated, "one key, and it is there: nothing more");
     }
     stop.store(true, Ordering::Relaxed);
     rt().block_on(writer).unwrap();
