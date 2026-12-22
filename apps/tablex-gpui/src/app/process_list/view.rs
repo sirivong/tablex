@@ -39,6 +39,8 @@ fn interval_text(label: &str) -> std::borrow::Cow<'static, str> {
 /// An action waiting for the user's answer in the dialog.
 #[derive(Clone)]
 struct Pending {
+    /// The connection's releases when it was asked: a later count means it went meanwhile, and the session named may be another's.
+    released: u64,
     label: String,
     question: String,
     statement: String,
@@ -214,6 +216,8 @@ pub(in crate::app) struct ProcessListView {
     action_session: Slot,
     /// Counts the reads given up on: the answer of an earlier one is dropped.
     generation: u64,
+    /// Counts the times the connection closed under the tab: nothing asked or sent before is acted on.
+    released: u64,
     /// One timer for the read in flight.
     watchdog: Option<Task<()>>,
     /// The last read was given up on (the message has a Retry).
@@ -291,6 +295,7 @@ impl ProcessListView {
             cancel: Cancel::default(),
             action_session: Slot::default(),
             generation: 0,
+            released: 0,
             watchdog: None,
             timed_out: false,
             loading: false,
@@ -377,7 +382,7 @@ impl ProcessListView {
         self.generation += 1;
         cancel_off_thread(&self.cancel);
         self.cancel = Cancel::default();
-        release(&std::mem::take(&mut self.session));
+        release(&mut self.session);
         self.watchdog = None;
         self.loading = false;
         self.locks.loading = false;
@@ -395,11 +400,6 @@ impl ProcessListView {
         }
         self.loading = false;
         self.watchdog = None;
-        if self.disconnected {
-            // A read that was running when the connection closed has just opened or kept a session: it goes too.
-            self.release_sessions();
-            self.refresh_queued = false;
-        }
         self.loaded = true;
         match result {
             Ok(read) => {
@@ -412,9 +412,6 @@ impl ProcessListView {
                 self.rows = Arc::new(read.rows);
             }
             Err(error) => self.error = Some(error.to_string()),
-        }
-        if self.disconnected {
-            self.error = Some(CLOSED.to_owned());
         }
         self.apply_view(cx);
         // The locks are read again with the list, while their pane is open.
@@ -558,10 +555,6 @@ impl ProcessListView {
                 }
             }
         }
-        if self.disconnected {
-            self.release_sessions();
-            self.locks.queued = false;
-        }
         if std::mem::take(&mut self.locks.queued) {
             self.read_locks(cx);
         }
@@ -571,6 +564,14 @@ impl ProcessListView {
     /// The connection closed: the tab lets go of its session, stops its clock and says so. What it shows stays as it was read.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
+        self.released += 1;
+        // What is on its way is dropped when it comes.
+        self.generation += 1;
+        self.loading = false;
+        self.acting = false;
+        self.locks.loading = false;
+        self.locks.queued = false;
+        self.cancel = Cancel::default();
         self.watchdog = None;
         self.timed_out = false;
         self.timer = None;
@@ -587,6 +588,16 @@ impl ProcessListView {
             return;
         }
         self.error = None;
+        // The rows are the old session's (another server's, when the connection was edited meanwhile): a Kill must not be asked
+        // about one of them.
+        self.rows = Arc::new(Vec::new());
+        self.selected = None;
+        self.version = None;
+        self.waits_choice = Default::default();
+        self.waits_error = None;
+        self.locks = LockPane::default();
+        self.loaded = false;
+        self.apply_view(cx);
         if self.interval.is_some() {
             self.paused = true;
             cx.notify();
@@ -713,6 +724,7 @@ impl ProcessListView {
         let (Some(action), Some(row)) = (self.engine.action(kind), row) else { return };
         let Some(statement) = action.statement(&row.target) else { return };
         self.pending = Some(Pending {
+            released: self.released,
             label: pl(action.label).into_owned(),
             question: pl(action.question).into_owned(),
             statement,
@@ -821,7 +833,7 @@ impl ProcessListView {
         // The connection may have become read-only, or Production, while the dialog was open.
         let gate = self.root.read_with(cx, |root, _| root.process_list_action_gate(&self.connection)).ok();
         let blocked = match gate {
-            _ if self.disconnected => Some(CLOSED.to_owned()),
+            _ if self.disconnected || pending.released != self.released => Some(CLOSED.to_owned()),
             None => Some(t!("process_list.the_window_is_closing").into_owned()),
             Some(gate) if gate.read_only.is_some() => gate.read_only,
             Some(gate) if gate.needs_ack && !pending.acked => Some(t!("process_list.confirm_the_connection_first").into_owned()),
@@ -835,33 +847,32 @@ impl ProcessListView {
         self.notice = None;
         cx.notify();
         // A session of its own: the action does not wait behind a read that does not return (it holds the tab's session).
-        let (slot, source, statement) = (Arc::clone(&self.action_session), self.source(cx), pending.statement.clone());
+        let (slot, source, statement, released) = (Arc::clone(&self.action_session), self.source(cx), pending.statement.clone(), self.released);
         let what = format!("{} ({})", pending.label, pending.summary);
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_session(&slot, &Cancel::default(), source, |session| session.run(&statement))).await });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.acted(what, result, cx));
+            let _ = this.update(cx, |this, cx| this.acted(released, what, result, cx));
         })
         .detach();
     }
 
-    fn acted(&mut self, what: String, result: Result<(), ReadError>, cx: &mut Context<Self>) {
+    fn acted(&mut self, released: u64, what: String, result: Result<(), ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
+            return;
+        }
         self.acting = false;
         self.notice = Some(match result {
             Ok(()) => (t!("process_list.sent_the_server_stops_it_on_its_own", what = what).into_owned(), false),
             Err(error) => (t!("process_list.failed", what = what, error = error).into_owned(), true),
         });
-        if self.disconnected {
-            self.release_sessions();
-            return cx.notify();
-        }
         self.refresh(cx);
     }
 
     /// Lets go of both sessions, off the UI thread.
-    fn release_sessions(&self) {
-        release(&self.session);
-        release(&self.action_session);
+    fn release_sessions(&mut self) {
+        release(&mut self.session);
+        release(&mut self.action_session);
     }
 
     /// Reads the gate and the connection's name again when what they come from changed (settings, the connection's profile, its name).

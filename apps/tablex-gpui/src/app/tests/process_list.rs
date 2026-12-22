@@ -954,6 +954,69 @@ fn disconnecting_releases_the_tabs_session_and_clock_and_nothing_reads_or_acts_u
     assert_eq!(rig.server.lock().unwrap().opened, 2, "on a session of its own again");
 }
 
+/// The connection is open again on `server` (another one, when it was edited meanwhile).
+fn pl_reconnect_to(rig: &mut PlRig<'_>, server: &PlState) {
+    pl_wire(&rig.app, rig.visual, server);
+    rig.server = server.clone();
+    rig.app.update(rig.visual, |this, cx| {
+        let attempt = this.sessions.begin_connect(OA_PG).expect("closed");
+        this.sessions.finish_connect(OA_PG, attempt, Ok(()));
+        this.rerun_tabs_after_reconnect(OA_PG, cx);
+    });
+    settle(rig.visual);
+}
+
+#[gpui::test]
+fn a_kill_asked_of_the_old_server_is_not_sent_to_the_one_the_connection_is_opened_on(cx: &mut TestAppContext) {
+    let mut rig = pl_pg_rig(cx);
+    rig.open_pg();
+    rig.select_key("101");
+    rig.click("process-list-kill");
+    assert!(rig.dialog_open(), "the question names session 101 of this server");
+    let old = rig.server.clone();
+    // Closed and opened again, on another server, with the question still up.
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(OA_PG, cx));
+    settle(rig.visual);
+    let new = pl_pg_server();
+    new.lock().unwrap().hold = true;
+    pl_reconnect_to(&mut rig, &new);
+    // Until the new server's list is here, no row of the old one can be acted on.
+    assert_eq!(rig.snapshot().total, 0, "the old server's rows are gone");
+    assert!(!rig.snapshot().kill_enabled);
+    rig.click("process-confirm-run");
+    settle(rig.visual);
+    new.lock().unwrap().hold = false;
+    rig.wait_rows();
+    assert!(old.lock().unwrap().ran.is_empty() && new.lock().unwrap().ran.is_empty(), "nothing is killed");
+}
+
+#[gpui::test]
+fn a_read_in_flight_over_a_reconnect_is_dropped_and_the_new_server_is_read_and_acted_on(cx: &mut TestAppContext) {
+    let mut rig = pl_pg_rig(cx);
+    rig.open_pg();
+    let old = rig.server.clone();
+    old.lock().unwrap().hold = true;
+    rig.click("process-list-refresh");
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(OA_PG, cx));
+    settle(rig.visual);
+    let new = pl_pg_server();
+    new.lock().unwrap().rows = vec![pl_pg("901", "app", "shop", "active", "1.0", false, "SELECT 1")];
+    pl_reconnect_to(&mut rig, &new);
+    rig.wait_rows();
+    assert_eq!(rig.snapshot().total, 1, "the new server is read while the old read still waits");
+    old.lock().unwrap().hold = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().total, 1, "its late answer is not shown");
+    rig.select_key("901");
+    rig.click("process-list-kill");
+    rig.click("process-confirm-run");
+    let server = new.clone();
+    wait_until(rig.visual, "the kill", |_| !server.lock().unwrap().ran.is_empty());
+    assert!(new.lock().unwrap().ran[0].contains("901") && old.lock().unwrap().ran.is_empty());
+}
+
 #[gpui::test]
 fn a_refresh_of_a_tab_whose_connection_is_closed_gets_no_session_to_read_through(cx: &mut TestAppContext) {
     let mut rig = pl_pg_rig(cx);
