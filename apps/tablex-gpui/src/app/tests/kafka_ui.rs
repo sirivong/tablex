@@ -69,7 +69,19 @@ fn the_results_of_a_kafka_tab_have_no_row_or_apply_controls_and_a_sql_tab_keeps_
     for selector in controls {
         assert!(visual.debug_bounds(selector).is_some(), "{selector} is in the footer of a SQL result");
     }
+    // Refresh, the edit groups, the row groups and paging: three separators between four groups.
+    for index in 1..=3 {
+        assert!(visual.debug_bounds(&*format!("result-separator-{index}").leak()).is_some(), "separator {index} of a SQL result");
+    }
     make_fixture_kafka(&app, visual);
+    // The groups that held the hidden controls are gone with their separators: only Refresh and paging are left, with one between.
+    for selector in ["result-group-commit", "result-group-row", "result-separator-2", "result-separator-3"] {
+        assert!(visual.debug_bounds(selector).is_none(), "{selector} is drawn for nothing");
+    }
+    assert!(visual.debug_bounds("result-separator-1").is_some());
+    let (refresh, paging) = (visual.debug_bounds("result-group-refresh").unwrap(), visual.debug_bounds("result-group-pagination").unwrap());
+    let separator = visual.debug_bounds("result-separator-1").unwrap();
+    assert!(refresh.right() <= separator.left() && separator.right() <= paging.left(), "the one separator stands between Refresh and paging");
     for selector in controls {
         assert!(visual.debug_bounds(selector).is_none(), "{selector} has no place in the results of a topic");
     }

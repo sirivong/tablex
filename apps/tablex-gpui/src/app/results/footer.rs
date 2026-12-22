@@ -1065,7 +1065,12 @@ impl AppRoot {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_record_view(tab_id, cx)));
         // What fits the strip is measured from what was painted (see `FooterFit`); what does not is in
         // the "..." menu, the controls of the rows, paging, Refresh and Limit first.
-        let (has_history, has_commit, has_rows) = (is_mongo && !shell_result, !shell_result && !is_redis, !shell_result && (is_redis_key || !is_redis));
+        // The groups of a Kafka topic's results that hold nothing are not drawn at all (nor the separators that would stand between them).
+        let (has_history, has_commit, has_rows) = (
+            is_mongo && !shell_result,
+            !shell_result && !is_redis && !append_only,
+            !shell_result && (is_redis_key || (!is_redis && !append_only)),
+        );
         let present = |part: FooterPart| match part {
             FooterPart::Limit => !shell_result,
             FooterPart::History => has_history,
@@ -1083,7 +1088,8 @@ impl AppRoot {
                 | u64::from(is_mongo) << 20
                 | u64::from(is_redis_key) << 21
                 | u64::from(is_redis) << 22
-                | u64::from(shell_result) << 23;
+                | u64::from(shell_result) << 23
+                | u64::from(append_only) << 24;
             if fit.key != key {
                 let (strip, status) = (fit.width(FooterPart::Strip), fit.width(FooterPart::Status));
                 *fit = FooterFit { key, ..FooterFit::default() };
