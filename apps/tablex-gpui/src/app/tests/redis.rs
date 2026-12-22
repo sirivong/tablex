@@ -930,6 +930,17 @@ fn clicking_a_key_opens_a_typed_value_tab_for_every_type(cx: &mut TestAppContext
     for selector in ["redis-key-toolbar", "redis-key-type", "redis-key-ttl", "redis-key-facts", "redis-key-rename", "redis-key-delete", "redis-add", "redis-edit", "redis-remove"] {
         assert!(visual.debug_bounds(selector).is_some(), "{selector} is rendered");
     }
+    // A small window takes the room from the facts, not from the buttons.
+    visual.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(560.0)));
+    settle(visual);
+    let toolbar = visual.debug_bounds("redis-key-toolbar").unwrap();
+    let facts = visual.debug_bounds("redis-key-facts").unwrap();
+    for selector in ["redis-key-download", "redis-key-ttl", "redis-key-rename", "redis-key-delete"] {
+        let button = visual.debug_bounds(selector).unwrap();
+        assert!(button.left() >= facts.right() && button.right() <= toolbar.right() - gpui::px(11.0), "{selector}: {button:?} in {toolbar:?}");
+    }
+    visual.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(850.0)));
+    settle(visual);
     assert_eq!(fixture_cells(&app, visual).len(), 5, "hash: one row per field");
     assert_eq!(fixture_cells(&app, visual)[0][0], "name");
     // A separator sits between two groups of the footer, none after the last one (the paging arrows).

@@ -740,14 +740,16 @@ impl AppRoot {
                 this.child(
                     div()
                         .debug_selector(|| "redis-key-facts".into())
+                        // Gives way to the buttons after it, which act.
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_color(theme::text_muted())
                         .child(facts.join(" \u{00B7} ")),
                 )
             })
-            .child(download)
-            .child(ttl_button)
-            .child(rename)
-            .child(delete)
+            .child(div().flex().flex_shrink_0().items_center().gap(px(8.0)).child(download).child(ttl_button).child(rename).child(delete))
             .into_any_element()
     }
 

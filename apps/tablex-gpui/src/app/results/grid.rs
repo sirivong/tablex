@@ -2380,7 +2380,9 @@ impl AppRoot {
                     })
                     .child(
                         gpui_component::resizable::resizable_panel()
-                            .size_range(px(320.0)..gpui::Pixels::MAX)
+                            // With the detail's own least width this still fits the smallest results pane; more
+                            // would push the detail's close button out of it.
+                            .size_range(px(160.0)..gpui::Pixels::MAX)
                             .child(grid_pane),
                     )
                     .child(
