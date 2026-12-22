@@ -23,6 +23,7 @@ use gpui_component::attachment::{
     AttachmentMedia, AttachmentTitle,
 };
 use std::io::Read as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 /// The most of one text file that is sent.
@@ -163,6 +164,12 @@ fn file_name(name: &str) -> SharedString {
     clean(&one_line, NAME_CHARS).into()
 }
 
+/// Runs a decoder over a file's bytes. A panic in it (a malformed animated WebP does that) is a
+/// failure like any other: unwound into GPUI's executor, it would end the app.
+fn guarded<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(work)).ok().flatten()
+}
+
 /// The first frame of the picture in `bytes`, decoded within the limits.
 fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -183,8 +190,7 @@ fn as_png(picture: &image::DynamicImage) -> Option<Vec<u8>> {
 }
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<gpui::Image>> {
-    let small = decode(bytes)?.thumbnail(THUMBNAIL_PX, THUMBNAIL_PX);
-    let png = as_png(&small)?;
+    let png = guarded(|| as_png(&decode(bytes)?.thumbnail(THUMBNAIL_PX, THUMBNAIL_PX)))?;
     Some(Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png)))
 }
 
@@ -216,7 +222,7 @@ fn pasted(bytes: Vec<u8>) -> (String, Result<Attachment, Refusal>) {
         .iter()
         .any(|head| bytes.starts_with(head));
     let bytes = bitmap
-        .then(|| decode(&bytes).and_then(|picture| as_png(&picture)))
+        .then(|| guarded(|| as_png(&decode(&bytes)?)))
         .flatten()
         .unwrap_or(bytes);
     let extension = match image_kind(&bytes) {
@@ -890,6 +896,49 @@ mod tests {
             assert_eq!(decoded(data), bytes, "it is still sent");
             assert!(started.elapsed() < std::time::Duration::from_secs(2));
         }
+    }
+
+    fn riff_chunk(into: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        into.extend(kind);
+        into.extend((body.len() as u32).to_le_bytes());
+        into.extend(body);
+        if body.len() % 2 == 1 {
+            into.push(0);
+        }
+    }
+
+    /// An animated WebP whose one frame says it is 16x16 and holds a 32x32 VP8 picture behind an
+    /// alpha chunk: image-webp 0.2.4 indexes past the alpha and panics.
+    fn panicking_webp() -> Vec<u8> {
+        let le24 = |value: u32| value.to_le_bytes()[..3].to_vec();
+        // A key frame of 32x32: the tag, the start code, the size, then zeros for both partitions.
+        let first_partition = 64u32;
+        let mut vp8 = le24((first_partition << 5) | (1 << 4));
+        vp8.extend([0x9d, 0x01, 0x2a, 32, 0, 32, 0]);
+        vp8.extend(vec![0u8; 1_024]);
+        let mut frame = [le24(0), le24(0), le24(15), le24(15), le24(100)].concat();
+        frame.push(0);
+        riff_chunk(&mut frame, b"ALPH", &[0u8; 1 + 16 * 16]);
+        riff_chunk(&mut frame, b"VP8 ", &vp8);
+        let mut chunks = b"WEBP".to_vec();
+        // The canvas: 16x16, animated, with alpha.
+        riff_chunk(&mut chunks, b"VP8X", &[vec![0x12, 0, 0, 0], le24(15), le24(15)].concat());
+        riff_chunk(&mut chunks, b"ANIM", &[0u8; 6]);
+        riff_chunk(&mut chunks, b"ANMF", &frame);
+        let mut webp = b"RIFF".to_vec();
+        webp.extend((chunks.len() as u32).to_le_bytes());
+        webp.extend(chunks);
+        webp
+    }
+
+    /// The decoder's panic stays in the decoder: unwound into GPUI's executor it would end the app.
+    #[test]
+    fn a_picture_that_panics_the_decoder_has_no_thumbnail_and_nothing_unwinds() {
+        let webp = panicking_webp();
+        let file = written(&webp).unwrap();
+        let (data, thumbnail) = image_of(&file);
+        assert!(thumbnail.is_none());
+        assert_eq!(decoded(data), webp, "it is still sent");
     }
 
     #[test]
