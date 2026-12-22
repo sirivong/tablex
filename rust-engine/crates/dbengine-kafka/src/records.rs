@@ -36,8 +36,8 @@ fn protocol(message: impl std::fmt::Display) -> BackendError {
     BackendError::with_code("connect.protocol", format!("cannot read the records: {message}"))
 }
 
-/// The most bytes the records of one fetch reply may be once decompressed. A batch is a few megabytes at most (the fetch asks for
-/// `FETCH_BYTES`), so what is far past that is a bomb, not a topic.
+/// The most memory the records of one fetch reply may take once decompressed: their bytes and a struct for each record and header.
+/// A batch is a few megabytes at most (the fetch asks for `FETCH_BYTES`), so what is far past that is a bomb, not a topic.
 pub(crate) const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// The fewest bytes a record takes: its length, attributes, timestamp delta, offset delta, key length, value length and header count,
@@ -53,7 +53,7 @@ struct TooLarge;
 
 impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a compressed batch holds more than {MAX_DECOMPRESSED} bytes once decompressed")
+        write!(f, "a batch holds more than {MAX_DECOMPRESSED} bytes of records once decompressed and unpacked")
     }
 }
 
@@ -118,6 +118,49 @@ fn decompress(data: &[u8], compression: Compression, limit: usize) -> anyhow::Re
     }
 }
 
+/// What a record and a header cost beyond their bytes: the codec's struct and the message it becomes.
+const RECORD_COST: usize = std::mem::size_of::<Record>() + std::mem::size_of::<Message>();
+const HEADER_COST: usize = std::mem::size_of::<(Bytes, Option<Bytes>)>() + std::mem::size_of::<(String, Option<Bytes>)>();
+
+/// A zigzag varint of a record.
+fn varint(data: &mut &[u8]) -> Option<i64> {
+    let mut value = 0u64;
+    for shift in 0..10 {
+        let (&byte, rest) = data.split_first()?;
+        *data = rest;
+        value |= u64::from(byte & 0x7f) << (7 * shift);
+        if byte < 0x80 {
+            return Some((value >> 1) as i64 ^ -((value & 1) as i64));
+        }
+    }
+    None
+}
+
+/// The header count of one record (after its length): attributes, timestamp delta, offset delta, key and value come first.
+fn header_count(mut record: &[u8]) -> Option<usize> {
+    record = record.get(1..)?;
+    varint(&mut record)?;
+    varint(&mut record)?;
+    for _ in 0..2 {
+        let length = usize::try_from(varint(&mut record)?.max(0)).ok()?;
+        record = record.get(length..)?;
+    }
+    // A header is at least two bytes: a larger claim is one the codec refuses.
+    Some(usize::try_from(varint(&mut record)?).ok()?.min(record.len() / 2))
+}
+
+/// The memory `count` records of `data` take beyond their bytes. Stops where the bytes make no sense: the codec then says why.
+fn unpacked_cost(mut data: &[u8], count: usize) -> usize {
+    let mut cost = 0usize;
+    for _ in 0..count {
+        let Some(length) = varint(&mut data).and_then(|length| usize::try_from(length).ok()) else { break };
+        let Some((record, rest)) = data.split_at_checked(length) else { break };
+        data = rest;
+        cost = cost.saturating_add(RECORD_COST).saturating_add(header_count(record).unwrap_or(0).saturating_mul(HEADER_COST));
+    }
+    cost
+}
+
 /// The messages of `raw` (the `records` of a fetch reply, whole batches and maybe a cut one at the end) at `from` or after.
 /// A batch is trusted for nothing: its size once decompressed and the number of records it claims are checked against its bytes
 /// before records are read, and the timestamps of a batch the broker stamped (log append time) are the batch's own.
@@ -145,10 +188,12 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
         let count = usize::try_from(count).map_err(|_| protocol("a batch has a negative number of records"))?;
         let unpack = |data: &mut Bytes, compression: Compression| -> anyhow::Result<Bytes> {
             let bytes = decompress(data.as_ref(), compression, budget.get())?;
-            budget.set(budget.get() - bytes.len());
             if count > bytes.len() / MIN_RECORD_BYTES {
                 anyhow::bail!("a batch claims {count} records in {} bytes", bytes.len());
             }
+            // Small records take many times their bytes once they are structs: that counts too.
+            let cost = bytes.len().saturating_add(unpacked_cost(&bytes, count));
+            budget.set(budget.get().checked_sub(cost).ok_or_else(too_large)?);
             Ok(Bytes::from(bytes))
         };
         let set = match RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(unpack)) {
@@ -690,6 +735,22 @@ mod tests {
         let record = [0x14, 0, 0, 0, 1, 1, 0xfe, 0xff, 0xff, 0xff, 0x0f];
         let error = decode(rebatch(&plain, Compression::None, &record, Some(1)).freeze(), 0, 0).unwrap_err();
         assert_eq!(error.code.as_deref(), Some("connect.protocol"), "{}", error.message);
+    }
+
+    #[test]
+    fn small_records_and_headers_count_for_the_memory_they_take() {
+        // 300 000 records of a few bytes: 3 MiB on the wire, far past the limit as structs.
+        let batch = plain_batch(300_000, false);
+        assert!(batch.len() < 8 * 1024 * 1024);
+        let error = decode(batch, 0, 0).unwrap_err();
+        assert!(error.message.contains("decompressed"), "{}", error.message);
+        // One record with 600 000 empty headers: 1.2 MB of bytes.
+        let headers = vec![(String::new(), Bytes::new()); 600_000];
+        let batch = encode(None, None, &headers, 1).unwrap();
+        let error = decode(batch, 0, 0).unwrap_err();
+        assert!(error.message.contains("decompressed"), "{}", error.message);
+        // What a broker takes by default stays readable.
+        assert_eq!(decode(plain_batch(50_000, false), 0, 0).unwrap().messages.len(), 50_000);
     }
 
     #[test]
