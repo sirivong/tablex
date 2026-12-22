@@ -107,6 +107,8 @@ pub(in crate::app) enum ExportError {
     Png(String),
     Json(serde_json::Error),
     Io(std::io::Error),
+    /// The renderer panicked.
+    Panicked,
 }
 
 impl std::fmt::Display for ExportError {
@@ -117,6 +119,7 @@ impl std::fmt::Display for ExportError {
             Self::Png(error) => write!(f, "could not encode the PNG: {error}"),
             Self::Json(error) => write!(f, "could not encode the JSON: {error}"),
             Self::Io(error) => write!(f, "could not write the file: {error}"),
+            Self::Panicked => write!(f, "the renderer failed on this data"),
         }
     }
 }

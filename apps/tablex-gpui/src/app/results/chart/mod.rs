@@ -729,12 +729,21 @@ pub(in crate::app) fn write_chart(
     format: ChartExportFormat,
     path: &std::path::Path,
 ) -> Result<(), ExportError> {
-    let svg = chart_svg::render(model, style);
-    let bytes = match format {
-        ChartExportFormat::Svg => svg.into_bytes(),
-        ChartExportFormat::Png => rasterize(&svg)?,
-    };
-    write_beside(path, &bytes).map_err(ExportError::Io)
+    contained(|| {
+        let svg = chart_svg::render(model, style);
+        let bytes = match format {
+            ChartExportFormat::Svg => svg.into_bytes(),
+            ChartExportFormat::Png => rasterize(&svg)?,
+        };
+        write_beside(path, &bytes).map_err(ExportError::Io)
+    })
+}
+
+/// A panic that unwinds out of a background task ends the app on macOS: one in an export is that
+/// export's failure.
+fn contained(export: impl FnOnce() -> Result<(), ExportError>) -> Result<(), ExportError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(export))
+        .unwrap_or(Err(ExportError::Panicked))
 }
 
 /// Writes `bytes` to a temporary file next to `path` and renames it over `path`, so a failed or
@@ -804,6 +813,13 @@ mod tests {
         assert_eq!(super::point_budget(300.0), 1024);
         assert_eq!(super::point_budget(1200.0), 2560);
         assert_eq!(super::point_budget(100_000.0), 8192);
+    }
+
+    #[test]
+    fn a_panic_in_an_export_is_its_error() {
+        let failed = super::contained(|| panic!("a renderer's fault"));
+        assert!(matches!(failed, Err(super::ExportError::Panicked)), "{failed:?}");
+        assert!(super::contained(|| Ok(())).is_ok());
     }
 
     #[test]
