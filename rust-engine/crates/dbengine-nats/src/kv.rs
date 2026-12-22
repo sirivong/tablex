@@ -2,7 +2,8 @@
 //!
 //! A bucket is the stream `KV_<bucket>`; a key `k` is the subject `$KV.<bucket>.k`, a revision is
 //! the stream sequence of its message, and a delete or purge is a message with the header
-//! `KV-Operation`. The list is the last message of every subject (one pass of a consumer that
+//! `KV-Operation` (or, when a limit removed the key, `Nats-Marker-Reason`). A bucket that mirrors
+//! another keeps the origin's subjects. The list is the last message of every subject (one pass of a consumer that
 //! starts at "last per subject"), so the values arrive with the keys and no key is read twice.
 //!
 //! * `nats.kv_keys` (`object` is the bucket): `payload.filter` is a key pattern (`app.*`,
@@ -32,11 +33,13 @@ pub(crate) fn stream_of(bucket: &str) -> String {
     format!("{}{bucket}", crate::navigator::KV_PREFIX)
 }
 
-/// `PUT`, `DEL` or `PURGE`: the operation header of an entry.
+/// `PUT`, `DEL` or `PURGE`: the operation header of an entry, or, for the marker a server (2.11+) writes when a limit removes a key,
+/// its reason.
 pub(crate) fn operation_of(message: &Msg) -> &'static str {
-    match message.headers.as_ref().and_then(|headers| headers.get("KV-Operation")).map(|value| value.as_str()) {
-        Some("DEL") => "DEL",
-        Some("PURGE") => "PURGE",
+    let header = |name: &str| message.headers.as_ref().and_then(|headers| headers.get(name)).map(|value| value.as_str());
+    match (header("KV-Operation"), header("Nats-Marker-Reason")) {
+        (Some("DEL"), _) | (None, Some("Remove")) => "DEL",
+        (Some("PURGE"), _) | (None, Some("MaxAge" | "Purge")) => "PURGE",
         _ => "PUT",
     }
 }
@@ -121,5 +124,16 @@ mod tests {
         assert_eq!(batch.column(4).as_string::<i32>().value(1), "DEL");
         assert_eq!(batch.column(4).as_string::<i32>().value(2), "PURGE");
         assert!(batch.column(1).is_null(1), "a deleted key has no value");
+    }
+
+    #[test]
+    fn a_limit_marker_is_a_delete_or_a_purge() {
+        for (reason, wanted) in [("MaxAge", "PURGE"), ("Purge", "PURGE"), ("Remove", "DEL"), ("Other", "PUT")] {
+            let mut marker = entry(1, "$KV.cfg.k", None, b"");
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert("Nats-Marker-Reason", reason);
+            marker.headers = Some(headers);
+            assert_eq!(operation_of(&marker), wanted, "{reason}");
+        }
     }
 }
