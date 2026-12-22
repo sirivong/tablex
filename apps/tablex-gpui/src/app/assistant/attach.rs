@@ -397,6 +397,20 @@ impl AssistantPanel {
         cx.notify();
     }
 
+    /// The composer's text is replaced by another message: what was given back is no longer what
+    /// is drafted. Its files go with it (the error's button sends them again from the chat),
+    /// unless the user has changed them since; those are theirs, and stay.
+    pub(super) fn forget_given_back(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.draft.given_back.take() else {
+            return;
+        };
+        if self.draft.files.as_slice() == &*message.files {
+            for file in self.draft.files.drain(..) {
+                release(&file, cx);
+            }
+        }
+    }
+
     /// A new chat or another conversation clears what was not sent.
     pub(super) fn sync_draft(&mut self, cx: &mut Context<Self>) {
         let generation = self.chat.read(cx).draft_generation();

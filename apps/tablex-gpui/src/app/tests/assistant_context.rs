@@ -1412,9 +1412,9 @@ fn an_edited_draft_is_what_is_sent_without_the_earlier_images(cx: &mut TestAppCo
     assert_eq!(composer_value(&app, visual), "");
 }
 
-/// An action's message held for another scope is not what the old error's button sends; sent by
-/// the user, it starts a chat of its own, with no earlier images there and its own not taken for
-/// them.
+/// An action's message held for another scope is not what the old error's button sends, and the
+/// failed message's file does not go with it; sent by the user, it starts a chat of its own, with
+/// no earlier images there and its own not taken for them.
 #[gpui::test]
 fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
@@ -1445,6 +1445,7 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
         })
     });
     settle(visual);
+    assert!(chips(&app, visual).is_empty(), "the failed message's file is not the action's");
 
     click(visual, "assistant-drop-images".into());
     send_and_wait(&app, visual, &armed, 3);
@@ -1455,6 +1456,8 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
     }
     assert_eq!(composer_value(&app, visual), "Explain this");
 
+    drop_on_panel(visual, &[write(&dir, "own.png", &png(64))]);
+    wait_read(&app, visual);
     visual.update(|window, cx| panel.update(cx, |panel, cx| panel.focus_composer(window, cx)));
     keys(visual, &chord("secondary-a"));
     keys(visual, "right");
@@ -1465,6 +1468,36 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
         user_blocks(&armed, 3).as_slice(),
         [engine_ai::UserBlock::Input { text, attached }] if text == "Explain this" && attached.len() == 1
     ));
+}
+
+/// A held message takes the text's place, not the user's attachments: a file attached before it,
+/// and a given back draft the user added one to, keep every file.
+#[gpui::test]
+fn a_held_message_keeps_the_files_the_user_attached(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, dir) =
+        with_an_earlier_image(cx, vec![refusal("images are not supported")]);
+    let hold = |app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext| {
+        let panel = panel_of(app, visual);
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.hold("Explain this".into(), "Not sent yet.".into(), None, window, cx)
+            })
+        });
+        settle(visual);
+    };
+    drop_on_panel(visual, &[write(&dir, "own.png", &png(64))]);
+    wait_read(&app, visual);
+    hold(&app, visual);
+    assert_eq!(chips(&app, visual), ["own.png"]);
+
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    assert_eq!(chips(&app, visual), ["own.png"], "given back with its message");
+    drop_on_panel(visual, &[write(&dir, "more.png", &png(64))]);
+    wait_read(&app, visual);
+    hold(&app, visual);
+    assert_eq!(chips(&app, visual), ["own.png", "more.png"]);
 }
 
 /// The retry's rewind takes the line with the failed turn: it is said again, once.

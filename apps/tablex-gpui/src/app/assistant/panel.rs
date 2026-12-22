@@ -796,8 +796,7 @@ impl AssistantPanel {
     ) {
         self.composer
             .update(cx, |composer, cx| composer.set_value(text, window, cx));
-        // What is in the box is no longer the failed message that was given back.
-        self.draft.given_back = None;
+        self.forget_given_back(cx);
         self.held = Some(Held {
             why: why.into(),
             target,
