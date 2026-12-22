@@ -668,6 +668,15 @@ async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, f
     Ok(walker.next().await?.map(|_| seen))
 }
 
+/// Of the entries for one key only the newest, in the order of the sequences as before: a listing under way when a key with history
+/// is written again can hold both.
+fn newest_of_each_subject(listed: &mut Vec<Msg>) {
+    let mut seen = std::collections::HashSet::with_capacity(listed.len());
+    let older: Vec<bool> = listed.iter().rev().map(|entry| !seen.insert(entry.subject.as_str())).collect();
+    let mut older = older.into_iter().rev();
+    listed.retain(|_| older.next() == Some(false));
+}
+
 /// The keys of a bucket whose retention removes messages, read without a consumer: the whole of it is walked for the last message
 /// of each key. Such a bucket is not one the Key-Value API makes, so it is small or it is paged at this cost.
 async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool) -> Result<(Vec<Msg>, bool), BackendError> {
@@ -829,6 +838,9 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             let mut listed = found.kept;
             // One more than the page is asked for: its presence is what says there is a next page.
             let mut more = listed.len() > take || !found.reached_end;
+            if keys {
+                newest_of_each_subject(&mut listed);
+            }
             listed.truncate(take);
             let mut reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
             if keys {
@@ -1023,6 +1035,14 @@ mod tests {
         let mut ready = VecDeque::new();
         assert!(take_in_order(&mut ready, vec![Some(message(5)), None, Some(message(9))]));
         assert_eq!(sequences(&ready), [5]);
+    }
+
+    #[test]
+    fn of_two_entries_for_a_key_the_newer_one_stays() {
+        let entry = |seq: u64, subject: &str| Msg { seq, subject: subject.into(), time_us: 0, headers: None, data: Vec::new(), size: 0 };
+        let mut listed = vec![entry(1, "a"), entry(2, "b"), entry(3, "a"), entry(4, "c"), entry(5, "b")];
+        newest_of_each_subject(&mut listed);
+        assert_eq!(listed.iter().map(|entry| (entry.seq, entry.subject.as_str())).collect::<Vec<_>>(), [(3, "a"), (4, "c"), (5, "b")]);
     }
 
     #[test]
