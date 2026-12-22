@@ -410,14 +410,7 @@ impl<'a> Walker<'a> {
     async fn next(&mut self) -> Result<Option<StreamMessage>, BackendError> {
         if self.ready.is_empty() && !self.done {
             let asks = (0..self.width).map(|ahead| next_stored(self.stream, self.subject, self.from.saturating_add(ahead)));
-            for found in futures_util::future::try_join_all(asks).await? {
-                match found {
-                    Some(message) if self.ready.back().is_none_or(|last| last.sequence < message.sequence) => self.ready.push_back(message),
-                    Some(_) => {}
-                    // Nothing from there on, and everything before it was asked for.
-                    None => self.done = true,
-                }
-            }
+            self.done = take_in_order(&mut self.ready, futures_util::future::try_join_all(asks).await?);
             let got = self.ready.len() as u64;
             self.width = if got == self.width { (self.width * 2).min(WALK_WIDTH) } else { got.max(1) };
             if let Some(last) = self.ready.back() {
@@ -426,6 +419,19 @@ impl<'a> Walker<'a> {
         }
         Ok(self.ready.pop_front())
     }
+}
+
+/// Puts the answers to asks from consecutive sequences into `ready`, each message once. `true` at the first that found nothing:
+/// there is nothing from there on, and what a later ask found was written while they were answered. Taking it could skip a
+/// message written before it.
+fn take_in_order(ready: &mut VecDeque<StreamMessage>, answers: Vec<Option<StreamMessage>>) -> bool {
+    for found in answers {
+        let Some(message) = found else { return true };
+        if ready.back().is_none_or(|last| last.sequence < message.sequence) {
+            ready.push_back(message);
+        }
+    }
+    false
 }
 
 /// [`pull_messages`] without a consumer, for a stream whose retention removes what consumers acknowledge: a work queue takes no
@@ -998,6 +1004,25 @@ mod tests {
         assert!(found < 10, "{found}");
         assert_eq!(crate::RUNTIME.block_on(last_match(&stream, None, 5, 10)).unwrap(), 9);
         delete(&context, &name);
+    }
+
+    #[test]
+    fn nothing_after_an_ask_that_found_nothing_is_taken() {
+        let message = |sequence: u64| StreamMessage {
+            subject: "a".into(),
+            sequence,
+            headers: Default::default(),
+            payload: Default::default(),
+            time: OffsetDateTime::UNIX_EPOCH,
+        };
+        let sequences = |ready: &VecDeque<StreamMessage>| ready.iter().map(|message| message.sequence).collect::<Vec<_>>();
+        let mut ready = VecDeque::new();
+        assert!(!take_in_order(&mut ready, vec![Some(message(5)), Some(message(5)), Some(message(8))]));
+        assert_eq!(sequences(&ready), [5, 8]);
+        // 9 was found by a later ask: written meanwhile, and maybe not the first that was.
+        let mut ready = VecDeque::new();
+        assert!(take_in_order(&mut ready, vec![Some(message(5)), None, Some(message(9))]));
+        assert_eq!(sequences(&ready), [5]);
     }
 
     #[test]
