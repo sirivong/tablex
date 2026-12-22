@@ -65,7 +65,8 @@ impl<'a> Search<'a> {
         let name = column.map_or(table, |(name, _)| name);
         // Masked before the match: a search must not tell what a masked secret holds.
         let comment = comment
-            .filter(|text| !text.is_empty())
+            // Oracle reads `''` as NULL, so its statement sends a blank for no comment.
+            .filter(|text| !text.trim().is_empty())
             .map(|text| clean(&self.masks.redact(text), CATALOG_CELL_BYTES))
             .filter(|text| !text.is_empty());
         // The name as the database has it: cleaning writes a backslash twice.
@@ -156,6 +157,8 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
     };
     Some(match kind {
         ConnectionKind::PostgreSql => {
+            // A partition has its parent's columns, so without `tables` it is matched by its name only.
+            let own_columns = if tables.is_none() { " AND NOT c.relispartition" } else { "" };
             let place = in_schema.map_or_else(
                 || "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'".to_owned(),
                 |schema| format!("n.nspname = {schema}"),
@@ -164,17 +167,21 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
                 "SELECT n.nspname, c.relname, COALESCE(obj_description(c.oid, 'pg_class'), ''), COALESCE(a.attname, ''), \
                  COALESCE(format_type(a.atttypid, a.atttypmod), ''), COALESCE(col_description(c.oid, a.attnum), '') \
                  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
-                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND {place}{} \
+                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped{own_columns} \
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND {place}{} \
                  ORDER BY n.nspname, c.relname, a.attnum",
                 only("c.relname")
             )
         }
+        // These catalogs compare names without case (and accents): the bytes are compared too, so that `Twin` and `twin` are two
+        // tables. The plain equality stays, which is what finds them without reading every schema.
         ConnectionKind::MySql | ConnectionKind::MariaDb => format!(
             "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, CASE WHEN t.TABLE_TYPE = 'VIEW' THEN '' ELSE COALESCE(t.TABLE_COMMENT, '') END, \
              c.COLUMN_NAME, c.COLUMN_TYPE, COALESCE(c.COLUMN_COMMENT, '') \
              FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
-             WHERE c.TABLE_SCHEMA = {in_database}{} ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+             AND CAST(t.TABLE_SCHEMA AS BINARY) = CAST(c.TABLE_SCHEMA AS BINARY) AND CAST(t.TABLE_NAME AS BINARY) = CAST(c.TABLE_NAME AS BINARY) \
+             WHERE c.TABLE_SCHEMA = {in_database} AND (@@lower_case_table_names <> 0 OR CAST(c.TABLE_SCHEMA AS BINARY) = CAST({in_database} AS BINARY)) \
+             AND t.TABLE_TYPE <> 'SEQUENCE'{} ORDER BY CAST(c.TABLE_NAME AS BINARY), c.ORDINAL_POSITION",
             only("c.TABLE_NAME")
         ),
         ConnectionKind::ClickHouse => format!(
@@ -198,14 +205,21 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
         }
         // Oracle reads `''` as NULL, so a blank stands for no comment (cleaning drops it).
         ConnectionKind::Oracle => {
-            let place = in_schema.map_or_else(
-                || "c.owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N')".to_owned(),
-                |schema| format!("c.owner = {schema}"),
-            );
+            // The user of exactly that name, else the one in upper case, as the driver's list does.
+            let place = match schema {
+                Some(schema) => {
+                    let (exact, upper) = (literal(schema).ok()?, literal(&schema.to_uppercase()).ok()?);
+                    format!("c.owner = CASE WHEN EXISTS (SELECT 1 FROM all_users WHERE username = {exact}) THEN {exact} ELSE {upper} END")
+                }
+                None => "c.owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N')".to_owned(),
+            };
+            // A materialized view's comment is its own: its container table has Oracle's text.
             format!(
-                "SELECT c.owner, c.table_name, NVL(t.comments, ' '), c.column_name, c.data_type, NVL(m.comments, ' ') \
+                "SELECT c.owner, c.table_name, NVL(CASE WHEN v.mview_name IS NULL THEN t.comments ELSE v.comments END, ' '), \
+                 c.column_name, c.data_type, NVL(m.comments, ' ') \
                  FROM all_tab_columns c \
                  LEFT JOIN all_tab_comments t ON t.owner = c.owner AND t.table_name = c.table_name \
+                 LEFT JOIN all_mview_comments v ON v.owner = c.owner AND v.mview_name = c.table_name \
                  LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name \
                  WHERE {place} AND c.table_name NOT LIKE 'BIN$%'{} ORDER BY c.owner, c.table_name, c.column_id",
                 only("c.table_name")
@@ -215,7 +229,7 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
             let quoted = database.replace('"', "\"\"");
             format!(
                 "SELECT '', m.name, '', COALESCE(p.name, ''), COALESCE(p.type, ''), '' \
-                 FROM \"{quoted}\".sqlite_master m LEFT JOIN pragma_table_info(m.name, {in_database}) p \
+                 FROM \"{quoted}\".sqlite_master m LEFT JOIN pragma_table_xinfo(m.name, {in_database}) p ON p.hidden <> 1 \
                  WHERE m.type IN ('table', 'view') AND substr(m.name, 1, 7) <> 'sqlite_'{} ORDER BY m.name, p.cid",
                 only("m.name")
             )
@@ -223,8 +237,9 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
         ConnectionKind::DuckDb => {
             let place = in_schema.map(|schema| format!(" AND c.schema_name = {schema}")).unwrap_or_default();
             format!(
-                "SELECT c.schema_name, c.table_name, COALESCE(t.comment, ''), c.column_name, c.data_type, COALESCE(c.comment, '') \
+                "SELECT c.schema_name, c.table_name, COALESCE(t.comment, v.comment, ''), c.column_name, c.data_type, COALESCE(c.comment, '') \
                  FROM duckdb_columns() c LEFT JOIN duckdb_tables() t ON t.table_oid = c.table_oid \
+                 LEFT JOIN duckdb_views() v ON v.view_oid = c.table_oid \
                  WHERE c.database_name = {in_database} AND NOT c.internal{place}{} \
                  ORDER BY c.schema_name, c.table_name, c.column_index",
                 only("c.table_name")
@@ -738,5 +753,55 @@ mod tests {
             assert!(!sql.contains("o'x"), "{kind:?}: {sql}");
         }
         assert!(catalog_sql(ConnectionKind::Trino, "shop", None, None).is_none());
+    }
+
+    #[test]
+    fn each_catalog_statement_keeps_what_its_engine_needs() {
+        let tables = vec!["orders".to_owned()];
+        let sql = |kind, schema, tables| catalog_sql(kind, "shop", schema, tables).unwrap();
+        for kind in [ConnectionKind::MySql, ConnectionKind::MariaDb] {
+            let text = sql(kind, None, None);
+            // Names that differ by case only are joined and ordered by their bytes, beside the plain equality.
+            assert!(text.contains("t.TABLE_NAME = c.TABLE_NAME AND CAST(t.TABLE_SCHEMA AS BINARY)"), "{text}");
+            assert!(text.contains("CAST(t.TABLE_NAME AS BINARY) = CAST(c.TABLE_NAME AS BINARY)"), "{text}");
+            assert!(text.contains("ORDER BY CAST(c.TABLE_NAME AS BINARY), c.ORDINAL_POSITION"), "{text}");
+            assert!(text.contains("t.TABLE_TYPE <> 'SEQUENCE'"), "{text}");
+        }
+        let sqlite = sql(ConnectionKind::Sqlite, None, None);
+        assert!(sqlite.contains("pragma_table_xinfo(m.name, 'shop') p ON p.hidden <> 1"), "{sqlite}");
+        let postgres = sql(ConnectionKind::PostgreSql, None, None);
+        assert!(postgres.contains("NOT a.attisdropped AND NOT c.relispartition WHERE") && postgres.matches("relispartition").count() == 1, "{postgres}");
+        let narrowed = sql(ConnectionKind::PostgreSql, None, Some(&tables));
+        assert!(!narrowed.contains("relispartition"), "{narrowed}");
+        let oracle = sql(ConnectionKind::Oracle, Some("hr"), None);
+        assert!(oracle.contains("EXISTS (SELECT 1 FROM all_users WHERE username = 'hr') THEN 'hr' ELSE 'HR' END"), "{oracle}");
+        assert!(oracle.contains("all_mview_comments"), "{oracle}");
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_catalog_takes_the_slow_path() {
+        let driver = |message: &str| AgentError::driver("query.failed", message, false);
+        for refused in [
+            "ERROR: permission denied for table pg_class",
+            "SELECT command denied to user 'a'@'%' for table `columns` (error 1142, SQLSTATE 42000)",
+            "ORA-00942: table or view does not exist",
+            "Msg 229, Level 14, State 5: The SELECT permission was denied",
+            "Code: 497. DB::Exception: u: Not enough privileges. (ACCESS_DENIED)",
+            "Code: 60. DB::Exception: Unknown table expression identifier. (UNKNOWN_TABLE)",
+            "no such table-valued function: pragma_table_xinfo",
+        ] {
+            assert!(catalog_refused(&driver(refused)), "{refused}");
+        }
+        for passing in ["ERROR: canceling statement due to lock timeout", "Lock wait timeout exceeded", "too many connections", "Code: 241. Memory limit exceeded"] {
+            assert!(!catalog_refused(&driver(passing)), "{passing}");
+        }
+    }
+
+    #[test]
+    fn a_blank_comment_is_no_comment() {
+        let masks = Masks::new(&[]);
+        let mut search = Search::new("t", 10, &masks);
+        search.add(None, "t", None, Some(" "));
+        assert_eq!(search.finish().matches[0].comment, None);
     }
 }

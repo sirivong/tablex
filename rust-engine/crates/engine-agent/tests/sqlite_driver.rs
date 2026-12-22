@@ -1318,6 +1318,11 @@ fn search_schema_reads_the_sqlite_catalog() {
     assert_eq!(found["tables_searched"], 300 + 4);
     assert_eq!(found["matches"][0], json!({"table": "w0_00", "column": "sku_code", "type": "TEXT", "matched": ["name"]}));
     assert_eq!(found["complete"], false);
+    // Generated columns, stored and virtual, are columns too.
+    rig.ok("execute_query", json!({"connection_id": ID, "statement": "CREATE TABLE priced(net REAL, gross_virtual REAL GENERATED ALWAYS AS (net * 2) VIRTUAL, gross_stored REAL GENERATED ALWAYS AS (net * 2) STORED)"}));
+    let generated = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "gross_"}));
+    assert_eq!(generated["total_matches"], 2, "{generated}");
+    assert!(generated["notes"].as_array().is_none(), "answered by the catalog: {generated}");
     let one = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "total", "tables": ["big_orders", "orders"]}));
     assert_eq!(one["total_matches"], 2);
     assert_eq!(one["complete"], true);
