@@ -1270,15 +1270,16 @@ pub fn has_unencoded_nats_password(uri: &str) -> bool {
     uri.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("nats://")) && at_in_the_path(uri)
 }
 
-/// Whether an `@` follows the authority and comes before the query. Where the path cannot hold one it is the rest of a password that
-/// a raw `/` or `#` cut off, whatever came before it looks like (`app:12/secret@b1`, `app:p,w/x@b1`).
+/// Whether an `@` follows the authority, before the query or in the name of one of its options. Where neither can hold one it is the
+/// rest of a password that a raw `/`, `#` or `?` cut off, whatever came before it looks like (`app:12/secret@b1`, `app:p,w/x@b1`,
+/// `app:12?secret@b1`). The value of an option may hold one.
 fn at_in_the_path(uri: &str) -> bool {
     let Some((_, rest)) = uri.split_once("://") else {
         return false;
     };
     rest.find(['/', '?', '#']).is_some_and(|end| {
-        let after = &rest[end..];
-        !after.starts_with('?') && after.split('?').next().is_some_and(|path| path.contains('@'))
+        let (path, query) = rest[end..].split_once('?').unwrap_or((&rest[end..], ""));
+        path.contains('@') || query.split('&').any(|pair| pair.split('=').next().is_some_and(|name| name.contains('@')))
     })
 }
 
@@ -3126,6 +3127,8 @@ mod tests {
             "kafka://app:12/secret@b1:9092",
             "kafka://app:p,w/x@b1:9092",
             "kafka://app:12#secret@b1:9092",
+            "kafka://app:12?secret@b1",
+            "kafka://app:12?a=1&secret@b1",
         ] {
             assert_eq!(sanitized_uri(refused), Err(KAFKA_PASSWORD_ENCODING.to_string()), "{refused}");
             assert_eq!(validate_uri(ConnectionKind::Kafka, refused), Err(KAFKA_PASSWORD_ENCODING.to_string()), "{refused}");
@@ -3134,7 +3137,7 @@ mod tests {
 
     #[test]
     fn a_nats_password_that_ended_up_in_the_path_is_refused() {
-        for refused in ["nats://app:12/secret@n1:4222", "nats://app:p,w/x@n1:4222", "nats://app:12#secret@n1"] {
+        for refused in ["nats://app:12/secret@n1:4222", "nats://app:p,w/x@n1:4222", "nats://app:12#secret@n1", "nats://app:12?secret@n1"] {
             assert_eq!(validate_uri(ConnectionKind::Nats, refused), Err(NATS_PASSWORD_ENCODING.to_string()), "{refused}");
             assert_eq!(sanitized_uri(refused), Err(NATS_PASSWORD_ENCODING.to_string()), "{refused}");
         }
@@ -3154,6 +3157,7 @@ mod tests {
             // A keyspace holds no `@`: these read as host and port, or as a list, and are the start of a password.
             "cassandra://app:12/secret@h1:9042/shop",
             "cassandra://app:p,w/x@h1:9042/shop",
+            "cassandra://app:12?secret@h1:9042",
             "cassandra://h1:9042,h2:9042/my@ks",
             "cassandra://h1/my@ks",
         ] {
