@@ -1197,3 +1197,27 @@ fn earlier_images_can_be_left_out_when_the_provider_refuses_them(cx: &mut TestAp
     assert!(forms[1].contains("images_left_out_before: 0"), "{}", forms[1].len());
     assert!(forms[2].contains("images_left_out_before: 2"));
 }
+
+#[gpui::test]
+fn two_chips_stand_side_by_side_at_the_docks_default_width(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        write(&dir, "a_rather_long_chart_name_of_march.png", &png(64)),
+        write(&dir, "revenue_by_month_and_region.sql", b"SELECT 1;"),
+    ];
+    drop_on_panel(visual, &files);
+    wait_chat(visual, "both files", |visual| chips(&app, visual).len() == 2);
+    settle(visual);
+    let panel = visual.debug_bounds("assistant-panel").expect("the panel");
+    let default = crate::sidebar_preferences::ASSISTANT_WIDTH_DEFAULT;
+    assert!(
+        (f32::from(panel.size.width) - default).abs() <= 2.0,
+        "the default width: {panel:?}"
+    );
+    let first = visual.debug_bounds("assistant-chip-0").expect("a chip");
+    let second = visual.debug_bounds("assistant-chip-1").expect("a chip");
+    assert_eq!(first.top(), second.top(), "{first:?} {second:?}");
+    assert!(second.left() > first.right() && second.right() <= panel.right(), "{second:?}");
+}

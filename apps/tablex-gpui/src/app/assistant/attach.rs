@@ -39,6 +39,9 @@ pub const MAX_IMAGES: usize = 4;
 const MAX_BATCH: usize = MAX_TEXT_FILES + MAX_IMAGES;
 /// Longest file name kept, in characters.
 const NAME_CHARS: usize = 120;
+/// A chip's width, in rems: two stand side by side in the dock at its default width (the
+/// component's own 11 is a few points too wide for that).
+const CHIP_WIDTH: f32 = 10.25;
 /// The height the chips take before they scroll.
 const CHIPS_HEIGHT: f32 = 132.0;
 /// The longest side of a thumbnail, in pixels.
@@ -609,6 +612,7 @@ impl AssistantPanel {
                     Chip::new()
                         .id(("assistant-chip", ix))
                         .with_size(gpui_component::Size::XSmall)
+                        .w(gpui::rems(CHIP_WIDTH))
                         .media(media)
                         .content(
                             AttachmentContent::new()
