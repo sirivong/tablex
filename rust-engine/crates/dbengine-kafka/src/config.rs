@@ -249,6 +249,10 @@ impl Config {
                         .ok_or_else(|| bad("`route` is `real-host:port>local-host:port`"))?;
                     config.routes.push(Route { real: parse_endpoint(real)?, local: parse_endpoint(local)? });
                 }
+                // With an `@` in the query this may be the rest of a password that a raw `?` cut: its name is not repeated.
+                _ if query.contains('@') => {
+                    return Err(bad("the query has a parameter a Kafka connection does not take (a `?` in a user name or password is written %3F)"))
+                }
                 other => return Err(bad(format!("`{other}` is not a parameter of a Kafka connection"))),
             }
         }
@@ -372,6 +376,8 @@ mod tests {
             "kafka://u:12?secret&more@h",
             "kafka://u:12#secret@h",
             "kafka://u:se?cret@h",
+            "kafka://u:12?sec=ret@h",
+            "kafka://u:p@ss?sec=ret@h",
         ] {
             let message = refused(uri);
             assert!(message.contains("%3F"), "{uri}: {message}");
