@@ -438,7 +438,7 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
 /// Whether the userinfo of `uri` holds a password.
 fn has_password(kind: ConnectionKind, uri: &str) -> bool {
     // A list of hosts with ports is no URL to the `url` crate: the authority is cut as text.
-    if matches!(kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra) {
+    if matches!(kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra | ConnectionKind::Kafka) {
         let rest = uri.split_once("://").map_or("", |(_, rest)| rest);
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
         return authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'));
@@ -679,6 +679,7 @@ mod tests {
         for (kind, uri) in [
             (ConnectionKind::Postgres, "postgresql://app:hunter2-secret@db.local/shop"),
             (ConnectionKind::Mongodb, "mongodb://app:hunter2-secret@db.local,db2.local/shop"),
+            (ConnectionKind::Kafka, "kafka://app:hunter2-secret@b1.local:9092,b2.local:9092?sasl=plain"),
             (ConnectionKind::Cassandra, "cassandra://app:hunter2-secret@c1.local:9042,c2.local:9042/shop"),
         ] {
             let mut input = new(kind);
