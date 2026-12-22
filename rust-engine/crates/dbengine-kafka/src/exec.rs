@@ -9,6 +9,9 @@
 //!   more follows.
 //! * **Order**: newest first (`FROM NEWEST`, the default), otherwise oldest first; a partition is
 //!   in offset order and the partitions interleave by their timestamps (`merge`).
+//! * **Later pages** cut the offsets the first page of the same command listed ([`Kept`]). The
+//!   connection keys them by the command alone, so two tabs running one command share the ranges
+//!   of the newest first page; and compaction between pages can still shift rows.
 //! * **Nothing is committed**: messages are fetched directly, no consumer group is joined and no
 //!   offset is stored.
 
@@ -21,7 +24,7 @@ use bytes::Bytes;
 use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::kafka::{Command, Consume, Produce, ResetTo, Resource, Start};
 use engine_driver_kit::BackendError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The deepest message a page may reach.
@@ -430,8 +433,9 @@ fn led_topic(cluster: &mut Cluster, name: &str, asked: impl Fn(i32) -> bool, con
     }
 }
 
-/// How many commands of a connection keep the ranges their first page read.
-const KEPT_PAGES: usize = 8;
+/// How many commands of a connection keep the ranges their first page read, the least lately used going first. A range is some
+/// 24 bytes a partition: 64 commands on topics of a thousand partitions are under 2 MiB.
+const KEPT_PAGES: usize = 64;
 
 /// What the first page of a CONSUME read, so that the pages after it cut the same list: the offsets listed anew would take in what
 /// arrived since, which can move whole partitions in the order.
@@ -441,6 +445,14 @@ pub(crate) struct Kept {
     ranges: Vec<Range>,
     /// A partition that was left out for want of a leader.
     leaderless: Option<i32>,
+}
+
+/// The ranges kept for `consume`, which a later page is using: they move to the front, so paging keeps them.
+fn used_again(kept: &mut VecDeque<Kept>, consume: &Consume) -> Option<Kept> {
+    let at = kept.iter().position(|kept| kept.consume == *consume)?;
+    let entry = kept.remove(at)?;
+    kept.push_front(entry.clone());
+    Some(entry)
 }
 
 struct ClusterLog<'a> {
@@ -496,7 +508,7 @@ fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page
 }
 
 fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
-    let kept = (options.offset > 0).then(|| cluster.kept.iter().find(|kept| kept.consume == *consume).cloned()).flatten();
+    let kept = (options.offset > 0).then(|| used_again(&mut cluster.kept, consume)).flatten();
     let topic = led_topic(cluster, &consume.topic, |partition| consume.partition.is_none_or(|one| one == partition), control)?;
     if let Some(partition) = consume.partition {
         if !topic.partitions.iter().any(|candidate| candidate.index == partition) {
@@ -1030,6 +1042,31 @@ mod tests {
         let error = page("CONSUME t", 8).err().unwrap();
         assert_eq!(error.code.as_deref(), Some(codes::QUERY_NOT_PAGEABLE));
         assert!(error.message.contains("retention"), "{}", error.message);
+    }
+
+    #[test]
+    fn ranges_that_a_later_page_uses_are_not_the_ones_evicted() {
+        use kafka_protocol::messages::ApiKey;
+        let fake = growing(Default::default());
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        let mut listed = |text: &str, offset| {
+            let before = fake.count(ApiKey::ListOffsets);
+            let options = Options { offset, limit: 2, show_internal: false };
+            run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &options, &control).unwrap();
+            fake.count(ApiKey::ListOffsets) > before
+        };
+        listed("CONSUME t", 0);
+        listed("CONSUME t FROM OLDEST", 0);
+        for n in 0..KEPT_PAGES + 5 {
+            listed(&format!("CONSUME t FILTER 'v' FROM OFFSET {n}"), 0);
+            if n % 10 == 0 {
+                assert!(!listed("CONSUME t", 2), "after {n} other commands: still the first page's ranges");
+            }
+        }
+        assert!(listed("CONSUME t FROM OLDEST", 2), "the one no page used since was evicted");
+        assert_eq!(cluster.kept.len(), KEPT_PAGES);
     }
 
     #[test]
