@@ -553,7 +553,7 @@ jobs:
 
           Database drivers are installed from the app: **Driver Manager** lists PostgreSQL,
           MySQL, MariaDB, SQL Server, Oracle, Db2, Firebird, SQLite, DuckDB, ClickHouse, Trino,
-          MongoDB, Redis and Cassandra (also for ScyllaDB).
+          MongoDB, Redis, Cassandra (also for ScyllaDB) and Elasticsearch (also for OpenSearch).
           EOF
           # `-i.bak` is the form GNU and BSD sed (this runner's) both take.
           sed -i.bak 's/^          //' notes.md
