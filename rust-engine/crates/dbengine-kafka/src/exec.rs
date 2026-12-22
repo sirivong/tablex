@@ -840,6 +840,7 @@ mod tests {
             more,
             stopped,
             peak_held: 0,
+            peak_slots: 0,
         };
         // A full read is as the merge said.
         assert!(!finish(page(2, false, None), None, 0).unwrap().more);

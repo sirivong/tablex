@@ -81,6 +81,9 @@ pub(crate) struct Page {
     /// The most bytes of records that waited their turn at once.
     #[cfg_attr(not(test), allow(dead_code))]
     pub peak_held: usize,
+    /// The most records that had a place in the queues at once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub peak_slots: usize,
 }
 
 /// A record waiting its turn: kept, or only where it is, to be fetched again when it is due.
@@ -137,8 +140,10 @@ const FIRST_SPAN: usize = 32;
 /// What a fetch costs the budget besides its records, so one that only moves the position (control batches, compacted offsets) is
 /// not free.
 const FETCH_COST: usize = 4 * 1024;
-/// The bytes of records copied out of a fetch that is not kept.
+/// The least bytes of records copied out of a fetch that is not kept.
 const SPARE_BYTES: usize = 16 * 1024;
+/// The most places in the queues of all partitions together: a deep page of a wide topic of small records would take millions.
+const QUEUE_SLOTS: usize = 256 * 1024;
 /// How often a fetch that returns nothing before the end of the range is asked again.
 const EMPTY_TRIES: u32 = 3;
 const EMPTY_PAUSE: Duration = Duration::from_millis(100);
@@ -153,6 +158,10 @@ struct Cursor {
     queue: VecDeque<(i64, Queued)>,
     /// What the queue keeps in memory.
     held: usize,
+    /// The queue's records are copies, freed one by one; else they are slices of a fetch, freed together.
+    copied: bool,
+    /// The first record of the step that found no place in the queue, with its time: the partition is read from there again.
+    cut: Option<(i64, i64)>,
     /// The time of the last message read: no unread one is before it in the order.
     time: i64,
     /// Newest first: the offsets the next step covers.
@@ -181,9 +190,17 @@ struct Reader<'a, L> {
     /// The step is a partition's first: it costs no budget.
     free: bool,
     hold_bytes: usize,
+    /// What one partition may have copied out when its fetch is not kept: its part of [`Query::hold_bytes`].
+    share: usize,
+    /// The records a partition may queue in this step: what the page still needs, and one that says the list goes on.
+    room: usize,
+    /// What may still be fetched again for parked records.
+    reread_left: usize,
     /// What the queues keep in memory, and the most they did.
     held: usize,
     peak_held: usize,
+    slots: usize,
+    peak_slots: usize,
 }
 
 impl<L: Log> Reader<'_, L> {
@@ -249,20 +266,25 @@ impl<L: Log> Reader<'_, L> {
             cursor.time = if self.newest { cursor.time.min(message.timestamp) } else { cursor.time.max(message.timestamp) };
         }
         if matches(self.filter, &message) {
-            cursor.queue.push_back((cursor.time, Queued::Held(message)));
+            if cursor.queue.len() < self.room {
+                cursor.queue.push_back((cursor.time, Queued::Held(message)));
+            } else if cursor.cut.is_none() {
+                cursor.cut = Some((message.offset, cursor.time));
+            }
         }
     }
 
     /// The records just queued are slices of the fetch, which stays in memory with them (`weight`). Past [`Query::hold_bytes`] the
     /// next few are copied out and the rest parked, so the fetch is freed.
     fn hold(&mut self, cursor: &mut Cursor, weight: usize) {
+        self.slots += cursor.queue.len();
+        self.peak_slots = self.peak_slots.max(self.slots);
         if cursor.queue.is_empty() {
             return;
         }
-        if self.held.saturating_add(weight) <= self.hold_bytes {
-            cursor.held = weight;
-        } else {
-            let mut spare = SPARE_BYTES;
+        cursor.copied = self.held.saturating_add(weight) > self.hold_bytes;
+        if cursor.copied {
+            let mut spare = self.share;
             for (_, queued) in &mut cursor.queue {
                 let Queued::Held(message) = queued else { continue };
                 let weight = weigh(message);
@@ -275,21 +297,34 @@ impl<L: Log> Reader<'_, L> {
                     *queued = Queued::Parked(message.offset);
                 }
             }
+        } else {
+            cursor.held = weight;
         }
         self.held += cursor.held;
         self.peak_held = self.peak_held.max(self.held);
     }
 
-    /// Nothing of the partition waits any more.
-    fn release(&mut self, cursor: &mut Cursor) {
-        self.held -= cursor.held;
-        cursor.held = 0;
+    /// A record left the queue. A copy is freed with it; a slice of a fetch only when the queue is empty, and the fetch with it.
+    fn given(&mut self, cursor: &mut Cursor, weight: usize) {
+        self.slots -= 1;
+        let freed = if cursor.queue.is_empty() {
+            cursor.held
+        } else if cursor.copied {
+            weight.min(cursor.held)
+        } else {
+            0
+        };
+        self.held -= freed;
+        cursor.held -= freed;
     }
 
-    /// The record due next was parked: fetches it again, with the parked ones after it that the spare takes. They were charged when
-    /// first read.
+    /// The record due next was parked: fetches it again, with the parked ones after it that the memory still has room for. They were
+    /// charged to the budget when first read; what is fetched again has a limit of its own, as a broker returns a whole batch.
     fn reread(&mut self, cursor: &mut Cursor) -> Result<Option<Stop>, BackendError> {
         let Some(&(_, Queued::Parked(offset))) = cursor.queue.front() else { return Ok(None) };
+        if self.reread_left == 0 {
+            return Ok(Some(Stop::Budget));
+        }
         // Newest first the offsets below come with the batch; all of the partition's parked ones are at `to` or after.
         let floor = if self.newest { cursor.to } else { offset };
         let mut empty = 0;
@@ -309,7 +344,8 @@ impl<L: Log> Reader<'_, L> {
                 Err(error) => return Err(error),
             }
         };
-        let (mut spare, mut due) = (SPARE_BYTES, true);
+        self.reread_left = self.reread_left.saturating_sub(FETCH_COST + records.iter().map(weigh).sum::<usize>());
+        let (mut spare, mut due) = (self.hold_bytes.saturating_sub(self.held).max(self.share), true);
         for (_, queued) in &mut cursor.queue {
             let Queued::Parked(offset) = *queued else { break };
             let Ok(at) = records.binary_search_by_key(&offset, |message| message.offset) else { break };
@@ -327,6 +363,7 @@ impl<L: Log> Reader<'_, L> {
         // Compaction removed it since it was read.
         if due {
             cursor.queue.pop_front();
+            self.given(cursor, 0);
         }
         Ok(None)
     }
@@ -351,6 +388,9 @@ impl<L: Log> Reader<'_, L> {
         }
         self.hold(cursor, read);
         cursor.from = fetched.next.min(cursor.to);
+        if let Some((offset, time)) = cursor.cut.take() {
+            (cursor.from, cursor.time) = (offset, time);
+        }
         cursor.max_bytes = cursor.max_bytes.saturating_mul(2).min(FETCH_BYTES);
         Ok(None)
     }
@@ -409,6 +449,9 @@ impl<L: Log> Reader<'_, L> {
         cursor.span = i64::try_from(next).unwrap_or(i64::MAX);
         let expected = (bytes / covered).saturating_mul(next).min(CHUNK_BYTES);
         cursor.max_bytes = i32::try_from(expected).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES);
+        if let Some((offset, time)) = cursor.cut.take() {
+            (cursor.to, cursor.time) = (offset.saturating_add(1), time);
+        }
         Ok(None)
     }
 }
@@ -427,6 +470,8 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
             to: range.to,
             queue: VecDeque::new(),
             held: 0,
+            copied: false,
+            cut: None,
             time: if newest { i64::MAX } else { i64::MIN },
             span: i64::try_from(share.min(FIRST_SPAN)).unwrap_or(1),
             max_bytes: i32::try_from(share.saturating_mul(512)).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES),
@@ -449,10 +494,16 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
         record_bytes: None,
         free: false,
         hold_bytes: query.hold_bytes,
+        share: (query.hold_bytes / partitions).max(SPARE_BYTES),
+        room: 0,
+        reread_left: query.budget,
         held: 0,
         peak_held: 0,
+        slots: 0,
+        peak_slots: 0,
     };
-    let mut page = Page { messages: Vec::new(), more: false, stopped: None, peak_held: 0 };
+    let slots = (QUEUE_SLOTS / partitions).max(64);
+    let mut page = Page { messages: Vec::new(), more: false, stopped: None, peak_held: 0, peak_slots: 0 };
     let (mut given, mut page_bytes) = (0usize, 0usize);
     while let Some(Reverse((_, at))) = heap.pop() {
         control.check()?;
@@ -464,9 +515,6 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
                     page.stopped = Some(stop);
                     break;
                 }
-                if cursor.queue.is_empty() {
-                    reader.release(cursor);
-                }
             }
             // It is before every other partition's next one, read or not: that is its place.
             Some(_) => {
@@ -474,9 +522,11 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
                     page.more = true;
                     break;
                 }
+                let mut weight = 0;
                 if let Some((_, Queued::Held(message))) = cursor.queue.pop_front() {
+                    weight = weigh(&message);
                     if given >= query.skip {
-                        page_bytes += weigh(&message);
+                        page_bytes += weight;
                         if page_bytes > query.page_bytes {
                             page.stopped = Some(Stop::PageBytes);
                             break;
@@ -484,9 +534,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
                         page.messages.push(owned(message));
                     }
                 }
-                if cursor.queue.is_empty() {
-                    reader.release(cursor);
-                }
+                reader.given(cursor, weight);
                 given += 1;
                 // One that is read and waiting is enough to know the list goes on.
                 if given == wanted && cursors.iter().any(|cursor| !cursor.queue.is_empty()) {
@@ -504,6 +552,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
                     page.stopped = Some(Stop::Budget);
                     break;
                 }
+                reader.room = (wanted - given).saturating_add(1).min(slots);
                 let stop = if newest { reader.backward(cursor)? } else { reader.forward(cursor)? };
                 if stop.is_some() {
                     page.stopped = stop;
@@ -517,7 +566,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
             heap.push(Reverse((rank(newest, time, cursor.partition), at)));
         }
     }
-    page.peak_held = reader.peak_held;
+    (page.peak_held, page.peak_slots) = (reader.peak_held, reader.peak_slots);
     Ok(page)
 }
 
@@ -549,6 +598,9 @@ mod tests {
         fetches: usize,
         /// Replies with nothing in them a partition gives before it answers.
         empty: BTreeMap<i32, u32>,
+        /// What happens to the log after the first fetch of partition 0: these records are compacted away, and the log starts here.
+        compacted: Vec<i64>,
+        trimmed: Option<i64>,
     }
 
     fn out_of_range() -> BackendError {
@@ -558,6 +610,15 @@ mod tests {
     impl Log for Logs {
         fn fetch(&mut self, partition: i32, offset: i64, floor: i64, max_bytes: i32) -> Result<Fetched, BackendError> {
             self.fetches += 1;
+            if self.fetches > 1 && partition == 0 {
+                let log = self.partitions.get_mut(&0).unwrap();
+                for batch in &mut log.batches {
+                    batch.retain(|record| !self.compacted.contains(&record.offset));
+                }
+                if let Some(start) = self.trimmed {
+                    log.log_start = start;
+                }
+            }
             let log = &self.partitions[&partition];
             if offset < log.log_start || offset > log.high {
                 return Err(out_of_range());
@@ -825,11 +886,88 @@ mod tests {
             let page = run(&mut logs, &ranges, &Query { budget: 256 * 100 * 1024, hold_bytes: hold, ..query(newest, None, 0, 200) });
             assert_eq!((page.stopped, page.more), (None, true), "newest {newest}");
             assert_eq!(places(&page), logs.expected(&ranges, newest, None)[..200], "newest {newest}");
-            assert!(page.peak_held <= hold + 256 * SPARE_BYTES, "newest {newest}: {} held", page.peak_held);
+            assert!(page.peak_held <= 2 * hold + 256 * SPARE_BYTES, "newest {newest}: {} held", page.peak_held);
             // The rows past the first read of each partition are proven too.
             let page = run(&mut logs, &ranges, &Query { hold_bytes: hold, ..query(newest, None, 250, 100) });
             assert_eq!(places(&page), logs.expected(&ranges, newest, None)[250..350], "newest {newest}");
         }
+    }
+
+    /// `partitions` partitions of one batch of `records` records of `size` bytes each.
+    fn one_batch_each(partitions: i32, records: i64, size: usize) -> Logs {
+        let value = Bytes::from(vec![b'x'; size]);
+        let mut logs = Logs::default();
+        for partition in 0..partitions {
+            let records = (0..records).map(|offset| Stored { offset, time: offset * 1000 + i64::from(partition), value: value.clone() }).collect::<Vec<_>>();
+            let batch = records.len().max(1);
+            logs = logs.with(partition, records, batch);
+        }
+        logs
+    }
+
+    #[test]
+    fn a_partition_queues_no_more_records_than_the_page_can_still_use() {
+        // 64 batches of 5000 small records: all of them queued would be 320 000 places.
+        let mut logs = one_batch_each(64, 5000, 8);
+        let ranges = logs.ranges();
+        for newest in [false, true] {
+            for hold in [0, 256 * MIB] {
+                let page = run(&mut logs, &ranges, &Query { hold_bytes: hold, ..query(newest, None, 0, 200) });
+                assert_eq!(places(&page), logs.expected(&ranges, newest, None)[..200]);
+                assert!(page.peak_slots <= 64 * 201, "newest {newest}: {} places", page.peak_slots);
+            }
+            // A deep page is held to the places of all partitions together, and reads on from where the queues ended.
+            let page = run(&mut logs, &ranges, &query(newest, None, 90_000, 200));
+            assert_eq!(places(&page), logs.expected(&ranges, newest, None)[90_000..90_200], "newest {newest}");
+            assert!(page.peak_slots <= QUEUE_SLOTS, "newest {newest}: {} places", page.peak_slots);
+        }
+    }
+
+    #[test]
+    fn a_fetch_made_again_keeps_what_the_memory_has_room_for() {
+        // 64 batches of 100 records of 20 KiB: one record a time would be nearly a fetch for each of 1000 rows.
+        let mut logs = one_batch_each(64, 100, 20 * 1024);
+        let ranges = logs.ranges();
+        for newest in [false, true] {
+            logs.fetches = 0;
+            let page = run(&mut logs, &ranges, &Query { hold_bytes: 8 * MIB, ..query(newest, None, 0, 1000) });
+            assert_eq!(page.stopped, None, "newest {newest}");
+            assert_eq!(places(&page), logs.expected(&ranges, newest, None)[..1000], "newest {newest}");
+            assert!(logs.fetches <= 300, "newest {newest}: {} fetches", logs.fetches);
+        }
+    }
+
+    #[test]
+    fn what_is_fetched_again_has_a_limit() {
+        // One batch of 20 MiB and no memory to keep any of it: every row is the batch again.
+        let mut logs = one_batch_each(1, 1000, 20 * 1024);
+        let ranges = logs.ranges();
+        let page = run(&mut logs, &ranges, &Query { budget: 100 * MIB, hold_bytes: 0, ..query(false, None, 0, 500) });
+        assert_eq!(page.stopped, Some(Stop::Budget));
+        assert!(!page.messages.is_empty() && logs.expected(&ranges, false, None).starts_with(&places(&page)));
+        assert!(logs.fetches <= 10, "{} fetches of 20 MiB against 100 MiB", logs.fetches);
+    }
+
+    #[test]
+    fn a_parked_record_compacted_away_leaves_no_gap_behind_it() {
+        // Two of the queued records go between the first read and the second: the page then needs more than the queue had.
+        for (newest, gone, expected) in [(false, vec![1, 2], [0, 3, 4, 5, 6]), (true, vec![18, 17], [19, 16, 15, 14, 13])] {
+            let mut logs = one_batch_each(1, 20, 20 * 1024);
+            let ranges = logs.ranges();
+            logs.compacted = gone;
+            let page = run(&mut logs, &ranges, &Query { hold_bytes: 0, ..query(newest, None, 0, 5) });
+            assert_eq!(places(&page), expected.map(|offset| (0, offset)), "newest {newest}");
+            assert_eq!((page.stopped, page.more), (None, true));
+        }
+    }
+
+    #[test]
+    fn a_parked_record_that_retention_removed_ends_the_read() {
+        let mut logs = one_batch_each(1, 20, 20 * 1024);
+        let ranges = logs.ranges();
+        logs.trimmed = Some(10);
+        let page = run(&mut logs, &ranges, &Query { hold_bytes: 0, ..query(false, None, 0, 5) });
+        assert_eq!((page.stopped, page.messages.len()), (Some(Stop::Removed(0)), 0));
     }
 
     /// A log of control batches: every fetch moves on one offset and holds nothing.
