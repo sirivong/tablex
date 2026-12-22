@@ -127,6 +127,8 @@ pub(in crate::app) struct NatsView {
     detail_input: Entity<TextareaState>,
     /// The detail's text is a key's value that Save writes (the revision it was read at).
     editing: Option<(String, u64)>,
+    /// The editor's text differs from the value it was filled with: there is something to save.
+    edited: bool,
     // The controls of the panes.
     start_select: Entity<SelectState<Vec<SharedString>>>,
     start: Start,
@@ -176,6 +178,15 @@ impl NatsView {
         let detail_input = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder(t!("nats.detail_placeholder")));
         let pane = target.panes()[0];
         let subscriptions = vec![
+            cx.subscribe(&detail_input, |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let edited = this.detail.as_ref().is_some_and(|detail| input.read(cx).value().as_ref() != detail.value);
+                    if edited != this.edited {
+                        this.edited = edited;
+                        cx.notify();
+                    }
+                }
+            }),
             cx.subscribe(&table, |this: &mut Self, _, event: &TableEvent, cx| match event {
                 // `select` puts its own selection into the table too, which says so again: that one is not new.
                 TableEvent::SelectRow(row) if this.selected != Some(*row) => this.select(Some(*row), cx),
@@ -228,6 +239,7 @@ impl NatsView {
             detail: None,
             detail_input,
             editing: None,
+            edited: false,
             start_select,
             start: Start::Newest,
             start_value,
@@ -443,6 +455,7 @@ impl NatsView {
         });
         self.detail = self.selected.and_then(|row| detail_of(self.pane, &self.grid, row));
         self.editing = None;
+        self.edited = false;
         self.full_generation += 1;
         let truncated = self.selected.is_some_and(|row| self.grid.text(row, "truncated") == Some("true"));
         // A cut value is not edited (saving it would write the cut text): it is read whole first, and then it can be.
@@ -794,12 +807,6 @@ impl NatsView {
         self.select(Some(row), cx);
     }
 
-    /// Puts `text` into the detail's editor (a test types into it).
-    #[cfg(test)]
-    pub(in crate::app) fn set_detail_text_for_test(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.detail_input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
-    }
-
     /// The row the table draws as selected.
     #[cfg(test)]
     pub(in crate::app) fn highlighted(&self, cx: &gpui::App) -> Option<usize> {
@@ -912,6 +919,7 @@ impl Render for NatsView {
                 input.set_value(text, window, cx);
                 input.set_disabled(!editable, cx);
             });
+            self.edited = false;
         }
         let tab_id = self.tab_id;
         let target = self.target.clone();
@@ -1258,6 +1266,7 @@ impl NatsView {
                                     .label(t!("nats.save_value"))
                                     .primary()
                                     .compact()
+                                    .disabled(!self.edited)
                                     .on_click(cx.listener(|this, _, window, cx| this.ask_app(Action::SaveValue, window, cx)))
                             })),
                     )

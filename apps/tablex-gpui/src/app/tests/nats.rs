@@ -410,8 +410,15 @@ fn a_bucket_lists_its_keys_and_a_selected_value_is_edited_and_saved_at_the_revis
     }
     rig.click("nats-cell-1-0");
     assert!(rig.visual.debug_bounds("nats-save-value").is_some(), "a live value can be edited");
-    let view = rig.view();
-    rig.visual.update(|window, cx| view.update(cx, |view, cx| view.set_detail_text_for_test("light", window, cx)));
+    // Nothing was typed: Save writes nothing. Typed and typed back, the same.
+    rig.click("nats-save-value");
+    settle(rig.visual);
+    rig.type_into("nats-detail-value", "darker");
+    rig.type_into("nats-detail-value", "dark");
+    rig.click("nats-save-value");
+    settle(rig.visual);
+    assert!(rig.server.lock().unwrap().changes.is_empty(), "an unchanged value is not written");
+    rig.type_into("nats-detail-value", "light");
     rig.click("nats-save-value");
     let server = rig.server.clone();
     wait_until(rig.visual, "the value to be written", |_| !server.lock().unwrap().changes.is_empty());
@@ -995,4 +1002,25 @@ fn the_messages_of_a_retried_subscription_are_told_from_the_earlier_ones_and_its
     rig.server.lock().unwrap().inbox.push(sub_row(2, "orders.new", "held"));
     wait_until(rig.visual, "the held message", |visual| view.read_with(visual, |view, _| view.snapshot().held_back == 1));
     assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().shown.len()), 2);
+}
+
+#[gpui::test]
+fn a_json_value_is_shown_and_saved_with_its_numbers_and_keys_as_stored(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    let stored = r#"{"id":12345678901234567890123,"rate":1.10,"d":1,"d":2}"#;
+    let row: Vec<String> = vec!["app.json".into(), stored.into(), "3".into(), "1700000000000000".into(), "PUT".into(), "50".into(), "false".into(), "json".into()];
+    rig.server.lock().unwrap().pages.insert("nats.kv_keys".into(), vec![row]);
+    rig.open(crate::app::nats::Target::Bucket("cfg".into()));
+    rig.wait_rows(1);
+    rig.click("nats-cell-0-0");
+    let shown = "{\n  \"id\": 12345678901234567890123,\n  \"rate\": 1.10,\n  \"d\": 1,\n  \"d\": 2\n}";
+    assert_eq!(rig.snapshot().detail.map(|detail| detail.value), Some(shown.to_owned()));
+    // A space typed at the end is a change: what is written is the shown text and it, nothing rounded or dropped.
+    rig.click("nats-detail-value");
+    rig.visual.simulate_keystrokes(&format!("{} space", if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" }));
+    settle(rig.visual);
+    rig.click("nats-save-value");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the value to be written", |_| !server.lock().unwrap().changes.is_empty());
+    assert_eq!(rig.server.lock().unwrap().changes[0].2["data"], serde_json::json!(format!("{shown} ")));
 }

@@ -306,7 +306,8 @@ pub(in crate::app) fn detail_of(pane: Pane, grid: &Grid, row: usize) -> Option<D
     };
     let value = grid.text(row, value_column).unwrap_or_default();
     let format = grid.text(row, "format").unwrap_or_default();
-    let pretty = if format == "json" || pane == Pane::Info { crate::redis::json_pretty(value) } else { None };
+    // Only the whitespace changes: a value is saved back as this text, so no number is rounded and no key dropped.
+    let pretty = if format == "json" || pane == Pane::Info { crate::value_view::json_pretty(value) } else { None };
     let json = pretty.is_some();
     let shown = pretty.unwrap_or_else(|| value.to_owned());
     let title = match pane {
