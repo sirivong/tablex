@@ -812,8 +812,19 @@ mod tests {
         use crate::fake::{api_versions, name, reply, serve, Answer};
         use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
         use kafka_protocol::messages::metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic};
-        use kafka_protocol::messages::{ApiKey, BrokerId, ListOffsetsResponse, MetadataResponse, TopicName};
-        serve(|seen, port| match seen.api {
+        use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+        use kafka_protocol::messages::{ApiKey, BrokerId, FetchResponse, ListOffsetsResponse, MetadataResponse, TopicName};
+        // Three records in three batches, at offsets 0 to 2.
+        let mut log = bytes::BytesMut::new();
+        for offset in 0..3i64 {
+            let mut batch = bytes::BytesMut::from(&records::encode(None, Some(bytes::Bytes::from(format!("v{offset}"))), &[], offset).unwrap()[..]);
+            batch[0..8].copy_from_slice(&offset.to_be_bytes());
+            log.extend_from_slice(&batch);
+        }
+        let log = log.freeze();
+        // The first ListOffsets of a command asks for the earliest offsets, the next for the latest.
+        let listed = std::sync::atomic::AtomicUsize::new(0);
+        serve(move |seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
             ApiKey::Metadata => {
                 let broker = MetadataResponseBroker::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port));
@@ -823,8 +834,14 @@ mod tests {
                 let topic = MetadataResponseTopic::default().with_name(Some(TopicName(name("t")))).with_partitions(partitions);
                 reply(&MetadataResponse::default().with_brokers(vec![broker]).with_topics(vec![topic]), seen.version)
             }
+            ApiKey::Fetch => {
+                let partition = PartitionData::default().with_partition_index(0).with_records(Some(log.clone()));
+                let topic = FetchableTopicResponse::default().with_topic(TopicName(name("t"))).with_partitions(vec![partition]);
+                reply(&FetchResponse::default().with_responses(vec![topic]), seen.version)
+            }
             _ => {
-                let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_offset(3);
+                let offset = if listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2) { 0 } else { 3 };
+                let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_offset(offset);
                 let topic = ListOffsetsTopicResponse::default().with_name(TopicName(name("t"))).with_partitions(vec![partition]);
                 reply(&ListOffsetsResponse::default().with_topics(vec![topic]), seen.version)
             }
@@ -839,7 +856,26 @@ mod tests {
         let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
         let outcome = describe_topic(&mut cluster, "t", &Options { offset: 0, limit: 10, show_internal: false }, &control).unwrap();
         let offsets: Vec<&[Cell]> = outcome.table.rows.iter().map(|row| &row[4..]).collect();
-        assert_eq!(offsets, [&[Cell::Int(3), Cell::Int(3), Cell::Int(0)][..], &[Cell::Null, Cell::Null, Cell::Null][..]]);
+        assert_eq!(offsets, [&[Cell::Int(0), Cell::Int(3), Cell::Int(3)][..], &[Cell::Null, Cell::Null, Cell::Null][..]]);
+    }
+
+    #[test]
+    fn consume_reads_the_partitions_that_have_a_leader_and_says_one_is_missing() {
+        let fake = half_led();
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        let consume = Consume { topic: "t".into(), partition: None, start: Start::Oldest, filter: None };
+        let options = Options { offset: 0, limit: 10, show_internal: false };
+        let outcome = consume_messages(&mut cluster, &consume, &options, &control).unwrap();
+        let offsets: Vec<&Cell> = outcome.table.rows.iter().map(|row| &row[1]).collect();
+        assert_eq!(offsets, [&Cell::Int(0), &Cell::Int(1), &Cell::Int(2)]);
+        // A short page that says more follows, and no count of a topic that was not all read.
+        assert_eq!((outcome.truncated, outcome.total), (true, None));
+        // Asked for that partition alone, it is the error.
+        let one = Consume { partition: Some(1), ..consume };
+        let error = consume_messages(&mut cluster, &one, &options, &control).err().unwrap();
+        assert_eq!(error.code.as_deref(), Some("kafka.leader_not_available"));
     }
 
     #[test]
