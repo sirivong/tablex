@@ -618,11 +618,7 @@ impl AppRoot {
         let Some(panel) = self.assistant.dock.panel.clone() else {
             return;
         };
-        let Some(scope) = self
-            .assistant
-            .chat()
-            .and_then(|chat| chat.read(cx).scope().cloned())
-        else {
+        let Some(scope) = panel.read(cx).mention_scope(cx) else {
             return;
         };
         self.assistant.mention_open = true;

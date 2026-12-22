@@ -850,3 +850,47 @@ fn a_new_chat_does_not_wait_for_a_slow_read_and_drops_its_result(cx: &mut TestAp
     assert!(chips(&app, visual).is_empty());
     assert!(!shown(visual, "assistant-reading"));
 }
+
+/// A message an action had to hold goes to its own connection and database: `@` lists those.
+#[gpui::test]
+fn the_list_under_a_held_message_is_of_the_scope_it_goes_to(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    let target = engine_ai::Scope {
+        connection_id: WAREHOUSE.into(),
+        database: Some("reporting".into()),
+        schema: Some("analytics".into()),
+    };
+    let panel = panel_of(&app, visual);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.hold(
+                "Compare with ".into(),
+                "Not sent yet.".into(),
+                Some((target, "warehouse".into())),
+                window,
+                cx,
+            )
+        })
+    });
+    settle(visual);
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "right");
+    typed(visual, "@ord");
+    wait_rows(&app, visual, "orders");
+    keys(visual, "enter");
+    let ids: Vec<String> = panel.read_with(visual, |panel, cx| {
+        panel
+            .composer()
+            .read(cx)
+            .tokens()
+            .iter()
+            .map(|span| span.token().id().to_string())
+            .collect()
+    });
+    assert_eq!(ids.len(), 1);
+    assert!(
+        ids[0].contains(r#""database":"reporting""#) && ids[0].contains(r#""schema":"analytics""#),
+        "{ids:?}"
+    );
+}

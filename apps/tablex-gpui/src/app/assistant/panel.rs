@@ -1036,6 +1036,14 @@ impl AssistantPanel {
         cx.notify();
     }
 
+    /// What the composer's text is about: the scope its held message goes to, else the chat's.
+    pub(super) fn mention_scope(&self, cx: &gpui::App) -> Option<engine_ai::Scope> {
+        self.held
+            .as_ref()
+            .and_then(|held| held.target.as_ref().map(|(scope, _)| scope.clone()))
+            .or_else(|| self.chat.read(cx).scope().cloned())
+    }
+
     /// The tables `text` (the composer's) mentions: the picked names, and each typed `@name`
     /// that names exactly one cached table.
     fn mentions_of(&self, text: &str, cx: &Context<Self>) -> Arc<[Mention]> {
@@ -1054,13 +1062,7 @@ impl AssistantPanel {
             .match_indices('@')
             .any(|(at, _)| !ranges.iter().any(|range| range.contains(&at)));
         if typed {
-            // A held message goes to the scope its action meant.
-            let scope = self
-                .held
-                .as_ref()
-                .and_then(|held| held.target.as_ref().map(|(scope, _)| scope.clone()))
-                .or_else(|| self.chat.read(cx).scope().cloned());
-            if let (Some(scope), Some(root)) = (scope, self.root.upgrade()) {
+            if let (Some(scope), Some(root)) = (self.mention_scope(cx), self.root.upgrade()) {
                 let candidates = root.read(cx).assistant_mention_candidates(&scope);
                 for mention in mention::typed_mentions(text, &ranges, &candidates) {
                     if !found.contains(&mention) {
