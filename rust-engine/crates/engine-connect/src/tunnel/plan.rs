@@ -258,7 +258,8 @@ impl TunnelPlan {
                 .build(),
             ConnectionKind::Mongodb => rewrite_mongodb(&parts, *address),
             ConnectionKind::Mssql => rewrite_mssql(&parts, *address),
-            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Nats => parts
+            ConnectionKind::Nats => rewrite_nats(&parts, *address),
+            ConnectionKind::Oracle | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => parts
                 .with_endpoint(&address.ip().to_string(), address.port())
                 .build(),
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
@@ -931,13 +932,8 @@ fn nats_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     if parts.scheme != "nats" {
         return Err(PlanError::InvalidUri("the scheme is not nats://"));
     }
-    // The driver checks the certificate against the name in the URI, which a tunnel makes `127.0.0.1`: TLS goes through one only
-    // when the user turned the check off (`tls_verify=false`).
-    let tls = parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "tls" | "tls_first") && is_truthy(&pair.value));
-    let verified = !parts.pairs().iter().any(|pair| pair.key == "tls_verify" && !is_truthy(&pair.value));
-    if tls && verified {
-        return Err(PlanError::TlsUnsupported(ConnectionKind::Nats));
-    }
+    // TLS goes through a tunnel: the driver checks the certificate against `tls_server_name`, which [`rewrite_nats`] writes (the address
+    // is the tunnel's local end, `127.0.0.1`).
     // The other servers of `servers=` are dialled directly, outside the tunnel.
     if parts.pairs().iter().any(|pair| pair.key == "servers" && !pair.value.trim().is_empty()) {
         return Err(PlanError::UnsafeUri(
@@ -946,6 +942,20 @@ fn nats_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     }
     let entry = network_host(parts.single_host(ConnectionKind::Nats)?)?;
     Ok(Endpoint::new(entry.name, entry.port.unwrap_or(NATS_PORT)))
+}
+
+fn rewrite_nats(parts: &Parts<'_>, local: SocketAddr) -> String {
+    let rebuilt = parts.with_endpoint(&local.ip().to_string(), local.port());
+    let tls = parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "tls" | "tls_first") && is_truthy(&pair.value));
+    let unchecked = parts.pairs().iter().any(|pair| pair.key == "tls_verify" && !is_truthy(&pair.value));
+    let named = parts.param("tls_server_name").is_some_and(|name| !name.is_empty());
+    let real_host = parts.single_host(ConnectionKind::Nats).ok().flatten().map(|entry| entry.name).unwrap_or_default();
+    if tls && !unchecked && !named && !real_host.is_empty() {
+        // An empty `tls_server_name=` is replaced, not left next to the real one.
+        rebuilt.without(&["tls_server_name"]).with(&format!("tls_server_name={}", utf8_percent_encode(&real_host, QUERY_VALUE))).build()
+    } else {
+        rebuilt.build()
+    }
 }
 
 fn rewrite_mssql(parts: &Parts<'_>, local: SocketAddr) -> String {
@@ -1625,7 +1635,7 @@ mod tests {
     // --- NATS -------------------------------------------------------------------------------
 
     #[test]
-    fn nats_goes_through_a_tunnel_to_one_server_and_with_tls_only_unverified() {
+    fn nats_goes_through_a_tunnel_to_one_server_and_checks_tls_against_the_real_host() {
         assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com"), ("n.example.com".into(), 4222));
         assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com:4333").1, 4333);
         assert_eq!(
@@ -1633,8 +1643,16 @@ mod tests {
             "nats://u:p@127.0.0.1:40001?auth=password&name=tablex"
         );
         assert!(matches!(refusal(ConnectionKind::Nats, "redis://u@h"), PlanError::InvalidUri(_)));
-        for uri in ["nats://n.example.com?tls=true", "nats://n.example.com?secure=true", "nats://n.example.com?tls_first=true&ca_cert=%2Fca.pem", "nats://n.example.com?tls=true&tls_verify=true"] {
-            assert_eq!(refusal(ConnectionKind::Nats, uri), PlanError::TlsUnsupported(ConnectionKind::Nats), "{uri}");
+        // TLS goes through, checked against the real host: the plan writes its name, and keeps one the user gave.
+        for (uri, wanted) in [
+            ("nats://u:p@n.example.com?tls=true", "nats://u:p@127.0.0.1:40001?tls=true&tls_server_name=n.example.com"),
+            ("nats://n.example.com:4333?secure=true&ca_cert=%2Fca.pem", "nats://127.0.0.1:40001?secure=true&ca_cert=%2Fca.pem&tls_server_name=n.example.com"),
+            ("nats://n.example.com?tls_first=true&tls_server_name=", "nats://127.0.0.1:40001?tls_first=true&tls_server_name=n.example.com"),
+            ("nats://n.example.com?tls=true&tls_server_name=other.example.com", "nats://127.0.0.1:40001?tls=true&tls_server_name=other.example.com"),
+            ("nats://n.example.com?tls=true&tls_verify=false", "nats://127.0.0.1:40001?tls=true&tls_verify=false"),
+            ("nats://n.example.com", "nats://127.0.0.1:40001"),
+        ] {
+            assert_eq!(rewritten(ConnectionKind::Nats, uri), wanted, "{uri}");
         }
         assert_eq!(target(ConnectionKind::Nats, "nats://n.example.com?tls=true&tls_verify=false").1, 4222);
         assert!(matches!(refusal(ConnectionKind::Nats, "nats://n.example.com?servers=b:4222"), PlanError::UnsafeUri(_)));
