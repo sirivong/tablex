@@ -637,3 +637,63 @@ fn scrolling_a_chat_with_twenty_plain_answers(cx: &mut TestAppContext) {
     assert_eq!(parsed, 0);
     assert!(mean < Duration::from_millis(500), "{mean:?}");
 }
+
+/// The height of each transcript row drawn in the last frame.
+fn row_heights(visual: &mut gpui::VisualTestContext) -> Vec<(usize, f32)> {
+    (0..40)
+        .filter_map(|ix| {
+            let row = visual.debug_bounds(leak(format!("assistant-item-{ix}")))?;
+            Some((ix, f32::from(row.size.height)))
+        })
+        .collect()
+}
+
+/// A block of 8 series of 200 is longer than the text a view parses in the frame: its row, built
+/// again after scrolling back to it, is as tall in its first frame as when the parse is done.
+#[gpui::test]
+fn a_big_chart_scrolled_back_to_keeps_its_rows_height(cx: &mut TestAppContext) {
+    let series: Vec<serde_json::Value> = (0..8)
+        .map(|s| serde_json::json!({"name": format!("series {s}"), "values": vec![100 + s; 200]}))
+        .collect();
+    let block = chart_block(
+        "line",
+        "Big",
+        serde_json::json!((0..200).collect::<Vec<_>>()),
+        serde_json::Value::Array(series),
+    );
+    assert!(block.len() > 4 * 1024, "{}", block.len());
+    let answers = vec![format!("Here.\n\n{block}\n"); 4];
+    let (app, visual, _armed) = chart_app(cx, &answers);
+    for n in 0..4 {
+        ask_for_answer(&app, visual, &format!("question {n}"));
+    }
+    let over = bounds_of(visual, "assistant-transcript-area").center();
+    let mut known: std::collections::HashMap<usize, f32> = row_heights(visual).into_iter().collect();
+    let mut seen_again = 0;
+    for step in [150.0f32, -150.0] {
+        for _ in 0..16 {
+            // The frame of the scroll, before anything in the background has run.
+            visual.update(|window, cx| {
+                let event = gpui::ScrollEvent {
+                    position: over,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(step))),
+                    ..Default::default()
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+                window.draw(cx).clear(cx);
+            });
+            for (ix, height) in row_heights(visual) {
+                if let Some(before) = known.get(&ix) {
+                    seen_again += 1;
+                    assert!(
+                        (before - height).abs() < 0.5,
+                        "row {ix} was {before} px and is {height} px in the frame it comes back in"
+                    );
+                }
+            }
+            settle(visual);
+            known.extend(row_heights(visual));
+        }
+    }
+    assert!(seen_again > 20, "{seen_again}");
+}

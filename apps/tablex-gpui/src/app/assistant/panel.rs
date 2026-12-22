@@ -47,7 +47,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::message::{Message, MessageAlignment, MessageContent};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::tag::Tag;
-use gpui_component::text::{MarkdownExtensions, TextView};
+use gpui_component::text::{MarkdownExtensions, TextView, TextViewState};
 use gpui_component::ActiveTheme as _;
 use std::collections::{HashMap, HashSet};
 
@@ -99,6 +99,9 @@ pub struct AssistantPanel {
     /// User messages of the shape the editor and navigator actions compose, taken apart (by item,
     /// with the length of the text they were made from); `None`: shown as typed.
     composed: HashMap<usize, (usize, Option<Arc<super::ask::Composed>>)>,
+    /// The height last drawn of each answer row too long to parse in the frame, by item and
+    /// block: what it keeps while its view, built again, is parsing.
+    row_heights: std::rc::Rc<std::cell::RefCell<HashMap<(usize, u32), gpui::Pixels>>>,
     /// Items the rows were last built from.
     items_seen: usize,
     /// The chat's `epoch` the rows were built in.
@@ -334,6 +337,11 @@ const BOX_ROW: f32 = 18.0;
 const MONO_CHAR: f32 = 7.2;
 /// What the editor keeps for its own padding and the border of the box.
 const BOX_PADDING: f32 = 24.0;
+
+/// The longest text a new Markdown view parses before it is first drawn (gpui-base's
+/// `MAX_SYNC_FULL_REPLACE_BYTES`, which it does not export): a longer one is parsed in the
+/// background, and the view is empty until then.
+const PARSED_IN_FRAME_BYTES: usize = 4 * 1024;
 
 /// A transcript row: item `item`, or block `block` of it when it is a long answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +617,7 @@ impl AssistantPanel {
             expanded: HashSet::new(),
             texts: HashMap::new(),
             composed: HashMap::new(),
+            row_heights: Default::default(),
             items_seen: 0,
             epoch_seen: 0,
             rows: Vec::new(),
@@ -873,6 +882,7 @@ impl AssistantPanel {
                 // conversation opened from History): nothing cached can be trusted.
                 self.texts.clear();
                 self.composed.clear();
+                self.row_heights.borrow_mut().clear();
                 self.expanded.clear();
                 self.blocks.clear();
                 self.rows.clear();
@@ -1296,8 +1306,13 @@ impl AssistantPanel {
     /// A selectable Markdown view of `text`. `slot` identifies it for the ids of its buttons: an
     /// item and a block of it, so two identical code blocks do not share ids.
     fn markdown(&self, id: impl Into<ElementId>, slot: usize, text: SharedString) -> TextView {
+        self.wired(markup::view(id, text, &self.extensions), slot)
+    }
+
+    /// `view` with what a click in it does.
+    fn wired(&self, view: TextView, slot: usize) -> TextView {
         let root = self.root.clone();
-        markup::view(id, text, &self.extensions)
+        view
             // Nothing opens by itself: a click shows where it goes and asks.
             .on_link_click(|url, event, window, cx| {
                 // The view reports every button: only a plain click is a wish to follow a link.
@@ -1581,18 +1596,40 @@ impl AssistantPanel {
                 // Only the end of the last item of a running chat can still grow.
                 let streaming = running && ix == last && last_block;
                 let slot = (ix << 16) | block as usize;
-                div()
+                // A text too long to parse in the frame: once it is written its view's state is
+                // held here, to know while the parse runs.
+                let long = text.len() > PARSED_IN_FRAME_BYTES;
+                let state = (long && !streaming).then(|| {
+                    let state = window.use_keyed_state(
+                        ("assistant-answer-state", slot),
+                        cx,
+                        |_, cx| TextViewState::markdown(&text, cx),
+                    );
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    state
+                });
+                let parsing = state.as_ref().is_some_and(|state| state.read(cx).is_parsing());
+                let view = match &state {
+                    Some(state) => {
+                        let view = TextView::new(state);
+                        self.wired(markup::configured(view, &self.extensions), slot)
+                    }
+                    None => self.markdown(("assistant-answer", slot), slot, text),
+                }
+                .markdown_extensions(self.answer_extensions[usize::from(streaming)].clone());
+                let key = (ix, block);
+                let kept = parsing
+                    .then(|| self.row_heights.borrow().get(&key).copied())
+                    .flatten();
+                let heights = self.row_heights.clone();
+                let content = div()
+                    .when_some(kept, |this, height| this.min_h(height))
                     .child(
                         Message::new().id(("assistant-row", slot)).content(
                             MessageContent::new().bubble(
                                 Bubble::new()
                                     .with_variant(BubbleVariant::Ghost)
-                                    .child(
-                                        self.markdown(("assistant-answer", slot), slot, text)
-                                            .markdown_extensions(
-                                                self.answer_extensions[usize::from(streaming)].clone(),
-                                            ),
-                                    ),
+                                    .child(view),
                             ),
                         ),
                     )
@@ -1620,7 +1657,16 @@ impl AssistantPanel {
                                     })),
                             ),
                         )
+                    });
+                div()
+                    .when(long && !parsing, |this| {
+                        this.on_children_prepainted(move |bounds, _, _| {
+                            if let Some(content) = bounds.first() {
+                                heights.borrow_mut().insert(key, content.size.height);
+                            }
+                        })
                     })
+                    .child(content)
                     .into_any_element()
             }
             Row::Reasoning(text) => {

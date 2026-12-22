@@ -52,8 +52,12 @@ pub fn view(
     text: SharedString,
     extensions: &MarkdownExtensions,
 ) -> TextView {
-    TextView::markdown(id, text)
-        .selectable(true)
+    configured(TextView::markdown(id, text), extensions)
+}
+
+/// The same settings for a view whose state the caller owns.
+pub fn configured(view: TextView, extensions: &MarkdownExtensions) -> TextView {
+    view.selectable(true)
         // The Copy / Insert buttons sit in the block's top right corner: the code starts under
         // them, so they never cover its first line.
         .style(TextViewStyle::default().code_block(StyleRefinement::default().pt(CODE_TOP)))
