@@ -319,7 +319,7 @@ impl AccountsView {
     fn render_attributes(&self, kind: AccountKind, cx: &mut Context<Self>) -> AnyElement {
         let Some(detail) = self.model.detail() else { return div().into_any_element() };
         let own = self.model.selected.as_ref().is_some_and(|id| self.is_login(id));
-        let panel = div().debug_selector(|| "accounts-attributes".into()).flex_1().min_h_0().overflow_y_scrollbar().flex().flex_col().gap(px(12.0)).pr(px(6.0));
+        let panel = div().debug_selector(|| "accounts-attributes".into()).flex_1().min_h_0().overflow_y_scrollbar().flex().flex_col().gap(px(12.0)).pr(crate::ui::SCROLLBAR_GUTTER);
         let panel = panel.children(own.then(|| {
             note("accounts-own-warning", t!("accounts.this_is_the_account_this_connection"), theme::warning())
         }));

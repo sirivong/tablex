@@ -3555,3 +3555,42 @@ fn each_capability_of_the_selected_driver_is_one_whole_chip_inside_the_pane(cx: 
     }
     assert!(seen >= 3, "the capabilities are chips ({seen})");
 }
+
+#[gpui::test]
+fn a_tool_cards_button_keeps_clear_of_the_scrollbar(cx: &mut TestAppContext) {
+    let mut rig = DmRig::new(cx, TrustPolicy::Developer);
+    rig.publish("1.0.0");
+    rig.publish_tool("0.1.0", &tool_bytes(3));
+    rig.publish_formatter("0.1.0", &tool_bytes(4));
+    rig.open_manager_with_tool();
+    set_scrollbar_mode(rig.visual, gpui_component::scroll::ScrollbarMode::Always);
+    rig.visual.simulate_resize(gpui::size(gpui::px(1500.0), gpui::px(520.0)));
+    settle(rig.visual);
+    let footer = rig.visual.debug_bounds("driver-footer").expect("the footer");
+    let cards = ["tool-row:tablex-mcp", "tool-row:tablex-sqruff"].map(|card| rig.visual.debug_bounds(card).expect("a card"));
+    assert!(cards.iter().any(|card| card.bottom() > footer.top()), "the cards overflow: {cards:?} {footer:?}");
+    // The first card's button: the one wholly on screen.
+    let action = if cards[0].top() < cards[1].top() { "tool-action-install:tablex-mcp" } else { "tool-action-install:tablex-sqruff" };
+    click_right_edge(rig.visual, action);
+    rig.wait("the install", |this| this.driver_ui.tools.items.iter().any(|item| item.installed.is_some()));
+}
+
+#[gpui::test]
+fn a_driver_rows_more_button_keeps_clear_of_the_lists_scrollbar(cx: &mut TestAppContext) {
+    let mut rig = DmRig::new(cx, TrustPolicy::Developer);
+    rig.publish("1.0.0");
+    rig.publish_tool("0.1.0", &tool_bytes(3));
+    rig.publish_formatter("0.1.0", &tool_bytes(4));
+    rig.open_manager();
+    rig.wait("both tools", |this| this.driver_ui.tools.item().is_some() && this.driver_ui.tools.item_of("tablex-sqruff").is_some());
+    rig.install_current();
+    set_scrollbar_mode(rig.visual, gpui_component::scroll::ScrollbarMode::Always);
+    rig.visual.simulate_resize(gpui::size(gpui::px(1500.0), gpui::px(520.0)));
+    settle(rig.visual);
+    let list = rig.visual.debug_bounds("driver-list").expect("the list");
+    // The driver, the Tools header and two tools, 56 pt each.
+    assert!(list.size.height < gpui::px(4.0 * 56.0), "the list overflows: {list:?}");
+    assert!(!pe_popup_open(rig.visual));
+    click_right_edge(rig.visual, "driver-more-sqlite");
+    assert!(pe_popup_open(rig.visual), "the row's menu opened");
+}

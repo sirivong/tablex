@@ -1077,3 +1077,21 @@ fn the_wallet_password_typed_in_the_prompt_is_saved_only_when_asked(cx: &mut Tes
     app.update(visual, |this, _| this.keep_typed_wallet_password(&saved, "kept", true));
     assert_eq!(keys.load(SecretKind::WalletPassword, &id.to_string().to_uppercase()).unwrap().as_deref(), Some("kept"));
 }
+
+#[gpui::test]
+fn the_last_button_of_a_config_row_keeps_clear_of_the_dialogs_scrollbar(cx: &mut TestAppContext) {
+    let (app, cx) = scenario_dialog_app(cx);
+    cx.update(|window, cx| app.update(cx, |this, cx| this.open_connection_dialog(None, window, cx)));
+    dialog_click(cx, "connection-picker-category-lightweight");
+    dialog_click(cx, "connection-picker-sqlite");
+    dialog_click(cx, "connection-picker-next");
+    set_scrollbar_mode(cx, gpui_component::scroll::ScrollbarMode::Always);
+    cx.simulate_resize(gpui::size(px(1100.0), px(540.0)));
+    dialog_settle(cx);
+    let body = cx.debug_bounds("connection-config-body").expect("the form's scroll area");
+    let content = cx.debug_bounds("connection-config-content").expect("the form");
+    assert!(content.size.height > body.size.height, "the form overflows: {content:?} in {body:?}");
+    assert!(!cx.did_prompt_for_new_path());
+    click_right_edge(cx, "connection-new-file");
+    assert!(cx.did_prompt_for_new_path(), "New asked for the file's name");
+}

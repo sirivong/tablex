@@ -655,3 +655,25 @@ fn the_last_database_scrolls_into_view_in_a_short_window(cx: &mut TestAppContext
     let (page, list) = (bounds(visual, "connection-overview-page"), bounds(visual, "connection-database-list"));
     assert!(list.bottom() <= page.bottom() + gpui::px(0.5), "the whole list is reachable above the window's bottom: {list:?} in {page:?}");
 }
+
+#[gpui::test]
+fn a_database_rows_new_query_button_keeps_clear_of_the_lists_scrollbar(cx: &mut TestAppContext) {
+    let (app, visual) = co_app(cx, FixtureKind::Sample, Duration::ZERO);
+    app.update(visual, |this, cx| {
+        let root = NavigatorNodeId::Connection { connection: CO_PG.into() };
+        this.navigator.reset_node(&root);
+        let request = this.navigator.begin_background_load(&root).expect("asked again");
+        let generation = this.navigator.load_generation(&request).unwrap();
+        let children = (0..40).map(|index| navigator::database_child(CO_PG, &format!("db-{index:02}"))).collect();
+        this.navigator.apply_load(&request, generation, Ok(children));
+        cx.notify();
+    });
+    set_scrollbar_mode(visual, gpui_component::scroll::ScrollbarMode::Always);
+    assert!(co_rows_drawn(visual, 40).len() < 40, "the list overflows");
+    let tabs = app.read_with(visual, |this, _| this.workspace.tabs().len());
+    let row = visual.debug_bounds("connection-database-row-2").expect("a row");
+    visual.simulate_mouse_move(row.center(), None, Default::default());
+    settle(visual);
+    click_right_edge(visual, "connection-database-new-query-2");
+    assert_eq!(app.read_with(visual, |this, _| this.workspace.tabs().len()), tabs + 1, "New Query opened its tab");
+}

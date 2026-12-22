@@ -442,7 +442,7 @@ fn card<V: ReviewHost>(
         .gap(px(4.0))
         .py(px(6.0))
         // A gutter for the list's scrollbar, which stays visible: a card cut at the edge says there is more.
-        .pr(px(12.0))
+        .pr(crate::ui::SCROLLBAR_GUTTER)
         .border_b_1()
         .border_color(theme::divider())
         .child(

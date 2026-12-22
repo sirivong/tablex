@@ -1308,7 +1308,7 @@ impl ConnectionDialogInputs {
                 .gap(px(14.0))
                 .pt(px(14.0))
                 .pb(px(12.0))
-                .pr(px(12.0))
+                .pr(crate::ui::SCROLLBAR_GUTTER)
                 .when_some(self.not_installed_note(kind), |this, note| this.child(note))
                 .child(content),
         )

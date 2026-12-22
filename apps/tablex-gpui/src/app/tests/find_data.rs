@@ -714,3 +714,21 @@ fn a_lane_that_cannot_open_its_session_leaves_the_tables_to_the_other_and_a_sear
     rig.wait_finished();
     assert_eq!(rig.snapshot().phase, "Done");
 }
+
+#[gpui::test]
+fn a_table_headers_copy_button_keeps_clear_of_the_hits_scrollbar(cx: &mut TestAppContext) {
+    let mut rig = fd_rig(cx);
+    rig.open();
+    rig.find("acme");
+    set_scrollbar_mode(rig.visual, gpui_component::scroll::ScrollbarMode::Always);
+    rig.visual.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(330.0)));
+    settle(rig.visual);
+    let rows: usize = rig.snapshot().groups.iter().map(|(_, hits, error)| 1 + hits + usize::from(error.is_some())).sum();
+    let last: &'static str = d3_sel(format!("find-hit-{}", rows - 1));
+    let status = rig.visual.debug_bounds("find-header-0").expect("the first table's header");
+    assert!(rig.visual.debug_bounds(last).is_none_or(|last| last.bottom() > gpui::px(330.0)), "the hits overflow: {status:?}");
+    rig.visual.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+    click_right_edge(rig.visual, "find-copy-0");
+    let copied = rig.visual.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    assert!(copied.starts_with("SELECT"), "the statement was copied: {copied:?}");
+}

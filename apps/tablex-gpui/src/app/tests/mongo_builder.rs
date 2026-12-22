@@ -171,7 +171,19 @@ mod mongo_builder_ui {
 
     #[gpui::test]
     fn the_fields_the_sort_and_the_window_apply_to_the_server_request(cx: &mut TestAppContext) {
+        fields_sort_and_window(cx, None);
+    }
+
+    #[gpui::test]
+    fn the_fields_the_sort_and_the_window_apply_to_the_server_request_with_the_bars_always_shown(cx: &mut TestAppContext) {
+        fields_sort_and_window(cx, Some(gpui_component::scroll::ScrollbarMode::Always));
+    }
+
+    fn fields_sort_and_window(cx: &mut TestAppContext, bars: Option<gpui_component::scroll::ScrollbarMode>) {
         let (app, visual, tab_id) = builder_app(cx);
+        if let Some(mode) = bars {
+            set_scrollbar_mode(visual, mode);
+        }
         open_builder(visual);
         // The rule the builder opens with has no value yet: it goes (the last rule can).
         click_selector(visual, "mongo-filter-remove-1");
@@ -265,7 +277,19 @@ mod mongo_builder_ui {
 
     #[gpui::test]
     fn the_builder_nests_groups_three_levels_and_removes_what_it_holds(cx: &mut TestAppContext) {
+        nest_and_remove_groups(cx, None);
+    }
+
+    #[gpui::test]
+    fn the_builder_nests_groups_three_levels_and_removes_what_it_holds_with_the_bars_always_shown(cx: &mut TestAppContext) {
+        nest_and_remove_groups(cx, Some(gpui_component::scroll::ScrollbarMode::Always));
+    }
+
+    fn nest_and_remove_groups(cx: &mut TestAppContext, bars: Option<gpui_component::scroll::ScrollbarMode>) {
         let (app, visual, tab_id) = builder_app(cx);
+        if let Some(mode) = bars {
+            set_scrollbar_mode(visual, mode);
+        }
         open_builder(visual);
         click_debug(visual, "mongo-filter-add-group-0");
         let outer = builder_state(&app, visual, tab_id, |mongo| mongo.filter_rules[1].id);
@@ -283,6 +307,25 @@ mod mongo_builder_ui {
         assert_eq!(builder_state(&app, visual, tab_id, |mongo| mongo.filter_rules.len()), 1);
         assert!(!app.read_with(visual, |this, _| this.mongo_ui.filter_field_picks.contains_key(&(tab_id, child))));
         assert!(bounds(visual, &format!("mongo-filter-group-{inner}")).is_none());
+    }
+
+    #[gpui::test]
+    fn a_bar_that_shows_under_the_pointer_leaves_the_remove_button_its_click(cx: &mut TestAppContext) {
+        let (app, visual, tab_id) = builder_app(cx);
+        // What Windows with auto-hiding bars does, and Linux, and a Mac set to always show them or with a mouse.
+        set_scrollbar_mode(visual, gpui_component::scroll::ScrollbarMode::Hover);
+        visual.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(600.0)));
+        settle(visual);
+        open_builder(visual);
+        for _ in 0..3 {
+            click_debug(visual, "mongo-filter-add-group-0");
+        }
+        let preview = bounds(visual, "mongo-builder-preview").expect("the preview");
+        let footer = bounds(visual, "mongo-filter-footer").expect("the footer");
+        assert!(preview.bottom() > footer.top(), "the sections overflow: {preview:?} {footer:?}");
+        let rules = builder_state(&app, visual, tab_id, |mongo| mongo.filter_rules.len());
+        click_right_edge(visual, "mongo-filter-remove-1");
+        assert_eq!(builder_state(&app, visual, tab_id, |mongo| mongo.filter_rules.len()), rules - 1);
     }
 
     #[gpui::test]

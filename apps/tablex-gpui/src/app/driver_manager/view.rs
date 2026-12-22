@@ -26,7 +26,7 @@ const LIST_MIN_WIDTH_WITH_DETAIL: f32 = 540.0;
 /// Below this the state badge leaves its column and replaces the id line.
 pub(super) const LIST_MIN_WIDTH_FOR_STATE_COLUMN: f32 = 640.0;
 /// Width of everything in a row but the capability chips, with the state column.
-const ROW_FIXED_WIDTH: f32 = 640.0;
+const ROW_FIXED_WIDTH: f32 = 644.0;
 /// Less room than this and the chips column stays empty.
 const MIN_CHIP_BUDGET: f32 = 70.0;
 
@@ -103,7 +103,7 @@ enum RowHit {
 /// Which part of a row of `width` a point `(x, y)` (row-local) falls on, for a primary button of
 /// `action_width`.
 fn row_hit(width: f32, x: f32, y: f32, action_width: f32) -> RowHit {
-    let from_right = width - x - ROW_PAD;
+    let from_right = width - x - f32::from(crate::ui::SCROLLBAR_GUTTER);
     let top = (ROW_HEIGHT - BUTTON_HEIGHT) / 2.0;
     let in_button_band = (top..=top + BUTTON_HEIGHT).contains(&y);
     if from_right < 0.0 || !in_button_band {
@@ -979,6 +979,8 @@ impl AppRoot {
             .w_full()
             .h(px(ROW_HEIGHT))
             .px(px(ROW_PAD))
+            // The `⋯` button ends the row: clear of the list's scrollbar.
+            .pr(crate::ui::SCROLLBAR_GUTTER)
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -1267,12 +1269,13 @@ mod tests {
     fn row_hits_map_the_fixed_action_slots_from_the_right_edge() {
         let width = 800.0;
         let mid_y = ROW_HEIGHT / 2.0;
+        let right = f32::from(crate::ui::SCROLLBAR_GUTTER);
         // Rightmost slot is the `⋯` trigger, left of it the primary button.
-        assert_eq!(row_hit(width, width - ROW_PAD - 5.0, mid_y, ACTION_WIDTH), RowHit::More);
-        let primary_x = width - ROW_PAD - MORE_WIDTH - ACTION_GAP - ACTION_WIDTH / 2.0;
+        assert_eq!(row_hit(width, width - right - 5.0, mid_y, ACTION_WIDTH), RowHit::More);
+        let primary_x = width - right - MORE_WIDTH - ACTION_GAP - ACTION_WIDTH / 2.0;
         assert_eq!(row_hit(width, primary_x, mid_y, ACTION_WIDTH), RowHit::Primary);
         // The gap, the right padding and everything left of the button select the row.
-        assert_eq!(row_hit(width, width - ROW_PAD - MORE_WIDTH - 2.0, mid_y, ACTION_WIDTH), RowHit::Row);
+        assert_eq!(row_hit(width, width - right - MORE_WIDTH - 2.0, mid_y, ACTION_WIDTH), RowHit::Row);
         assert_eq!(row_hit(width, width - 4.0, mid_y, ACTION_WIDTH), RowHit::Row);
         assert_eq!(row_hit(width, 100.0, mid_y, ACTION_WIDTH), RowHit::Row);
         // Above / below the button band is the row, not the button.

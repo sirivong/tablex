@@ -48,10 +48,16 @@ pub fn primary_action_button(id_prefix: &'static str, tab_id: u64, label: impl I
         .primary()
 }
 
+/// The width of a scrollbar. The kit draws it over the right edge of its scroll area and, while it shows, it takes the
+/// presses there. It shows under the pointer (most systems), after a scroll (a Mac trackpad) or always (the system
+/// setting, and some lists of the app), so a scroll area with a control at that edge keeps this much clear of it.
+pub const SCROLLBAR_GUTTER: gpui::Pixels = Scrollbar::width();
+
 /// A vertical scroll area of `content` on `scroll`, filling its parent: the scrollbar stays visible while the
 /// content overflows (the default one shows only while scrolling, so a row cut at the edge has no sign that there
 /// is more), and the wheel scrolls it first and goes on to a scrollable parent (a dialog's body) at its end.
-/// `id` names the area's scroll state; the caller keeps `scroll` between frames.
+/// `id` names the area's scroll state; the caller keeps `scroll` between frames, and pads `content` by
+/// [`SCROLLBAR_GUTTER`] on the right where it has a control there.
 pub fn scroll_area(id: impl Into<gpui::ElementId>, scroll: &gpui::ScrollHandle, content: impl gpui::IntoElement) -> Div {
     let id: gpui::ElementId = id.into();
     div()

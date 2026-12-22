@@ -1533,7 +1533,8 @@ impl AppRoot {
                 .flex()
                 .flex_row()
                 .gap(px(12.0))
-                .px(px(12.0))
+                // The value's column keeps the right margin inside its scroll area, for its scrollbar.
+                .pl(px(12.0))
                 .py(px(body_padding))
                 .child(
                     div()
@@ -1559,6 +1560,7 @@ impl AppRoot {
                         .flex()
                         .flex_col()
                         .gap(px(body_gap))
+                        .pr(crate::ui::SCROLLBAR_GUTTER)
                         .overflow_y_scrollbar()
                         // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and
                         // Android: the value's editor would take a gesture that began above it.
@@ -1592,7 +1594,8 @@ impl AppRoot {
                         .flex_col()
                         .gap(px(body_gap))
                         .p(px(body_padding))
-                        .px(px(12.0))
+                        .pl(px(12.0))
+                        .pr(crate::ui::SCROLLBAR_GUTTER)
                         .overflow_y_scrollbar()
                         // As above: the value's editor must not take a gesture that began on the metadata.
                         .scroll_bounce(true)

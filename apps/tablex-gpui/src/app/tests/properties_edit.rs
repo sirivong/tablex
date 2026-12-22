@@ -3011,3 +3011,22 @@ fn the_last_card_of_a_long_change_list_scrolls_whole_into_the_list(cx: &mut Test
     assert!(last_card.bottom() <= list.bottom() + gpui::px(0.5), "scrolled to the end the last card is whole: {last_card:?} in {list:?}");
     diagram_click(visual, "changes-close");
 }
+
+#[gpui::test]
+fn the_discard_button_of_a_change_keeps_clear_of_the_lists_scrollbar(cx: &mut TestAppContext) {
+    let (app, visual, tab_id) = pe_app_with_lists(cx);
+    pe_start(&app, visual, tab_id);
+    let edit = pe_edit(&app, visual, tab_id).unwrap();
+    edit.update(visual, |edit, cx| {
+        for n in 0..12 {
+            edit.push_for_test(Change::DropColumn { table: pe_orders(), column: format!("column_{n}") }, cx);
+        }
+    });
+    // This list keeps its bar up in every mode.
+    open_review(visual, "properties-edit-changes");
+    let list = visual.debug_bounds("changes-list").expect("the change list");
+    assert!(visual.debug_bounds("changes-item-11").is_none_or(|last| last.bottom() > list.bottom()), "the list overflows");
+    let changes = pe_changes(&app, visual, tab_id).len();
+    click_right_edge(visual, "changes-discard-0");
+    assert_eq!(pe_changes(&app, visual, tab_id).len(), changes - 1);
+}

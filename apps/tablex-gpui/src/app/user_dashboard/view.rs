@@ -1196,6 +1196,9 @@ impl Render for UserDashboardView {
                     // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
                     .scroll_bounce(true)
                     .id(("udash-scroll", tab_id))
+                    // With a tile's own margin, the room its scrollbar needs: a tile's buttons and resize corner stay
+                    // clear of it.
+                    .pr(crate::ui::SCROLLBAR_GUTTER - px(GAP))
                     .child(
                         div()
                             .id(("udash-grid", tab_id))

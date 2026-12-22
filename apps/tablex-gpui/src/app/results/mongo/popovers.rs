@@ -1039,27 +1039,32 @@ impl AppRoot {
                     )
                     .child(clear),
             )
+            // The sections reach into the panel's right padding: their scrollbar lies there, clear of the buttons that
+            // end their rows.
             .child(
-                div()
-                    .max_h(px(sections_height))
-                    // The official scroll area: the query preview inside it is one too (a plain one would scroll
-                    // along with it).
-                    .overflow_y_scrollbar()
-                    // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
-                    .scroll_bounce(true)
-                    .id(("mongo-filter-sections", tab_id))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(filter)
-                    .child(divider())
-                    .child(projection)
-                    .child(divider())
-                    .child(sort)
-                    .child(divider())
-                    .child(window_row)
-                    .child(divider())
-                    .child(preview),
+                div().flex().flex_col().mr(px(-12.0)).child(
+                    div()
+                        .max_h(px(sections_height))
+                        // The official scroll area: the query preview inside it is one too (a plain one would scroll
+                        // along with it).
+                        .overflow_y_scrollbar()
+                        // Holding a gesture rides on the bounce, which is off by default outside macOS, iOS and Android.
+                        .scroll_bounce(true)
+                        .id(("mongo-filter-sections", tab_id))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .pr(crate::ui::SCROLLBAR_GUTTER)
+                        .child(filter)
+                        .child(divider())
+                        .child(projection)
+                        .child(divider())
+                        .child(sort)
+                        .child(divider())
+                        .child(window_row)
+                        .child(divider())
+                        .child(preview),
+                ),
             )
             .when_some(error, |element, error| {
                 element.child(div().debug_selector(|| "mongo-builder-error".into()).text_size(px(10.0)).text_color(theme::danger()).child(error))

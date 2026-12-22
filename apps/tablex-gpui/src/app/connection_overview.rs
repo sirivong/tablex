@@ -852,6 +852,8 @@ fn database_row(
         .h(px(ROW_HEIGHT))
         .w_full()
         .px(px(12.0))
+        // New Query ends the row: clear of the list's scrollbar.
+        .pr(crate::ui::SCROLLBAR_GUTTER)
         .flex()
         .items_center()
         .gap(px(8.0))

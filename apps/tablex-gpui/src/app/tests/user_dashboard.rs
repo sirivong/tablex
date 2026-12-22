@@ -464,7 +464,19 @@ fn the_refresh_menu_sets_the_clock_which_runs_what_is_due_and_pauses_while_hidde
 
 #[gpui::test]
 fn a_tile_is_moved_by_its_title_bar_and_resized_by_its_corner_and_the_file_follows(cx: &mut TestAppContext) {
+    move_resize_and_remove_tiles(cx, None);
+}
+
+#[gpui::test]
+fn a_tile_is_moved_by_its_title_bar_and_resized_by_its_corner_and_the_file_follows_with_the_bars_always_shown(cx: &mut TestAppContext) {
+    move_resize_and_remove_tiles(cx, Some(gpui_component::scroll::ScrollbarMode::Always));
+}
+
+fn move_resize_and_remove_tiles(cx: &mut TestAppContext, bars: Option<gpui_component::scroll::ScrollbarMode>) {
     let (app, visual, _) = dash_app(cx);
+    if let Some(mode) = bars {
+        set_scrollbar_mode(visual, mode);
+    }
     let mut dashboard = Dashboard::new("Grid");
     dashboard.widgets.push(widget("A", "SELECT 1", "table", 0, 0));
     dashboard.widgets.push(widget("B", "SELECT 2", "table", 6, 0));

@@ -61,18 +61,28 @@ impl AppRoot {
                 })
                 .into_any_element();
         }
+        // The list reaches into the panel's right padding: its scrollbar lies there and the cards keep their width.
         div()
-            .debug_selector(|| "driver-tools".into())
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pt(px(10.0))
-            .overflow_y_scrollbar()
-            .children(rows)
-            // Room under the last card when scrolled to the end.
-            .child(div().flex_shrink_0().h(px(10.0)))
+            .mr(-crate::ui::SCROLLBAR_GUTTER)
+            .child(
+                div()
+                    .debug_selector(|| "driver-tools".into())
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(10.0))
+                    .pr(crate::ui::SCROLLBAR_GUTTER)
+                    .overflow_y_scrollbar()
+                    .children(rows)
+                    // Room under the last card when scrolled to the end.
+                    .child(div().flex_shrink_0().h(px(10.0))),
+            )
             .into_any_element()
     }
 
@@ -634,6 +644,7 @@ impl AppRoot {
             .w_full()
             .h(px(ROW_HEIGHT))
             .px(px(ROW_PAD))
+            .pr(crate::ui::SCROLLBAR_GUTTER)
             .flex()
             .items_center()
             .gap(px(8.0))

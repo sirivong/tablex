@@ -735,6 +735,7 @@ impl FindDataView {
                     .w_full()
                     .h(px(HEADER_HEIGHT))
                     .px(px(12.0))
+                    .pr(crate::ui::SCROLLBAR_GUTTER)
                     .flex()
                     .items_center()
                     .gap(px(8.0))

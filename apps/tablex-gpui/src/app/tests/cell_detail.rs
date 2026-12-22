@@ -2886,3 +2886,35 @@ fn a_long_conversion_scrolls_inside_its_chip_even_when_the_panel_scrolls(cx: &mu
     assert!(inside_before - inside > 30.0, "the conversion scrolled: {inside_before} -> {inside}");
     assert_eq!(chip_top, chip_top_before, "the panel stayed");
 }
+
+#[gpui::test]
+fn the_value_headers_last_button_keeps_clear_of_the_right_panels_scrollbar(cx: &mut TestAppContext) {
+    value_header_edge(cx, CellDetailPlacement::Right);
+}
+
+#[gpui::test]
+fn the_value_headers_last_button_keeps_clear_of_the_bottom_panels_scrollbar(cx: &mut TestAppContext) {
+    value_header_edge(cx, CellDetailPlacement::Bottom);
+}
+
+fn value_header_edge(cx: &mut TestAppContext, placement: CellDetailPlacement) {
+    let (app, visual, _) = sql_table_app(cx);
+    vc_click_cell(visual, 2, 1, Default::default());
+    let tab_id = app.update(visual, |this, cx| {
+        let tab_id = this.active_id();
+        this.open_cell_detail_tab(tab_id, CellDetailTab::Details, cx);
+        this.set_cell_detail_placement(tab_id, placement, cx);
+        // A message under the value: the panel's body has more than its height holds.
+        this.view_mut(tab_id).detail_ui.error = Some("a message of many words ".repeat(40));
+        tab_id
+    });
+    set_scrollbar_mode(visual, gpui_component::scroll::ScrollbarMode::Always);
+    visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(440.0)));
+    settle(visual);
+    let body = visual.debug_bounds("cell-detail-body-content").expect("the panel's body");
+    let message = visual.debug_bounds("cell-detail-error").expect("the message");
+    assert!(message.bottom() > body.bottom(), "the body overflows: {message:?} in {body:?}");
+    vc_set_clipboard(visual, "customer-009");
+    click_right_edge(visual, "cell-detail-compare-clipboard");
+    assert!(app.read_with(visual, |this, _| this.panel_compares.contains_key(&tab_id)), "the panel holds the comparison");
+}

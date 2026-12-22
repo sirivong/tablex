@@ -1090,6 +1090,7 @@ mod tests {
     use gpui::{KeyBinding, ScrollDelta, ScrollEvent, TestAppContext};
     use gpui_component::WindowExt;
 
+    include!("tests/scrollbar_gutter.rs");
     include!("tests/aggregate.rs");
     include!("tests/mongo_builder.rs");
     include!("tests/mongo_builder_live.rs");
