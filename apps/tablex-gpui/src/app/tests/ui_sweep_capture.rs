@@ -475,17 +475,17 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v024-elasticsearch-grid", "result-grid", "populated", sweep_v024_search_grid),
     ("v024-elasticsearch-editing", "result-grid", "pending-edits", sweep_v024_search_editing),
     ("v024-elasticsearch-console", "result-grid", "populated", sweep_v024_search_console),
-    ("v024-kafka-picker", "new-connection", "sample", |c| sweep_v024_kafka_dialog(c, false)),
-    ("v024-kafka-form", "new-connection", "sample", |c| sweep_v024_kafka_dialog(c, true)),
-    ("v024-kafka-sidebar", "connection-tree", "sample", sweep_v024_kafka_sidebar),
-    ("v024-kafka-messages", "result-grid", "populated", sweep_v024_kafka_messages),
-    ("v024-kafka-command", "result-grid", "populated", sweep_v024_kafka_command),
-    ("v024-nats-picker", "new-connection", "sample", |c| sweep_v024_nats_dialog(c, false)),
-    ("v024-nats-form", "new-connection", "sample", |c| sweep_v024_nats_dialog(c, true)),
-    ("v024-nats-sidebar", "connection-tree", "sample", sweep_v024_nats_sidebar),
-    ("v024-nats-messages", "result-grid", "populated", sweep_v024_nats_messages),
-    ("v024-nats-keys", "result-grid", "populated", sweep_v024_nats_keys),
-    ("v024-nats-subscribe", "result-grid", "populated", sweep_v024_nats_subscribe),
+    ("v025-kafka-picker", "new-connection", "sample", |c| sweep_v025_kafka_dialog(c, false)),
+    ("v025-kafka-form", "new-connection", "sample", |c| sweep_v025_kafka_dialog(c, true)),
+    ("v025-kafka-sidebar", "connection-tree", "sample", sweep_v025_kafka_sidebar),
+    ("v025-kafka-messages", "result-grid", "populated", sweep_v025_kafka_messages),
+    ("v025-kafka-command", "result-grid", "populated", sweep_v025_kafka_command),
+    ("v025-nats-picker", "new-connection", "sample", |c| sweep_v025_nats_dialog(c, false)),
+    ("v025-nats-form", "new-connection", "sample", |c| sweep_v025_nats_dialog(c, true)),
+    ("v025-nats-sidebar", "connection-tree", "sample", sweep_v025_nats_sidebar),
+    ("v025-nats-messages", "result-grid", "populated", sweep_v025_nats_messages),
+    ("v025-nats-keys", "result-grid", "populated", sweep_v025_nats_keys),
+    ("v025-nats-subscribe", "result-grid", "populated", sweep_v025_nats_subscribe),
     ("v021-firebird-picker", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, false, false)),
     ("v021-firebird-form", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, false)),
     ("v021-firebird-form-options", "new-connection", "sample", |c| sweep_v021_firebird_dialog(c, true, true)),
@@ -6031,7 +6031,7 @@ fn sweep_v024_search_console(c: &mut SweepCapture) -> Result<(), String> {
 
 /// The New Connection picker with the Apache Kafka tile chosen (Message queues), or its form with a URL pasted (bootstrap servers, SASL,
 /// TLS with a CA file and a client certificate, the internal topics).
-fn sweep_v024_kafka_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
+fn sweep_v025_kafka_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
     let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
     c.with_app(|_, window, cx| inputs.pick_tile("kafka", window, cx));
     c.settle();
@@ -6048,7 +6048,7 @@ fn sweep_v024_kafka_dialog(c: &mut SweepCapture, form: bool) -> Result<(), Strin
 }
 
 /// A Kafka cluster in the sidebar: the cluster is the one database, its schemas are the topics, the consumer groups and the brokers.
-fn sweep_v024_kafka_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_kafka_sidebar(c: &mut SweepCapture) -> Result<(), String> {
     use crate::connections::ConnectionKind;
     use crate::navigator::{database_child, object_child, schema_child, KindOfObject, LoadedChild, NavigatorState};
     c.settle();
@@ -6105,7 +6105,7 @@ fn sweep_make_kafka(c: &mut SweepCapture) {
 
 /// The messages of a topic as the driver delivers them, newest first: the partition, the offset, the time, the key, the value (JSON, plain
 /// text or base64) and the headers.
-fn sweep_v024_kafka_batch() -> arrow_array::RecordBatch {
+fn sweep_v025_kafka_batch() -> arrow_array::RecordBatch {
     use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     let schema = Schema::new(vec![
@@ -6135,7 +6135,7 @@ fn sweep_v024_kafka_batch() -> arrow_array::RecordBatch {
 }
 
 /// The messages of a topic in a grid, with the filter and the start position boxes of its tab.
-fn sweep_v024_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
     sweep_make_kafka(c);
     c.with_app(|this, _, cx| {
         let tab = this.active_id();
@@ -6151,7 +6151,7 @@ fn sweep_v024_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
             target.table_order_by = "PARTITION 0 FROM OLDEST".into();
             target.applied_order_by = "PARTITION 0 FROM OLDEST".into();
         }
-        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_kafka_batch())]))));
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v025_kafka_batch())]))));
         this.reset_active_view();
         cx.notify();
     });
@@ -6161,7 +6161,7 @@ fn sweep_v024_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
 }
 
 /// A command in the editor and its result: the same messages from a hand-written `CONSUME`.
-fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
     sweep_make_kafka(c);
     let text = "CONSUME orders FROM OFFSET 10477 PARTITION 1 FILTER 'order'";
     c.with_app(|this, _, cx| {
@@ -6170,7 +6170,7 @@ fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
             target.database = "cluster".into();
             target.sql = text.into();
         }
-        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_kafka_batch())]))));
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v025_kafka_batch())]))));
         this.reset_active_view();
         cx.notify();
     });
@@ -6184,7 +6184,7 @@ fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
 // ---- 0.1.24: NATS ----
 
 /// The New Connection picker with the NATS tile chosen (Message queues), or the form of one with a URL pasted (servers, TLS, the login).
-fn sweep_v024_nats_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
+fn sweep_v025_nats_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String> {
     let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
     c.with_app(|_, window, cx| inputs.pick_tile("nats", window, cx));
     c.settle();
@@ -6201,7 +6201,7 @@ fn sweep_v024_nats_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String
 }
 
 /// A NATS server in the sidebar: the Streams, Key-Value and Object Stores groups (each with its count) and the server.
-fn sweep_v024_nats_sidebar(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_nats_sidebar(c: &mut SweepCapture) -> Result<(), String> {
     use crate::connections::ConnectionKind;
     use crate::navigator::NavigatorNodeId;
     c.settle();
@@ -6323,14 +6323,27 @@ fn sweep_make_nats(c: &mut SweepCapture) {
         this.sync_sidebar_connections(cx);
         let polled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         this.nats_injected = Some(std::sync::Arc::new(move || -> Box<dyn crate::app::nats::session::NatsApi> { Box::new(SweepNats(polled.clone())) }) as std::sync::Arc<crate::app::nats::session::Injected>);
+        // Open: a tab of a connection that is not open is refused.
+        if let Some(attempt) = this.sessions.begin_connect(crate::ui_fixture::POSTGRES_ID) {
+            this.sessions.finish_connect(crate::ui_fixture::POSTGRES_ID, attempt, Ok(()));
+        }
     });
     c.settle();
+}
+
+/// An error when the tab shown is not a NATS one: the picture would be of whatever was open before.
+fn sweep_nats_tab_shown(c: &mut SweepCapture) -> Result<(), String> {
+    match c.with_app(|this, _, _| this.nats_tabs.contains_key(&this.active_id())) {
+        true => Ok(()),
+        false => Err(format!("{}: no NATS tab opened", c.name)),
+    }
 }
 
 /// A tab of the fixture's connection (made a NATS one), opened the way a click on its row opens it, once its read is answered.
 fn sweep_nats_tab(c: &mut SweepCapture, target: crate::app::nats::Target, select_row: bool) -> Result<(), String> {
     sweep_make_nats(c);
     c.with_app(|this, window, cx| this.open_nats(crate::ui_fixture::POSTGRES_ID, target, window, cx));
+    sweep_nats_tab_shown(c)?;
     for _ in 0..10 {
         c.settle();
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -6347,19 +6360,20 @@ fn sweep_nats_tab(c: &mut SweepCapture, target: crate::app::nats::Target, select
     c.shot(&name, c.handle)
 }
 
-fn sweep_v024_nats_messages(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_nats_messages(c: &mut SweepCapture) -> Result<(), String> {
     sweep_nats_tab(c, crate::app::nats::Target::Stream("orders".into()), true)
 }
 
-fn sweep_v024_nats_keys(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_nats_keys(c: &mut SweepCapture) -> Result<(), String> {
     sweep_nats_tab(c, crate::app::nats::Target::Bucket("cfg".into()), true)
 }
 
 /// The live subscription tab: one subscription (a wildcard) and the messages it received.
-fn sweep_v024_nats_subscribe(c: &mut SweepCapture) -> Result<(), String> {
+fn sweep_v025_nats_subscribe(c: &mut SweepCapture) -> Result<(), String> {
     sweep_make_nats(c);
     c.with_app(|this, window, cx| this.open_nats_subscribe(crate::ui_fixture::POSTGRES_ID, window, cx));
     c.settle();
+    sweep_nats_tab_shown(c)?;
     // On the view outside the app's own update: subscribing reads the app (for the session), which must not be mid-update.
     if let Some(crate::app::nats::NatsTab::Subscribe(view)) = c.with_app(|this, _, _| this.nats_tabs.get(&this.active_id()).cloned()) {
         c.cx.update_window(c.handle, |_, window, app| view.update(app, |view, cx| view.subscribe_for_sweep("orders.*", window, cx))).expect("the window is open");
