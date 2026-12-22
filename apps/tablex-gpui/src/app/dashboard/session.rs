@@ -193,8 +193,13 @@ pub(in crate::app) fn with_session<T>(
     work: impl FnOnce(&mut Live) -> Result<T, ReadError>,
 ) -> Result<T, ReadError> {
     let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A connection that is not open has no session either: nothing goes through one that is left from before.
+    let source = source.map_err(|why| {
+        *guard = None;
+        ReadError::Failed(why)
+    })?;
     if guard.is_none() {
-        *guard = Some(source.map_err(ReadError::Failed)?.open(cancel)?);
+        *guard = Some(source.open(cancel)?);
     }
     let live = guard.as_mut().expect("opened above");
     let result = work(live);
@@ -204,11 +209,9 @@ pub(in crate::app) fn with_session<T>(
     result
 }
 
-/// Lets go of the session without waiting for the server (a disconnect is a network round trip): on a worker thread, unless a sample
-/// is using it, in which case that sample's thread is the last to hold it and lets go.
-pub(in crate::app) fn release(slot: &Slot) {
-    let taken = slot.try_lock().ok().and_then(|mut guard| guard.take());
-    if taken.is_some() {
-        std::thread::spawn(move || drop(taken));
-    }
+/// Lets go of the session without waiting for the server (a disconnect is a network round trip). The tab gets an empty slot; the
+/// old one is dropped on a worker thread, or by the thread of the request still using it, which is then the last to hold it.
+pub(in crate::app) fn release(slot: &mut Slot) {
+    let old = std::mem::take(slot);
+    std::thread::spawn(move || drop(old));
 }

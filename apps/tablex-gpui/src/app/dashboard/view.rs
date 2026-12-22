@@ -162,6 +162,8 @@ pub(in crate::app) struct DashboardView {
     clock: Clock,
     /// A sample is running: no other starts until it ends.
     loading: bool,
+    /// Counts the times the connection closed under the tab: a sample asked for before is dropped.
+    released: u64,
     /// The watchdog of the sample in flight.
     watchdog: Option<Task<()>>,
     /// The sample in flight took too long and was given up on: what it answers is dropped.
@@ -216,6 +218,7 @@ impl DashboardView {
             cancel: Cancel::default(),
             clock: real_clock(),
             loading: false,
+            released: 0,
             watchdog: None,
             abandoned: false,
             samples: 0,
@@ -253,7 +256,7 @@ impl DashboardView {
         self.loading = true;
         let clock = source.as_ref().map_or_else(|_| real_clock(), SessionSource::clock);
         self.clock = Arc::clone(&clock);
-        let (slot, cancel, family) = (Arc::clone(&self.session), Arc::clone(&self.cancel), self.family);
+        let (slot, cancel, family, released) = (Arc::clone(&self.session), Arc::clone(&self.cancel), self.family, self.released);
         self.watchdog = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAMPLE_TIMEOUT).await;
             let _ = this.update(cx, |this, cx| this.timed_out(cx));
@@ -271,7 +274,7 @@ impl DashboardView {
                 .await
             });
             let (at, result) = work.await;
-            let _ = this.update(cx, |this, cx| this.sampled(at, result, cx));
+            let _ = this.update(cx, |this, cx| this.sampled(released, at, result, cx));
         })
         .detach();
     }
@@ -288,14 +291,12 @@ impl DashboardView {
         self.fail(at, t!("dashboard.timed_out", seconds = SAMPLE_TIMEOUT.as_secs()).into_owned(), cx);
     }
 
-    fn sampled(&mut self, at: f64, result: Result<Sample, ReadError>, cx: &mut Context<Self>) {
-        self.loading = false;
-        self.watchdog = None;
-        if self.disconnected {
-            // A sample that was running when the connection closed has just opened or kept a session: it goes too.
-            release(&self.session);
+    fn sampled(&mut self, released: u64, at: f64, result: Result<Sample, ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
             return;
         }
+        self.loading = false;
+        self.watchdog = None;
         if std::mem::take(&mut self.abandoned) {
             // Its gap and its message were shown when it was given up on.
             return;
@@ -377,8 +378,13 @@ impl DashboardView {
     /// The connection closed: the tab lets go of its session, stops its clock and says so. What it shows stays as it was read.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
+        self.released += 1;
+        self.loading = false;
+        self.abandoned = false;
+        self.watchdog = None;
+        self.cancel = Cancel::default();
         self.timer = None;
-        release(&self.session);
+        release(&mut self.session);
         self.error = Some(t!("dashboard.connection_closed").into_owned());
         cx.notify();
     }
@@ -389,6 +395,11 @@ impl DashboardView {
             return;
         }
         self.error = None;
+        // The next sample may be another server's (the connection was edited meanwhile): no rate is worked out across the two, and
+        // what only the old one said is not shown as the new one's.
+        self.prev = None;
+        self.top = None;
+        self.repl = Replication::default();
         if self.paused {
             cx.notify();
         } else {
@@ -601,7 +612,7 @@ pub(in crate::app) struct ChartSnapshot {
 impl Drop for DashboardView {
     /// Closing the tab ends its session (off the UI thread) and, with the tasks, its clock.
     fn drop(&mut self) {
-        release(&self.session);
+        release(&mut self.session);
     }
 }
 

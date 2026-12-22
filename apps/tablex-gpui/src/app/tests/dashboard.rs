@@ -1017,6 +1017,42 @@ fn closing_the_connection_stops_the_clock_and_opening_it_again_starts_it(cx: &mu
     assert!(!snapshot.disconnected && snapshot.timer_running && snapshot.error.is_none(), "{snapshot:?}");
 }
 
+#[gpui::test]
+fn a_sample_in_flight_over_a_reconnect_is_dropped_and_no_rate_spans_two_servers(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let mut rig = pg_rig(cx);
+    rig.open_pg_from_the_menu();
+    rig.tick(5, |server| server.pg[4] += 500.0);
+    let old = rig.server.clone();
+    old.lock().unwrap().hold = true;
+    let interval = rig.snapshot().interval;
+    rig.visual.cx.executor().advance_clock(Duration::from_secs(interval));
+    let view = rig.view();
+    wait_until(rig.visual, "a sample to be in flight", |visual| view.read_with(visual, |view, _| view.snapshot().loading));
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(OA_PG, cx));
+    settle(rig.visual);
+    // The same connection, another server: its own number of active sessions and its own counters.
+    let new = pg_server();
+    new.lock().unwrap().pg[0] = 7.0;
+    new.lock().unwrap().now = 100.0;
+    db_wire(&rig.app, rig.visual, &new);
+    rig.server = new.clone();
+    rig.app.update(rig.visual, |this, cx| {
+        let attempt = this.sessions.begin_connect(OA_PG).expect("closed");
+        this.sessions.finish_connect(OA_PG, attempt, Ok(()));
+        this.rerun_tabs_after_reconnect(OA_PG, cx);
+    });
+    rig.wait_samples(3);
+    old.lock().unwrap().hold = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    settle(rig.visual);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.samples, 3, "the old server's late sample is not taken");
+    assert_eq!(chart(&snapshot, "sessions").current[0], Some(7.0));
+    assert_eq!(chart(&snapshot, "tps").current[0], None, "no rate between the two servers' counters");
+}
+
 // ---- gaps ------------------------------------------------------------------------------------------------------------------
 
 #[gpui::test]
