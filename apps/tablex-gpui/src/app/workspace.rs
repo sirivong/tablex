@@ -783,8 +783,18 @@ impl AppRoot {
         cx.on_app_quit(|this, cx| this.backups_stop_for_quit(cx)).detach();
         let root = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            root.update(cx, |this, cx| this.window_may_close(window, cx)).unwrap_or(true)
+            root.update(cx, |this, cx| this.close_requested(window, cx)).unwrap_or(true)
         });
+    }
+
+    /// The close box. On macOS the app goes on running without a window, and nothing would open one again (the Dock icon did nothing):
+    /// there the app is hidden instead, which ends nothing, so nothing is asked. Elsewhere the window closes, after its questions.
+    fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(hide) = self.shell.hide_on_close {
+            hide(cx);
+            return false;
+        }
+        self.window_may_close(window, cx)
     }
 
     /// The window's close check: open transactions are asked about first, then structure changes

@@ -21,6 +21,9 @@ pub(super) struct ShellState {
     /// The window's close request is routed through the discard guard (installed once, on the
     /// first frame).
     pub(super) close_guarded: bool,
+    /// What the close box does instead of closing, where the app outlives its last window (macOS): hides the app, so that a click on
+    /// its Dock icon brings the window back with its tabs, sessions and tasks. `None`: the window closes, and the app ends with it.
+    pub(super) hide_on_close: Option<fn(&mut gpui::App)>,
     /// Where the keyboard focus goes when nothing in the window has it (the focused tab or panel was
     /// closed): without it gpui sends keys from the window root, above the app, and none of the app's
     /// shortcuts (reopen a tab, close one, the palette...) answers. Set on the first frame.
@@ -41,6 +44,8 @@ impl Default for ShellState {
             window_title: SharedString::default(),
             fixed_window_title: false,
             close_guarded: false,
+            // The test platform cannot hide; the tests that need it put a function of their own here.
+            hide_on_close: (cfg!(target_os = "macos") && !cfg!(test)).then_some(|cx| cx.hide()),
             idle_focus: None,
         }
     }

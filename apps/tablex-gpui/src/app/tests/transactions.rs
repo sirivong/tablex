@@ -496,6 +496,33 @@ fn quitting_and_closing_the_window_ask_while_a_transaction_is_open(cx: &mut Test
     rig.click("tx-guard-cancel");
 }
 
+/// macOS: the app outlives its window, so the close box hides the app. The window, its tabs and an open transaction stay as they are, and
+/// nothing is asked; Quit still asks.
+#[gpui::test]
+fn the_close_box_hides_an_app_that_outlives_its_window(cx: &mut TestAppContext) {
+    struct Hidden(usize);
+    impl gpui::Global for Hidden {}
+    let db = SqliteDb::new(ITEMS_SEED);
+    let mut rig = SqlRig::sqlite(cx, &db);
+    let a = rig.tab;
+    rig.click("tx-mode-manual");
+    rig.run_on(a, "INSERT INTO items(name) VALUES ('hidden')");
+    rig.app.update_in(rig.visual, |this, _, cx| {
+        cx.set_global(Hidden(0));
+        this.shell.hide_on_close = Some(|cx| cx.global_mut::<Hidden>().0 += 1);
+    });
+
+    for times in 1..=2 {
+        assert!(!rig.visual.simulate_close(), "the window stays");
+        settle(rig.visual);
+        assert_eq!(rig.visual.cx.update(|cx| cx.global::<Hidden>().0), times, "each press of the close box hides the app");
+    }
+    assert!(!rig.rendered_now("tx-guard-commit"), "hiding ends nothing: no question");
+    assert_eq!(rig.visual.cx.update(|cx| cx.windows().len()), 1);
+    assert_eq!(rig.pending(a), 1, "the transaction is still open");
+    assert!(rig.app.update_in(rig.visual, |this, window, cx| this.request_quit(window, cx)), "Quit still asks");
+}
+
 #[gpui::test]
 fn disconnecting_the_connection_asks_and_then_closes_the_tabs_sessions(cx: &mut TestAppContext) {
     let db = SqliteDb::new(ITEMS_SEED);
