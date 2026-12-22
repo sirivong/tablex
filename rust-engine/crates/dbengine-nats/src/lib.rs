@@ -326,7 +326,9 @@ fn failure_text(text: &str, config: &Config) -> BackendError {
     }
     // A server that needs TLS is checked against the name in the address, and a local address (a tunnel's end) is not a name the
     // certificate carries: say what to add instead of the certificate error alone.
-    if (lower.contains("certificate") || lower.contains("notvalidforname")) && config.ignore_discovered() && config.tls_server_name.is_none() {
+    // Only a wrong name: an unknown CA or a missing client certificate would send the user to the wrong setting.
+    let wrong_name = lower.contains("notvalidforname") || lower.contains("not valid for name");
+    if wrong_name && config.ignore_discovered() && config.tls_server_name.is_none() {
         return BackendError::new(format!(
             "NATS connection failed: {text}. The address is a local one, so the server's certificate cannot match it: add `tls_server_name=<the server's name>` to the address (a connection through an SSH tunnel does this by itself)"
         ));
@@ -519,7 +521,14 @@ mod tests {
         let named = Config::parse("nats://127.0.0.1:40001?tls_server_name=nats.example.com").unwrap();
         assert!(!failure_text("invalid peer certificate: NotValidForName", &named).message.contains("add `tls_server_name"));
         let remote = Config::parse("nats://nats.example.com").unwrap();
-        assert!(!failure_text("invalid peer certificate: UnknownIssuer", &remote).message.contains("local one"));
+        assert!(!failure_text("invalid peer certificate: NotValidForName", &remote).message.contains("local one"));
+        // rustls's longer wording of the same failure.
+        let long = "invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"nats.example.com\")";
+        assert!(failure_text(long, &local).message.contains("add `tls_server_name"));
+        // Another certificate problem has nothing to do with the name.
+        for other in ["invalid peer certificate: UnknownIssuer", "received fatal alert: CertificateRequired", "invalid peer certificate: Expired"] {
+            assert!(!failure_text(other, &local).message.contains("tls_server_name"), "{other}");
+        }
         assert_eq!(failure_text("authorization violation", &local).code.as_deref(), Some("connect.auth_failed"));
     }
 
