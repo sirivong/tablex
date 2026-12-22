@@ -158,6 +158,8 @@ struct FooterMenu {
     commit_running: bool,
     has_selection: bool,
     can_delete: bool,
+    /// Rows the delete entry acts on.
+    delete_rows: usize,
     sql_busy: bool,
     can_insert: bool,
     can_previous: bool,
@@ -283,7 +285,7 @@ impl FooterMenu {
         let edit_item = footer_entry("more-edit", t!("grid.edit").into_owned()).icon(menu_icon(Lucide::Pencil)).disabled(!self.has_selection || busy).on_click(move |_, window, app| {
             let _ = edit.update(app, |this, cx| this.open_cell_editor(tab_id, window, cx));
         });
-        let delete_item = footer_entry("more-delete", t!("grid.delete").into_owned())
+        let delete_item = footer_entry("more-delete", super::mutations::delete_rows_label(self.delete_rows).to_string())
             .icon(menu_icon(Lucide::Trash))
             .disabled(if self.is_mongo { !self.can_delete || self.commit_running } else { !self.has_selection || busy })
             .on_click(move |_, window, app| {
@@ -317,6 +319,25 @@ impl FooterMenu {
             .item(delete_item)
         }
     }
+}
+
+/// The trash button of the row actions: red while it can delete, with the number of rows when there are several.
+fn delete_rows_button(id: &'static str, tab_id: u64, rows: usize, enabled: bool) -> Button {
+    let color = if enabled { theme::danger() } else { theme::text_faint() };
+    Button::new((id, tab_id))
+        .small()
+        .compact()
+        .ghost()
+        .tooltip(super::mutations::delete_rows_label(rows))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .text_color(color)
+                .child(Icon::new(IconName::Delete).size(px(14.0)).text_color(color))
+                .when(rows > 1, |this| this.child(div().debug_selector(move || format!("{id}-count")).child(rows.to_string()))),
+        )
 }
 
 /// FNV-1a over the display->source map (a few dozen `usize`s at most).
@@ -783,6 +804,7 @@ impl AppRoot {
             let selection = self.view(tab_id).grid_ui.selection.borrow();
             selection.range.is_some() && selection.columns.is_none()
         };
+        let delete_rows = if has_selection && !is_redis { self.rows_to_delete(tab_id).len() } else { 0 };
         let can_delete = has_selection
             && self
                 .workspace
@@ -938,8 +960,7 @@ impl AppRoot {
                             }),
                     )
                 });
-            let delete = ui::icon_button(("mongo-delete", tab_id), IconName::Delete, t!("grid.delete"))
-                .small()
+            let delete = delete_rows_button("mongo-delete", tab_id, delete_rows, can_delete && !commit_running)
                 .debug_selector(|| "mongo-delete".into())
                 .disabled(!can_delete || commit_running)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -978,16 +999,10 @@ impl AppRoot {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_cell_editor(tab_id, window, cx);
                 }));
-            let delete = ui::icon_button(("delete-row", tab_id), IconName::Delete, t!("grid.delete"))
-                .small()
+            let can_delete_row = has_selection && !self.workspace.runtime(tab_id).is_some_and(|runtime| runtime.sql_apply_running);
+            let delete = delete_rows_button("delete-row", tab_id, delete_rows, can_delete_row)
                 .debug_selector(|| "delete-row".into())
-                .disabled(
-                    !has_selection
-                        || self
-                            .workspace
-                            .runtime(tab_id)
-                            .is_some_and(|runtime| runtime.sql_apply_running),
-                )
+                .disabled(!can_delete_row)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.confirm_delete_selected_row(tab_id, window, cx);
                 }));
@@ -1162,6 +1177,7 @@ impl AppRoot {
                 commit_running,
                 has_selection,
                 can_delete,
+                delete_rows,
                 sql_busy: self.workspace.runtime(tab_id).is_some_and(|runtime| runtime.sql_apply_running),
                 can_insert: !tab.collection.is_empty(),
                 can_previous: pagination.has_previous() && !editing_document,

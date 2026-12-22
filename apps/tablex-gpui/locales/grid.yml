@@ -324,6 +324,46 @@ grid:
     en: Delete Row…
     vi: Xoá dòng…
     zh-CN: 删除行…
+  delete_rows:
+    en: "Delete %{count} Rows…"
+    vi: "Xoá %{count} dòng…"
+    zh-CN: "删除 %{count} 行…"
+  cannot_stage_deletion:
+    en: Cannot stage deletion
+    vi: Không thể chuẩn bị xoá
+    zh-CN: 无法暂存删除
+  stage_deletion_one:
+    en: "Stage deletion of row %{row}?"
+    vi: "Chuẩn bị xoá dòng %{row}?"
+    zh-CN: "暂存删除第 %{row} 行？"
+  stage_deletion_other:
+    en: "Stage deletion of %{count} rows?"
+    vi: "Chuẩn bị xoá %{count} dòng?"
+    zh-CN: "暂存删除 %{count} 行？"
+  stage_deletion_note_one:
+    en: The row is not deleted until you confirm Apply.
+    vi: Dòng chỉ bị xoá khi bạn xác nhận Áp dụng.
+    zh-CN: 在您确认应用之前，该行不会被删除。
+  stage_deletion_note_other:
+    en: The rows are not deleted until you confirm Apply.
+    vi: Các dòng chỉ bị xoá khi bạn xác nhận Áp dụng.
+    zh-CN: 在您确认应用之前，这些行不会被删除。
+  delete_document_one:
+    en: "Delete row %{row}?"
+    vi: "Xoá dòng %{row}?"
+    zh-CN: "删除第 %{row} 行？"
+  delete_document_other:
+    en: "Delete %{count} rows?"
+    vi: "Xoá %{count} dòng?"
+    zh-CN: "删除 %{count} 行？"
+  delete_document_note_one:
+    en: This stages a deletion. Undo or Rollback can restore the row until Commit.
+    vi: Dòng được chuẩn bị để xoá. Hoàn tác hoặc Rollback khôi phục được cho đến khi Commit.
+    zh-CN: 这会暂存一次删除。提交之前，可通过撤销或回滚恢复该行。
+  delete_document_note_other:
+    en: This stages the deletions. Undo or Rollback can restore the rows until Commit.
+    vi: Các dòng được chuẩn bị để xoá. Hoàn tác hoặc Rollback khôi phục được cho đến khi Commit.
+    zh-CN: 这会暂存这些删除。提交之前，可通过撤销或回滚恢复这些行。
   selected_cells:
     en: Selected Cells
     vi: Các ô đã chọn

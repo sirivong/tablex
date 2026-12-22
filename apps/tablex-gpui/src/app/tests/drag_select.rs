@@ -122,3 +122,135 @@ fn a_drag_past_an_edge_scrolls_and_takes_the_cells_that_come_into_view(cx: &mut 
         assert!(this.selection_stats(tab_id).is_some());
     });
 }
+
+#[gpui::test]
+fn a_delete_acts_on_every_row_of_a_dragged_selection_and_says_how_many(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "sample");
+    settle(visual);
+    assert!(visual.debug_bounds("delete-row").is_some());
+    assert!(visual.debug_bounds("delete-row-count").is_none(), "no number for no or one row");
+    let (first, last) = (drag_cell(visual, 0, 0), drag_cell(visual, 2, 1));
+    press_cell(visual, first);
+    drag_to(visual, last);
+    release(visual, last);
+    settle(visual);
+    assert!(visual.debug_bounds("delete-row-count").is_some(), "the trash button shows the number of rows");
+    app.update(visual, |this, _| {
+        let tab_id = this.active_id();
+        assert_eq!(this.rows_to_delete(tab_id), [0, 1, 2]);
+        assert!(this.selected_rows_include(tab_id, CellPosition { row: 1, column: 1 }));
+        assert!(!this.selected_rows_include(tab_id, CellPosition { row: 3, column: 0 }));
+    });
+    assert_eq!(crate::app::results::mutations::delete_rows_label(3).as_ref(), "Delete 3 Rows…");
+    assert_eq!(crate::app::results::mutations::delete_rows_label(1).as_ref(), "Delete Row…");
+
+    // Rows staged already are not counted twice, and picked columns select no rows.
+    app.update(visual, |this, _| {
+        let tab_id = this.active_id();
+        this.workspace.runtime_mut(tab_id).unwrap().pending_deleted_rows.insert(1);
+        assert_eq!(this.rows_to_delete(tab_id), [0, 2]);
+        this.av().grid_ui.selection.borrow_mut().pick_column(0, 5, crate::grid::ColumnPickMode::Replace);
+        assert!(this.rows_to_delete(tab_id).is_empty());
+    });
+}
+
+fn select_by_drag(visual: &mut gpui::VisualTestContext, from: (usize, usize), to: (usize, usize)) {
+    let (from, to) = (drag_cell(visual, from.0, from.1), drag_cell(visual, to.0, to.1));
+    press_cell(visual, from);
+    drag_to(visual, to);
+    release(visual, to);
+    settle(visual);
+}
+
+fn staged_deletes(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) -> Vec<usize> {
+    app.update(visual, |this, _| {
+        let mut rows: Vec<usize> = context_runtime(this).pending_deleted_rows.iter().copied().collect();
+        rows.sort_unstable();
+        rows
+    })
+}
+
+#[gpui::test]
+fn the_trash_button_and_the_menu_stage_every_selected_row_after_one_question(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "sample");
+    settle(visual);
+    select_by_drag(visual, (0, 0), (2, 1));
+    click_debug_button(visual, "delete-row");
+    settle(visual);
+    assert!(staged_deletes(&app, visual).is_empty(), "nothing before the answer");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(staged_deletes(&app, visual), [0, 1, 2]);
+    app.update(visual, |this, _| assert_eq!(context_runtime(this).pending_sql_rows.len(), 3));
+
+    // The menu on a selected row keeps the selection; one of its rows is staged already.
+    select_by_drag(visual, (2, 0), (4, 1));
+    let cell = drag_cell(visual, 3, 1);
+    visual.simulate_mouse_down(cell, gpui::MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(cell, gpui::MouseButton::Right, Default::default());
+    settle(visual);
+    click_debug_button(visual, "grid-menu-delete-row");
+    settle(visual);
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(staged_deletes(&app, visual), [0, 1, 2, 3, 4]);
+    app.update(visual, |this, _| assert_eq!(context_runtime(this).pending_sql_rows.len(), 5));
+}
+
+#[gpui::test]
+fn the_menu_outside_the_selection_deletes_the_row_it_was_opened_on(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "sample");
+    settle(visual);
+    select_by_drag(visual, (0, 0), (1, 1));
+    let cell = drag_cell(visual, 4, 1);
+    visual.simulate_mouse_down(cell, gpui::MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(cell, gpui::MouseButton::Right, Default::default());
+    settle(visual);
+    click_debug_button(visual, "grid-menu-delete-row");
+    settle(visual);
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(staged_deletes(&app, visual), [4]);
+}
+
+#[gpui::test]
+fn deleting_over_a_new_row_takes_it_back_and_stages_the_stored_ones(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "sample");
+    settle(visual);
+    let before = app.update(visual, |this, cx| {
+        let tab_id = this.active_id();
+        let rows = this.grid(tab_id).row_count();
+        this.select_grid_cell(tab_id, CellPosition { row: 0, column: 0 });
+        this.stage_empty_sql_insert(tab_id, cx);
+        assert!(this.grid(tab_id).is_staged_row(1));
+        rows
+    });
+    settle(visual);
+    select_by_drag(visual, (0, 0), (2, 1));
+    click_debug_button(visual, "delete-row");
+    settle(visual);
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    // The stored rows 0 and 2 are 0 and 1 again.
+    assert_eq!(staged_deletes(&app, visual), [0, 1]);
+    app.update(visual, |this, _| {
+        assert_eq!(this.active_grid().row_count(), before);
+        assert_eq!(context_runtime(this).staged_inserts().count(), 0);
+    });
+}
+
+#[gpui::test]
+fn several_documents_are_deleted_together_and_come_back_with_one_undo(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "mongo-grid", "sample");
+    settle(visual);
+    select_by_drag(visual, (0, 1), (2, 2));
+    assert!(visual.debug_bounds("mongo-delete-count").is_some());
+    click_debug_button(visual, "mongo-delete");
+    settle(visual);
+    click_debug_button(visual, "mongo-delete-confirm");
+    settle(visual);
+    assert_eq!(staged_deletes(&app, visual), [0, 1, 2]);
+    click_debug_button(visual, "mongo-undo");
+    settle(visual);
+    assert!(staged_deletes(&app, visual).is_empty());
+}

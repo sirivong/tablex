@@ -923,7 +923,11 @@ impl AppRoot {
             .on_action(cx.listener(move |this, _: &DeleteGridRow, window, cx| {
                 if can_stage_row || can_sql_database_sort {
                     if let Some(position) = this.view(tab_id).grid_ui.context_cell {
-                        this.select_grid_cell(tab_id, position);
+                        // The selected rows when the menu was opened on one of them, else the row it was opened on.
+                        // "Discard New Row" takes back the row it was opened on only.
+                        if this.grid(tab_id).is_staged_row(position.row) || !this.selected_rows_include(tab_id, position) {
+                            this.select_grid_cell(tab_id, position);
+                        }
                         this.confirm_delete_selected_row(tab_id, window, cx);
                     }
                 }
@@ -1323,16 +1327,25 @@ impl AppRoot {
                     })
                 })
                 .when(can_stage_row || can_sql_database_sort, |menu| {
+                    let rows = gate_root
+                        .read_with(&*cx, |this, _| {
+                            let target = this.view(tab_id).grid_ui.context_cell;
+                            target.map_or(1, |target| if this.selected_rows_include(tab_id, target) { this.rows_to_delete(tab_id).len() } else { 1 })
+                        })
+                        .unwrap_or(1);
                     menu.when(!can_stage_row, |menu| menu.separator())
                         // Danger treatment keeps the standard item
                         // chrome (hover, keyboard, dismissal); only the
                         // label carries the danger color. Confirmation
                         // stays the destructive gate.
                         .item(
-                            PopupMenuItem::element(|_, _| {
-                                div().debug_selector(|| "grid-menu-delete-row".into()).text_color(theme::danger()).child(t!("grid.delete_row"))
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| "grid-menu-delete-row".into())
+                                    .text_color(theme::danger())
+                                    .child(super::mutations::delete_rows_label(rows))
                             })
-                            .icon(cell_menu_icon("icons/trash.svg"))
+                            .icon(cell_menu_icon("icons/trash.svg").text_color(theme::danger()))
                             .action(Box::new(DeleteGridRow)),
                         )
                 })

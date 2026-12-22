@@ -491,6 +491,7 @@ impl AppRoot {
         true
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn stage_sql_delete(
         &mut self,
         prepared: PreparedSqlDelete,
@@ -498,43 +499,72 @@ impl AppRoot {
         tab_id: u64,
         cx: &mut Context<Self>,
     ) {
+        self.stage_sql_deletes(vec![(row, prepared)], tab_id, cx);
+    }
+
+    /// Stages the deletes of several rows, all or none: `false` when nothing was staged.
+    fn stage_sql_deletes(&mut self, deletes: Vec<(usize, PreparedSqlDelete)>, tab_id: u64, cx: &mut Context<Self>) -> bool {
         if self.refuse_read_only_edit(tab_id, cx) {
-            return;
+            return false;
         }
-        // The grid must still show the row the dialog was opened on, and no
-        // query may be about to replace it.
-        if self.sql_row_key(tab_id, row).as_ref() != Ok(&prepared.key) {
+        // The grid must still show the rows the dialog was opened on, and no
+        // query may be about to replace them.
+        if deletes.iter().any(|(row, prepared)| self.sql_row_key(tab_id, *row).as_ref() != Ok(&prepared.key)) {
             self.view_mut(tab_id).detail_ui.error = Some(SqlEditError::StaleRow.to_string());
             self.notify_tab(tab_id, cx);
-            return;
+            return false;
         }
-        let PreparedSqlDelete { request, key } = prepared;
-        if let Some(runtime) = self
+        let Some(runtime) = self
             .workspace
             .runtime_mut(tab_id)
             .filter(|runtime| !runtime.sql_apply_running && runtime.query.can_run())
-        {
+        else {
+            return false;
+        };
+        let mut staged = std::collections::HashSet::with_capacity(deletes.len());
+        for (row, PreparedSqlDelete { request, key }) in deletes {
             if runtime.pending_deleted_rows.insert(row) {
+                staged.insert(row);
                 runtime
                     .pending_sql_rows
                     .push(crate::workspace::PendingSqlRow::Delete { row, request, key });
-                let removed = runtime
-                    .pending_edits
-                    .iter()
-                    .filter(|edit| edit.row == row)
-                    .map(|edit| CellPosition {
-                        row,
-                        column: edit.column,
-                    })
-                    .collect::<Vec<_>>();
-                runtime.pending_edits.retain(|edit| edit.row != row);
-                for position in removed {
-                    runtime.remove_pending_cell_text(position);
-                }
-                self.notify_tab(tab_id, cx);
             }
         }
+        let removed = runtime
+            .pending_edits
+            .iter()
+            .filter(|edit| staged.contains(&edit.row))
+            .map(|edit| CellPosition { row: edit.row, column: edit.column })
+            .collect::<Vec<_>>();
+        runtime.pending_edits.retain(|edit| !staged.contains(&edit.row));
+        for position in removed {
+            runtime.remove_pending_cell_text(position);
+        }
+        self.notify_tab(tab_id, cx);
+        true
     }
+
+    /// Whether the selection covers rows (not picked columns) and `position` is in it.
+    pub(in crate::app) fn selected_rows_include(&self, tab_id: u64, position: CellPosition) -> bool {
+        let selection = self.view(tab_id).grid_ui.selection.borrow();
+        selection.columns.is_none() && selection.includes(position)
+    }
+
+    /// The display rows a delete acts on: those of the selected cells that are not staged for deletion yet. Picked
+    /// columns select no rows.
+    pub(in crate::app) fn rows_to_delete(&self, tab_id: u64) -> Vec<usize> {
+        let selection = self.view(tab_id).grid_ui.selection.borrow();
+        let Some(range) = selection.range.filter(|_| selection.columns.is_none()).map(|range| range.normalized()) else {
+            return Vec::new();
+        };
+        let Some(runtime) = self.workspace.runtime(tab_id) else {
+            return Vec::new();
+        };
+        let end = (range.end.row + 1).min(runtime.grid.row_count());
+        (range.start.row..end).filter(|row| !runtime.pending_deleted_rows.contains(row)).collect()
+    }
+
+    /// Asks before staging the deletion of the selected rows (every one of them; all or none).
     pub(in crate::app) fn confirm_delete_selected_row(
         &mut self,
         tab_id: u64,
@@ -548,49 +578,59 @@ impl AppRoot {
         if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Kafka) && self.refuse_read_only_edit(tab_id, cx) {
             return;
         }
-        let Some(row) = self
-            .view(tab_id)
-            .grid_ui
-            .selection
-            .borrow()
-            .range
-            .map(|range| range.normalized().start.row)
-        else {
+        let rows = self.rows_to_delete(tab_id);
+        if rows.is_empty() {
             return;
-        };
+        }
         if tab.query_mode.is_mongo_find() {
-            self.confirm_delete_mongo_row(tab, row, window, cx);
+            self.confirm_delete_mongo_rows(tab, rows, window, cx);
             return;
         }
         // A row staged for insert was never stored: taking it back needs no confirmation.
-        if self.unstage_sql_insert(tab_id, row, cx) {
-            return;
+        if let [row] = rows[..] {
+            if self.unstage_sql_insert(tab_id, row, cx) {
+                return;
+            }
         }
-        let request = match self.prepare_sql_delete(tab_id, row) {
-            Ok(request) => request,
+        let (new, stored): (Vec<usize>, Vec<usize>) = rows.into_iter().partition(|row| self.grid(tab_id).is_staged_row(*row));
+        let deletes: Result<Vec<_>, _> =
+            stored.iter().map(|row| self.prepare_sql_delete(tab_id, *row).map(|prepared| (*row, prepared))).collect();
+        let deletes = match deletes {
+            Ok(deletes) => deletes,
             Err(error) => {
                 let error = error.to_string();
                 window.open_alert_dialog(cx, move |dialog, _, _| {
-                    dialog.title("Cannot stage deletion").child(error.clone())
+                    dialog.title(t!("grid.cannot_stage_deletion")).child(error.clone())
                 });
                 return;
             }
         };
+        if deletes.is_empty() {
+            self.discard_new_rows(tab_id, &new, cx);
+            return;
+        }
+        let (title, body) = match stored[..] {
+            [row] => (t!("grid.stage_deletion_one", row = row + 1), t!("grid.stage_deletion_note_one")),
+            _ => (t!("grid.stage_deletion_other", count = stored.len()), t!("grid.stage_deletion_note_other")),
+        };
         let root = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let root = root.clone();
-            let request = request.clone();
+            let (deletes, new) = (deletes.clone(), new.clone());
             dialog
-                .title(format!("Stage deletion of row {}?", row + 1))
-                .child("The row is not deleted until you confirm Apply.")
+                .title(title.clone())
+                .child(body.clone())
                 .button_props(
-                    gpui_component::dialog::DialogButtonProps::default().ok_text("Delete"),
+                    gpui_component::dialog::DialogButtonProps::default().ok_text(t!("grid.delete")),
                 )
                 .confirm()
                 .on_ok(move |_, _, cx| {
-                    let request = request.clone();
+                    let deletes = deletes.clone();
                     let _ = root.update(cx, |this, cx| {
-                        this.stage_sql_delete(request, row, tab_id, cx);
+                        // The new rows go last: taking one back moves the rows under it.
+                        if this.stage_sql_deletes(deletes, tab_id, cx) {
+                            this.discard_new_rows(tab_id, &new, cx);
+                        }
                     });
                     true
                 })
@@ -598,72 +638,87 @@ impl AppRoot {
         self.notify_tab(tab_id, cx);
     }
 
-    fn confirm_delete_mongo_row(
+    /// Takes back the staged inserts shown at `rows` (ascending), from the last up so the others keep their place.
+    fn discard_new_rows(&mut self, tab_id: u64, rows: &[usize], cx: &mut Context<Self>) {
+        for row in rows.iter().rev() {
+            self.unstage_sql_insert(tab_id, *row, cx);
+        }
+    }
+
+    fn confirm_delete_mongo_rows(
         &mut self,
         tab: Tab,
-        row: usize,
+        rows: Vec<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(row_fields) = self.mongo_row_fields(tab.id, row) else {
-            return;
-        };
-        // A row the page has no `_id` for cannot be addressed: say so instead
-        // of staging a delete that could hit nothing, or something else.
-        if row_fields.mutation_identity.is_null() {
-            let message = super::mongo::MongoEditRefusal::NoIdentity.to_string();
-            window.open_alert_dialog(cx, move |dialog, _, _| {
-                dialog.title("Cannot stage deletion").child(message.clone())
-            });
-            return;
+        let mut deletes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let Ok(row_fields) = self.mongo_row_fields(tab.id, *row) else {
+                return;
+            };
+            // A row the page has no `_id` for cannot be addressed: say so instead
+            // of staging a delete that could hit nothing, or something else.
+            if row_fields.mutation_identity.is_null() {
+                let message = super::mongo::MongoEditRefusal::NoIdentity.to_string();
+                window.open_alert_dialog(cx, move |dialog, _, _| {
+                    dialog.title(t!("grid.cannot_stage_deletion")).child(message.clone())
+                });
+                return;
+            }
+            deletes.push((*row, row_fields.mutation_identity.clone()));
         }
         let root = cx.entity().downgrade();
         let database = tab.database.clone();
         let collection = tab.collection.clone();
-        let identity = row_fields.mutation_identity.clone();
+        let (title, body) = match rows[..] {
+            [row] => (t!("grid.delete_document_one", row = row + 1), t!("grid.delete_document_note_one")),
+            _ => (t!("grid.delete_document_other", count = rows.len()), t!("grid.delete_document_note_other")),
+        };
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let root = root.clone();
             let database = database.clone();
             let collection = collection.clone();
-            let identity = identity.clone();
+            let deletes = deletes.clone();
             dialog
-                .title(format!("Delete row {}?", row + 1))
-                .child("This stages a deletion. Undo or Rollback can restore the row until Commit.")
+                .title(title.clone())
+                .child(body.clone())
                 .button_props(
-                    gpui_component::dialog::DialogButtonProps::default().ok_text("Delete"),
+                    gpui_component::dialog::DialogButtonProps::default().ok_text(t!("grid.delete")),
                 )
                 .confirm()
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(
                             gpui_component::dialog::DialogClose::new()
-                                .trigger(|button| button.label("Cancel")),
+                                .trigger(|button| button.label(t!("common.cancel"))),
                         )
                         .child(
                             div()
                                 .debug_selector(|| "mongo-delete-confirm".into())
                                 .child(
                                     gpui_component::dialog::DialogAction::new()
-                                        .child(Button::new("delete").label("Delete").primary()),
+                                        .child(Button::new("delete").label(t!("grid.delete")).primary()),
                                 ),
                         ),
                 )
                 .on_ok(move |_, _, cx| {
-                    let request = MutationRequest {
-                        operation_id: crate::mongo_result::STAGED_OPERATION_ID,
-                        kind: "delete".into(),
-                        database: Some(database.clone()),
-                        object: Some(collection.clone()),
-                        identity: identity.clone(),
-                        payload: serde_json::json!({}),
-                    };
-                    let _ = root.update(cx, |this, cx| {
-                        this.stage_mongo_mutation(
-                            tab.id,
-                            PendingMongoMutation::Delete { request, row },
-                            cx,
-                        );
-                    });
+                    let mutations = deletes
+                        .iter()
+                        .map(|(row, identity)| PendingMongoMutation::Delete {
+                            request: MutationRequest {
+                                operation_id: crate::mongo_result::STAGED_OPERATION_ID,
+                                kind: "delete".into(),
+                                database: Some(database.clone()),
+                                object: Some(collection.clone()),
+                                identity: identity.clone(),
+                                payload: serde_json::json!({}),
+                            },
+                            row: *row,
+                        })
+                        .collect();
+                    // One undo step for all of them.
+                    let _ = root.update(cx, |this, cx| this.stage_mongo_mutations(tab.id, mutations, cx));
                     true
                 })
         });
@@ -1001,5 +1056,13 @@ impl AppRoot {
                 })
         });
         cx.notify();
+    }
+}
+
+/// The label of a delete of `rows` rows: with their number when there are several.
+pub(in crate::app) fn delete_rows_label(rows: usize) -> gpui::SharedString {
+    match rows {
+        0 | 1 => t!("grid.delete_row").into(),
+        count => t!("grid.delete_rows", count = count).into(),
     }
 }

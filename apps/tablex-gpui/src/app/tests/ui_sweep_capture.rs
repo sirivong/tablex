@@ -238,6 +238,8 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("diagrams-list", "database-diagram", "populated", |c| sweep_named_diagram(c, "list")),
     ("diagram-name-new", "database-diagram", "populated", |c| sweep_named_diagram(c, "new")),
     ("diagram-name-taken", "database-diagram", "populated", |c| sweep_named_diagram(c, "taken")),
+    ("grid-drag-rows", "result-grid", "populated", sweep_grid_drag),
+    ("grid-drag-rows-mongo", "mongo-grid", "populated", sweep_grid_drag),
     ("value-panel-right", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Right)),
     ("value-panel-bottom", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Bottom)),
     ("value-panel-popup", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Popup)),
@@ -527,6 +529,31 @@ fn sweep_shell_addon(c: &mut SweepCapture) -> Result<(), String> {
         cx.notify();
     });
     c.settle();
+    let name = c.name.clone();
+    c.shot_all(&name)
+}
+
+/// Several rows selected by a drag over the cells, then the menu of one of them: the trash button and the menu entry say
+/// how many rows they delete.
+fn sweep_grid_drag(c: &mut SweepCapture) -> Result<(), String> {
+    c.settle();
+    let rows = c.with_app(|this, _, _| this.view(this.active_id()).grid_scroll.0.borrow().base_handle.bounds());
+    let at = |row: f32, x: f32| rows.origin + gpui::point(px(x), px((row + 0.5) * theme::ROW_HEIGHT));
+    let left = gpui::MouseButton::Left;
+    let press = |button, position| gpui::MouseDownEvent { position, modifiers: Default::default(), button, click_count: 1, first_mouse: false };
+    let events = [
+        gpui::PlatformInput::MouseDown(press(left, at(1.0, 120.0))),
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at(5.0, 300.0), pressed_button: Some(left), modifiers: Default::default() }),
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: left, position: at(5.0, 300.0), modifiers: Default::default(), click_count: 1 }),
+        gpui::PlatformInput::MouseDown(press(gpui::MouseButton::Right, at(3.0, 300.0))),
+    ];
+    for event in events {
+        c.cx.update_window(c.handle, |_, window, app| {
+            window.dispatch_event(event, app);
+        })
+        .map_err(|error| error.to_string())?;
+        c.settle();
+    }
     let name = c.name.clone();
     c.shot_all(&name)
 }
