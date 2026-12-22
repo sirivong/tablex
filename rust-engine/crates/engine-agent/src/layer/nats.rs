@@ -1,8 +1,9 @@
 //! `nats_read` and `nats_write`: the tools of a NATS connection (see `crate::nats` for what each request asks of the driver).
 //!
-//! A read needs access `read`, a change `read_write`. A change is put to the user as the exact change (the target and its details as
-//! JSON) before anything is sent, is checked again after the answer, and leaves its audit line before it runs, as a MongoDB write does.
-//! One that deletes or overwrites data is dangerous: it needs `dangerous: true` and a front end that runs dangerous changes.
+//! A read needs access `read`, a change `read_write`. A change the connection's approval level asks about is put to the user as the
+//! exact change (the target and its details as JSON) before anything is sent and checked again after the answer; every change leaves its
+//! audit line before it runs, as a MongoDB write does. One that deletes or overwrites data is dangerous: it needs `dangerous: true` and a
+//! front end that runs dangerous changes.
 
 use super::*;
 use crate::nats::{self, WritePlan};

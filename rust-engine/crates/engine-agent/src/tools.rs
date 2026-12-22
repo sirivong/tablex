@@ -979,14 +979,17 @@ pub struct NatsReadRequest {
     pub start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
-    /// RFC 3339 time or unix milliseconds, with `start` `time`.
+    /// RFC 3339 time or unix milliseconds (a number or its digits), with `start` `time`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time: Option<String>,
+    pub time: Option<Value>,
     /// `messages` with `start` `last`: only the messages before this sequence (the page before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
+    /// `keys`: only the keys after this revision (the page after the one whose last row has it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -1014,6 +1017,12 @@ pub struct NatsWriteRequest {
     pub headers: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    /// `stream_purge`: keep the newest so many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<u64>,
+    /// `kv_put`: write only if the key still has this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// `consumer_delete`: the consumer. `object_delete`: the object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,

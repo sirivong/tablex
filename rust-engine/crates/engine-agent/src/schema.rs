@@ -855,7 +855,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 (of the stream `name`: `start` is `last` (default, the newest, oldest first), `first`, `seq` (with `seq`) or `time` (with \
                 `time`, RFC 3339 or unix milliseconds); `subject` filters, wildcards allowed; `before_seq` pages back from the newest), \
                 `keys` (the live keys of the bucket `name` with their values; `subject` is a key pattern such as `app.*`; \
-                `include_deleted` adds deleted and purged ones), `key` (one key of the bucket with its value, revision and operation), \
+                `include_deleted` adds deleted and purged ones; `after_seq`, the last row's `revision`, asks for the next page), `key` (one key of the bucket with its value, revision and operation), \
                 `key_history` (every revision of a key) and `objects` (the objects of the store `name`: size, modified, digest). \
                 Payloads come as text: JSON stays JSON (`format` says json, text or base64). At most 1000 rows (default 200) and a total \
                 size limit are returned; check `truncated`.",
@@ -868,9 +868,10 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     ("key", string("`key` and `key_history`: the key.")),
                     ("start", string_enum(&["last", "first", "seq", "time"], "`messages`: where to start (default `last`).")),
                     ("seq", integer("`messages` with `start` seq: the stream sequence to start at.")),
-                    ("time", string("`messages` with `start` time: RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds.")),
+                    ("time", json!({"type": ["string", "integer"], "description": "`messages` with `start` time: RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds."})),
                     ("before_seq", integer("`messages` with `start` last: only the messages before this sequence (the page before the newest one).")),
                     ("include_deleted", boolean("`keys`: also list the keys whose last operation is a delete or a purge.")),
+                    ("after_seq", integer("`keys`: only the keys after this revision; the `revision` of the last row asks for the next page when `truncated`.")),
                     ("limit", integer("Rows to return (default 200, at most 1000).")),
                 ],
                 &["connection_id", "kind"],
@@ -881,16 +882,19 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
         ToolName::NatsWrite => ToolSpec {
             name: tool.as_str(),
             description: concat!("Change a NATS server. Needs access `read_write` and the user's permission to change data through this \
-                front end; the user is asked to approve the exact change before anything is sent. A refusal or a decline is final for this \
+                front end; whether the user is asked first depends on their approval level (list_connections: `approval`; by default only \
+                dangerous changes are asked about), and the question shows the exact change. A field the kind does not use is refused. A refusal or a decline is final for this \
                 request: do not retry it or reword it to get around it, tell the user instead. `kind` is `publish` (`subject`, `data`, \
                 `headers`; never to the server\'s own `$JS.`, `$KV.`, `$O.` or `$SYS.` subjects, which the other kinds change with their own approval (a JetStream API imported under a custom prefix is not detected: do not publish to one), and never with a `Nats-Rollup` header (use `stream_purge`); `jetstream` true waits for a stream to store it), `kv_put` (`name` bucket, `key`, `data`; it overwrites the key\'s current value, the earlier one stays in the history up to the bucket\'s limit), `kv_create_bucket`, \
                 `object_create_store`, `stream_create` and `consumer_create` (`config` is the server's own JSON, e.g. {\"subjects\": \
                 [\"orders.>\"], \"storage\": \"file\"}; a bucket takes `history`, `max_age_secs`, `max_bytes`, `storage`, `replicas`), and the \
                 changes that delete or overwrite data, which need `dangerous` true and are put to the user as dangerous: `kv_delete`, \
-                `kv_purge` (with the key's history), `stream_purge` (all of the stream, or the messages of `subject`), \
+                `kv_purge` (with the key's history), `stream_purge` (all of the stream, or the messages of `subject`; `seq` removes only \
+                those below it, `keep` leaves the newest so many), \
                 `stream_delete_message` (`seq`), `stream_update` (`config`), `stream_delete`, `consumer_delete` (`item` is the consumer), \
                 `kv_delete_bucket`, `object_delete` (`item` is the object) and `object_delete_store`. File uploads and downloads of an \
-                object store are not offered. The result has the rows affected (messages purged, or 1).", refusal_text!()),
+                object store are not offered. A `stream_create` whose `config` has `mirror`, `sources` or `republish` needs `dangerous` too. \
+                The result has the rows affected (messages purged, 1, or 0 for a `jetstream` publish the stream already had).", refusal_text!()),
             input_schema: object(
                 vec![
                     connection,
@@ -900,7 +904,9 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     ("key", string("The key of a bucket.")),
                     ("data", string("The message body or the value, as text.")),
                     ("headers", document("`publish`: message headers, {\"Name\": \"value\"}.")),
-                    ("seq", integer("`stream_delete_message`: the stream sequence of the message.")),
+                    ("seq", integer("`stream_delete_message`: the stream sequence of the message. `stream_purge`: remove only what is below it.")),
+                    ("keep", integer("`stream_purge`: leave the newest so many messages (not with `seq`).")),
+                    ("revision", integer("`kv_put`: write only if the key still has this revision (from `key` or `keys`).")),
                     ("item", string("`consumer_delete`: the consumer. `object_delete`: the object.")),
                     ("config", document("A stream or consumer configuration (the server's JSON), or the options of a bucket or a store.")),
                     ("jetstream", boolean("`publish`: wait for a stream to store the message.")),
@@ -2541,6 +2547,7 @@ mod tests {
                     time: Some("2024-05-01T12:00:00Z".into()),
                     before_seq: Some(9),
                     include_deleted: Some(true),
+                    after_seq: Some(2),
                     limit: Some(1),
                 })
                 .unwrap(),
@@ -2556,6 +2563,8 @@ mod tests {
                     data: Some("{}".into()),
                     headers: Some(Map::new()),
                     seq: Some(1),
+                    keep: Some(1),
+                    revision: Some(1),
                     item: Some("x".into()),
                     config: Some(Map::new()),
                     jetstream: Some(true),
