@@ -26,6 +26,13 @@
 //! #     { user: "reader", password: "reader", permissions: {
 //! #         publish: { allow: ["$JS.API.>", "ok.>", "_INBOX.>"], deny: ["$JS.API.CONSUMER.CREATE.>"] },
 //! #         subscribe: { allow: ["_INBOX.>"] } } }
+//! #     # no inbox to subscribe to
+//! #     { user: "deaf", password: "deaf", permissions: {
+//! #         publish: { allow: ["ok.>", "_INBOX.>"] }, subscribe: { allow: ["ok.>"] } } }
+//! #     # may write a store but not read a message of a stream
+//! #     { user: "writer", password: "writer", permissions: {
+//! #         publish: { allow: [">"], deny: ["$JS.API.STREAM.MSG.GET.>", "$JS.API.DIRECT.GET.>"] }, subscribe: { allow: [">"] } } }
+//! #     { user: "nopass", password: "" }
 //! #   ] }
 //! docker run -d --name tablex-live-nats-perm -p 127.0.0.1:63030:4222 -v $DIR:/certs:ro nats:2 -c /certs/perm.conf
 //!
@@ -538,6 +545,18 @@ fn an_object_store_uploads_lists_downloads_and_deletes() {
     assert_eq!(std::fs::read(&destination).unwrap(), bytes);
     let leftovers: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(!leftovers.iter().any(|name| name.contains("tablex-part")), "{leftovers:?}");
+    // A link planted at the name a download used to write through is left alone, and so is what it points at.
+    #[cfg(unix)]
+    {
+        let victim = folder.join("victim");
+        std::fs::write(&victim, "kept").unwrap();
+        std::os::unix::fs::symlink(&victim, folder.join(".planted.bin.tablex-part")).unwrap();
+        let planted = folder.join("planted.bin");
+        live.rows("nats.object_get", Some(&store), json!({"name": "dir/blob.bin", "destination": planted.to_string_lossy()}), 0);
+        assert_eq!(std::fs::read(&planted).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        std::fs::remove_file(folder.join(".planted.bin.tablex-part")).unwrap();
+    }
     // A missing object fails and writes nothing.
     let missing = folder.join("missing.bin");
     let (code, _) = rejected(live.query("nats.object_get", Some(&store), json!({"name": "nope", "destination": missing.to_string_lossy()}), 0));
@@ -1199,6 +1218,33 @@ fn a_filtered_page_before_gaps_and_late_matches_is_found() {
     assert!(!page.flags.truncated);
     let (_, holes) = live.rows("nats.messages", Some(&name), json!({"before_seq": 201}), 4);
     assert_eq!(seqs(&holes), [193, 195, 197, 199]);
+    // A work queue's holes are what its workers took: pages go over them both ways, and take nothing themselves.
+    let queue = unique();
+    live.do_("stream_create", Some(&queue), json!({"config": {"subjects": [format!("{queue}.>")], "storage": "memory", "retention": "workqueue"}}));
+    live.do_("consumer_create", Some(&queue), json!({"config": {"durable_name": "worker", "ack_policy": "explicit", "deliver_policy": "all", "filter_subject": format!("{queue}.done")}}));
+    for n in 1..=40 {
+        let kind = if n % 4 == 0 { "kept" } else { "done" };
+        publish(&mut live, &format!("{queue}.{kind}"), "x");
+    }
+    rt().block_on(async {
+        use futures_util::StreamExt;
+        let context = async_nats::jetstream::new(async_nats::connect(format!("{}:63000", host())).await.unwrap());
+        let worker: async_nats::jetstream::consumer::PullConsumer = context.get_stream(&queue).await.unwrap().get_consumer("worker").await.unwrap();
+        let mut batch = worker.fetch().max_messages(30).messages().await.unwrap();
+        while let Some(message) = batch.next().await {
+            message.unwrap().double_ack().await.unwrap();
+        }
+    });
+    wait_for_messages(&mut live, &queue, 10);
+    let kept: Vec<u64> = (1..=10).map(|n| n * 4).collect();
+    let (page, newest) = live.rows("nats.messages", Some(&queue), json!({}), 3);
+    assert_eq!((seqs(&newest), page.flags.truncated), (kept[7..].to_vec(), true));
+    let (page, older) = live.rows("nats.messages", Some(&queue), json!({"before_seq": 32}), 20);
+    assert_eq!((seqs(&older), page.flags.truncated), (kept[..7].to_vec(), false));
+    let (page, forward) = live.rows("nats.messages", Some(&queue), json!({"start": "seq", "seq": 5}), 100);
+    assert_eq!((seqs(&forward), page.flags.truncated), (kept[1..].to_vec(), false));
+    assert_eq!(stream_value(&mut live, &queue, "messages"), "10");
+    live.do_("stream_delete", Some(&queue), json!({}));
 }
 
 /// Many matches after the page and few before it, far down the stream: the older page is found, not an empty one with nowhere to go.
@@ -1230,26 +1276,35 @@ fn a_filtered_page_far_below_many_later_matches_is_found() {
     assert!(!page.flags.truncated);
 }
 
-/// A purge while a page is being read ends the read with what was there, never with a hang.
+/// A purge while a page is being read ends the read with what was there: the consumer then has nothing more, which is the end, not
+/// a server that stopped delivering.
 #[test]
 #[ignore = "needs the live NATS containers (see the top of this file)"]
 fn a_purge_during_a_read_ends_it() {
     let mut live = Live::open(&plain_uri());
     let mut other = Live::open(&plain_uri());
-    for delay in [1u64, 5, 20] {
-        let stream = big_stream(&mut live, 20_000);
+    let mut landed = false;
+    for _ in 0..10 {
+        let stream = big_stream(&mut live, 30_000);
         let operation = live.session.begin_operation().unwrap();
         let request = json!({"kind": "nats.messages", "operation_id": operation.id().0, "database": null, "object": stream.name, "offset": 0, "limit": 10_000, "payload": {"start": "first"}});
         let runner = live.session.query_runner().unwrap();
         let thread = std::thread::spawn(move || runner.open_query(&request.to_string()));
-        std::thread::sleep(Duration::from_millis(delay));
+        // The read is under way once its consumer is there.
+        while !thread.is_finished() && stream_value(&mut other, &stream.name, "consumer_count") == "0" {}
         other.do_("stream_purge", Some(&stream.name), json!({}));
         let started = Instant::now();
-        let page = thread.join().unwrap().unwrap_or_else(|error| panic!("after {delay} ms: {error}"));
-        assert!(started.elapsed() < Duration::from_secs(15), "after {delay} ms: {:?}", started.elapsed());
-        assert!(page.row_count <= 10_000, "{}", page.row_count);
-        eprintln!("purge after {delay} ms: {} rows, more {}, {:?}", page.row_count, page.flags.truncated, started.elapsed());
+        let page = thread.join().unwrap().unwrap_or_else(|error| panic!("{error}"));
+        assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+        eprintln!("purged during the read: {} rows, more {}, {:?}", page.row_count, page.flags.truncated, started.elapsed());
+        // The purge landed when the read ends short of the page it asked for: there is nothing more to page to.
+        if page.row_count < 10_000 {
+            assert!(!page.flags.truncated, "{} rows", page.row_count);
+            landed = true;
+            break;
+        }
     }
+    assert!(landed, "no purge landed while the read was under way");
 }
 
 #[test]
@@ -1299,6 +1354,11 @@ fn a_parameter_that_is_not_valid_changes_nothing() {
     let target = unique();
     let republish = json!({"config": {"subjects": [format!("{target}.>")], "republish": {"src": ">", "dest": "$JS.API.STREAM.PURGE.x"}}});
     assert_eq!(rejected(live.mutate("stream_create", Some(&target), republish).map(|_| ())).0, "mutation.bad_request");
+    let old = json!({"config": {"subjects": [format!("{target}.*")], "republish": {"src": format!("{target}.*"), "dest": "$1.API.STREAM.PURGE.x"}}});
+    assert_eq!(rejected(live.mutate("stream_create", Some(&target), old).map(|_| ())).0, "mutation.bad_request");
+    // A scheduled message that rolls its target up is a purge by another name.
+    let schedule = json!({"subject": "a.b", "headers": {"Nats-Schedule-Rollup": "sub"}});
+    assert_eq!(rejected(live.mutate("publish", None, schedule).map(|_| ())).0, "mutation.bad_request");
     let push = json!({"config": {"durable_name": "p", "deliver_subject": "$JS.API.STREAM.PURGE.x"}});
     assert_eq!(rejected(live.mutate("consumer_create", Some(&name), push).map(|_| ())).0, "mutation.bad_request");
 }
@@ -1327,6 +1387,23 @@ fn a_mirrored_bucket_lists_the_keys_of_its_origin() {
     assert_eq!((column(&keys, "key"), column(&keys, "value")), (vec!["app.name".to_owned()], vec!["one".to_owned()]));
     let (_, history) = live.rows("nats.kv_history", Some(&mirror), json!({"key": "app.name"}), 0);
     assert_eq!(column(&history, "value"), ["one"]);
+    // A mirror of the mirror holds the first bucket's subjects still.
+    let second = unique();
+    rt().block_on(async {
+        let context = async_nats::jetstream::new(async_nats::connect(format!("{}:63000", host())).await.unwrap());
+        let config = async_nats::jetstream::kv::Config {
+            bucket: second.clone(),
+            history: 3,
+            storage: async_nats::jetstream::stream::StorageType::Memory,
+            mirror: Some(async_nats::jetstream::stream::Source { name: format!("KV_{mirror}"), ..Default::default() }),
+            ..Default::default()
+        };
+        context.create_key_value(config).await.unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    let (_, keys) = live.rows("nats.kv_keys", Some(&second), json!({}), 0);
+    assert_eq!(column(&keys, "key"), ["app.name"]);
+    live.do_("kv_delete_bucket", Some(&second), json!({}));
     live.do_("kv_delete_bucket", Some(&mirror), json!({}));
     live.do_("kv_delete_bucket", Some(&origin), json!({}));
 }
@@ -1406,4 +1483,345 @@ fn a_publish_stays_quick_while_somebody_watches_everything() {
     live.rows("nats.subscribe", None, json!({"subscribe": ["a.c"], "wait_ms": 0}), 0);
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     drop(watching);
+}
+
+/// What passes by while a test reads: the requests to the JetStream API, and the messages a consumer delivers (those whose body is
+/// `tapped`: a delivery goes to an inbox, which a wildcard hears too).
+struct Tap {
+    requests: Arc<AtomicU64>,
+    delivered: Arc<AtomicU64>,
+}
+
+impl Tap {
+    fn start() -> Self {
+        use futures_util::StreamExt;
+        let (requests, delivered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let client = raw(63000);
+        rt().block_on(async {
+            let mut api = client.subscribe("$JS.API.>").await.unwrap();
+            let mut inboxes = client.subscribe("_INBOX.>").await.unwrap();
+            client.flush().await.unwrap();
+            let count = Arc::clone(&requests);
+            tokio::spawn(async move {
+                while api.next().await.is_some() {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let count = Arc::clone(&delivered);
+            tokio::spawn(async move {
+                while let Some(message) = inboxes.next().await {
+                    if message.payload.as_ref() == b"tapped" {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+        Self { requests, delivered }
+    }
+
+    /// `(requests, delivered)` since the last call.
+    fn take(&self) -> (u64, u64) {
+        std::thread::sleep(Duration::from_millis(300));
+        (self.requests.swap(0, Ordering::Relaxed), self.delivered.swap(0, Ordering::Relaxed))
+    }
+}
+
+fn send_many(subject: &str, body: &'static str, count: usize) {
+    let subject = subject.to_owned();
+    let client = raw(63000);
+    rt().block_on(async {
+        for _ in 0..count {
+            client.publish(subject.clone(), body.into()).await.unwrap();
+        }
+        client.flush().await.unwrap();
+    });
+}
+
+fn wait_for_messages(live: &mut Live, stream: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while stream_value(live, stream, "messages") != count.to_string() {
+        assert!(Instant::now() < deadline, "{stream}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The newest part of the stream does not match and a large older part all does: a page reads about itself, not the older part.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_filtered_page_reads_little_more_than_itself() {
+    let mut live = Live::open(&plain_uri());
+    for (retention, matching, other) in [("limits", 100_000usize, 30_000usize), ("workqueue", 20_000, 7_000)] {
+        let name = unique();
+        live.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("{name}.>")], "storage": "memory", "retention": retention}}));
+        send_many(&format!("{name}.match"), "tapped", matching);
+        send_many(&format!("{name}.other"), "other", other);
+        wait_for_messages(&mut live, &name, matching + other);
+        let tap = Tap::start();
+        let filter = format!("{name}.match");
+        let last = matching as u64;
+        for (payload, wanted) in [
+            (json!({"subject": filter}), (last - 99..=last).collect::<Vec<_>>()),
+            (json!({"subject": filter, "before_seq": last - 99}), (last - 199..=last - 100).collect()),
+            // From far above the matches.
+            (json!({"subject": filter, "before_seq": (matching + other - 10) as u64}), (last - 99..=last).collect()),
+        ] {
+            tap.take();
+            let started = Instant::now();
+            let (page, batch) = live.rows("nats.messages", Some(&name), payload.clone(), 100);
+            let elapsed = started.elapsed();
+            let (requests, delivered) = tap.take();
+            eprintln!("{retention} {payload}: {requests} requests, {delivered} delivered, {elapsed:?}");
+            assert_eq!(seqs(&batch), wanted, "{retention} {payload}");
+            assert!(page.flags.truncated);
+            if retention == "limits" {
+                // At most two windows' worth (4 x 101 each) are delivered, over a search of the window by count.
+                assert!((100..=900).contains(&delivered), "{payload}: {delivered} delivered");
+                assert!(requests <= 150, "{payload}: {requests} requests");
+            } else {
+                // One request a message: a few pages' worth, and the halvings that find the last match.
+                assert!((100..=1_500).contains(&requests), "{payload}: {requests} requests");
+            }
+        }
+        live.do_("stream_delete", Some(&name), json!({}));
+    }
+}
+
+/// Several writers rewriting many keys while they are listed: a key may be listed twice over the pages, never left out by a listing that
+/// says there is nothing more.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_busy_bucket_never_loses_a_key_silently() {
+    const KEYS: usize = 200;
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 1, "storage": "memory"}}));
+    for n in 0..KEYS {
+        live.do_("kv_put", Some(&bucket), json!({"key": format!("k{n:03}"), "data": "0"}));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let (stop, client, bucket) = (Arc::clone(&stop), raw(63000), bucket.clone());
+            rt().spawn(async move {
+                let context = async_nats::jetstream::new(client);
+                let mut n = writer * 37;
+                while !stop.load(Ordering::Relaxed) {
+                    n = (n + 7) % KEYS;
+                    context.publish(format!("$KV.{bucket}.k{n:03}"), "1".into()).await.unwrap().await.unwrap();
+                }
+            })
+        })
+        .collect();
+    let mut silent = Vec::new();
+    for round in 0..30 {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut after = 0u64;
+        for _ in 0..100 {
+            let (page, batch) = live.rows("nats.kv_keys", Some(&bucket), json!({"after_seq": after}), 1000);
+            seen.extend(column(&batch, "key"));
+            if !page.flags.truncated || seen.len() == KEYS {
+                break;
+            }
+            let next = if batch.num_rows() > 0 { *seqs_of(&batch, "revision").last().unwrap() } else { page.total_count.expect("a cursor") };
+            assert!(next > after, "round {round}: the cursor moves on");
+            after = next;
+        }
+        if seen.len() != KEYS {
+            silent.push((round, KEYS - seen.len()));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        rt().block_on(writer).unwrap();
+    }
+    assert!(silent.is_empty(), "(round, keys missing): {silent:?}");
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+/// A relay to a server, slow each way, whose answers can be cut off: a slow link, or a half-open one.
+struct Relay {
+    port: u16,
+    mute: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Relay {
+    fn start(to: u16, delay: Duration) -> Self {
+        let mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = rt().block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answers = Arc::clone(&mute);
+        rt().spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect(format!("{}:{to}", host())).await else { break };
+                let (from_client, to_client) = client.into_split();
+                let (from_server, to_server) = server.into_split();
+                tokio::spawn(relay(from_client, to_server, delay, None));
+                tokio::spawn(relay(from_server, to_client, delay, Some(Arc::clone(&answers))));
+            }
+        });
+        Self { port, mute }
+    }
+}
+
+/// Passes on what it reads, in order, `delay` later; nothing while `mute` says so.
+async fn relay(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, delay: Duration, mute: Option<Arc<std::sync::atomic::AtomicBool>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (queue, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((at, bytes)) = due.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut buffer = vec![0; 64 << 10];
+    while let Ok(read) = from.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        if mute.as_ref().is_some_and(|mute| mute.load(Ordering::Relaxed)) {
+            continue;
+        }
+        if queue.send((tokio::time::Instant::now() + delay, buffer[..read].to_vec())).is_err() {
+            break;
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_publish_the_server_never_answers_is_not_a_success() {
+    let link = Relay::start(63001, Duration::ZERO);
+    let mut live = Live::open(&format!("nats://127.0.0.1:{}", link.port));
+    let publish = json!({"subject": "a.b", "data": "x"});
+    assert_eq!(live.do_("publish", None, publish.clone()), 1);
+    link.mute.store(true, Ordering::Relaxed);
+    let started = Instant::now();
+    let (code, message) = rejected(live.mutate("publish", None, publish).map(|_| ()));
+    assert_eq!(code, "operation.timeout", "{message}");
+    assert!(message.contains("may have been applied"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn an_account_without_an_inbox_publishes_and_subscribes_at_once() {
+    let mut live = Live::open(&format!("nats://deaf:deaf@{}:63030", host()));
+    let started = Instant::now();
+    for _ in 0..5 {
+        assert_eq!(live.do_("publish", None, json!({"subject": "ok.a", "data": "x"})), 1);
+    }
+    refused("mutation", || live.mutate("publish", None, json!({"subject": "secret.a", "data": "x"})));
+    live.rows("nats.subscribe", None, json!({"subscribe": ["ok.sub"], "wait_ms": 0}), 0);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    refused("query", || live.query("nats.subscribe", None, json!({"subscribe": ["secret.sub"], "wait_ms": 0}), 0));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_user_with_an_empty_password_signs_in_when_the_address_says_password() {
+    let mut live = Live::open(&format!("nats://nopass@{}:63030?auth=password", host()));
+    assert_eq!(live.do_("publish", None, json!({"subject": "ok.a", "data": "x"})), 1);
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn an_upload_goes_on_when_only_its_first_look_is_refused() {
+    let mut admin = Live::open(&format!("nats://admin:admin@{}:63030", host()));
+    let store = unique();
+    admin.do_("object_create_store", Some(&store), json!({"config": {"storage": "memory"}}));
+    let source = std::env::temp_dir().join(format!("tablex-nats-live-upload-{}", std::process::id()));
+    std::fs::write(&source, b"contents").unwrap();
+    let mut writer = Live::open(&format!("nats://writer:writer@{}:63030", host()));
+    assert_eq!(writer.do_("object_put", Some(&store), json!({"name": "a", "source": source.to_string_lossy()})), 1);
+    let (_, list) = admin.rows("nats.objects", Some(&store), json!({}), 0);
+    assert_eq!(column(&list, "name"), ["a"]);
+    std::fs::remove_file(&source).ok();
+    admin.do_("object_delete_store", Some(&store), json!({}));
+}
+
+/// A work queue takes a request a message: asked for a few at once, a page over a slow link does not cost a round trip a row.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_work_queue_page_over_a_slow_link_does_not_cost_a_round_trip_a_row() {
+    let mut near = Live::open(&plain_uri());
+    let name = unique();
+    near.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("{name}.>")], "storage": "memory", "retention": "workqueue"}}));
+    publish_many(&format!("{name}.a"), 120, 16);
+    // 40 ms there and back: a hundred requests one after another are four seconds.
+    let link = Relay::start(63000, Duration::from_millis(20));
+    let mut far = Live::open(&format!("nats://127.0.0.1:{}", link.port));
+    for (payload, wanted) in [(json!({"start": "first"}), 1..=100u64), (json!({}), 21..=120), (json!({"before_seq": 101}), 1..=100)] {
+        let started = Instant::now();
+        let (_, batch) = far.rows("nats.messages", Some(&name), payload.clone(), 100);
+        let elapsed = started.elapsed();
+        eprintln!("{payload}: {elapsed:?}");
+        assert_eq!(seqs(&batch), wanted.collect::<Vec<_>>(), "{payload}");
+        assert!(elapsed < Duration::from_millis(1_500), "{payload}: {elapsed:?}");
+    }
+    near.do_("stream_delete", Some(&name), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn the_address_server_is_tried_before_the_ones_listed() {
+    let server = |uri: &str| {
+        let mut live = Live::open(uri);
+        let (_, info) = live.rows("nats.info", None, json!({}), 0);
+        let names = column(&info, "name");
+        column(&info, "value")[names.iter().position(|n| n == "server_id").unwrap()].clone()
+    };
+    let first = server(&plain_uri());
+    // Picked at random, twenty connections would all reach the first one time in a million.
+    for _ in 0..20 {
+        assert_eq!(server(&format!("nats://{}:63000?servers={}:63001", host(), host())), first);
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_key_page_stops_at_its_byte_budget_and_the_next_one_goes_on() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 1, "storage": "memory"}}));
+    // 600 values of 40 KiB, none cut in the grid: 24 MiB, more than a page holds.
+    let value = "v".repeat(40 << 10);
+    for n in 0..600 {
+        live.do_("kv_put", Some(&bucket), json!({"key": format!("k{n:03}"), "data": value}));
+    }
+    let (page, first) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 1_000);
+    assert!(page.flags.truncated);
+    let rows = first.num_rows();
+    assert!((350..450).contains(&rows), "{rows}");
+    let after = *seqs_of(&first, "revision").last().unwrap();
+    let (page, rest) = live.rows("nats.kv_keys", Some(&bucket), json!({"after_seq": after}), 1_000);
+    assert!(!page.flags.truncated);
+    let mut keys = column(&first, "key");
+    keys.extend(column(&rest, "key"));
+    assert_eq!(keys, (0..600).map(|n| format!("k{n:03}")).collect::<Vec<_>>());
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_bucket_that_removes_messages_by_retention_is_listed_without_a_consumer() {
+    let mut live = Live::open(&plain_uri());
+    for retention in ["interest", "workqueue"] {
+        let bucket = unique();
+        let stream = format!("KV_{bucket}");
+        live.do_("stream_create", Some(&stream), json!({"config": {"subjects": [format!("$KV.{bucket}.>")], "storage": "memory", "retention": retention, "max_msgs_per_subject": 1}}));
+        live.do_("consumer_create", Some(&stream), json!({"config": {"durable_name": "keeper", "ack_policy": "explicit", "deliver_policy": "all"}}));
+        for key in ["a", "b", "c"] {
+            live.do_("kv_put", Some(&bucket), json!({"key": key, "data": key}));
+        }
+        let (page, first) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 2);
+        assert_eq!((column(&first, "key"), page.flags.truncated), (vec!["a".to_owned(), "b".to_owned()], true), "{retention}");
+        let after = *seqs_of(&first, "revision").last().unwrap();
+        let (page, rest) = live.rows("nats.kv_keys", Some(&bucket), json!({"after_seq": after}), 2);
+        assert_eq!((column(&rest, "value"), page.flags.truncated), (vec!["c".to_owned()], false), "{retention}");
+        let (_, consumers) = live.rows("nats.consumers", Some(&stream), json!({}), 0);
+        assert_eq!((column(&consumers, "pending"), column(&consumers, "delivered")), (vec!["3".to_owned()], vec!["0".to_owned()]), "{retention}");
+        live.do_("stream_delete", Some(&stream), json!({}));
+    }
 }
