@@ -34,6 +34,8 @@ const SCAN_BUDGET: usize = 256 * 1024 * 1024;
 const _: () = assert!(SCAN_BUDGET <= 256 * 1024 * 1024);
 /// The most bytes of records one page holds.
 const KEEP_BYTES: usize = 256 * 1024 * 1024;
+/// The most records one request keeps a place for at once: a deep page of a wide topic of small records would take millions.
+const QUEUE_PLACES: usize = 256 * 1024;
 /// The most bytes of fetches one request keeps for records waiting their turn.
 const HOLD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -559,6 +561,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         budget: SCAN_BUDGET,
         page_bytes: KEEP_BYTES,
         hold_bytes: HOLD_BYTES,
+        places: QUEUE_PLACES,
         fixed,
     };
     let page = merge::read(&mut ClusterLog { cluster, topic: &topic, control }, &ranges, &query, control)?;

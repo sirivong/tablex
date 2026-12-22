@@ -54,6 +54,8 @@ pub(crate) struct Query<'a> {
     /// The most bytes of fetches kept for records waiting their turn. Past it only the next few of a partition are kept, and the
     /// rest are fetched again when due.
     pub hold_bytes: usize,
+    /// The most places in the queues of all partitions together (a partition has at least one).
+    pub places: usize,
     /// The ranges are those an earlier page read: records that retention removed from them since end the read, as going on without
     /// them would skip messages.
     pub fixed: bool,
@@ -142,8 +144,6 @@ const FIRST_SPAN: usize = 32;
 const FETCH_COST: usize = 4 * 1024;
 /// The least bytes of records copied out of a fetch that is not kept.
 const SPARE_BYTES: usize = 16 * 1024;
-/// The most places in the queues of all partitions together: a deep page of a wide topic of small records would take millions.
-const QUEUE_SLOTS: usize = 256 * 1024;
 /// How often a fetch that returns nothing before the end of the range is asked again.
 const EMPTY_TRIES: u32 = 3;
 const EMPTY_PAUSE: Duration = Duration::from_millis(100);
@@ -502,7 +502,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
         slots: 0,
         peak_slots: 0,
     };
-    let slots = (QUEUE_SLOTS / partitions).max(64);
+    let slots = (query.places / partitions).max(1);
     let mut page = Page { messages: Vec::new(), more: false, stopped: None, peak_held: 0, peak_slots: 0 };
     let (mut given, mut page_bytes) = (0usize, 0usize);
     while let Some(Reverse((_, at))) = heap.pop() {
@@ -576,6 +576,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     const MIB: usize = 1024 * 1024;
+    const PLACES: usize = 256 * 1024;
 
     #[derive(Clone)]
     struct Stored {
@@ -694,7 +695,7 @@ mod tests {
     }
 
     fn query(newest: bool, filter: Option<&str>, skip: usize, take: usize) -> Query<'_> {
-        Query { newest, filter, skip, take, budget: 256 * MIB, page_bytes: 256 * MIB, hold_bytes: 256 * MIB, fixed: false }
+        Query { newest, filter, skip, take, budget: 256 * MIB, page_bytes: 256 * MIB, hold_bytes: 256 * MIB, places: PLACES, fixed: false }
     }
 
     fn run(logs: &mut Logs, ranges: &[Range], query: &Query<'_>) -> Page {
@@ -709,13 +710,13 @@ mod tests {
 
     /// Every page of `size`, one after the other, until none follows or a read stops early.
     fn paged(logs: &mut Logs, ranges: &[Range], newest: bool, filter: Option<&str>, size: usize, budget: usize) -> (Vec<(i32, i64)>, Option<Stop>) {
-        paged_holding(logs, ranges, newest, filter, size, budget, 256 * MIB)
+        paged_within(logs, ranges, size, Query { budget, ..query(newest, filter, 0, size) })
     }
 
-    fn paged_holding(logs: &mut Logs, ranges: &[Range], newest: bool, filter: Option<&str>, size: usize, budget: usize, hold_bytes: usize) -> (Vec<(i32, i64)>, Option<Stop>) {
+    fn paged_within(logs: &mut Logs, ranges: &[Range], size: usize, limits: Query<'_>) -> (Vec<(i32, i64)>, Option<Stop>) {
         let mut all = Vec::new();
         loop {
-            let page = run(logs, ranges, &Query { budget, hold_bytes, ..query(newest, filter, all.len(), size) });
+            let page = run(logs, ranges, &Query { skip: all.len(), take: size, ..limits });
             all.extend(places(&page));
             if page.stopped.is_some() {
                 return (all, page.stopped);
@@ -773,10 +774,14 @@ mod tests {
             for newest in [false, true] {
                 for filter in [None, Some("needle")] {
                     let expected = logs.expected(&ranges, newest, filter);
-                    for size in [1, 3, 7, 50, 2000] {
-                        // Every other round keeps nothing but the next few of a partition, and fetches the rest again.
-                        let hold = if round % 2 == 0 { 0 } else { 256 * MIB };
-                        let (all, stopped) = paged_holding(&mut logs, &ranges, newest, filter, size, 256 * MIB, hold);
+                    // Every other round keeps nothing but the next few of a partition and fetches the rest again; two rounds of four
+                    // have so few places that the queues are cut and the partitions read on from there.
+                    let hold_bytes = if round % 2 == 0 { 0 } else { 256 * MIB };
+                    let places = if round % 4 < 2 { 1 + random.below(40) as usize } else { PLACES };
+                    // One row a page over a queue of one place takes a fetch for every row before it: too slow to page.
+                    for size in [1, 3, 7, 50, 2000].into_iter().filter(|&size| size > 3 || places == PLACES) {
+                        let limits = Query { hold_bytes, places, ..query(newest, filter, 0, size) };
+                        let (all, stopped) = paged_within(&mut logs, &ranges, size, limits);
                         assert_eq!(stopped, None);
                         assert_eq!(all, expected, "round {round}, newest {newest}, filter {filter:?}, pages of {size}");
                     }
@@ -907,7 +912,7 @@ mod tests {
 
     #[test]
     fn a_partition_queues_no_more_records_than_the_page_can_still_use() {
-        // 64 batches of 5000 small records: all of them queued would be 320 000 places.
+        // 64 partitions of 5000 small records, one batch each: queued whole they would be 320 000 places.
         let mut logs = one_batch_each(64, 5000, 8);
         let ranges = logs.ranges();
         for newest in [false, true] {
@@ -916,10 +921,11 @@ mod tests {
                 assert_eq!(places(&page), logs.expected(&ranges, newest, None)[..200]);
                 assert!(page.peak_slots <= 64 * 201, "newest {newest}: {} places", page.peak_slots);
             }
-            // A deep page is held to the places of all partitions together, and reads on from where the queues ended.
-            let page = run(&mut logs, &ranges, &query(newest, None, 90_000, 200));
+            // A deep page takes some 1400 rows of each partition: with 100 places each, it is held to them and reads on from where
+            // the queues were cut. Each partition is one batch here, so every time is the whole batch again, and the budget says so.
+            let page = run(&mut logs, &ranges, &Query { places: 64 * 100, budget: 2048 * MIB, ..query(newest, None, 90_000, 200) });
             assert_eq!(places(&page), logs.expected(&ranges, newest, None)[90_000..90_200], "newest {newest}");
-            assert!(page.peak_slots <= QUEUE_SLOTS, "newest {newest}: {} places", page.peak_slots);
+            assert!(page.peak_slots <= 64 * 100, "newest {newest}: {} places", page.peak_slots);
         }
     }
 
