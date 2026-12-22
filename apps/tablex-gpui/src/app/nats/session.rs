@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use engine_driver_api::{MutationRequest, QueryRequest};
+use engine_driver_host::LoaderError;
 use serde_json::Value;
 
 use super::super::accounts::DriverCatalog;
@@ -34,8 +35,12 @@ pub(in crate::app) trait NatsApi: Send {
 /// A session of the driver.
 pub(in crate::app) struct DriverNats(DriverCatalog);
 
-fn failure(error: impl std::fmt::Display) -> ReadError {
-    ReadError::from_server(crate::sessions::redact_secrets(&error.to_string()))
+fn failure(error: LoaderError) -> ReadError {
+    match error {
+        // The account may not do it: the driver's own words, and the session is as good as before.
+        LoaderError::DriverRejected { code, message, .. } if code.ends_with(".permission_denied") => ReadError::Denied(crate::sessions::redact_secrets(&message)),
+        error => ReadError::from_server(crate::sessions::redact_secrets(&error.to_string())),
+    }
 }
 
 impl NatsApi for DriverNats {
@@ -88,7 +93,7 @@ impl Source {
 pub(in crate::app) type Slot = Arc<Mutex<Option<Box<dyn NatsApi>>>>;
 
 /// Runs `work` on the tab's session (opened from `source` if there is none), blocking: call it off the UI thread. A failed request
-/// drops the session, so the next one starts from a new connection. So does an `Err` source: a connection that is not open has no
+/// drops the session, so the next one starts from a new connection; one the server refused (`Denied`) leaves it as it was. So does an `Err` source: a connection that is not open has no
 /// session either, and nothing goes through one that is left from before.
 pub(in crate::app) fn with_api<T>(slot: &Slot, source: Result<Source, String>, work: impl FnOnce(&mut dyn NatsApi) -> Result<T, ReadError>) -> Result<T, ReadError> {
     let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -101,7 +106,7 @@ pub(in crate::app) fn with_api<T>(slot: &Slot, source: Result<Source, String>, w
     }
     let api = guard.as_mut().expect("opened above");
     let result = work(&mut **api);
-    if result.is_err() {
+    if result.as_ref().is_err_and(|error| !matches!(error, ReadError::Denied(_))) {
         *guard = None;
     }
     result

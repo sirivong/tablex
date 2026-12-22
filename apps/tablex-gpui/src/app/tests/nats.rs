@@ -22,6 +22,8 @@ struct NatsServer {
     fail: Option<String>,
     /// A read or a poll waits, in flight, until this is cleared.
     held: bool,
+    /// A subject the account may not subscribe to.
+    refused_subject: Option<String>,
     opened: usize,
     closed: usize,
     /// Messages the next `nats.subscribe` poll delivers, as rows of the subscribe columns.
@@ -54,6 +56,10 @@ impl NatsApi for Session {
             return Err(ReadError::from_server(message.clone()));
         }
         if kind == "nats.subscribe" {
+            let subject_of = |item: &serde_json::Value| item.as_str().or_else(|| item["subject"].as_str()).unwrap_or_default().to_owned();
+            if let Some(refused) = state.refused_subject.clone().filter(|refused| payload["subscribe"].as_array().into_iter().flatten().any(|item| subject_of(item) == *refused)) {
+                return Err(ReadError::Denied(format!("permissions violation: the server does not allow this account to subscribe to `{refused}`")));
+            }
             for item in payload["subscribe"].as_array().into_iter().flatten() {
                 state.subscribed.insert(item.as_str().map(str::to_owned).unwrap_or_else(|| item["subject"].as_str().unwrap_or_default().to_owned()));
             }
@@ -1023,4 +1029,104 @@ fn a_json_value_is_shown_and_saved_with_its_numbers_and_keys_as_stored(cx: &mut 
     let server = rig.server.clone();
     wait_until(rig.visual, "the value to be written", |_| !server.lock().unwrap().changes.is_empty());
     assert_eq!(rig.server.lock().unwrap().changes[0].2["data"], serde_json::json!(format!("{shown} ")));
+}
+
+/// The subscriber with a plain subscription and a queue group, both joined.
+fn subscriber_with_a_queue_group(rig: &mut NatsRig<'_>) -> gpui::Entity<crate::app::nats::SubscribeView> {
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    rig.type_into("nats-sub-subject-input", "jobs.>");
+    rig.type_into("nats-sub-queue-input", "workers");
+    rig.click("nats-sub-subscribe");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "both subscriptions", |_| server.lock().unwrap().subscribed.len() == 2);
+    rig.subscribe_view()
+}
+
+#[gpui::test]
+fn a_queue_group_is_joined_again_after_a_reconnect_or_a_retry_only_as_the_connections_rules_allow(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    subscriber_with_a_queue_group(&mut rig);
+    let server = rig.server.clone();
+    let subscribed = move || server.lock().unwrap().subscribed.iter().cloned().collect::<Vec<_>>();
+    // The connection is a Production one when it comes back: the plain subscription goes on, the group is asked about.
+    publish_types(&rig.app, rig.visual, false);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    let server = rig.server.clone();
+    rig.disconnect();
+    server.lock().unwrap().subscribed.clear();
+    rig.reconnect(&server);
+    wait_until(rig.visual, "the plain subscription", |_| server.lock().unwrap().subscribed.contains("orders.*"));
+    wait_until(rig.visual, "the question", |visual| {
+        settle(visual);
+        visual.debug_bounds("redis-confirm").is_some()
+    });
+    assert_eq!(subscribed(), ["orders.*"], "the group is not joined before the answer");
+    rig.click("redis-form-ok");
+    let joined = server.clone();
+    wait_until(rig.visual, "the group", |_| joined.lock().unwrap().subscribed.contains("jobs.>"));
+    // Read-only by the time of a Retry: refused, and the plain one goes on.
+    publish_types(&rig.app, rig.visual, true);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    server.lock().unwrap().fail = Some("the connection was lost".into());
+    let view = rig.subscribe_view();
+    wait_until(rig.visual, "the failure", |visual| view.read_with(visual, |view, _| view.snapshot().error.is_some()));
+    settle(rig.visual);
+    {
+        let mut state = server.lock().unwrap();
+        state.fail = None;
+        state.subscribed.clear();
+    }
+    rig.click("nats-sub-retry");
+    let plain = server.clone();
+    wait_until(rig.visual, "the plain subscription again", |_| plain.lock().unwrap().subscribed.contains("orders.*"));
+    settle(rig.visual);
+    assert_eq!(subscribed(), ["orders.*"]);
+    assert!(rig.visual.debug_bounds("nats-sub-refused").is_some() && !rig.dialog_open("redis-confirm"));
+    assert!(rig.visual.debug_bounds("nats-sub-chip-1").is_some(), "the group is still listed");
+}
+
+#[gpui::test]
+fn a_queue_group_question_answered_after_a_disconnect_joins_nothing(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    rig.type_into("nats-sub-subject-input", "jobs.>");
+    rig.type_into("nats-sub-queue-input", "workers");
+    rig.click("nats-sub-subscribe");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-confirm"));
+    rig.disconnect();
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("nats-sub-refused").is_some());
+    assert_eq!(server_reads(&rig.server, "nats.subscribe"), 0);
+    assert_eq!(rig.server.lock().unwrap().opened, 0, "the tab is not brought back to life");
+}
+
+#[gpui::test]
+fn a_subject_the_account_may_not_subscribe_to_leaves_the_list_and_the_others_go_on(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.server.lock().unwrap().refused_subject = Some("secret.>".into());
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the first subscription", |_| server.lock().unwrap().subscribed.contains("orders.*"));
+    rig.type_into("nats-sub-subject-input", "secret.>");
+    rig.click("nats-sub-subscribe");
+    wait_until(rig.visual, "the refusal", |visual| {
+        settle(visual);
+        visual.debug_bounds("nats-sub-refused").is_some()
+    });
+    let view = rig.subscribe_view();
+    let snapshot = view.read_with(rig.visual, |view, _| view.snapshot());
+    assert_eq!((snapshot.subscriptions, snapshot.error), (vec!["orders.*".to_owned()], None));
+    server.lock().unwrap().inbox.push(sub_row(1, "orders.new", "still coming"));
+    wait_until(rig.visual, "a message of the subscription that is allowed", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 1));
+    assert_eq!(rig.server.lock().unwrap().opened, 1, "the session stays");
 }

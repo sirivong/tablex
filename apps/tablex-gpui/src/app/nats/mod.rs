@@ -226,9 +226,24 @@ impl AppRoot {
             let source = self.nats_source(connection);
             match tab {
                 NatsTab::Browse(view) => view.update(cx, |view, cx| view.connection_reopened(source, cx)),
-                NatsTab::Subscribe(view) => view.update(cx, |view, cx| view.connection_reopened(source, cx)),
+                NatsTab::Subscribe(view) => {
+                    for subscription in view.update(cx, |view, cx| view.connection_reopened(source, cx)) {
+                        self.nats_queue_subscribe_later(view.clone(), subscription, cx);
+                    }
+                }
             }
         }
+    }
+
+    /// [`Self::nats_queue_subscribe`] from a place that has no window at hand (a reconnect): it follows on the window.
+    fn nats_queue_subscribe_later(&mut self, view: Entity<SubscribeView>, subscription: Subscription_, cx: &mut Context<Self>) {
+        let Some(handle) = self.driver_runtime.window else { return };
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.nats_queue_subscribe(view, subscription, window, cx));
+            });
+        })
+        .detach();
     }
 
     // ---- changes ---------------------------------------------------------------------------------------------------------
@@ -587,11 +602,23 @@ impl AppRoot {
             view.update(cx, |view, cx| view.refuse(format!("{reason} ({})", t!("nats.queue_refused_read_only")), cx));
             return;
         }
+        // A question left open may be answered after the connection went, or after it became read-only.
         let join: FormOk = {
-            let (view, subscription) = (view.clone(), subscription.clone());
+            let (view, subscription, asked) = (view.clone(), subscription.clone(), view.read(cx).released());
             Rc::new(move |this, _, cx| {
-                let source = this.nats_source(&this.nats_tab_connection(&view, cx));
-                view.update(cx, |view, cx| view.add_subscription(subscription.clone(), Some(source), cx));
+                let connection = this.nats_tab_connection(&view, cx);
+                let refused = if view.read(cx).released() != asked {
+                    Some(t!("nats.connection_closed").into_owned())
+                } else {
+                    this.connection_action_gate(&connection, tstatic!("nats.changing_is")).read_only
+                };
+                match refused {
+                    Some(reason) => view.update(cx, |view, cx| view.refuse(reason, cx)),
+                    None => {
+                        let source = this.nats_source(&connection);
+                        view.update(cx, |view, cx| view.add_subscription(subscription.clone(), Some(source), cx));
+                    }
+                }
                 Ok(())
             })
         };

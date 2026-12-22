@@ -179,6 +179,8 @@ pub(in crate::app) struct SubscribeView {
     queue_input: Entity<InputState>,
     filter_input: Entity<InputState>,
     subscriptions: Vec<Subscription_>,
+    /// The queue groups whose session was lost: shown, and not joined again until the connection's rules have been asked again.
+    held: Vec<Subscription_>,
     /// Unsubscribes the next poll sends once.
     unsubscribe: Vec<String>,
     log: Log,
@@ -228,6 +230,7 @@ impl SubscribeView {
             queue_input,
             filter_input,
             subscriptions: Vec::new(),
+            held: Vec::new(),
             unsubscribe: Vec::new(),
             log: new_log(),
             selected: None,
@@ -266,6 +269,9 @@ impl SubscribeView {
             return cx.notify();
         }
         let subscription = Subscription_ { subject, queue };
+        if self.error.take().is_some() {
+            self.rejoin(window, cx);
+        }
         // A queue group hands each message to one member: joining one takes messages from the workers that serve it, which is a change
         // the connection's rules apply to. The app decides (it may ask), and comes back with `add_subscription`.
         if subscription.queue.is_some() {
@@ -280,8 +286,33 @@ impl SubscribeView {
         self.add_subscription(subscription, None, cx);
     }
 
+    /// Asks the app to join the held queue groups again, as their Subscribe did: a read-only connection refuses, one that
+    /// confirms asks. After this update: the app updates the tab.
+    fn rejoin(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for subscription in self.held.clone() {
+            let (root, view) = (self.root.clone(), cx.entity());
+            window.defer(cx, move |window, cx| {
+                let _ = root.update(cx, |root, cx| root.nats_queue_subscribe(view, subscription, window, cx));
+            });
+        }
+    }
+
+    /// How many sessions the tab has let go of: a question asked before the last one is not acted on.
+    pub(in crate::app) fn released(&self) -> u64 {
+        self.released
+    }
+
+    /// The session went: the queue groups it had joined are not joined again on their own.
+    fn hold_queue_groups(&mut self) {
+        self.held = self.subscriptions.iter().filter(|subscription| subscription.queue.is_some()).cloned().collect();
+    }
+
     /// Joins the subscription (the next poll applies it). `source` is handed over when the app calls: it cannot be asked for then.
     pub(in crate::app) fn add_subscription(&mut self, subscription: Subscription_, source: Option<Result<Source, String>>, cx: &mut Context<Self>) {
+        if self.disconnected {
+            return;
+        }
+        self.held.retain(|held| *held != subscription);
         if !self.subscriptions.contains(&subscription) {
             self.subscriptions.push(subscription);
         }
@@ -300,6 +331,7 @@ impl SubscribeView {
     fn unsubscribe_from(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.subscriptions.len() {
             let removed = self.subscriptions.remove(index);
+            self.held.retain(|held| *held != removed);
             self.unsubscribe.push(removed.key());
             self.poll(None, cx);
             cx.notify();
@@ -307,14 +339,14 @@ impl SubscribeView {
     }
 
     fn poll(&mut self, source: Option<Result<Source, String>>, cx: &mut Context<Self>) {
-        let wants = !self.disconnected && self.error.is_none() && (!self.subscriptions.is_empty() || !self.unsubscribe.is_empty());
+        let wants = !self.disconnected && self.error.is_none() && (self.subscriptions.len() > self.held.len() || !self.unsubscribe.is_empty());
         if self.polling || !wants {
             return;
         }
         self.polling = true;
         let source = source.unwrap_or_else(|| self.source(cx));
         let payload = serde_json::json!({
-            "subscribe": self.subscriptions.iter().map(Subscription_::payload).collect::<Vec<_>>(),
+            "subscribe": self.subscriptions.iter().filter(|subscription| !self.held.contains(subscription)).map(Subscription_::payload).collect::<Vec<_>>(),
             "unsubscribe": std::mem::take(&mut self.unsubscribe),
             "wait_ms": POLL_WAIT_MS,
         });
@@ -348,16 +380,41 @@ impl SubscribeView {
                 self.poll(None, cx);
             }
             Err(error) => {
-                // The failed request took the session with it.
-                self.log.new_session();
-                self.error = Some(error.to_string());
+                if matches!(error, ReadError::Denied(_)) && self.drop_refused(&error.to_string()) {
+                    // The session is as it was: the other subscriptions go on.
+                    self.poll(None, cx);
+                } else {
+                    // The failed request took the session with it.
+                    if !matches!(error, ReadError::Denied(_)) {
+                        self.log.new_session();
+                        self.hold_queue_groups();
+                    }
+                    self.error = Some(error.to_string());
+                }
                 cx.notify();
             }
         }
     }
 
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    /// The server refused a subscription (its message names the subject between backticks): it leaves the list, with the message,
+    /// so that nothing asks for it again. `false` when the message names none of them.
+    fn drop_refused(&mut self, message: &str) -> bool {
+        let Some(subject) = message.rsplit('`').nth(1) else { return false };
+        let (refused, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.subscriptions).into_iter().partition(|subscription| subscription.subject == subject);
+        self.subscriptions = kept;
+        if refused.is_empty() {
+            return false;
+        }
+        self.held.retain(|held| held.subject != subject);
+        // The driver ended the one it was told of; another group on the same subject is ended with it.
+        self.unsubscribe.extend(refused.iter().map(Subscription_::key));
+        self.refused = Some(message.to_owned());
+        true
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.rejoin(window, cx);
         self.poll(None, cx);
         cx.notify();
     }
@@ -368,17 +425,20 @@ impl SubscribeView {
         self.released += 1;
         self.polling = false;
         self.log.new_session();
+        self.hold_queue_groups();
         self.error = Some(t!("nats.connection_closed").into_owned());
         cx.notify();
     }
 
-    pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+    /// Reads again. The queue groups to ask the connection's rules about are the app's to join (see `nats_queue_subscribe`).
+    pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) -> Vec<Subscription_> {
         if !std::mem::take(&mut self.disconnected) {
-            return;
+            return Vec::new();
         }
         self.error = None;
         self.poll(Some(source), cx);
         cx.notify();
+        self.held.clone()
     }
 
     fn select(&mut self, seq: i64, cx: &mut Context<Self>) {
@@ -474,6 +534,7 @@ impl SubscribeView {
 
     fn chip(&self, index: usize, subscription: &Subscription_, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = self.tab_id;
+        let held = self.held.contains(subscription);
         div()
             .debug_selector(move || format!("nats-sub-chip-{index}"))
             .flex()
@@ -484,7 +545,7 @@ impl SubscribeView {
             .rounded(px(10.0))
             .border_1()
             .border_color(theme::border())
-            .child(div().truncate().child(subscription.label()))
+            .child(div().truncate().when(held, |this| this.text_color(theme::text_faint())).child(subscription.label()))
             .child(
                 Button::new(("nats-sub-remove", tab_id as usize * 1000 + index))
                     .debug_selector(move || format!("nats-sub-remove-{index}"))
@@ -666,7 +727,7 @@ impl Render for SubscribeView {
                                     .py(px(4.0))
                                     .text_color(theme::danger())
                                     .child(div().flex_1().min_w_0().truncate().child(error))
-                                    .child(Button::new(("nats-sub-retry", tab_id)).debug_selector(|| "nats-sub-retry".into()).label(t!("nats.retry")).compact().on_click(cx.listener(|this, _, _, cx| this.retry(cx))))
+                                    .child(Button::new(("nats-sub-retry", tab_id)).debug_selector(|| "nats-sub-retry".into()).label(t!("nats.retry")).compact().on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))))
                             }))
                             .children(self.refused.clone().map(|reason| {
                                 div().debug_selector(|| "nats-sub-refused".into()).px(px(12.0)).py(px(4.0)).text_color(theme::danger()).child(reason)
