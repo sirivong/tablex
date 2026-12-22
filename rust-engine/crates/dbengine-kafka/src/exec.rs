@@ -167,12 +167,18 @@ fn show_topics(cluster: &mut Cluster, options: &Options, control: &Control<'_>) 
 
 fn show_groups(cluster: &mut Cluster, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
     let metadata = cluster.metadata(Some(&[]), control)?;
-    let groups = cluster.list_groups(&metadata, control)?;
+    let (groups, partial) = cluster.list_groups(&metadata, control)?;
     let mut table = Table::new(&[("group_id", Ty::Text), ("state", Ty::Text), ("protocol_type", Ty::Text)]);
     for (id, protocol_type, state) in groups {
         table.rows.push(vec![Cell::Text(id), Cell::Text(state), Cell::Text(protocol_type)]);
     }
-    Ok(Outcome::paged(table, options))
+    let mut outcome = Outcome::paged(table, options);
+    // The groups of a broker that did not answer are missing: the host shows the short page as cut off.
+    outcome.truncated |= partial;
+    if partial {
+        outcome.total = None;
+    }
+    Ok(outcome)
 }
 
 fn show_brokers(cluster: &mut Cluster, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {

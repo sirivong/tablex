@@ -682,16 +682,17 @@ impl Cluster {
         Ok(response.node_id.0)
     }
 
-    /// `(group id, protocol type, state)` of every group of every broker.
-    pub(crate) fn list_groups(&mut self, metadata: &Metadata, control: &Control<'_>) -> Result<Vec<(String, String, String)>, BackendError> {
+    /// Every group of every broker, and whether a broker could not be asked (its groups are missing). With no broker answering it
+    /// is that error.
+    pub(crate) fn list_groups(&mut self, metadata: &Metadata, control: &Control<'_>) -> Result<(Vec<(String, String, String)>, bool), BackendError> {
         let mut groups: BTreeMap<String, (String, String)> = BTreeMap::new();
         let request = ListGroupsRequest::default();
-        let mut asked = 0;
+        let (mut answered, mut failure) = (false, None);
         for broker in &metadata.brokers {
             self.brokers.entry(broker.id).or_insert_with(|| (broker.host.clone(), broker.port));
             match self.call_broker(broker.id, &request, 4, control) {
                 Ok(response) => {
-                    asked += 1;
+                    answered = true;
                     check(response.error_code, &format!("ListGroups on broker {}", broker.id), None)?;
                     for group in response.groups {
                         groups.insert(utf8(&group.group_id.0), (utf8(&group.protocol_type), utf8(&group.group_state)));
@@ -699,13 +700,14 @@ impl Cluster {
                 }
                 Err(error) if error.code.as_deref() == Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED) => return Err(error),
                 // A broker that is down hides its groups; the others are still listed.
-                Err(error) if asked > 0 || metadata.brokers.len() > 1 => {
-                    let _ = error;
-                }
-                Err(error) => return Err(error),
+                Err(error) => failure = Some(error),
             }
         }
-        Ok(groups.into_iter().map(|(id, (protocol, state))| (id, protocol, state)).collect())
+        let partial = match failure {
+            Some(error) if !answered => return Err(error),
+            failure => failure.is_some(),
+        };
+        Ok((groups.into_iter().map(|(id, (protocol, state))| (id, protocol, state)).collect(), partial))
     }
 
     /// The group as its coordinator describes it. A group of the new consumer protocol (KIP-848, Kafka 4) is described by
@@ -1038,6 +1040,29 @@ mod tests {
         for api in [ApiKey::CreateTopics, ApiKey::DeleteTopics, ApiKey::CreatePartitions] {
             assert_eq!((controller.count(api), first.count(api)), (2, 0), "{api:?}");
         }
+    }
+
+    #[test]
+    fn groups_of_a_broker_that_does_not_answer_are_reported_missing_and_with_none_answering_it_is_an_error() {
+        use kafka_protocol::messages::list_groups_response::ListedGroup;
+        use kafka_protocol::messages::ListGroupsResponse;
+        let fake = serve(|seen: &Seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => reply(&ListGroupsResponse::default().with_groups(vec![ListedGroup::default().with_group_id(GroupId(name("g")))]), seen.version),
+        });
+        let mut cluster = cluster(fake.port);
+        // Port 1 of this machine refuses.
+        let dead = Broker { id: 2, host: "127.0.0.1".into(), port: 1, rack: None };
+        quiet(SOON, |control| {
+            let mut listed = cluster.metadata(Some(&[]), control).unwrap();
+            assert!(!cluster.list_groups(&listed, control).unwrap().1);
+            listed.brokers.push(dead.clone());
+            let (groups, partial) = cluster.list_groups(&listed, control).unwrap();
+            assert_eq!((groups.len(), partial), (1, true));
+            listed.brokers = vec![Broker { id: 3, ..dead.clone() }];
+            assert_eq!(cluster.list_groups(&listed, control).unwrap_err().code.as_deref(), Some("connect.io"));
+        });
     }
 
     #[test]

@@ -127,8 +127,10 @@ pub(crate) fn list_nav_nodes(connection: &KafkaConnection, request: &NavigatorRe
         }
         GROUPS => {
             let metadata = cluster.metadata(Some(&[]), &control)?;
+            // The tree has no place for a warning: what the brokers that answer hold is listed (`SHOW GROUPS` says when one is missing).
             cluster
                 .list_groups(&metadata, &control)?
+                .0
                 .into_iter()
                 .map(|(id, _, state)| (id, Some(state).filter(|state| !state.is_empty())))
                 .collect()
