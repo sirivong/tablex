@@ -2984,19 +2984,9 @@ impl ConnectionDialogInputs {
         replace_input(&self.firebird_role, &form.firebird_role, window, cx);
     }
 
-    /// A field changed: the URL box spells the fields again (the password as the mask, or as it
-    /// is while the eye is open). Not while the fields cannot make a URL (no host, a bad port),
-    /// nor for a cluster URL, which the fields do not show.
-    fn sync_url_from_fields(&self, window: &mut Window, cx: &mut App) {
-        let kind = self.kind.get();
-        if kind.is_file_database() {
-            return;
-        }
-        if self.use_uri.get() {
-            self.sync_url_userinfo(window, cx);
-            return;
-        }
-        let form = ConnectionFormState {
+    /// The address part of what the fields say, without any password: what the URL box spells and what a save is compared by.
+    fn fields_form(&self, kind: ConnectionKind, cx: &App) -> ConnectionFormState {
+        ConnectionFormState {
             kind,
             host: self.host.read(cx).value().to_string(),
             port: self.port.read(cx).value().to_string(),
@@ -3036,8 +3026,24 @@ impl ConnectionDialogInputs {
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
             use_uri: false,
+            preset: self.preset.get(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// A field changed: the URL box spells the fields again (the password as the mask, or as it
+    /// is while the eye is open). Not while the fields cannot make a URL (no host, a bad port),
+    /// nor for a cluster URL, which the fields do not show.
+    fn sync_url_from_fields(&self, window: &mut Window, cx: &mut App) {
+        let kind = self.kind.get();
+        if kind.is_file_database() {
+            return;
+        }
+        if self.use_uri.get() {
+            self.sync_url_userinfo(window, cx);
+            return;
+        }
+        let form = self.fields_form(kind, cx);
         // No URL from the fields: the box is not rewritten, so what it shows (a default included)
         // stands, and so does `url_default_tls`.
         let Some(mut uri) = form.fields_uri() else {
@@ -3302,22 +3308,7 @@ impl ConnectionDialogInputs {
         let uri = if self.use_uri.get() {
             crate::connections::normalize_uri_scheme(self.unmasked_uri(cx).trim())
         } else {
-            ConnectionFormState {
-                kind: self.kind.get(),
-                host: self.host.read(cx).value().to_string(),
-                port: self.port.read(cx).value().to_string(),
-                username: self.username.read(cx).value().to_string(),
-                database: self.database.read(cx).value().to_string(),
-                auth_database: self.auth_database.read(cx).value().to_string(),
-                uri_options: self.uri_options.read(cx).value().to_string(),
-                connect_timeout: self.connect_timeout.read(cx).value().trim().to_string(),
-                ca_cert: self.ca_cert.read(cx).value().to_string(),
-                secure: self.secure.get(),
-                tls: self.tls.read(cx),
-                use_uri: false,
-                ..Default::default()
-            }
-            .fields_uri()?
+            self.fields_form(self.kind.get(), cx).fields_uri()?
         };
         crate::connections::sanitized_uri(&uri).ok()
     }

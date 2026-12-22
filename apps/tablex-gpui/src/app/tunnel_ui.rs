@@ -545,6 +545,13 @@ pub(super) fn ssh_label(via: &str) -> String {
     via.strip_suffix(":22").unwrap_or(via).to_owned()
 }
 
+/// Whether the password has to be typed: [`SavedConnection::expects_password`], and a NATS token or NKey seed that is not saved. That
+/// is the connection's password with no user name in its URI to say there is one.
+fn asks_for_password(saved: &SavedConnection) -> bool {
+    saved.expects_password()
+        || (saved.kind == ConnectionKind::Nats && !saved.save_password && ConnectionFormState::from_saved(saved).nats_auth.has_secret())
+}
+
 impl AppRoot {
     /// Runs `f` with the window hosting this root (dialogs from a background completion).
     pub(super) fn with_ui_window(
@@ -1329,7 +1336,7 @@ impl AppRoot {
     ) -> bool {
         let key = saved.id.to_string();
         if uri_override.is_some()
-            || !saved.expects_password()
+            || !asks_for_password(saved)
             || self.connection_ui.session_passwords.contains(&key)
         {
             return false;

@@ -133,9 +133,9 @@ connection_form:
     vi: "Mật khẩu Kafka có /, ? hoặc # phải được mã hoá phần trăm (%2F, %3F, %23) trong URI"
     zh-CN: "Kafka 密码中的 /、? 或 # 必须在 URI 中进行百分号编码（%2F、%3F、%23）"
   kafka_sasl_needs_login:
-    en: "SASL needs a user name and a password"
-    vi: "SASL cần tên người dùng và mật khẩu"
-    zh-CN: "SASL 需要用户名和密码"
+    en: "SASL needs a user name"
+    vi: "SASL cần tên người dùng"
+    zh-CN: "SASL 需要用户名"
   kafka_login_needs_sasl:
     en: "A user name and a password need a SASL mechanism: choose PLAIN or SCRAM, or clear them"
     vi: "Tên người dùng và mật khẩu cần một cơ chế SASL: chọn PLAIN hoặc SCRAM, hoặc xóa chúng"
@@ -172,10 +172,6 @@ connection_form:
     en: "User and password login needs a user name: fill in the user, or choose another login"
     vi: "Đăng nhập bằng người dùng và mật khẩu cần tên người dùng: điền người dùng, hoặc chọn cách đăng nhập khác"
     zh-CN: "用户名和密码登录需要用户名：请填写用户，或选择其他登录方式"
-  nats_secret_missing:
-    en: "This login needs its token or seed: fill in the secret field"
-    vi: "Cách đăng nhập này cần token hoặc seed: điền vào ô bí mật"
-    zh-CN: "此登录方式需要令牌或种子：请填写密钥字段"
   nats_creds_missing:
     en: "Name the credentials file"
     vi: "Chọn tệp credentials"

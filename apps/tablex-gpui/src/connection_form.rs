@@ -1383,8 +1383,9 @@ impl ConnectionFormState {
         self.use_uri = false;
     }
 
-    /// A Kafka form names its bootstrap servers rightly, signs in with a user and a password or with neither, and has TLS on for the
-    /// files of a certificate (the driver refuses them without).
+    /// A Kafka form names its bootstrap servers rightly, names a user when it signs in (the password may be left empty: it is then
+    /// asked for when it connects) and no login when it does not, and has TLS on for the files of a certificate (the driver refuses
+    /// them without).
     fn validate_kafka(&self) -> Result<(), String> {
         if self.kind != ConnectionKind::Kafka || self.use_uri || self.host.trim().is_empty() {
             return Ok(());
@@ -1395,7 +1396,7 @@ impl ConnectionFormState {
         {
             return Err(t!("connection_form.cassandra_request_timeout_range").into_owned());
         }
-        if self.kafka_sasl != KafkaSasl::None && (self.username.trim().is_empty() || self.password.is_empty()) {
+        if self.kafka_sasl != KafkaSasl::None && self.username.trim().is_empty() {
             return Err(t!("connection_form.kafka_sasl_needs_login").into_owned());
         }
         if self.kafka_sasl == KafkaSasl::None && (!self.username.trim().is_empty() || !self.password.is_empty()) {
@@ -1539,18 +1540,18 @@ impl ConnectionFormState {
     }
 
     /// What the driver refuses, said before the connection is saved: a login that lacks what it needs, a credentials file that is not named,
-    /// a client certificate without its key, and a CA file together with a certificate that is not checked.
+    /// a client certificate without its key, and a CA file together with a certificate that is not checked. An empty password, token or
+    /// seed is not refused here: it may be saved already, or is asked for when it connects.
     fn validate_nats(&self) -> Result<(), String> {
         if self.kind != ConnectionKind::Nats || self.use_uri {
             return Ok(());
         }
         match self.nats_auth {
             NatsAuth::Password if self.username.trim().is_empty() => return Err(t!("connection_form.nats_password_needs_user").into_owned()),
-            NatsAuth::Token | NatsAuth::NKey if self.password.is_empty() => return Err(t!("connection_form.nats_secret_missing").into_owned()),
             NatsAuth::Credentials if self.nats_creds.trim().is_empty() => return Err(t!("connection_form.nats_creds_missing").into_owned()),
             _ => {}
         }
-        if self.nats_auth == NatsAuth::NKey && !self.password.starts_with('S') {
+        if self.nats_auth == NatsAuth::NKey && !self.password.is_empty() && !self.password.starts_with('S') {
             return Err(t!("connection_form.nats_nkey_seed").into_owned());
         }
         if self.nats_client_cert.trim().is_empty() != self.nats_client_key.trim().is_empty() {
@@ -3403,9 +3404,11 @@ mod tests {
         reopened.uri = uri;
         reopened.parse_uri_fields();
         assert_eq!((reopened.nats_auth, reopened.password.as_str(), reopened.username.as_str()), (NatsAuth::Token, "tok/en", ""));
+        // Left empty (saved already, or asked for at connect): the connection can be saved.
         form.password.clear();
-        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_secret_missing"));
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
         form.nats_auth = NatsAuth::NKey;
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
         form.password = "notaseed".into();
         assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_nkey_seed"));
         form.password = "SUAABC".into();
@@ -3599,6 +3602,10 @@ mod tests {
         bad.host = "b1".into();
         bad.kafka_sasl = KafkaSasl::Plain;
         assert_eq!(bad.validate().unwrap_err(), t!("connection_form.kafka_sasl_needs_login"));
+        // The password may be left for the connect to ask.
+        bad.username = "ops".into();
+        assert!(bad.validate().is_ok(), "{:?}", bad.validate());
+        bad.username.clear();
         bad.kafka_sasl = KafkaSasl::None;
         bad.ca_cert = "/ca.pem".into();
         assert_eq!(bad.validate().unwrap_err(), t!("connection_form.kafka_files_need_tls"));

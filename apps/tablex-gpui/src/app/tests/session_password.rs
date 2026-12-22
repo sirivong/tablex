@@ -696,3 +696,180 @@ fn closing_the_edit_dialog_clears_the_loaded_password_and_frees_its_inputs(cx: &
     assert_eq!(value_of(visual, &password), "", "the password does not stay in the closed dialog");
     assert!(weak.upgrade().is_none(), "nothing keeps the dialog's inputs (and the password) alive");
 }
+
+/// The form of a Kafka or NATS connection as the dialog holds it, for every way it can sign in: name, form, and whether it has a
+/// secret. The secret holds what a URI reads as its own syntax.
+fn broker_logins() -> Vec<(&'static str, ConnectionFormState, Option<&'static str>)> {
+    use crate::connection_form::{KafkaSasl, NatsAuth};
+    const SECRET: &str = "S3 cr@t:/?#%41&=+\u{e9}";
+    let form = |kind: ConnectionKind, host: &str| ConnectionFormState {
+        id: Some(uuid::Uuid::new_v4()),
+        name: format!("Broker {}", uuid::Uuid::new_v4()),
+        kind,
+        host: host.into(),
+        use_uri: false,
+        ..Default::default()
+    };
+    let kafka = |sasl: KafkaSasl| {
+        let mut form = form(ConnectionKind::Kafka, "k1.example.test,k2.example.test");
+        form.kafka_sasl = sasl;
+        if sasl != KafkaSasl::None {
+            form.username = "ops".into();
+            form.password = SECRET.into();
+            form.secure = true;
+            form.ca_cert = "/etc/ssl/ca.pem".into();
+        }
+        form
+    };
+    let nats = |auth: NatsAuth| {
+        let mut form = form(ConnectionKind::Nats, "nats.example.test");
+        form.nats_auth = auth;
+        form.nats_servers = "n2.example.test:4223".into();
+        match auth {
+            NatsAuth::Password => {
+                form.username = "ops".into();
+                form.password = SECRET.into();
+            }
+            NatsAuth::Token | NatsAuth::NKey => form.password = SECRET.into(),
+            NatsAuth::Credentials => form.nats_creds = "/home/me/a b.creds".into(),
+            NatsAuth::None => {}
+        }
+        form
+    };
+    let with_secret = |form: ConnectionFormState| {
+        let secret = (!form.password.is_empty()).then_some(SECRET);
+        (form, secret)
+    };
+    [
+        ("Kafka without a login", kafka(KafkaSasl::None)),
+        ("Kafka PLAIN", kafka(KafkaSasl::Plain)),
+        ("Kafka SCRAM-SHA-256", kafka(KafkaSasl::Scram256)),
+        ("Kafka SCRAM-SHA-512", kafka(KafkaSasl::Scram512)),
+        ("NATS without a login", nats(NatsAuth::None)),
+        ("NATS password", nats(NatsAuth::Password)),
+        ("NATS token", nats(NatsAuth::Token)),
+        ("NATS NKey", nats(NatsAuth::NKey)),
+        ("NATS credentials file", nats(NatsAuth::Credentials)),
+    ]
+    .into_iter()
+    .map(|(name, form)| {
+        let (form, secret) = with_secret(form);
+        (name, form, secret)
+    })
+    .collect()
+}
+
+/// An app whose saved connections keep their passwords in `store`.
+fn broker_app<'a>(cx: &'a mut TestAppContext, store: std::sync::Arc<dyn crate::credentials::CredentialStore + Send + Sync>) -> (gpui::Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+    cx.dispatcher.allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (app, visual) = sidebar_test_app(cx);
+    visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(850.0)));
+    settle(visual);
+    app.update(visual, |this, _| {
+        this.scenario_ui.service = None;
+        this.connection_ui.credentials = store;
+    });
+    (app, visual)
+}
+
+/// Saves `form` as a new connection (record, secret) and adds it to the app.
+fn add_broker(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, store: &dyn crate::credentials::CredentialStore, mut form: ConnectionFormState) -> engine_storage::connection::SavedConnectionRecord {
+    let record = form.to_record(1.0, None).unwrap_or_else(|error| panic!("{}: {error}", form.name));
+    engine_storage::connection::upsert_connection(&record).unwrap();
+    if record.save_password {
+        store.write(crate::credentials::SecretKind::Database, &record.id, &form.password).unwrap();
+    }
+    let saved = SavedConnection::from_record(&record);
+    app.update(visual, |this, cx| {
+        this.saved_connections.push(saved);
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    record
+}
+
+fn open_broker_dialog(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, id: &str) -> ConnectionDialogInputs {
+    let id = id.to_owned();
+    app.update_in(visual, |this, window, cx| {
+        let saved = this.saved_connections.iter().find(|saved| saved.matches_id(&id)).cloned().unwrap();
+        this.open_connection_dialog(Some(saved), window, cx);
+    });
+    settle(visual);
+    app.read_with(visual, |this, _| this.connection_ui.last_inputs.clone().expect("the dialog opened"))
+}
+
+#[gpui::test]
+fn saving_an_untouched_kafka_or_nats_connection_keeps_its_uri_and_secret_for_every_login(cx: &mut TestAppContext) {
+    let keys = std::sync::Arc::new(TestKeys::default());
+    let (app, visual) = broker_app(cx, keys.clone());
+    for (name, form, secret) in broker_logins() {
+        let kind = form.kind;
+        let (auth, username) = (form.nats_auth, form.username.clone());
+        let record = add_broker(&app, visual, keys.as_ref(), form);
+        assert_eq!(record.save_password, secret.is_some(), "{name}");
+        // The secret is not in the URI, and what connects carries it whole.
+        if let Some(secret) = secret {
+            let runtime = engine_connect::records::runtime_uri(&record.uri, secret).unwrap();
+            let mut read = ConnectionFormState { kind, uri: runtime, ..Default::default() };
+            read.parse_uri_fields();
+            assert_eq!((read.password.as_str(), read.username.as_str()), (secret, username.as_str()), "{name}");
+            if kind == ConnectionKind::Nats {
+                assert_eq!(read.nats_auth, auth, "{name}");
+            }
+            assert!(!record.uri.contains("cr%40t") && !record.uri.contains("cr@t"), "{name}: {}", record.uri);
+        }
+        let inputs = open_broker_dialog(&app, visual, &record.id);
+        if secret.is_some() {
+            wait_until(visual, "the saved password", |visual| !value_of(visual, &inputs.password).is_empty());
+        }
+        let writes = keys.writes();
+        click_debug_button(visual, "connection-save");
+        settle(visual);
+        assert!(visual.debug_bounds("connection-save").is_none(), "{name}: the dialog closed");
+        let stored = engine_storage::connection::get_connection(&record.id).unwrap().unwrap();
+        assert_eq!((stored.uri.as_str(), stored.save_password), (record.uri.as_str(), record.save_password), "{name}");
+        assert_eq!(keys.writes(), writes, "{name}: the secret was not written again");
+        assert_eq!(keys.password_of(&record.id).as_deref(), secret, "{name}");
+    }
+}
+
+#[gpui::test]
+fn a_kafka_or_nats_connection_whose_password_cannot_be_read_can_still_be_renamed(cx: &mut TestAppContext) {
+    let (app, visual) = broker_app(cx, std::sync::Arc::new(UnreadableKeys));
+    for (name, form, _) in broker_logins().into_iter().filter(|(_, _, secret)| secret.is_some()) {
+        let record = add_broker(&app, visual, &UnreadableKeys, form);
+        open_broker_dialog(&app, visual, &record.id);
+        wait_until(visual, "the note", |visual| {
+            settle(visual);
+            visual.debug_bounds("connection-config-saved-password-error").is_some()
+        });
+        tls_type(visual, "connection-config-name", &format!("Renamed {name}"));
+        click_debug_button(visual, "connection-save");
+        settle(visual);
+        assert!(visual.debug_bounds("connection-save").is_none(), "{name}: the dialog closed");
+        let stored = engine_storage::connection::get_connection(&record.id).unwrap().unwrap();
+        assert_eq!((stored.name.as_str(), stored.save_password, stored.uri.as_str()), (format!("Renamed {name}").as_str(), true, record.uri.as_str()), "{name}");
+    }
+}
+
+#[gpui::test]
+fn a_kafka_or_nats_secret_that_is_not_saved_is_asked_for_when_it_connects(cx: &mut TestAppContext) {
+    let keys = std::sync::Arc::new(TestKeys::default());
+    let (app, visual) = broker_app(cx, keys.clone());
+    for (name, mut form, secret) in broker_logins() {
+        form.save_password = false;
+        let record = add_broker(&app, visual, keys.as_ref(), form);
+        let id = SavedConnection::from_record(&record).id.to_string();
+        app.update(visual, |this, cx| {
+            this.tunnel_ui.opened_dialogs.clear();
+            this.ensure_connected(id, None, cx);
+        });
+        settle(visual);
+        let asked = app.read_with(visual, |this, _| this.tunnel_ui.opened_dialogs.contains(&"db-password"));
+        assert_eq!(asked, secret.is_some(), "{name}");
+        // Whatever opened (the prompt, or the one for the missing driver) is closed before the next.
+        visual.simulate_keystrokes("escape");
+        settle(visual);
+    }
+}
