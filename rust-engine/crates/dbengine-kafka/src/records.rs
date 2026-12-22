@@ -48,8 +48,20 @@ const MIN_RECORD_BYTES: usize = 7;
 /// The bytes of a batch header (`base offset` to `record count`) that come before the records.
 const BATCH_HEADER: usize = 61;
 
+/// A batch that does not fit what is left of the budget of a reply.
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a compressed batch holds more than {MAX_DECOMPRESSED} bytes once decompressed")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 fn too_large() -> anyhow::Error {
-    anyhow::anyhow!("a compressed batch holds more than {MAX_DECOMPRESSED} bytes once decompressed")
+    anyhow::Error::new(TooLarge)
 }
 
 /// Reads `reader` to its end, failing when it holds more than `limit` bytes.
@@ -126,7 +138,7 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
         let mut batch = rest.split_to(total);
         let base = i64::from_be_bytes(batch[0..8].try_into().expect("8 bytes"));
         let last_delta = i32::from_be_bytes(batch[23..27].try_into().expect("4 bytes"));
-        next = Some(base.checked_add(i64::from(last_delta)).and_then(|last| last.checked_add(1)).ok_or_else(|| protocol("a batch ends past the largest offset"))?);
+        let batch_next = base.checked_add(i64::from(last_delta)).and_then(|last| last.checked_add(1)).ok_or_else(|| protocol("a batch ends past the largest offset"))?;
         let attributes = i16::from_be_bytes([batch[21], batch[22]]);
         let log_append_time = (attributes & 0b1000) != 0;
         let max_timestamp = i64::from_be_bytes(batch[35..43].try_into().expect("8 bytes"));
@@ -140,7 +152,17 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
             }
             Ok(Bytes::from(bytes))
         };
-        let set = RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(unpack)).map_err(protocol)?;
+        let set = match RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(unpack)) {
+            Ok(set) => set,
+            // The reply holds more than it may inflate to: what was read stays, and the next fetch starts at this batch, which then has
+            // the whole budget to itself (it fails only if it alone is too large).
+            Err(error) if error.downcast_ref::<TooLarge>().is_some() && next.is_some() => {
+                next = Some(base);
+                break;
+            }
+            Err(error) => return Err(protocol(error)),
+        };
+        next = Some(batch_next);
         for record in set.records {
             if record.control || record.offset < from {
                 continue;
@@ -574,14 +596,65 @@ mod tests {
         let error = decode(bomb, 0, 0).unwrap_err();
         assert_eq!(error.code.as_deref(), Some("connect.protocol"));
         assert!(error.message.contains("decompressed"), "{}", error.message);
-        // The limit is for the whole reply: batches that each fit but do not fit together are refused.
+    }
+
+    /// The batches of a highly compressible fetch: each is one message, inflates to `size` bytes, and starts at its own offset.
+    fn inflating_batches(count: usize, size: usize) -> Vec<BytesMut> {
+        let plain = plain_batch(1, false);
         let mut padded = plain[BATCH_HEADER..].to_vec();
-        padded.resize(40 * 1024 * 1024, 0);
-        let half = lz4(&padded);
-        let mut two = rebatch(&plain, Compression::Lz4, &half, None);
-        assert_eq!(decode(two.clone().freeze(), 0, 0).unwrap().messages.len(), 1, "each fits alone");
-        two.extend_from_slice(&rebatch(&plain, Compression::Lz4, &half, None));
-        assert!(decode(two.freeze(), 0, 0).unwrap_err().message.contains("decompressed"));
+        padded.resize(size, 0);
+        let payload = lz4(&padded);
+        (0..count)
+            .map(|index| {
+                let mut batch = rebatch(&plain, Compression::Lz4, &payload, None);
+                batch[0..8].copy_from_slice(&(index as i64).to_be_bytes());
+                batch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_that_inflates_past_the_budget_gives_what_fits_and_the_next_fetch_goes_on_from_there() {
+        // Four batches of 30 MiB inflated: two fit the 64 MiB of a reply, the third does not.
+        let batches = inflating_batches(4, 30 * 1024 * 1024);
+        assert!(batches.iter().all(|batch| batch.len() < 200 * 1024), "a few KiB each: the bomb is the ratio");
+        let reply = |from: usize| {
+            let mut bytes = BytesMut::new();
+            for batch in &batches[from..] {
+                bytes.extend_from_slice(batch);
+            }
+            bytes.freeze()
+        };
+        let first = decode(reply(0), 0, 0).unwrap();
+        assert_eq!(first.messages.iter().map(|message| message.offset).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(first.next, Some(2), "the next fetch starts at the batch that did not fit");
+        // Starting there the next fetch has the whole budget: two more, and the position is the end.
+        let second = decode(reply(2), 0, 2).unwrap();
+        assert_eq!(second.messages.iter().map(|message| message.offset).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(second.next, Some(4));
+        // Reading a topic this way (as the fetch loop does) reaches the end: every message once, in order.
+        let (mut position, mut seen) = (0, Vec::new());
+        while position < 4 {
+            let decoded = decode(reply(position as usize), 0, position).unwrap();
+            assert!(decoded.next.unwrap() > position, "every fetch moves on");
+            seen.extend(decoded.messages.iter().map(|message| message.offset));
+            position = decoded.next.unwrap();
+        }
+        assert_eq!(seen, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_batch_that_alone_is_over_the_budget_is_an_error_even_after_others_were_read() {
+        let mut batches = inflating_batches(1, 10 * 1024 * 1024);
+        batches.extend(inflating_batches(2, 70 * 1024 * 1024).into_iter().skip(1));
+        // The first fits; the second is over the whole budget on its own: it stops there, and fetched alone it fails.
+        let mut reply = BytesMut::new();
+        reply.extend_from_slice(&batches[0]);
+        reply.extend_from_slice(&batches[1]);
+        let decoded = decode(reply.freeze(), 0, 0).unwrap();
+        assert_eq!((decoded.messages.len(), decoded.next), (1, Some(1)));
+        let error = decode(BytesMut::from(&batches[1][..]).freeze(), 0, 1).unwrap_err();
+        assert!(error.message.contains("decompressed"), "{}", error.message);
     }
 
     #[test]
