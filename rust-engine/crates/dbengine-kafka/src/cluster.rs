@@ -86,10 +86,11 @@ pub(crate) struct ConfigEntry {
 const CONTROLLER_TRIES: usize = 8;
 const NOT_CONTROLLER: i16 = 41;
 const GROUP_ID_NOT_FOUND: i16 = 69;
+const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+const NOT_COORDINATOR: i16 = 16;
 
-/// COORDINATOR_LOAD_IN_PROGRESS and NOT_COORDINATOR.
 fn refused_by_coordinator(code: i16) -> bool {
-    matches!(code, 14 | 16)
+    matches!(code, COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR)
 }
 
 pub(crate) const RESOURCE_TOPIC: i8 = 2;
@@ -301,25 +302,28 @@ impl Cluster {
         }
     }
 
-    /// A change a group's coordinator takes. One that answers that it is not the coordinator, or is still loading (`refused`), did
-    /// not take it: the coordinator is looked up again. The second value says whether that happened.
+    /// A change a group's coordinator takes. One that answers that it is not the coordinator, or is still loading (`refused` gives
+    /// that code), is looked up again and asked. NOT_COORDINATOR can follow the write, from one that lost its place during it: the
+    /// second value says that one answered so, and whatever goes wrong after that leaves the outcome open.
     fn call_coordinator<R: kafka_protocol::protocol::Request>(
         &mut self,
         group: &str,
         request: &R,
         cap: i16,
         control: &Control<'_>,
-        refused: impl Fn(&R::Response) -> bool,
+        refused: impl Fn(&R::Response) -> Option<i16>,
     ) -> Result<(R::Response, bool), BackendError> {
-        let mut tries = 0;
+        let (mut tries, mut moved) = (0, false);
         loop {
-            let coordinator = self.coordinator(group, control)?;
-            let response = self.call_broker(coordinator, request, cap, control)?;
+            let response = self.coordinator(group, control).and_then(|coordinator| self.call_broker(coordinator, request, cap, control));
+            let response = response.map_err(|error| if moved { outcome_unknown(error) } else { error })?;
             tries += 1;
-            if tries == CONTROLLER_TRIES || !refused(&response) {
-                return Ok((response, tries > 1));
+            let code = refused(&response);
+            if tries == CONTROLLER_TRIES || code.is_none() {
+                return Ok((response, moved));
             }
-            control.check()?;
+            moved |= code == Some(NOT_COORDINATOR);
+            control.check().map_err(|error| if moved { outcome_unknown(error) } else { error })?;
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     }
@@ -865,7 +869,7 @@ impl Cluster {
             })
             .collect();
         let (response, _) = self.call_coordinator(group, &request, 7, control, |response| {
-            response.topics.iter().flat_map(|topic| &topic.partitions).any(|partition| refused_by_coordinator(partition.error_code))
+            response.topics.iter().flat_map(|topic| &topic.partitions).map(|partition| partition.error_code).find(|&code| refused_by_coordinator(code))
         })?;
         for topic in response.topics {
             for partition in topic.partitions {
@@ -878,13 +882,14 @@ impl Cluster {
     pub(crate) fn delete_group(&mut self, group: &str, control: &Control<'_>) -> Result<(), BackendError> {
         let mut request = DeleteGroupsRequest::default();
         request.groups_names = vec![GroupId(str_bytes(group))];
-        let (response, redirected) = self.call_coordinator(group, &request, 2, control, |response| {
-            response.results.iter().any(|result| refused_by_coordinator(result.error_code))
+        let (response, moved) = self.call_coordinator(group, &request, 2, control, |response| {
+            response.results.iter().map(|result| result.error_code).find(|&code| refused_by_coordinator(code))
         })?;
         for result in response.results {
             check_change(result.error_code, &format!("DeleteGroups {group}"), None).map_err(|error| {
-                // A coordinator that lost its place may have written the deletion first: the next one then knows no such group.
-                if redirected && result.error_code == GROUP_ID_NOT_FOUND { outcome_unknown(error) } else { error }
+                // A coordinator that lost its place may have written the deletion first: the next one then knows no such group, or
+                // none of them takes it.
+                if moved && matches!(result.error_code, GROUP_ID_NOT_FOUND | NOT_COORDINATOR) { outcome_unknown(error) } else { error }
             })?;
         }
         Ok(())

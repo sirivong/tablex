@@ -1181,17 +1181,21 @@ mod tests {
         assert_eq!((fake.count(ApiKey::ListOffsets), fake.count(ApiKey::Produce)), (4, 1));
     }
 
-    /// A broker that coordinates every group, answering the changes with `codes` one after the other (the last one repeats).
-    fn coordinating(codes: &'static [i16]) -> crate::fake::Fake {
+    /// A broker that coordinates every group, answering the changes with `codes` one after the other (the last one repeats). The
+    /// lookups after the first `lookups` fail.
+    fn coordinating(codes: &'static [i16], lookups: usize) -> crate::fake::Fake {
         use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
         use kafka_protocol::messages::delete_groups_response::DeletableGroupResult;
         use kafka_protocol::messages::{ApiKey, BrokerId, DeleteGroupsResponse, FindCoordinatorResponse, GroupId};
-        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let (sent, found) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
         serve(move |seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
             ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
             ApiKey::FindCoordinator => {
-                reply(&FindCoordinatorResponse::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port)), seen.version)
+                // GROUP_AUTHORIZATION_FAILED once the lookups are used up.
+                let code = if found.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < lookups { 0 } else { 30 };
+                let response = FindCoordinatorResponse::default().with_error_code(code).with_node_id(BrokerId(1));
+                reply(&response.with_host(name("127.0.0.1")).with_port(i32::from(port)), seen.version)
             }
             _ => {
                 let code = codes[sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed).min(codes.len() - 1)];
@@ -1205,20 +1209,33 @@ mod tests {
     fn a_group_deletion_is_sent_again_only_when_the_coordinator_did_not_take_it() {
         use kafka_protocol::messages::ApiKey;
         // COORDINATOR_NOT_AVAILABLE: the deletion may be written, so asking again could answer that there is no such group.
-        let fake = coordinating(&[15]);
+        let fake = coordinating(&[15], 9);
         let error = command(&fake, "DELETE GROUP g").err().unwrap();
         assert!(error.message.contains("may have been applied"), "{}", error.message);
         assert_eq!(fake.count(ApiKey::DeleteGroups), 1);
         // NOT_COORDINATOR, then taken by the one looked up again.
-        let fake = coordinating(&[16, 0]);
+        let fake = coordinating(&[16, 0], 9);
         command(&fake, "DELETE GROUP g").unwrap();
         assert_eq!((fake.count(ApiKey::FindCoordinator), fake.count(ApiKey::DeleteGroups)), (2, 2));
         // Unless the one before wrote it first: GROUP_ID_NOT_FOUND after that is not "there was no group".
-        let fake = coordinating(&[16, 69]);
+        let fake = coordinating(&[16, 69], 9);
         assert!(command(&fake, "DELETE GROUP g").err().unwrap().message.contains("may have been applied"));
-        let fake = coordinating(&[69]);
+        let fake = coordinating(&[69], 9);
         let error = command(&fake, "DELETE GROUP g").err().unwrap();
         assert!(!error.message.contains("may have been applied"), "{}", error.message);
+        // So is a lookup that fails after it, a coordinator that never takes it, and a cancel; a loading one wrote nothing.
+        for (codes, lookups, unknown) in [(&[16][..], 1, true), (&[16], 99, true), (&[14], 1, false)] {
+            let fake = coordinating(codes, lookups);
+            let error = command(&fake, "DELETE GROUP g").err().unwrap();
+            assert_eq!(error.message.contains("may have been applied"), unknown, "{codes:?} {lookups}: {}", error.message);
+        }
+        let fake = coordinating(&[16], 99);
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let cancel = || fake.count(ApiKey::DeleteGroups) > 0 && fake.count(ApiKey::FindCoordinator) > 0;
+        let control = Control { cancelled: &cancel, timeout: std::time::Duration::from_secs(5) };
+        let error = cluster.delete_group("g", &control).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(crate::wire::CHANGE_UNCONFIRMED), "{}", error.message);
     }
 
     #[test]
