@@ -206,6 +206,9 @@ pub(crate) const CHANGE_UNCONFIRMED: &str = "kafka.change_unconfirmed";
 /// The error of a change whose outcome nobody can tell (it went out and no answer came back, or the answer says it may have been
 /// done): not one to try again blindly.
 pub(crate) fn outcome_unknown(mut error: BackendError) -> BackendError {
+    if is_outcome_unknown(&error) {
+        return error;
+    }
     if error.code == cancelled().code {
         error.code = Some(CHANGE_UNCONFIRMED.into());
     }

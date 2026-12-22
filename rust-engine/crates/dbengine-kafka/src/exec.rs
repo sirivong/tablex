@@ -1224,10 +1224,11 @@ mod tests {
         let error = command(&fake, "DELETE GROUP g").err().unwrap();
         assert!(!error.message.contains("may have been applied"), "{}", error.message);
         // So is a lookup that fails after it, a coordinator that never takes it, and a cancel; a loading one wrote nothing.
-        for (codes, lookups, unknown) in [(&[16][..], 1, true), (&[16], 99, true), (&[14], 1, false)] {
+        for (codes, lookups, unknown) in [(&[16][..], 1, true), (&[16], 99, true), (&[14], 1, false), (&[16, 7], 99, true)] {
             let fake = coordinating(codes, lookups);
             let error = command(&fake, "DELETE GROUP g").err().unwrap();
-            assert_eq!(error.message.contains("may have been applied"), unknown, "{codes:?} {lookups}: {}", error.message);
+            // Said once, however many reasons there are to say it.
+            assert_eq!(error.message.matches("may have been applied").count(), usize::from(unknown), "{codes:?} {lookups}: {}", error.message);
         }
         let fake = coordinating(&[16], 99);
         let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
