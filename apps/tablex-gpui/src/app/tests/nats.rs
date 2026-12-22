@@ -24,6 +24,10 @@ struct NatsServer {
     held: bool,
     /// A subject the account may not subscribe to.
     refused_subject: Option<String>,
+    /// The rows a change says it affected, when not one.
+    affected: Option<u64>,
+    /// What a change fails with.
+    change_error: Option<ReadError>,
     opened: usize,
     closed: usize,
     /// Messages the next `nats.subscribe` poll delivers, as rows of the subscribe columns.
@@ -85,9 +89,10 @@ impl NatsApi for Session {
     fn mutate(&mut self, kind: &str, object: Option<&str>, payload: serde_json::Value) -> Result<u64, ReadError> {
         let mut state = self.0.lock().unwrap();
         state.changes.push((kind.to_owned(), object.map(str::to_owned), payload));
-        match &state.fail {
-            Some(message) => Err(ReadError::from_server(message.clone())),
-            None => Ok(1),
+        match (&state.change_error, &state.fail) {
+            (Some(error), _) => Err(error.clone()),
+            (None, Some(message)) => Err(ReadError::from_server(message.clone())),
+            (None, None) => Ok(state.affected.unwrap_or(1)),
         }
     }
 }
@@ -1129,4 +1134,34 @@ fn a_subject_the_account_may_not_subscribe_to_leaves_the_list_and_the_others_go_
     server.lock().unwrap().inbox.push(sub_row(1, "orders.new", "still coming"));
     wait_until(rig.visual, "a message of the subscription that is allowed", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 1));
     assert_eq!(rig.server.lock().unwrap().opened, 1, "the session stays");
+}
+
+#[gpui::test]
+fn what_the_server_says_of_a_publish_is_what_the_tab_says_and_nothing_is_sent_twice(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Server);
+    let view = rig.view();
+    wait_until(rig.visual, "the server tab", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
+    let publish = |rig: &mut NatsRig<'_>, expected: &str| {
+        let sent = rig.server.lock().unwrap().changes.len();
+        rig.publish("orders.new");
+        let view = rig.view();
+        let server = rig.server.clone();
+        wait_until(rig.visual, "the answer", |visual| server.lock().unwrap().changes.len() == sent + 1 && view.read_with(visual, |view, _| view.snapshot().notice.is_some_and(|(text, _)| text.contains(expected))));
+        settle(rig.visual);
+        assert_eq!(server.lock().unwrap().changes.len(), sent + 1, "sent once");
+        rig.snapshot().notice.unwrap()
+    };
+    // A JetStream publish the stream already had affects nothing: it is not called published.
+    rig.server.lock().unwrap().affected = Some(0);
+    let (text, failed) = publish(&mut rig, "already had");
+    assert!(!failed && !text.contains("Published"), "{text}");
+    // A refusal for want of permission is said as the driver says it.
+    let refusal = "permissions violation: the server does not allow this account to publish to `orders.new`";
+    rig.server.lock().unwrap().change_error = Some(ReadError::Denied(refusal.into()));
+    assert_eq!(publish(&mut rig, "permissions"), (refusal.to_owned(), true));
+    // No answer: the change may have been made, and nothing offers to make it again by itself.
+    rig.server.lock().unwrap().change_error = Some(ReadError::Failed("NATS did not answer within 30s; the change may have been applied".into()));
+    let (text, failed) = publish(&mut rig, "may have been applied");
+    assert!(failed && !text.to_lowercase().contains("again"), "{text}");
 }

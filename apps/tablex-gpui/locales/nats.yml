@@ -468,6 +468,10 @@ nats:
     en: "Publish"
     vi: "Gửi"
     zh-CN: "发布"
+  publish_duplicate:
+    en: "The server already had this message (same Nats-Msg-Id): nothing new was stored"
+    vi: "Máy chủ đã có tin này (cùng Nats-Msg-Id): không lưu thêm gì"
+    zh-CN: "服务器已有此消息（Nats-Msg-Id 相同）：未存储新内容"
   published:
     en: "Published to %{subject}"
     vi: "Đã gửi tới %{subject}"

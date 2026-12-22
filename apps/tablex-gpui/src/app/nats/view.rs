@@ -606,8 +606,9 @@ impl NatsView {
                 }
                 cx.notify();
                 match result {
-                    Ok(_) => {
-                        this.notice = Some((done, false));
+                    Ok(affected) => {
+                        // Nothing stored by a publish: the stream already had a message with its `Nats-Msg-Id`.
+                        this.notice = Some((if kind == "publish" && affected == 0 { t!("nats.publish_duplicate").into_owned() } else { done }, false));
                         this.config = None;
                         Some((this.root.clone(), this.connection.clone(), this.tab_id))
                     }
