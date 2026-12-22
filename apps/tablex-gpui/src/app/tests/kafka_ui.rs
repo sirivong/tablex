@@ -262,3 +262,26 @@ fn a_run_that_deletes_a_topic_notes_the_topics_to_be_listed_again(cx: &mut TestA
     let noted = app.read_with(visual, |this, _| this.workspace.runtime(tab).unwrap().pending_ddl.clone());
     assert_eq!(noted, [crate::ddl_refresh::DdlTarget { scope: crate::ddl_refresh::DdlScope::Group(ObjectGroup::Tables), qualifier: Some("topics".into()) }]);
 }
+
+/// A change stopped by the user after it went to the driver: the run is dropped with its answer, so the tab says at once that the
+/// change may have been made. A read that is stopped says nothing of the kind.
+#[gpui::test]
+fn cancelling_a_kafka_change_that_was_sent_says_it_may_have_been_applied(cx: &mut TestAppContext) {
+    let db = SqliteDb::new("CREATE TABLE t (a int);");
+    let rig = SqlRig::sqlite(cx, &db);
+    let (tab, key) = (rig.tab, rig.key.clone());
+    rig.app.update(rig.visual, |this, _| this.saved_connections.iter_mut().find(|saved| saved.matches_id(&key)).unwrap().kind = ConnectionKind::Kafka);
+    let warned = |rig: &SqlRig<'_>| rig.app.read_with(rig.visual, |this, _| format!("{:?}", this.error_log.log).contains("may have been applied"));
+    for (command, expected) in [("CONSUME orders", false), ("DELETE TOPIC orders", true)] {
+        // Run and Cancel's own handler in one update: the answer cannot arrive between them, so the run is cancelled on its way.
+        rig.app.update(rig.visual, |this, cx| {
+            this.workspace.tab_mut(tab).unwrap().sql = command.into();
+            this.run_tab_query(tab, cx);
+            assert!(this.driver_runtime.query_operations.contains_key(&tab), "the statement was sent");
+            this.cancel_tab_query(tab, cx);
+        });
+        settle(rig.visual);
+        assert_eq!(rig.status(), crate::query::QueryStatus::Cancelled, "{command}");
+        assert_eq!(warned(&rig), expected, "{command}");
+    }
+}

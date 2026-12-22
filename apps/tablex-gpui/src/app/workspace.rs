@@ -1323,6 +1323,10 @@ impl AppRoot {
             runtime.sql_apply_running
                 || runtime.mongo.commit_status == crate::mongo_result::MongoCommitStatus::Running
         });
+        // The statement on its way, read before the cancel forgets it.
+        let sending = self.workspace.runtime(tab_id).and_then(|runtime| {
+            runtime.script_run.as_ref().and_then(crate::script_run::ScriptRun::running_sql).map(str::to_owned).or_else(|| runtime.pending_sql.clone())
+        });
         // A script keeps what it produced: the statement running is cancelled, the rest skipped.
         let script = self.cancel_script(tab_id);
         let run = self
@@ -1344,6 +1348,9 @@ impl AppRoot {
         // A run is cancelled through its host-allocated operation.
         if let Some(operation) = driver_operation {
             cancel_driver_operation(operation, cx);
+            if let Some(sql) = sending {
+                self.warn_cancelled_kafka_change(tab_id, &sql, cx);
+            }
         }
         self.tx_run_cancelled(tab_id, cx);
         if let Some(script) = script {

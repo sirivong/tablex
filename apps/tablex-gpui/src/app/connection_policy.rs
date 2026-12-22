@@ -389,6 +389,19 @@ impl AppRoot {
         self.ask_execute_confirmation(tab_id, &connection, &effective, sql, then, cx)
     }
 
+    /// A Kafka change cancelled after it was sent may have been made all the same, and the run that would have said so is gone:
+    /// it is said here, where the user cancelled.
+    pub(in crate::app) fn warn_cancelled_kafka_change(&mut self, tab_id: u64, text: &str, cx: &mut Context<Self>) {
+        let Some(connection) = self.workspace.tab(tab_id).map(|tab| tab.connection_id.clone()) else { return };
+        let Some(Some(verb)) = self.kafka_write(tab_id, &connection, text) else { return };
+        let message = t!("app_text.kafka_cancelled_change", verb = verb).into_owned();
+        self.report_warning(crate::error_log::Area::Query, Some(&connection), &message);
+        let Some(window) = self.driver_runtime.window else { return };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.push_notification(message, cx));
+        });
+    }
+
     /// For the commands of the Kafka language on a Kafka connection: `Some(None)` when each only reads (`CONSUME`, `SHOW`, `DESCRIBE`,
     /// `LAG`), `Some(Some(verb))` for the first that changes something; `None` for any other connection. A text of several commands is
     /// split where the editor splits a script and judged piece by piece, so `SHOW TOPICS; DELETE TOPIC t` is refused before anything

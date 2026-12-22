@@ -400,6 +400,11 @@ impl ScriptRun {
         ScriptView { reports: self.reports, results: self.results, shown, tabs, summary: summary.into() }
     }
 
+    /// The statement that is on its way.
+    pub fn running_sql(&self) -> Option<&str> {
+        self.statements.get(self.next).map(|statement| statement.sql.as_str())
+    }
+
     /// Cancel: the statement that was running ends as cancelled, the rest are skipped.
     pub fn cancel(mut self) -> ScriptView {
         if self.next < self.statements.len() {

@@ -116,6 +116,10 @@ app_text:
     en: "An empty command"
     vi: "Một lệnh trống"
     zh-CN: 空命令
+  kafka_cancelled_change:
+    en: "%{verb} was cancelled after it was sent: the change may have been applied. Check the cluster before running it again."
+    vi: "%{verb} bị huỷ sau khi đã gửi: thay đổi có thể đã được áp dụng. Hãy kiểm tra cụm trước khi chạy lại."
+    zh-CN: "%{verb} 在发送后被取消：更改可能已经生效。再次运行前请先检查集群。"
   kafka_messages_are_not_edited:
     en: "A Kafka message is never changed in place: produce a new one (right-click the topic > Produce Message)"
     vi: "Tin nhắn Kafka không bao giờ được sửa tại chỗ: hãy tạo tin mới (chuột phải vào topic > Gửi tin nhắn)"
