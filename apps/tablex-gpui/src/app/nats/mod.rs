@@ -21,10 +21,10 @@ use gpui_component::menu::PopupMenu;
 use super::redis::{FormField, FormOk};
 use super::*;
 use crate::navigator::NavigatorNodeId;
-use model::{consumer_config, headers_of, new_stream_template};
+use model::{consumer_config, headers_of, new_stream_template, publish_subject};
 pub(in crate::app) use model::Target;
 pub(in crate::app) use session::Source;
-pub(in crate::app) use subscribe::SubscribeView;
+pub(in crate::app) use subscribe::{SubscribeView, Subscription_};
 pub(in crate::app) use view::{Action, NatsView};
 #[cfg(test)]
 pub(in crate::app) use view::Snapshot;
@@ -320,10 +320,7 @@ impl AppRoot {
                     FormField::choice(tstatic!("nats.field_delivery"), &[tstatic!("nats.delivery_core"), tstatic!("nats.delivery_jetstream")]),
                 ];
                 let build: Build = Rc::new(|values| {
-                    let subject = values[0].trim().to_owned();
-                    if subject.is_empty() {
-                        return Err(t!("nats.subject_needed").into_owned());
-                    }
+                    let subject = publish_subject(&values[0])?;
                     let headers = headers_of(&values[1])?;
                     let jetstream = values[4] == t!("nats.delivery_jetstream");
                     let mut payload = serde_json::json!({"subject": subject, "data": values[2], "jetstream": jetstream});
@@ -335,7 +332,7 @@ impl AppRoot {
                         if jetstream {
                             return Err(t!("nats.reply_needs_core").into_owned());
                         }
-                        payload["reply"] = serde_json::json!(reply);
+                        payload["reply"] = serde_json::json!(publish_subject(reply)?);
                     }
                     Ok(("publish", None, payload, t!("nats.published", subject = subject.as_str()).into_owned()))
                 });
@@ -351,20 +348,23 @@ impl AppRoot {
                 let on_ok: FormOk = {
                     let view = view.clone();
                     Rc::new(move |this, values, cx| {
-                        let subject = values[0].trim().to_owned();
-                        if subject.is_empty() {
-                            return Err(t!("nats.subject_needed").into_owned());
-                        }
+                        let subject = publish_subject(&values[0])?;
                         let timeout: u64 = values[3].trim().parse().map_err(|_| t!("nats.timeout_invalid").into_owned())?;
                         let mut payload = serde_json::json!({"subject": subject, "data": values[2], "timeout_ms": timeout});
                         if let Some(headers) = headers_of(&values[1])? {
                             payload["headers"] = headers;
                         }
-                        this.nats_update(&view, cx, |view, cx| view.request(payload, cx));
+                        // A request is a message to whoever listens on the subject, which may act on it: a change, after the rules.
+                        this.nats_request_later(view.clone(), payload, cx);
                         Ok(())
                     })
                 };
                 self.open_redis_form(t!("nats.request").into_owned(), Some(t!("nats.request_intro").into_owned()), tstatic!("nats.send"), false, fields, on_ok, window, cx);
+            }
+            Action::SendAgain => {
+                if let Some(payload) = view.read(cx).last_request() {
+                    self.nats_request_now(view, payload, window, cx);
+                }
             }
             Action::Purge => {
                 let fields = vec![FormField::line(tstatic!("nats.field_purge_subject"), "", tstatic!("nats.purge_subject_placeholder"))];
@@ -398,7 +398,15 @@ impl AppRoot {
                     let config: serde_json::Value = serde_json::from_str(&values[0]).map_err(|error| t!("nats.config_invalid", error = error.to_string()).into_owned())?;
                     Ok(("stream_update", Some(stream.clone()), serde_json::json!({"config": config}), t!("nats.stream_updated", stream = stream.as_str()).into_owned()))
                 });
-                form(self, &view, t!("nats.edit_stream").into_owned(), tstatic!("nats.save"), fields, build, window, cx);
+                // Lowering a limit can discard messages for good: saving always says so (the confirmation follows the dialog).
+                let confirm = t!("nats.confirm_edit_stream", stream = name.as_str()).into_owned();
+                let (view_for_save, title) = (view.clone(), t!("nats.edit_stream").into_owned());
+                let on_ok: FormOk = Rc::new(move |this, values, cx| {
+                    let (kind, object, payload, done) = build(&values)?;
+                    this.nats_confirm_later(view_for_save.clone(), kind, object, payload, done, confirm.clone(), tstatic!("nats.save"), cx);
+                    Ok(())
+                });
+                self.open_redis_form(title, None, tstatic!("nats.save"), false, fields, on_ok, window, cx);
             }
             Action::NewStream => {
                 let fields = vec![FormField::text(tstatic!("nats.field_config"), new_stream_template(""), "")];
@@ -548,6 +556,65 @@ impl AppRoot {
                 .detach();
             }
         }
+    }
+
+    /// A subscription in a queue group (the tab asks): it takes messages from the workers of the group, so it is a change. A read-only
+    /// connection refuses; a Production one (or one that asks) confirms; then the tab joins the group.
+    pub(in crate::app) fn nats_queue_subscribe(&mut self, view: Entity<SubscribeView>, subscription: Subscription_, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = self.nats_tab_connection(&view, cx);
+        let gate = self.connection_action_gate(&connection, tstatic!("nats.changing_is"));
+        if let Some(reason) = gate.read_only {
+            view.update(cx, |view, cx| view.refuse(format!("{reason} ({})", t!("nats.queue_refused_read_only")), cx));
+            return;
+        }
+        let join: FormOk = {
+            let (view, subscription) = (view.clone(), subscription.clone());
+            Rc::new(move |this, _, cx| {
+                let source = this.nats_source(&this.nats_tab_connection(&view, cx));
+                view.update(cx, |view, cx| view.add_subscription(subscription.clone(), Some(source), cx));
+                Ok(())
+            })
+        };
+        if gate.needs_ack {
+            let message = format!(
+                "{}\n\n{}",
+                t!("nats.confirm_queue_subscribe", subject = subscription.subject.as_str(), queue = subscription.queue.as_deref().unwrap_or_default()),
+                t!("nats.on_connection", subject = gate.subject.as_str())
+            );
+            self.confirm_redis(t!("nats.are_you_sure").into_owned(), message, tstatic!("nats.subscribe"), join, window, cx);
+        } else {
+            let _ = join(self, Vec::new(), cx);
+        }
+    }
+
+    fn nats_tab_connection(&self, view: &Entity<SubscribeView>, cx: &gpui::App) -> String {
+        view.read(cx).connection().to_owned()
+    }
+
+    /// A request asked for in a dialog: it is sent once the rules allow it (see [`Self::nats_request_now`]), on the window that follows
+    /// the dialog's closing.
+    fn nats_request_later(&mut self, view: Entity<NatsView>, payload: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(handle) = self.driver_runtime.window else { return };
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.nats_request_now(view, payload, window, cx));
+            });
+        })
+        .detach();
+    }
+
+    /// A request goes to whoever listens on the subject, which may act on it (a request to a service is a command): it is a change for
+    /// the connection's rules. A read-only connection refuses, a Production one asks; the reply is then kept in the Reply pane.
+    fn nats_request_now(&mut self, view: Entity<NatsView>, payload: serde_json::Value, window: &mut Window, cx: &mut Context<Self>) {
+        let subject = payload.get("subject").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+        let what = t!("nats.request_to", subject = subject.as_str()).into_owned();
+        let view_for_run = view.clone();
+        let run: FormOk = Rc::new(move |this, _, cx| {
+            let payload = payload.clone();
+            this.nats_update(&view_for_run, cx, |view, cx| view.request(payload, cx));
+            Ok(())
+        });
+        self.nats_change(&view, what, None, tstatic!("nats.send"), run, window, cx);
     }
 
     /// Runs a change once the connection's rules allow it, on the window: a destructive change says what it will do first.

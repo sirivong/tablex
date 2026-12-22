@@ -202,9 +202,9 @@ impl Log {
 
 /// A subscription of the tab: a subject, and the queue group it joins.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Subscription_ {
-    subject: String,
-    queue: Option<String>,
+pub(in crate::app) struct Subscription_ {
+    pub(in crate::app) subject: String,
+    pub(in crate::app) queue: Option<String>,
 }
 
 impl Subscription_ {
@@ -247,6 +247,8 @@ pub(in crate::app) struct SubscribeView {
     session: Slot,
     polling: bool,
     error: Option<String>,
+    /// Why the last subscription was not added (a queue group on a read-only connection); polling goes on.
+    refused: Option<String>,
     disconnected: bool,
     follow: bool,
     _subscriptions: Vec<Subscription>,
@@ -291,10 +293,15 @@ impl SubscribeView {
             session: Slot::default(),
             polling: false,
             error: None,
+            refused: None,
             disconnected: false,
             follow: true,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(in crate::app) fn connection(&self) -> &str {
+        &self.connection
     }
 
     fn source(&self, cx: &gpui::App) -> Result<Source, String> {
@@ -316,12 +323,34 @@ impl SubscribeView {
             return cx.notify();
         }
         let subscription = Subscription_ { subject, queue };
+        // A queue group hands each message to one member: joining one takes messages from the workers that serve it, which is a change
+        // the connection's rules apply to. The app decides (it may ask), and comes back with `add_subscription`.
+        if subscription.queue.is_some() {
+            self.refused = None;
+            let (root, view) = (self.root.clone(), cx.entity());
+            window.defer(cx, move |window, cx| {
+                let _ = root.update(cx, |root, cx| root.nats_queue_subscribe(view, subscription, window, cx));
+            });
+            return cx.notify();
+        }
+        self.subject_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.add_subscription(subscription, None, cx);
+    }
+
+    /// Joins the subscription (the next poll applies it). `source` is handed over when the app calls: it cannot be asked for then.
+    pub(in crate::app) fn add_subscription(&mut self, subscription: Subscription_, source: Option<Result<Source, String>>, cx: &mut Context<Self>) {
         if !self.subscriptions.contains(&subscription) {
             self.subscriptions.push(subscription);
         }
-        self.subject_input.update(cx, |input, cx| input.set_value("", window, cx));
         self.error = None;
-        self.poll(None, cx);
+        self.refused = None;
+        self.poll(source, cx);
+        cx.notify();
+    }
+
+    /// Says why a subscription was not added.
+    pub(in crate::app) fn refuse(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.refused = Some(reason);
         cx.notify();
     }
 
@@ -543,7 +572,8 @@ impl Render for SubscribeView {
                         ("nats-sub-rows", tab_id),
                         rows,
                         cx.processor(move |this, range: Range<usize>, _window, cx| {
-                            range.filter_map(|index| this.log.row(index).cloned().map(|row| this.message_row(index, &row, cx))).collect::<Vec<_>>()
+                            // The row is built from the log's own text (a message holds up to 64 KiB of data, which a frame never copies).
+                            range.filter_map(|index| this.log.row(index).map(|row| this.message_row(index, row, cx))).collect::<Vec<_>>()
                         }),
                     )
                     .size_full()
@@ -684,6 +714,9 @@ impl Render for SubscribeView {
                                     .text_color(theme::danger())
                                     .child(div().flex_1().min_w_0().truncate().child(error))
                                     .child(Button::new(("nats-sub-retry", tab_id)).debug_selector(|| "nats-sub-retry".into()).label(t!("nats.retry")).compact().on_click(cx.listener(|this, _, _, cx| this.retry(cx))))
+                            }))
+                            .children(self.refused.clone().map(|reason| {
+                                div().debug_selector(|| "nats-sub-refused".into()).px(px(12.0)).py(px(4.0)).text_color(theme::danger()).child(reason)
                             }))
                             .child(list),
                     )

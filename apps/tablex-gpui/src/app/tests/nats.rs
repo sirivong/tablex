@@ -29,12 +29,12 @@ type State = std::sync::Arc<std::sync::Mutex<NatsServer>>;
 
 struct Session(State);
 
-const MESSAGE_COLUMNS: [(&str, char); 7] = [("seq", 'i'), ("subject", 's'), ("time", 't'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's')];
-const KEY_COLUMNS: [(&str, char); 7] = [("key", 's'), ("value", 's'), ("format", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i')];
+const MESSAGE_COLUMNS: [(&str, char); 8] = [("seq", 'i'), ("subject", 's'), ("time", 't'), ("size", 'i'), ("data", 's'), ("truncated", 'b'), ("format", 's'), ("headers", 's')];
+const KEY_COLUMNS: [(&str, char); 8] = [("key", 's'), ("value", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i'), ("truncated", 'b'), ("format", 's')];
 const SUBSCRIBE_COLUMNS: [(&str, char); 11] = [("seq", 'i'), ("received", 't'), ("subject", 's'), ("pattern", 's'), ("reply", 's'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's'), ("truncated", 'b'), ("dropped", 'i')];
 
 fn message(seq: u64, subject: &str, format: &str, data: &str) -> Vec<String> {
-    vec![seq.to_string(), subject.into(), (1_700_000_000_000_000 + seq).to_string(), String::new(), data.len().to_string(), format.into(), data.into()]
+    vec![seq.to_string(), subject.into(), (1_700_000_000_000_000 + seq).to_string(), data.len().to_string(), data.into(), "false".into(), format.into(), String::new()]
 }
 
 impl NatsApi for Session {
@@ -88,8 +88,8 @@ fn nats_server() -> State {
     server.pages.insert(
         "nats.kv_keys".into(),
         vec![
-            vec!["app.name".into(), "tablex".into(), "text".into(), "4".into(), "1700000000000000".into(), "PUT".into(), "6".into()],
-            vec!["app.theme".into(), "dark".into(), "text".into(), "9".into(), "1700000000000001".into(), "PUT".into(), "4".into()],
+            vec!["app.name".into(), "tablex".into(), "4".into(), "1700000000000000".into(), "PUT".into(), "6".into(), "false".into(), "text".into()],
+            vec!["app.theme".into(), "dark".into(), "9".into(), "1700000000000001".into(), "PUT".into(), "4".into(), "false".into(), "text".into()],
         ],
     );
     server.columns.insert("nats.kv_keys".into(), KEY_COLUMNS.to_vec());
@@ -171,6 +171,18 @@ impl NatsRig<'_> {
         self.server.lock().unwrap().reads.iter().filter(|read| read.0 == kind).cloned().collect()
     }
 
+    /// Opens the "More" menu and clicks the item (every destructive action, and the rarely used ones, are in it).
+    fn more(&mut self, item: &'static str) {
+        self.click("nats-more");
+        settle(self.visual);
+        self.click(item);
+    }
+
+    fn highlighted(&self) -> Option<usize> {
+        let view = self.view();
+        view.read_with(self.visual, |view, cx| view.highlighted(cx))
+    }
+
     fn dialog_open(&mut self, selector: &'static str) -> bool {
         self.visual.debug_bounds(selector).is_some()
     }
@@ -181,12 +193,14 @@ fn a_stream_tab_reads_the_newest_page_and_shows_the_selected_message_pretty_prin
     let mut rig = nats_rig(cx);
     rig.open(crate::app::nats::Target::Stream("orders".into()));
     rig.wait_rows(3);
-    for selector in ["nats-view", "nats-title", "nats-subtitle", "nats-table", "nats-start", "nats-subject", "nats-refresh", "nats-older", "nats-newer", "nats-publish", "nats-purge", "nats-export", "nats-detail", "nats-cell-0-1"] {
+    for selector in ["nats-view", "nats-title", "nats-subtitle", "nats-table", "nats-start", "nats-subject", "nats-refresh", "nats-older", "nats-newer", "nats-publish", "nats-more", "nats-export", "nats-detail", "nats-cell-0-1"] {
         assert!(rig.visual.debug_bounds(selector).is_some(), "{selector}");
     }
     let snapshot = rig.snapshot();
     assert_eq!(snapshot.pane, crate::app::nats::Pane::Messages);
-    assert_eq!(snapshot.columns, ["seq", "subject", "time", "headers", "size", "format", "data"]);
+    // The payload is in the grid (cut at 64 KiB by the driver), with its size, next to the subject and the time.
+    assert_eq!(snapshot.columns, ["seq", "subject", "time", "size", "data", "truncated", "format", "headers"]);
+    assert_eq!(snapshot.rows[1][4], "plain\nbody");
     assert_eq!((snapshot.rows[1][0].as_str(), snapshot.rows[1][1].as_str()), ("8", "orders.paid"));
     // The first read asks for the newest messages of the stream.
     assert_eq!(rig.reads("nats.messages"), [("nats.messages".to_owned(), Some("orders".to_owned()), serde_json::json!({"start": "last"}))]);
@@ -196,12 +210,18 @@ fn a_stream_tab_reads_the_newest_page_and_shows_the_selected_message_pretty_prin
     assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().iter().filter(|tab| tab.kind == TabKind::Nats).count()), 1);
     // A click on a row selects it; the detail pretty-prints JSON, and text stays as it is.
     rig.click("nats-cell-0-1");
+    assert_eq!(rig.highlighted(), Some(0), "the table draws the selected row");
     let detail = rig.snapshot().detail.expect("a row is selected");
     assert_eq!((rig.snapshot().selected, detail.title.as_str(), detail.json), (Some(0), "#7 \u{00B7} orders.new", true));
     assert!(detail.value.contains("\n  \"items\": [\n    1,"), "{}", detail.value);
     rig.click("nats-cell-1-1");
+    assert_eq!(rig.highlighted(), Some(1));
     let detail = rig.snapshot().detail.unwrap();
     assert_eq!((detail.json, detail.value.as_str()), (false, "plain\nbody"));
+    // A selection made by the app (not a click) is drawn too.
+    let view = rig.view();
+    rig.visual.update(|_, cx| view.update(cx, |view, cx| view.select_for_sweep(2, cx)));
+    assert_eq!(rig.highlighted(), Some(2));
     assert!(rig.visual.debug_bounds("nats-detail-value").is_some() && rig.visual.debug_bounds("nats-copy-value").is_some());
 }
 
@@ -269,15 +289,17 @@ fn a_failed_read_says_why_and_a_destructive_change_asks_first_and_a_production_o
     rig.click("nats-refresh");
     rig.wait_rows(3);
     assert!(rig.snapshot().error.is_none());
-    // Delete Message is off with no row selected, then asks and does nothing until it is confirmed.
-    rig.click("nats-delete-message");
+    // Delete Message is in the More menu, off with no row selected, then asks and does nothing until it is confirmed.
+    rig.more("nats-delete-message");
     assert!(!rig.dialog_open("redis-confirm"), "no row: no dialog");
+    rig.visual.simulate_keystrokes("escape");
+    settle(rig.visual);
     rig.click("nats-cell-1-1");
-    rig.click("nats-delete-message");
+    rig.more("nats-delete-message");
     assert!(rig.dialog_open("redis-confirm"));
     rig.click("redis-form-cancel");
     assert!(rig.server.lock().unwrap().changes.is_empty(), "Cancel changes nothing");
-    rig.click("nats-delete-message");
+    rig.more("nats-delete-message");
     rig.click("redis-form-ok");
     let server = rig.server.clone();
     wait_until(rig.visual, "the change to reach the server", |_| !server.lock().unwrap().changes.is_empty());
@@ -288,7 +310,7 @@ fn a_failed_read_says_why_and_a_destructive_change_asks_first_and_a_production_o
     give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
     rig.wait_rows(3);
     rig.click("nats-cell-0-1");
-    rig.click("nats-delete-message");
+    rig.more("nats-delete-message");
     assert!(rig.dialog_open("redis-confirm"));
     let text = rig.app.read_with(rig.visual, |this, _| this.connection_subject(NC, &this.effective_for(NC)));
     assert!(text.contains("Production"), "{text}");
@@ -302,11 +324,11 @@ fn a_read_only_connection_refuses_a_change_and_says_so(cx: &mut TestAppContext) 
     rig.wait_rows(3);
     publish_types(&rig.app, rig.visual, true);
     give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
-    rig.click("nats-purge");
+    rig.more("nats-purge");
     rig.click("redis-form-ok");
     settle(rig.visual);
     rig.click("nats-cell-0-1");
-    rig.click("nats-delete-message");
+    rig.more("nats-delete-message");
     assert!(!rig.dialog_open("redis-confirm"), "a read-only connection does not ask");
     assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("read-only")));
     assert!(rig.server.lock().unwrap().changes.is_empty());
@@ -320,7 +342,7 @@ fn a_bucket_lists_its_keys_and_a_selected_value_is_edited_and_saved_at_the_revis
     let snapshot = rig.snapshot();
     assert_eq!((snapshot.pane, snapshot.columns[0].as_str(), snapshot.rows[0][0].as_str()), (crate::app::nats::Pane::Keys, "key", "app.name"));
     assert_eq!(rig.reads("nats.kv_keys")[0].1.as_deref(), Some("cfg"));
-    for selector in ["nats-put-key", "nats-key-history", "nats-delete-key", "nats-purge-key", "nats-delete-bucket", "nats-show-deleted"] {
+    for selector in ["nats-put-key", "nats-key-history", "nats-more", "nats-next-keys", "nats-show-deleted"] {
         assert!(rig.visual.debug_bounds(selector).is_some(), "{selector}");
     }
     rig.click("nats-cell-1-0");
@@ -435,31 +457,249 @@ fn the_publish_dialog_sends_a_message_with_its_headers_and_reply_subject_and_ref
     assert_eq!(rig.server.lock().unwrap().changes.len(), 1);
 }
 
+fn reply_server(rig: &NatsRig<'_>) {
+    let mut server = rig.server.lock().unwrap();
+    server.columns.insert("nats.request".into(), vec![("subject", 's'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's'), ("elapsed_ms", 'i')]);
+    server.pages.insert("nats.request".into(), vec![vec!["_INBOX.x".into(), String::new(), "13".into(), "json".into(), r#"{"pong":true}"#.into(), "4".into()]]);
+}
+
+fn ask(rig: &mut NatsRig<'_>, subject: &str) {
+    rig.click("nats-request");
+    assert!(rig.dialog_open("redis-form"));
+    rig.type_into("redis-field-0", subject);
+    rig.type_into("redis-field-2", "ping");
+    rig.click("redis-form-ok");
+}
+
 #[gpui::test]
-fn a_request_shows_the_reply_in_its_own_pane_and_a_refresh_asks_again(cx: &mut TestAppContext) {
+fn a_request_shows_the_reply_in_its_own_pane_and_only_send_again_asks_the_server_again(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
-    rig.server.lock().unwrap().columns.insert(
-        "nats.request".into(),
-        vec![("subject", 's'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's'), ("elapsed_ms", 'i')],
-    );
-    rig.server.lock().unwrap().pages.insert("nats.request".into(), vec![vec!["_INBOX.x".into(), String::new(), "13".into(), "json".into(), r#"{"pong":true}"#.into(), "4".into()]]);
+    reply_server(&rig);
     rig.open(crate::app::nats::Target::Server);
     let view = rig.view();
     wait_until(rig.visual, "the server tab", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
-    rig.click("nats-request");
-    assert!(rig.dialog_open("redis-form"));
-    rig.type_into("redis-field-0", "svc.ping");
-    rig.type_into("redis-field-2", "ping");
-    rig.click("redis-form-ok");
+    ask(&mut rig, "svc.ping");
     wait_until(rig.visual, "the reply", |visual| view.read_with(visual, |view, _| view.snapshot().pane == crate::app::nats::Pane::Reply && view.snapshot().rows.len() == 1));
     settle(rig.visual);
     let asked = rig.reads("nats.request");
+    assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].2, serde_json::json!({"subject": "svc.ping", "data": "ping", "timeout_ms": 5000}));
     assert_eq!(rig.snapshot().rows[0][4], r#"{"pong":true}"#);
     rig.click("nats-cell-0-0");
     assert!(rig.snapshot().detail.is_some_and(|detail| detail.json && detail.value.contains("\"pong\": true")));
+    // Refresh, another pane and back, and a lost and reopened connection show the reply that there is: nothing is sent again.
     rig.click("nats-refresh");
+    settle(rig.visual);
+    rig.click("nats-pane-nats.info");
+    settle(rig.visual);
+    rig.click("nats-pane-nats.request");
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().rows.len(), 1, "the reply is still there");
+    rig.app.update(rig.visual, |this, cx| {
+        this.nats_connection_released(NC, cx);
+        this.nats_connection_reopened(NC, cx);
+    });
+    settle(rig.visual);
+    assert_eq!(server_reads(&rig.server, "nats.request"), 1, "a refresh, a pane switch and a reconnect never send a request");
+    // Send again is the one way: it asks the server once more.
+    rig.click("nats-send-again");
     wait_until(rig.visual, "the request again", |_| server_reads(&rig.server, "nats.request") == 2);
+    assert_eq!(rig.reads("nats.request")[1].2, rig.reads("nats.request")[0].2, "the same request");
+}
+
+#[gpui::test]
+fn a_request_is_a_change_a_read_only_connection_refuses_it_and_a_production_one_asks(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    reply_server(&rig);
+    rig.open(crate::app::nats::Target::Server);
+    let view = rig.view();
+    wait_until(rig.visual, "the server tab", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
+    // Read-only: refused, said in the tab, nothing sent.
+    publish_types(&rig.app, rig.visual, true);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    ask(&mut rig, "svc.stop");
+    settle(rig.visual);
+    assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("read-only")));
+    assert_eq!(server_reads(&rig.server, "nats.request"), 0);
+    // Production that is not read-only asks, naming the connection; Cancel sends nothing, OK sends.
+    publish_types(&rig.app, rig.visual, false);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    ask(&mut rig, "svc.stop");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-confirm"), "a Production connection asks before a request");
+    rig.click("redis-form-cancel");
+    settle(rig.visual);
+    assert_eq!(server_reads(&rig.server, "nats.request"), 0);
+    ask(&mut rig, "svc.stop");
+    settle(rig.visual);
+    rig.click("redis-form-ok");
+    wait_until(rig.visual, "the request", |_| server_reads(&rig.server, "nats.request") == 1);
+    // Send again asks again (it is a request too).
+    rig.click("nats-send-again");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-confirm"), "Send again goes through the same rules");
+    rig.click("redis-form-cancel");
+}
+
+#[gpui::test]
+fn the_servers_own_subjects_are_refused_by_publish_and_request_with_the_reason(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Server);
+    let view = rig.view();
+    wait_until(rig.visual, "the server tab", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
+    for (button, subject) in [("nats-publish", "$JS.API.STREAM.DELETE.orders"), ("nats-request", "$KV.cfg.k"), ("nats-publish", "$SYS.REQ.SERVER.PING")] {
+        rig.click(button);
+        rig.type_into("redis-field-0", subject);
+        rig.type_into("redis-field-2", "x");
+        rig.click("redis-form-ok");
+        settle(rig.visual);
+        assert!(rig.dialog_open("redis-form"), "{subject}: the dialog stays");
+        rig.click("redis-form-cancel");
+        settle(rig.visual);
+    }
+    assert!(rig.server.lock().unwrap().changes.is_empty());
+    assert_eq!(server_reads(&rig.server, "nats.request"), 0);
+    // A reply subject is a subject too.
+    rig.click("nats-publish");
+    rig.type_into("redis-field-0", "a.b");
+    rig.type_into("redis-field-3", "$JS.ACK.x");
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-form"));
+    assert!(rig.server.lock().unwrap().changes.is_empty());
+}
+
+#[gpui::test]
+fn editing_a_stream_says_that_lowering_a_limit_can_discard_messages_and_asks_first(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.server.lock().unwrap().columns.insert("nats.stream_info".into(), vec![("section", 's'), ("name", 's'), ("value", 's')]);
+    rig.server.lock().unwrap().pages.insert("nats.stream_info".into(), vec![vec!["json".into(), "config".into(), r#"{"name":"orders","max_msgs":1000}"#.into()]]);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-pane-nats.stream_info");
+    let view = rig.view();
+    wait_until(rig.visual, "the info", |visual| view.read_with(visual, |view, _| view.snapshot().pane == crate::app::nats::Pane::Info && !view.snapshot().loading));
+    settle(rig.visual);
+    rig.click("nats-edit-stream");
+    assert!(rig.dialog_open("redis-form"));
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-confirm"), "saving a stream's limits asks, whatever the connection is");
+    assert!(rig.server.lock().unwrap().changes.is_empty());
+    rig.click("redis-form-cancel");
+    settle(rig.visual);
+    assert!(rig.server.lock().unwrap().changes.is_empty(), "Cancel changes nothing");
+    rig.click("nats-edit-stream");
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    rig.click("redis-form-ok");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the change", |_| !server.lock().unwrap().changes.is_empty());
+    assert_eq!(rig.server.lock().unwrap().changes[0].0, "stream_update");
+}
+
+#[gpui::test]
+fn joining_a_queue_group_is_a_change_read_only_refuses_it_and_production_asks(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    let server = rig.server.clone();
+    // A plain subscription is a read: no questions, even on Production.
+    publish_types(&rig.app, rig.visual, true);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    wait_until(rig.visual, "the plain subscription", |_| server.lock().unwrap().subscribed.contains("orders.*"));
+    // A queue group on a read-only connection is refused, in the tab, and the subscription already running goes on.
+    rig.type_into("nats-sub-subject-input", "jobs.>");
+    rig.type_into("nats-sub-queue-input", "workers");
+    rig.click("nats-sub-subscribe");
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("nats-sub-refused").is_some(), "the refusal is said");
+    assert!(!server.lock().unwrap().subscribed.contains("jobs.>"));
+    // Production that is not read-only asks first.
+    publish_types(&rig.app, rig.visual, false);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    rig.click("nats-sub-subscribe");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-confirm"));
+    rig.click("redis-form-cancel");
+    settle(rig.visual);
+    assert!(!server.lock().unwrap().subscribed.contains("jobs.>"));
+    rig.click("nats-sub-subscribe");
+    settle(rig.visual);
+    rig.click("redis-form-ok");
+    wait_until(rig.visual, "the queue subscription", |_| server.lock().unwrap().subscribed.contains("jobs.>"));
+}
+
+#[gpui::test]
+fn the_more_menu_lists_the_rest_dismisses_with_escape_and_runs_the_one_picked(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    // Closed: its items are not on screen. The frequent actions are buttons.
+    assert!(rig.visual.debug_bounds("nats-purge").is_none() && rig.visual.debug_bounds("nats-delete-message").is_none());
+    assert!(rig.visual.debug_bounds("nats-publish").is_some() && rig.visual.debug_bounds("nats-export").is_some());
+    rig.click("nats-more");
+    settle(rig.visual);
+    for item in ["nats-subscribe", "nats-delete-message", "nats-purge"] {
+        assert!(rig.visual.debug_bounds(item).is_some(), "{item} is in the menu");
+    }
+    rig.visual.simulate_keystrokes("escape");
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("nats-purge").is_none(), "Escape closes the menu");
+    assert!(rig.server.lock().unwrap().changes.is_empty());
+    // Reopened, an item runs its action.
+    rig.more("nats-purge");
+    assert!(rig.dialog_open("redis-form"), "Purge opens its dialog");
+    rig.click("redis-form-cancel");
+    // The toolbar stays short: the buttons and More, not a button for every action.
+    for gone in ["nats-purge", "nats-delete-message", "nats-subscribe"] {
+        assert!(rig.visual.debug_bounds(gone).is_none(), "{gone} is not a button");
+    }
+}
+
+#[gpui::test]
+fn the_keys_of_a_big_bucket_are_paged_after_the_last_revision_shown(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Bucket("cfg".into()));
+    rig.wait_rows(2);
+    assert!(rig.reads("nats.kv_keys").iter().all(|read| read.2.get("after_seq").is_none()));
+    // A page that says there is more enables Next keys, which asks after the last revision shown.
+    rig.server.lock().unwrap().truncated = true;
+    rig.click("nats-refresh");
+    rig.wait_rows(2);
+    rig.click("nats-next-keys");
+    rig.wait_rows(2);
+    assert_eq!(rig.reads("nats.kv_keys").last().unwrap().2["after_seq"], serde_json::json!(9));
+    // Refresh starts from the first page again.
+    rig.click("nats-refresh");
+    rig.wait_rows(2);
+    assert!(rig.reads("nats.kv_keys").last().unwrap().2.get("after_seq").is_none());
+}
+
+#[gpui::test]
+fn a_cut_value_is_read_whole_when_it_is_selected(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    {
+        let mut server = rig.server.lock().unwrap();
+        server.pages.insert("nats.messages".into(), vec![{
+            let mut row = message(7, "orders.new", "text", "cut..");
+            row[3] = "200000".into();
+            row[5] = "true".into();
+            row
+        }]);
+    }
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(1);
+    // The grid holds the cut text; selecting the row asks for the whole message.
+    rig.server.lock().unwrap().pages.insert("nats.messages".into(), vec![message(7, "orders.new", "text", "the whole message")]);
+    rig.click("nats-cell-0-1");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the whole message to be read", |_| server.lock().unwrap().reads.iter().any(|read| read.2.get("full").is_some()));
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "seq", "seq": 7, "full": true}));
+    let view = rig.view();
+    wait_until(rig.visual, "the detail", |visual| view.read_with(visual, |view, _| view.snapshot().detail.is_some_and(|detail| detail.value == "the whole message")));
 }
 
 fn server_reads(server: &State, kind: &str) -> usize {

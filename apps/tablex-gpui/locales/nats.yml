@@ -637,9 +637,9 @@ nats:
     vi: "Subject và queue group không có khoảng trắng"
     zh-CN: "主题和队列组不能包含空格"
   subscribe_queue_placeholder:
-    en: "Queue group (optional)"
-    vi: "Queue group (tuỳ chọn)"
-    zh-CN: "队列组（可选）"
+    en: "Queue group (optional; takes messages from its workers)"
+    vi: "Queue group (tuỳ chọn; lấy tin của các worker)"
+    zh-CN: "队列组（可选；会取走工作进程的消息）"
   subscribe_subject_placeholder:
     en: "Subject: orders.*  or  orders.>"
     vi: "Subject: orders.*  hoặc  orders.>"
@@ -708,3 +708,39 @@ nats:
     en: "Yes"
     vi: "Có"
     zh-CN: "是"
+  more:
+    en: "More"
+    vi: "Thêm"
+    zh-CN: "更多"
+  send_again:
+    en: "Send again"
+    vi: "Gửi lại"
+    zh-CN: "再次发送"
+  next_keys:
+    en: "Next keys"
+    vi: "Khoá tiếp"
+    zh-CN: "下一页键"
+  whole_value_failed:
+    en: "Could not read the whole value: %{error}"
+    vi: "Không đọc được toàn bộ giá trị: %{error}"
+    zh-CN: "无法读取完整值：%{error}"
+  subject_reserved:
+    en: "`%{subject}` is one of the server's own subjects (`$JS.`, `$KV.`, `$O.`, `$SYS.`): streams, buckets and stores are changed with their own actions"
+    vi: "`%{subject}` là subject riêng của server (`$JS.`, `$KV.`, `$O.`, `$SYS.`): stream, bucket và store được thay đổi bằng các thao tác riêng"
+    zh-CN: "`%{subject}` 是服务器自己的主题（`$JS.`、`$KV.`、`$O.`、`$SYS.`）：流、桶和存储请用各自的操作修改"
+  confirm_edit_stream:
+    en: "Save the configuration of %{stream}? Lowering a limit (messages, bytes, age, per-subject) can discard the messages over it, for good."
+    vi: "Lưu cấu hình của %{stream}? Hạ một giới hạn (số tin, dung lượng, tuổi, theo subject) có thể xoá vĩnh viễn các tin vượt giới hạn."
+    zh-CN: "保存 %{stream} 的配置？调低限制（消息数、字节数、保留时间、每主题）可能会永久丢弃超出的消息。"
+  confirm_queue_subscribe:
+    en: "Subscribe to %{subject} in the queue group %{queue}? A queue group hands each message to one member: this tab would take messages from the workers that serve it."
+    vi: "Đăng ký %{subject} trong queue group %{queue}? Queue group chỉ giao mỗi tin cho một thành viên: tab này sẽ lấy tin của các worker đang phục vụ."
+    zh-CN: "在队列组 %{queue} 中订阅 %{subject}？队列组把每条消息只交给一个成员：此标签页会从服务它的工作进程那里取走消息。"
+  queue_refused_read_only:
+    en: "A queue group takes messages from its workers, which is a change: this connection is read-only"
+    vi: "Queue group lấy tin của các worker, đó là một thay đổi: kết nối này chỉ đọc"
+    zh-CN: "队列组会取走工作进程的消息，这属于修改：此连接为只读"
+  request_to:
+    en: "Send a request to %{subject}"
+    vi: "Gửi request tới %{subject}"
+    zh-CN: "向 %{subject} 发送请求"
