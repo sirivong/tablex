@@ -436,14 +436,16 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
 }
 
 /// Whether the userinfo of `uri` holds a password.
-fn has_password(kind: ConnectionKind, uri: &str) -> bool {
-    // A list of hosts with ports is no URL to the `url` crate: the authority is cut as text.
-    if matches!(kind, ConnectionKind::Mongodb | ConnectionKind::Cassandra | ConnectionKind::Kafka) {
-        let rest = uri.split_once("://").map_or("", |(_, rest)| rest);
-        let authority = rest.split(['/', '?']).next().unwrap_or_default();
-        return authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'));
+fn has_password(uri: &str) -> bool {
+    match url::Url::parse(uri) {
+        Ok(url) => url.password().is_some(),
+        // A list of hosts with ports is no URL to the `url` crate: the authority is cut as text.
+        Err(_) => {
+            let rest = uri.split_once("://").map_or("", |(_, rest)| rest);
+            let authority = rest.split(['/', '?']).next().unwrap_or_default();
+            authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
+        }
     }
-    url::Url::parse(uri).is_ok_and(|url| url.password().is_some())
 }
 
 fn from_uri(kind: ConnectionKind, uri: &str) -> Result<String, String> {
@@ -464,7 +466,7 @@ fn from_uri(kind: ConnectionKind, uri: &str) -> Result<String, String> {
         return Err("`uri` has a fragment (#), which is not accepted".into());
     }
     records::validate_uri(kind, &uri)?;
-    if has_password(kind, &uri) {
+    if has_password(&uri) {
         return Err("the `uri` has a password in it; leave it out of the `uri` and give it as `password`".into());
     }
     if let Some((_, query)) = uri.split_once('?') {
@@ -686,6 +688,7 @@ mod tests {
             (ConnectionKind::Mongodb, "mongodb://app:hunter2-secret@db.local,db2.local/shop"),
             (ConnectionKind::Kafka, "kafka://app:hunter2-secret@b1.local:9092,b2.local:9092?sasl=plain"),
             (ConnectionKind::Cassandra, "cassandra://app:hunter2-secret@c1.local:9042,c2.local:9042/shop"),
+            (ConnectionKind::Mongodb, "mongodb://app:hunter2-secret@m1.local:27017,m2.local:27017/shop"),
         ] {
             let mut input = new(kind);
             input.uri = Some(uri.into());
