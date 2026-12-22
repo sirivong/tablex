@@ -4,6 +4,14 @@ editor:
     en: Redis Console
     vi: Bảng điều khiển Redis
     zh-CN: Redis 控制台
+  kafka_console:
+    en: Kafka Console
+    vi: Bảng điều khiển Kafka
+    zh-CN: Kafka 控制台
+  language_kafka:
+    en: Kafka
+    vi: Kafka
+    zh-CN: Kafka
   sql_editor:
     en: SQL Editor
     vi: Trình soạn thảo SQL

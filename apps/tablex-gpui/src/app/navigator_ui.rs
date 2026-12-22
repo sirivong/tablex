@@ -296,6 +296,16 @@ pub(super) fn connection_brand_asset(
     }
 }
 
+/// The icon of a row of a Kafka cluster: the topics hold messages, the consumer groups are people reading them, the brokers are servers.
+fn kafka_object_glyph(schema: &str) -> AnyElement {
+    let (path, color) = match schema {
+        crate::sql_table::KAFKA_GROUPS => (crate::assets::KAFKA_GROUP_ICON, theme::icon_schema()),
+        crate::sql_table::KAFKA_BROKERS => (crate::assets::KAFKA_BROKER_ICON, theme::icon_bucket()),
+        _ => (crate::assets::KAFKA_TOPIC_ICON, theme::icon_table()),
+    };
+    Icon::empty().path(path).size(px(theme::SIDEBAR_ICON_SIZE)).text_color(color).into_any_element()
+}
+
 /// (glyph element, icon color): per-kind row icon mapping.
 /// Database yellow, schema sky, tables/collections green, views purple,
 /// GridFS buckets cyan; groups stay amber folders.
@@ -2234,6 +2244,12 @@ impl AppRoot {
                                     navigator_status::over_sidebar(row_hover),
                                     index,
                                 )
+                            }
+                            // A Kafka topic, consumer group and broker are tables to the tree, and wear what they are.
+                            NavigatorNodeId::Object { connection, schema, .. }
+                                if this.navigator.connection(connection).is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Kafka) =>
+                            {
+                                kafka_object_glyph(schema)
                             }
                             _ => row_glyph(&row, provider_kind, provider_icon, object_kind),
                         };

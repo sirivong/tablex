@@ -554,6 +554,9 @@ impl AppRoot {
         let mongo_page = tab.query_mode.is_mongo();
         let is_redis_key = tab.query_mode.is_redis_key();
         let is_redis = tab.query_mode.is_redis();
+        // The messages of a Kafka topic are appended and read, never changed: its results have no row or Apply controls, like the
+        // results of a Redis command.
+        let append_only = self.tab_connection_kind(tab_id) == Some(crate::connections::ConnectionKind::Kafka);
         let (pagination, pending, can_undo, can_redo, commit_status, auto_refresh, last_query_ms) =
             self.workspace
                 .runtime(tab_id)
@@ -788,8 +791,8 @@ impl AppRoot {
             .runtime(tab_id)
             .map(|runtime| runtime.pending_edits.len() + runtime.pending_sql_rows.len())
             .unwrap_or_default();
-        let commit_group = if is_redis {
-            // Redis edits are applied at once: nothing to commit.
+        let commit_group = if is_redis || append_only {
+            // Redis edits are applied at once: nothing to commit. A Kafka message is never changed.
             div().debug_selector(|| "result-group-commit".into()).into_any_element()
         } else if is_mongo {
             let commit = ui::primary_action_button("mongo-commit", tab_id, t!("grid.commit"))
@@ -897,7 +900,7 @@ impl AppRoot {
                 .child(edit)
                 .child(delete)
                 .into_any_element()
-        } else if is_redis {
+        } else if is_redis || append_only {
             div().debug_selector(|| "result-group-row".into()).into_any_element()
         } else if is_mongo {
             let root_add = cx.entity().downgrade();

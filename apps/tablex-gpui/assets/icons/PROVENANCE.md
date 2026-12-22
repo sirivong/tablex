@@ -194,3 +194,9 @@ Linux under client-side decorations; without them the buttons render blank.
 
 `map.svg` (the rail button of the Map presentation of a result) is copied verbatim from the `gpui-kit-assets 0.11.0`
 Lucide set ([ISC](https://github.com/lucide/lucide/blob/main/LICENSE)).
+
+## Kafka navigator rows
+
+`messages-square.svg` (a topic), `users.svg` (a consumer group) and `server.svg` (a broker) are not files of this folder: they are the
+Lucide icons `MessagesSquare`, `Users` and `Server` of the `gpui-kit-assets` Lucide set ([ISC](https://github.com/lucide/lucide/blob/main/LICENSE)),
+embedded through `icon_assets!` in `src/assets.rs`.

@@ -318,11 +318,31 @@ pub(super) fn tab_label_parts(tab: &Tab, compact: bool) -> (std::borrow::Cow<'_,
     (title, Some(suffix))
 }
 
-/// Label shown for a tab (name plus suffix); also what Copy Name copies.
+/// Label shown for a tab (name plus suffix) as the tests read it; the app draws [`AppRoot::tab_label_of`], which knows the connection.
+#[cfg(test)]
 pub(super) fn tab_label(tab: &Tab, compact: bool) -> String {
     match tab_label_parts(tab, compact) {
         (name, Some(suffix)) => format!("{name}{suffix}"),
         (name, None) => name.to_string(),
+    }
+}
+
+impl AppRoot {
+    /// [`tab_label_parts`] as the tab of its connection is titled: the table tab of a Kafka topic, group or broker is named by it
+    /// alone (the cluster is the only database, and `topics`, `groups` and `brokers` are what the tree shows, not part of its name).
+    pub(super) fn tab_label_parts_of<'a>(&self, tab: &'a Tab, compact: bool) -> (std::borrow::Cow<'a, str>, Option<String>) {
+        let (name, suffix) = tab_label_parts(tab, compact);
+        let kafka = suffix.is_some()
+            && self.saved_connections.iter().any(|saved| saved.matches_id(&tab.connection_id) && saved.kind == crate::connections::ConnectionKind::Kafka);
+        (name, suffix.filter(|_| !kafka))
+    }
+
+    /// [`tab_label`] with [`Self::tab_label_parts_of`].
+    pub(super) fn tab_label_of(&self, tab: &Tab, compact: bool) -> String {
+        match self.tab_label_parts_of(tab, compact) {
+            (name, Some(suffix)) => format!("{name}{suffix}"),
+            (name, None) => name.into_owned(),
+        }
     }
 }
 
@@ -1112,7 +1132,7 @@ impl AppRoot {
             }
             TabCommand::CopyName => {
                 if let Some(tab) = self.workspace.tab(tab_id) {
-                    let label = tab_label(tab, self.shell.tab_bar.compact_titles);
+                    let label = self.tab_label_of(tab, self.shell.tab_bar.compact_titles);
                     cx.write_to_clipboard(ClipboardItem::new_string(label));
                     window.push_notification(t!("tab_bar.copied"), cx);
                 }
@@ -1229,7 +1249,7 @@ impl AppRoot {
         let cache = &self.shell.tab_bar.text_widths;
         let mut missing: Vec<String> = Vec::new();
         for tab in self.workspace.tabs() {
-            let (name, suffix) = tab_label_parts(tab, compact);
+            let (name, suffix) = self.tab_label_parts_of(tab, compact);
             if !cache.contains_key(&*name) {
                 missing.push(name.into_owned());
             }
@@ -1928,8 +1948,8 @@ impl AppRoot {
     ) -> AnyElement {
         let tab_id = tab.id;
         let pinned = tab.is_pinned;
-        let (name, suffix) = tab_label_parts(tab, compact);
-        let label = tab_label(tab, compact);
+        let (name, suffix) = self.tab_label_parts_of(tab, compact);
+        let label = self.tab_label_of(tab, compact);
         let icon = self.tab_icon(tab);
         // A dot on the Driver Manager tab while driver or tool updates are waiting.
         let driver_updates =
@@ -2216,7 +2236,7 @@ impl AppRoot {
             .filter(|tab| {
                 query.is_empty()
                     || tab.title.to_lowercase().contains(&query)
-                    || tab_label(tab, compact).to_lowercase().contains(&query)
+                    || self.tab_label_of(tab, compact).to_lowercase().contains(&query)
                     || tab.database.to_lowercase().contains(&query)
                     || self
                         .connection_name(&tab.connection_id)
@@ -2440,7 +2460,7 @@ impl AppRoot {
         let active = self.workspace.active_tab().map(|active| active.id) == Some(tab_id);
         let highlighted = self.shell.tab_bar.picker.selected == index;
         let pinned = tab.is_pinned;
-        let label = tab_label(tab, self.shell.tab_bar.compact_titles);
+        let label = self.tab_label_of(tab, self.shell.tab_bar.compact_titles);
         let menu_root = cx.entity().downgrade();
         div()
             .id(("open-tab-row", tab_id))

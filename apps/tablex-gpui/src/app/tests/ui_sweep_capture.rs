@@ -6044,9 +6044,9 @@ fn sweep_v024_kafka_dialog(c: &mut SweepCapture, form: bool) -> Result<(), Strin
 /// A Kafka cluster in the sidebar: the cluster is the one database, its schemas are the topics, the consumer groups and the brokers.
 fn sweep_v024_kafka_sidebar(c: &mut SweepCapture) -> Result<(), String> {
     use crate::connections::ConnectionKind;
-    use crate::navigator::{database_child, object_child, object_group_id, schema_child, KindOfObject, LoadedChild, NavigatorState};
+    use crate::navigator::{database_child, object_child, schema_child, KindOfObject, LoadedChild, NavigatorState};
     c.settle();
-    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "MkU3OEVBNTcwNTJENDM2Qg");
+    let (connection, database) = (uuid::Uuid::new_v4().to_string(), "cluster");
     c.with_app(|this, _, cx| {
         let id = uuid::Uuid::parse_str(&connection).expect("a uuid");
         this.saved_connections.insert(
@@ -6068,9 +6068,11 @@ fn sweep_v024_kafka_sidebar(c: &mut SweepCapture) -> Result<(), String> {
         load(&mut this.navigator, &database_id, ["topics", "groups", "brokers"].iter().map(|schema| schema_child(&connection, database, schema)).collect());
         for (schema, names) in [("topics", vec!["orders", "payments", "shipments"]), ("groups", vec!["billing", "search-indexer"])] {
             let schema_id = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: schema.into() };
-            this.navigator.toggle_expansion(&schema_id);
+            // The schema has one group, which has no row: opening the schema loads its objects.
+            let request = this.navigator.toggle_expansion(&schema_id).request.expect("the objects load with the schema");
             let objects = names.iter().map(|name| object_child(&connection, database, schema, name, KindOfObject::Table)).collect::<Vec<_>>();
-            load(&mut this.navigator, &object_group_id(&connection, database, schema, ObjectGroup::Tables), objects);
+            let generation = this.navigator.generation();
+            this.navigator.apply_load(&request, generation, Ok(objects));
         }
         let orders = NavigatorNodeId::Object { connection: connection.clone(), database: database.into(), schema: "topics".into(), object: "orders".into() };
         this.navigator.select_visible(&orders, false, false);
@@ -6132,7 +6134,7 @@ fn sweep_v024_kafka_messages(c: &mut SweepCapture) -> Result<(), String> {
     c.with_app(|this, _, cx| {
         let tab = this.active_id();
         if let Some(target) = this.workspace.tab_mut(tab) {
-            target.database = "MkU3OEVBNTcwNTJENDM2Qg".into();
+            target.database = "cluster".into();
             target.schema = Some("topics".into());
             target.collection = "orders".into();
             target.title = "orders".into();
@@ -6159,7 +6161,7 @@ fn sweep_v024_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
     c.with_app(|this, _, cx| {
         let tab = this.active_id();
         if let Some(target) = this.workspace.tab_mut(tab) {
-            target.database = "MkU3OEVBNTcwNTJENDM2Qg".into();
+            target.database = "cluster".into();
             target.sql = text.into();
         }
         this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(sweep_v024_kafka_batch())]))));

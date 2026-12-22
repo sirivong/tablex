@@ -19,6 +19,8 @@ pub(super) enum EditorLanguage {
     MongoScript,
     Redis,
     Aggregation,
+    /// The command language of a Kafka connection (`CONSUME`, `SHOW TOPICS`, ...).
+    Kafka,
 }
 
 impl EditorLanguage {
@@ -35,12 +37,13 @@ impl EditorLanguage {
         }
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Sql => t!("editor.language_sql"),
             Self::MongoScript => t!("editor.language_mongo_script"),
             Self::Redis => t!("editor.language_redis"),
             Self::Aggregation => t!("editor.language_aggregation"),
+            Self::Kafka => t!("editor.language_kafka"),
         }
         .to_string()
     }

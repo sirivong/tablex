@@ -94,7 +94,7 @@ impl AppRoot {
         let Some(tab) = self.workspace.active_tab() else {
             return SharedString::new_static(app);
         };
-        let label = super::tab_bar::tab_label(tab, false);
+        let label = self.tab_label_of(tab, false);
         match self.connection_name(&tab.connection_id) {
             Some(connection) if !label.contains(connection) => {
                 format!("{app} - {label} · {connection}").into()

@@ -544,6 +544,10 @@ impl AppRoot {
         let Some(tab) = self.workspace.tab(tab_id).cloned() else {
             return;
         };
+        // A Kafka message is never deleted from here: the keyboard gets the same answer as the buttons that are not there.
+        if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Kafka) && self.refuse_read_only_edit(tab_id, cx) {
+            return;
+        }
         let Some(row) = self
             .view(tab_id)
             .grid_ui
@@ -675,6 +679,9 @@ impl AppRoot {
         let Some(tab) = self.workspace.tab(tab_id).cloned() else {
             return;
         };
+        if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Kafka) && self.refuse_read_only_edit(tab_id, cx) {
+            return;
+        }
         if tab.query_mode.is_mongo_find() {
             self.open_mongo_insert_row_editor(tab, window, cx);
             return;

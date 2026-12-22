@@ -4,6 +4,11 @@ use gpui::{AssetSource, Result, SharedString};
 
 pub struct Assets;
 
+/// The icons of a Kafka cluster's topics, consumer groups and brokers (Lucide `messages-square`, `users`, `server`).
+pub(crate) const KAFKA_TOPIC_ICON: &str = "icons/messages-square.svg";
+pub(crate) const KAFKA_GROUP_ICON: &str = "icons/users.svg";
+pub(crate) const KAFKA_BROKER_ICON: &str = "icons/server.svg";
+
 // The icons of the shared Lucide catalog (`ui::Lucide`) that the app has no file for: `icon_assets!` embeds just
 // these SVGs. An icon the app already carries under the same path (`icons/copy.svg`) is not listed here; the
 // `every_lucide_icon_the_app_uses_loads` test fails for a `Lucide::Name` that is in neither.
@@ -19,15 +24,18 @@ gpui_kit_assets::icon_assets!(
         Group,
         Image,
         Layers,
+        MessagesSquare,
         Palette,
         Power,
         PowerOff,
+        Server,
         ShieldCheck,
         Sparkles,
         Spline,
         StickyNote,
         Timer,
         Ungroup,
+        Users,
     ]
 );
 
@@ -482,6 +490,10 @@ mod tests {
         assert!(super::asset("icons/scylladb.svg").is_some());
         assert!(super::asset("icons/elasticsearch.svg").is_some());
         assert!(super::asset("icons/kafka.svg").is_some());
+        // The icons of a Kafka cluster's topics, consumer groups and brokers come from the Lucide set.
+        for icon in [super::KAFKA_TOPIC_ICON, super::KAFKA_GROUP_ICON, super::KAFKA_BROKER_ICON] {
+            assert!(gpui::AssetSource::load(&super::Assets, icon).unwrap().is_some(), "{icon}");
+        }
         assert!(super::asset("icons/opensearch.svg").is_some());
         assert!(super::asset("icons/cockroachlabs.svg").is_some());
         assert!(super::asset("icons/cloud-spanner.svg").is_some());

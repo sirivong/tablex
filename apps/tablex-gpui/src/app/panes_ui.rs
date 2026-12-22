@@ -380,7 +380,7 @@ impl AppRoot {
         let mut script_toolbar = (is_mongo_script && editor.is_some())
             .then(|| self.render_mongo_script_toolbar(tab_id, window, cx));
         let mut header = (editor.is_some() && !is_mongo_script).then(|| self.render_sql_editor_header(tab_id, is_redis_console, cx));
-        let status_language = editor_status::EditorLanguage::of(self.workspace.tab(tab_id).and_then(|tab| tab.query_mode.as_ref()));
+        let status_language = self.editor_language_of(tab_id);
         // Outside Insert mode a Vim editor refuses text that does not come as key presses (IME, dead keys).
         let read_only = self.vim_readonly(tab_id);
         if let Some(editor) = &editor {
@@ -789,6 +789,26 @@ impl AppRoot {
     /// The header of a SQL editor / Redis console: title, commit mode, Run and the secondary
     /// buttons. It never draws outside its panel: the title gives way first (it is cut), then the
     /// secondary buttons move into a "..." menu.
+    /// The language of the editor of a tab: the Kafka tab takes the commands of its own, not SQL.
+    pub(super) fn editor_language_of(&self, tab_id: u64) -> editor_status::EditorLanguage {
+        if self.tab_connection_kind(tab_id) == Some(crate::connections::ConnectionKind::Kafka) {
+            editor_status::EditorLanguage::Kafka
+        } else {
+            editor_status::EditorLanguage::of(self.workspace.tab(tab_id).and_then(|tab| tab.query_mode.as_ref()))
+        }
+    }
+
+    /// What the header of the editor of a tab calls it: a console for Redis and for Kafka (the commands of their languages), else the SQL Editor.
+    pub(super) fn editor_title_of(&self, tab_id: u64, redis: bool) -> std::borrow::Cow<'static, str> {
+        if redis {
+            t!("editor.redis_console")
+        } else if self.tab_connection_kind(tab_id) == Some(crate::connections::ConnectionKind::Kafka) {
+            t!("editor.kafka_console")
+        } else {
+            t!("editor.sql_editor")
+        }
+    }
+
     pub(super) fn render_sql_editor_header(&mut self, tab_id: u64, redis: bool, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         HEADER_RENDERS.with(|renders| renders.set(renders.get() + 1));
@@ -808,7 +828,7 @@ impl AppRoot {
             (fit.status, fit.hint) = (0.0, 0.0);
             fit.collapsed
         };
-        let title = if redis { t!("editor.redis_console") } else { t!("editor.sql_editor") };
+        let title = self.editor_title_of(tab_id, redis);
         div()
             .debug_selector(|| "editor-header".into())
             .relative()

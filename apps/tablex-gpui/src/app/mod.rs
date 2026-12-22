@@ -1117,6 +1117,7 @@ mod tests {
     include!("tests/searchable_select.rs");
     include!("tests/vim.rs");
     include!("tests/editor_status.rs");
+    include!("tests/kafka_ui.rs");
     include!("tests/mongo_shell.rs");
     include!("tests/connections.rs");
     include!("tests/connection_state.rs");
