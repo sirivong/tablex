@@ -211,3 +211,33 @@ fn a_conversation_stored_by_a_released_version_still_opens() {
     let conversation: Conversation = serde_json::from_str(old).unwrap();
     assert_eq!(serde_json::to_string(&conversation).unwrap(), old);
 }
+
+/// A reopened conversation sends a placeholder where an image was, so the thinking that followed
+/// it no longer matches what stands before it. The API refuses it, the thinking is left out, and
+/// the conversation goes on.
+#[test]
+fn thinking_after_an_image_is_given_up_once_when_the_reopened_conversation_is_refused() {
+    use crate::tests::hardening::{thinking_turn, types_in, BINDING_400};
+
+    let mut first = Harness::new(vec![thinking_turn().into(), text_reply("A cat.").into()]);
+    run(&mut first, "what is it?", vec![image()]);
+    let stored = serde_json::to_string(&first.conversation).unwrap();
+
+    let mut reopened = Harness::new(vec![
+        Reply::error(400, "invalid_request_error", BINDING_400).into(),
+        text_reply("Still here.").into(),
+    ]);
+    reopened.conversation = serde_json::from_str(&stored).unwrap();
+    run(&mut reopened, "and now?", Vec::new());
+    assert_eq!(reopened.transport.request_count(), 2);
+    // First as stored: the thinking is there, the image is its placeholder.
+    let first_try = reopened.transport.request(0);
+    assert_eq!(types_in(&first_try, 0), ["text", "text"]);
+    assert_eq!(types_in(&first_try, 1), ["thinking", "redacted_thinking", "tool_use"]);
+    assert_eq!(types_in(&reopened.transport.request(1), 1), ["tool_use"]);
+    assert_eq!(reopened.conversation.form().drop_thinking_before, 4);
+    assert!(matches!(
+        reopened.conversation.messages().last(),
+        Some(Message::Assistant { .. })
+    ));
+}
