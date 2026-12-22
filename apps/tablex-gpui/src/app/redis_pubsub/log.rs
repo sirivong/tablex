@@ -4,6 +4,9 @@
 //! lost. Pause freezes what the table shows (new messages are kept and counted); Resume shows them. A text filter keeps the `seq` of
 //! each message that matches, updated as messages arrive, so a repaint never scans the log.
 
+//!
+//! The NATS subscription tab keeps its messages in one too (with its own caps): see [`LogMessage`].
+
 use std::collections::VecDeque;
 
 use super::super::redis_session::PubMessage;
@@ -11,22 +14,48 @@ use super::super::redis_session::PubMessage;
 /// The most messages kept.
 pub(super) const MAX_MESSAGES: usize = 10_000;
 /// About how many bytes of messages are kept.
-pub(super) const MAX_BYTES: usize = 32 << 20;
+pub(in crate::app) const MAX_BYTES: usize = 32 << 20;
 /// What a message costs besides its text.
 const OVERHEAD: usize = 160;
 
-fn cost(message: &PubMessage) -> usize {
-    OVERHEAD + message.payload.len() + message.preview.len() + message.channel.len() + message.pattern.as_ref().map_or(0, String::len)
+/// What the log needs of a message.
+pub(in crate::app) trait LogMessage {
+    /// Its number: larger for a later message.
+    fn seq(&self) -> i64;
+    /// About how many bytes of text it holds.
+    fn size(&self) -> usize;
+    /// Whether one of its texts holds `needle_lower` (see [`contains_ci`]).
+    fn matches(&self, needle_lower: &[u8]) -> bool;
+}
+
+impl LogMessage for PubMessage {
+    fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    fn size(&self) -> usize {
+        self.payload.len() + self.preview.len() + self.channel.len() + self.pattern.as_ref().map_or(0, String::len)
+    }
+
+    fn matches(&self, needle_lower: &[u8]) -> bool {
+        contains_ci(self.channel.as_bytes(), needle_lower)
+            || self.pattern.as_ref().is_some_and(|pattern| contains_ci(pattern.as_bytes(), needle_lower))
+            || contains_ci(&self.payload, needle_lower)
+    }
+}
+
+fn cost(message: &impl LogMessage) -> usize {
+    OVERHEAD + message.size()
 }
 
 /// `text` contains `needle_lower` (already lowercase), ignoring the case of ASCII letters.
-fn contains_ci(text: &[u8], needle_lower: &[u8]) -> bool {
+pub(in crate::app) fn contains_ci(text: &[u8], needle_lower: &[u8]) -> bool {
     needle_lower.is_empty() || text.windows(needle_lower.len()).any(|window| window.eq_ignore_ascii_case(needle_lower))
 }
 
-pub(super) struct MessageLog {
+pub(in crate::app) struct MessageLog<M = PubMessage> {
     /// Oldest first; `seq` increases along it.
-    messages: VecDeque<PubMessage>,
+    messages: VecDeque<M>,
     bytes: usize,
     max_messages: usize,
     max_bytes: usize,
@@ -45,39 +74,37 @@ pub(super) struct MessageLog {
     matches: VecDeque<i64>,
 }
 
-impl Default for MessageLog {
+impl Default for MessageLog<PubMessage> {
     fn default() -> Self {
         Self::with_limits(MAX_MESSAGES, MAX_BYTES)
     }
 }
 
-impl MessageLog {
-    pub(super) fn with_limits(max_messages: usize, max_bytes: usize) -> Self {
+impl<M: LogMessage> MessageLog<M> {
+    pub(in crate::app) fn with_limits(max_messages: usize, max_bytes: usize) -> Self {
         Self { messages: VecDeque::new(), bytes: 0, max_messages, max_bytes, dropped_here: 0, dropped_driver: 0, dropped_before_clear: 0, last_seq: 0, paused_at: None, filter: String::new(), matches: VecDeque::new() }
     }
 
-    fn matches_filter(&self, message: &PubMessage) -> bool {
-        contains_ci(message.channel.as_bytes(), self.filter.as_bytes())
-            || message.pattern.as_ref().is_some_and(|pattern| contains_ci(pattern.as_bytes(), self.filter.as_bytes()))
-            || contains_ci(&message.payload, self.filter.as_bytes())
+    fn matches_filter(&self, message: &M) -> bool {
+        message.matches(self.filter.as_bytes())
     }
 
     /// Adds the messages of one poll, and notes the driver's total of dropped ones.
-    pub(super) fn push_all(&mut self, messages: Vec<PubMessage>, driver_dropped: i64) {
+    pub(in crate::app) fn push_all(&mut self, messages: Vec<M>, driver_dropped: i64) {
         self.dropped_driver = self.dropped_driver.max(driver_dropped);
         for message in messages {
             if !self.filter.is_empty() && self.matches_filter(&message) {
-                self.matches.push_back(message.seq);
+                self.matches.push_back(message.seq());
             }
             self.bytes += cost(&message);
-            self.last_seq = self.last_seq.max(message.seq);
+            self.last_seq = self.last_seq.max(message.seq());
             self.messages.push_back(message);
             // The newest message always stays, however large.
             while self.messages.len() > 1 && (self.messages.len() > self.max_messages || self.bytes > self.max_bytes) {
                 if let Some(oldest) = self.messages.pop_front() {
                     self.bytes -= cost(&oldest);
                     self.dropped_here += 1;
-                    if self.matches.front() == Some(&oldest.seq) {
+                    if self.matches.front() == Some(&oldest.seq()) {
                         self.matches.pop_front();
                     }
                 }
@@ -86,16 +113,16 @@ impl MessageLog {
     }
 
     /// Messages held, shown or not.
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::app) fn len(&self) -> usize {
         self.messages.len()
     }
 
     /// Messages lost to the caps (here and in the driver) since the list was cleared.
-    pub(super) fn dropped(&self) -> u64 {
+    pub(in crate::app) fn dropped(&self) -> u64 {
         self.dropped_here + u64::try_from((self.dropped_driver - self.dropped_before_clear).max(0)).unwrap_or(0)
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(in crate::app) fn clear(&mut self) {
         self.messages.clear();
         self.matches.clear();
         self.bytes = 0;
@@ -106,46 +133,46 @@ impl MessageLog {
         }
     }
 
-    pub(super) fn is_paused(&self) -> bool {
+    pub(in crate::app) fn is_paused(&self) -> bool {
         self.paused_at.is_some()
     }
 
     /// Freezes what the rows show: messages that arrive from now on are held back.
-    pub(super) fn pause(&mut self) {
+    pub(in crate::app) fn pause(&mut self) {
         self.paused_at = Some(self.last_seq + 1);
     }
 
-    pub(super) fn resume(&mut self) {
+    pub(in crate::app) fn resume(&mut self) {
         self.paused_at = None;
     }
 
     /// Messages held back by Pause.
-    pub(super) fn held_back(&self) -> usize {
-        self.paused_at.map_or(0, |at| self.messages.len() - self.messages.partition_point(|message| message.seq < at))
+    pub(in crate::app) fn held_back(&self) -> usize {
+        self.paused_at.map_or(0, |at| self.messages.len() - self.messages.partition_point(|message| message.seq() < at))
     }
 
     /// Changes the filter (what the rows show, not what is held).
-    pub(super) fn set_filter(&mut self, text: &str) {
+    pub(in crate::app) fn set_filter(&mut self, text: &str) {
         let text = text.trim().to_lowercase();
         if text == self.filter {
             return;
         }
         self.filter = text;
-        self.matches = if self.filter.is_empty() { VecDeque::new() } else { self.messages.iter().filter(|message| self.matches_filter(message)).map(|message| message.seq).collect() };
+        self.matches = if self.filter.is_empty() { VecDeque::new() } else { self.messages.iter().filter(|message| self.matches_filter(message)).map(|message| message.seq()).collect() };
     }
 
     /// How many rows the table shows.
-    pub(super) fn rows(&self) -> usize {
+    pub(in crate::app) fn rows(&self) -> usize {
         match (self.filter.is_empty(), self.paused_at) {
             (true, None) => self.messages.len(),
-            (true, Some(at)) => self.messages.partition_point(|message| message.seq < at),
+            (true, Some(at)) => self.messages.partition_point(|message| message.seq() < at),
             (false, None) => self.matches.len(),
             (false, Some(at)) => self.matches.partition_point(|seq| *seq < at),
         }
     }
 
     /// The message of row `row`, oldest first.
-    pub(super) fn row(&self, row: usize) -> Option<&PubMessage> {
+    pub(in crate::app) fn row(&self, row: usize) -> Option<&M> {
         if self.filter.is_empty() {
             self.messages.get(row)
         } else {
@@ -154,8 +181,8 @@ impl MessageLog {
     }
 
     /// The message with this `seq`, while it is still held.
-    pub(super) fn by_seq(&self, seq: i64) -> Option<&PubMessage> {
-        let at = self.messages.binary_search_by_key(&seq, |message| message.seq).ok()?;
+    pub(in crate::app) fn by_seq(&self, seq: i64) -> Option<&M> {
+        let at = self.messages.binary_search_by_key(&seq, LogMessage::seq).ok()?;
         self.messages.get(at)
     }
 }

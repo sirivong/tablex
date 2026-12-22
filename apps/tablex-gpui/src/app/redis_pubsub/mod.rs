@@ -14,6 +14,8 @@
 mod log;
 mod view;
 
+pub(in crate::app) use log::{contains_ci, LogMessage, MessageLog, MAX_BYTES};
+
 use std::collections::HashMap;
 
 use gpui::{Context, Entity, Window};
