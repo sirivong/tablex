@@ -587,31 +587,38 @@ impl NatsView {
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.mutate(kind, object.as_deref(), payload))).await });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
+            let changed = this.update(cx, |this, cx| {
                 if released != this.released {
-                    return;
+                    return None;
                 }
+                cx.notify();
                 match result {
                     Ok(_) => {
                         this.notice = Some((done, false));
-                        let root = this.root.clone();
-                        let connection = this.connection.clone();
-                        // A stream, bucket or store that came or went changes the tree.
-                        if matches!(kind, "stream_create" | "stream_delete" | "kv_create_bucket" | "kv_delete_bucket" | "object_create_store" | "object_delete_store") {
-                            let _ = root.update(cx, |root, cx| root.nats_reload_tree(&connection, cx));
-                        }
-                        if matches!(kind, "stream_delete" | "kv_delete_bucket" | "object_delete_store") {
-                            let tab_id = this.tab_id;
-                            let _ = root.update(cx, |root, cx| root.close_tab_unremembered(tab_id, cx));
-                            return;
-                        }
                         this.config = None;
-                        this.reload(cx);
+                        Some((this.root.clone(), this.connection.clone(), this.tab_id))
                     }
                     Err(error) => {
                         this.notice = Some((error.to_string(), true));
-                        cx.notify();
+                        None
                     }
+                }
+            });
+            let Ok(Some((root, connection, tab_id))) = changed else { return };
+            // What the app does about it runs after the view's update: reading the tree again can find the connection's session
+            // stale and release it, which updates this view.
+            // A stream, bucket or store that came or went changes the tree.
+            if matches!(kind, "stream_create" | "stream_delete" | "kv_create_bucket" | "kv_delete_bucket" | "object_create_store" | "object_delete_store") {
+                let _ = root.update(cx, |root, cx| root.nats_reload_tree(&connection, cx));
+            }
+            if matches!(kind, "stream_delete" | "kv_delete_bucket" | "object_delete_store") {
+                let _ = root.update(cx, |root, cx| root.close_tab_unremembered(tab_id, cx));
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                // Released meanwhile: the reopen reads.
+                if released == this.released {
+                    this.reload(cx);
                 }
             });
         })

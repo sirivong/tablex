@@ -930,3 +930,30 @@ fn a_binary_value_says_it_is_base64_and_is_not_offered_for_editing_even_read_who
     settle(rig.visual);
     assert!(rig.visual.debug_bounds("nats-save-value").is_none());
 }
+
+#[gpui::test]
+fn deleting_a_stream_over_a_session_left_stale_by_a_wake_reloads_the_tree_after_the_tab_is_done(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.server.lock().unwrap().columns.insert("nats.stream_info".into(), vec![("section", 's'), ("name", 's'), ("value", 's')]);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-pane-nats.stream_info");
+    rig.wait_rows(0);
+    // Outside the fixture: the connection has a session of its own (any driver's does here), and the machine slept.
+    let db = SqliteDb::new("CREATE TABLE t (a int);");
+    let dylib = built_driver("dbengine-sqlite", "");
+    let handle = engine_driver_host::DriverLoader.load_verified(&dylib, &driver_sha256(&dylib)).expect("the driver loads");
+    let session = handle.connect(&serde_json::json!({ "uri": db.uri() }).to_string()).expect("the driver connects");
+    rig.app.update(rig.visual, |this, cx| {
+        this.scenario_ui.service = None;
+        this.driver_runtime.sessions.insert(NC.into(), std::sync::Arc::new(engine_driver_host::SharedDriverSession::new(session)));
+        this.on_system_wake(cx);
+        assert!(this.sessions.is_stale(NC));
+    });
+    rig.more("nats-delete-stream");
+    rig.click("redis-form-ok");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the delete", |_| !server.lock().unwrap().changes.is_empty());
+    let app = rig.app.clone();
+    wait_until(rig.visual, "the tab to close", |visual| app.read_with(visual, |this, _| !this.workspace.tabs().iter().any(|tab| tab.kind == TabKind::Nats)));
+}
