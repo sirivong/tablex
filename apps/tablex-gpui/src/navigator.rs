@@ -1281,7 +1281,8 @@ impl NavigatorState {
                 request: None,
             };
         }
-        let failed = matches!(self.load_states.get(id), Some(NodeLoadState::Failed(_)));
+        let failed = matches!(self.load_states.get(id), Some(NodeLoadState::Failed(_)))
+            || self.flat_group_of(id).is_some_and(|group| matches!(self.load_states.get(&group), Some(NodeLoadState::Failed(_))));
         if failed {
             self.reset_node(id);
         }
@@ -1305,9 +1306,11 @@ impl NavigatorState {
 
         if matches!(id, NavigatorNodeId::Schema { .. }) {
             self.open_schema(id);
+            // A schema with one group shows that group's objects itself: the group opens with it.
+            let request = self.open_flat_group(id);
             self.rebuild_visible();
             return ExpansionOutcome {
-                request: None,
+                request,
             };
         }
         if matches!(id, NavigatorNodeId::Object { .. }) {
@@ -1341,6 +1344,34 @@ impl NavigatorState {
         ExpansionOutcome {
             request,
         }
+    }
+
+    /// The kind of database a node's connection is.
+    fn kind_of_connection(&self, connection: &str) -> Option<ConnectionKind> {
+        self.connection(connection).map(|saved| saved.kind)
+    }
+
+    /// The only group of the schema `id`, when its kind has no other: a row of its own would say nothing (a Kafka cluster's topics,
+    /// groups and brokers are three schemas whose objects are all there is), so the tree shows the group's objects under the schema.
+    pub(super) fn flat_group_of(&self, id: &NavigatorNodeId) -> Option<NavigatorNodeId> {
+        let NavigatorNodeId::Schema { connection, database, schema } = id else { return None };
+        let kind = self.kind_of_connection(connection);
+        let [group] = ObjectGroup::for_kind(kind) else { return None };
+        let group_id = object_group_id(connection, database, schema, *group);
+        self.children.get(id)?.as_ref()?.contains(&group_id).then_some(group_id)
+    }
+
+    /// Opens the group of a schema that has only one, and returns what loads its objects.
+    fn open_flat_group(&mut self, id: &NavigatorNodeId) -> Option<LoadRequest> {
+        let group = self.flat_group_of(id)?;
+        self.expanded.insert(group.clone());
+        if matches!(self.load_states.get(&group), Some(NodeLoadState::Loading | NodeLoadState::Loaded)) {
+            return None;
+        }
+        self.load_states.insert(group.clone(), NodeLoadState::Loading);
+        self.generation += 1;
+        self.load_generations.insert(group.clone(), self.generation);
+        self.provider_load_request(&group, None).or_else(|| group.load_request())
     }
 
     /// A schema lists the object groups its driver can list, at once (no load).
@@ -3022,6 +3053,56 @@ mod tests {
             state.apply_load(&request, state.generation(), Ok(children));
         }
         (tables, views)
+    }
+
+    /// A kind with one group of objects per schema (Kafka: the topics, the groups, the brokers) shows those objects under the schema,
+    /// with no row for the group, whose load the schema's own opening starts; every other kind keeps its group rows.
+    #[test]
+    fn a_schema_with_only_one_group_lists_its_objects_directly() {
+        let kafka = SavedConnection { kind: ConnectionKind::Kafka, uri: "kafka://h:9092".into(), ..sqlite_conn(CONN, "Orders") };
+        let mut state = NavigatorState::new(vec![kafka]);
+        let root = NavigatorNodeId::Connection { connection: CONN.into() };
+        let request = state.toggle_expansion(&root).request.unwrap();
+        state.apply_load(&request, state.generation(), Ok(vec![database_child(CONN, "cluster")]));
+        let database = NavigatorNodeId::Database { connection: CONN.into(), database: "cluster".into() };
+        let request = state.toggle_expansion(&database).request.unwrap();
+        state.apply_load(&request, state.generation(), Ok(vec![schema_child(CONN, "cluster", "topics"), schema_child(CONN, "cluster", "groups")]));
+        let schema = NavigatorNodeId::Schema { connection: CONN.into(), database: "cluster".into(), schema: "topics".into() };
+        // Opening the schema loads the objects: one request, for the group that has no row.
+        let request = state.toggle_expansion(&schema).request.expect("the objects load with the schema");
+        assert!(matches!(&request, LoadRequest::Objects { group: ObjectGroup::Tables, schema, .. } if schema == "topics"));
+        let schema_row = |state: &NavigatorState| state.visible_rows().into_iter().find(|row| row.id == schema).unwrap();
+        assert_eq!(schema_row(&state).load, Some(NodeLoadState::Loading), "the schema says the objects are loading");
+        let objects = ["orders", "payments"].iter().map(|name| object_child(CONN, "cluster", "topics", name, KindOfObject::Table)).collect();
+        state.apply_load(&request, state.generation(), Ok(objects));
+        let rows = state.visible_rows();
+        let labels: Vec<(usize, &str)> = rows.iter().map(|row| (row.depth, row.label.as_str())).collect();
+        assert_eq!(labels, [(0, "Orders"), (1, "cluster"), (2, "topics"), (3, "orders"), (3, "payments"), (2, "groups")]);
+        assert!(rows.iter().all(|row| !matches!(row.id, NavigatorNodeId::ObjectGroup { .. })));
+        assert_eq!(schema_row(&state).load, Some(NodeLoadState::Loaded));
+        // The objects still hold their own ids, and open to their columns as ever.
+        let orders = NavigatorNodeId::Object { connection: CONN.into(), database: "cluster".into(), schema: "topics".into(), object: "orders".into() };
+        assert!(rows.iter().any(|row| row.id == orders));
+        // Closing and opening the schema again keeps the objects (nothing loads twice).
+        state.toggle_expansion(&schema);
+        assert!(state.visible_rows().iter().all(|row| row.label != "orders"));
+        assert!(state.toggle_expansion(&schema).request.is_none());
+        assert!(state.visible_rows().iter().any(|row| row.id == orders));
+        // A load that fails shows on the schema, and opening it again loads again.
+        let groups = NavigatorNodeId::Schema { connection: CONN.into(), database: "cluster".into(), schema: "groups".into() };
+        let request = state.toggle_expansion(&groups).request.unwrap();
+        state.apply_load(&request, state.generation(), Err("broker down".into()));
+        assert!(matches!(schema_row_of(&state, &groups).load, Some(NodeLoadState::Failed(_))));
+        let request = state.toggle_expansion(&groups).request.expect("a failed schema loads again");
+        assert!(matches!(request, LoadRequest::Objects { group: ObjectGroup::Tables, .. }));
+        // A kind with several groups keeps them: the SQL kinds are not flattened.
+        let mut sql = NavigatorState::new(vec![sqlite_conn(CONN, "Workspace")]);
+        let (tables, _) = expanded_schema(&mut sql);
+        assert!(sql.visible_rows().iter().any(|row| row.id == tables));
+    }
+
+    fn schema_row_of(state: &NavigatorState, id: &NavigatorNodeId) -> NavigatorRow {
+        state.visible_rows().into_iter().find(|row| row.id == *id).unwrap()
     }
 
     #[test]

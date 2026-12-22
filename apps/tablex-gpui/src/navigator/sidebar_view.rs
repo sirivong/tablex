@@ -949,6 +949,11 @@ impl NavigatorState {
                 if !self.visible_filter_allows(child) {
                     continue;
                 }
+                // The only group of a schema has no row: its objects stand under the schema.
+                if matches!(child, NavigatorNodeId::ObjectGroup { .. }) && self.flat_group_of(parent).as_ref() == Some(child) {
+                    self.append_loaded_children(child, depth, rows, visited, inherited);
+                    continue;
+                }
                 let start = rows.len();
                 let mut label = self
                     .labels
@@ -974,7 +979,8 @@ impl NavigatorState {
                     depth,
                     expandable,
                     expanded: expandable && self.expanded.contains(child),
-                    load: self.load_states.get(child).cloned(),
+                    // A schema that shows the objects of its only group shows the state of loading them.
+                    load: self.flat_group_of(child).and_then(|group| self.load_states.get(&group)).or_else(|| self.load_states.get(child)).cloned(),
                     disabled: false,
                 });
                 if expandable
