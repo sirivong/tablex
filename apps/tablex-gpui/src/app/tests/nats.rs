@@ -15,6 +15,8 @@ struct NatsServer {
     pages: std::collections::HashMap<String, Vec<Vec<String>>>,
     columns: std::collections::HashMap<String, Vec<(&'static str, char)>>,
     truncated: bool,
+    /// The total a page says (a page of keys with no key says where its scan got to).
+    total: Option<u64>,
     reads: Vec<Request>,
     changes: Vec<Request>,
     fail: Option<String>,
@@ -23,6 +25,8 @@ struct NatsServer {
     /// Messages the next `nats.subscribe` poll delivers, as rows of the subscribe columns.
     inbox: Vec<Vec<String>>,
     subscribed: std::collections::BTreeSet<String>,
+    /// What a read that asks for the whole value (`full`) answers, by kind (when there is one; else the page).
+    whole: std::collections::HashMap<String, Vec<Vec<String>>>,
 }
 
 type State = std::sync::Arc<std::sync::Mutex<NatsServer>>;
@@ -58,9 +62,13 @@ impl NatsApi for Session {
             }
             return Ok(Reply { batch: test_batch(&SUBSCRIBE_COLUMNS, &rows), truncated: false, total: None });
         }
-        let rows = state.pages.get(kind).cloned().unwrap_or_default();
+        let wanted_whole = payload.get("full").and_then(serde_json::Value::as_bool) == Some(true);
+        let rows = match state.whole.get(kind).filter(|_| wanted_whole) {
+            Some(rows) => rows.clone(),
+            None => state.pages.get(kind).cloned().unwrap_or_default(),
+        };
         let columns = state.columns.get(kind).cloned().unwrap_or_else(|| MESSAGE_COLUMNS.to_vec());
-        Ok(Reply { batch: test_batch(&columns, &rows), truncated: state.truncated, total: None })
+        Ok(Reply { batch: test_batch(&columns, &rows), truncated: state.truncated, total: state.total })
     }
 
     fn mutate(&mut self, kind: &str, object: Option<&str>, payload: serde_json::Value) -> Result<u64, ReadError> {
@@ -455,6 +463,11 @@ fn the_publish_dialog_sends_a_message_with_its_headers_and_reply_subject_and_ref
     rig.click("redis-form-ok");
     assert!(rig.dialog_open("redis-form"), "a bad header keeps the dialog open");
     assert_eq!(rig.server.lock().unwrap().changes.len(), 1);
+    // A rollup header purges the stream's messages: that is Purge, not a publish.
+    rig.type_into("redis-field-1", "Nats-Rollup: all");
+    rig.click("redis-form-ok");
+    assert!(rig.dialog_open("redis-form"), "a rollup header keeps the dialog open");
+    assert_eq!(rig.server.lock().unwrap().changes.len(), 1);
 }
 
 fn reply_server(rig: &NatsRig<'_>) {
@@ -676,30 +689,77 @@ fn the_keys_of_a_big_bucket_are_paged_after_the_last_revision_shown(cx: &mut Tes
     rig.click("nats-refresh");
     rig.wait_rows(2);
     assert!(rig.reads("nats.kv_keys").last().unwrap().2.get("after_seq").is_none());
+    // A page with no key that says there is more (the scan stopped over deleted keys) names where it got to: Next keys goes on from there.
+    {
+        let mut server = rig.server.lock().unwrap();
+        server.pages.insert("nats.kv_keys".into(), Vec::new());
+        server.total = Some(4321);
+    }
+    rig.click("nats-refresh");
+    rig.wait_rows(0);
+    assert!(rig.snapshot().truncated);
+    rig.click("nats-next-keys");
+    rig.wait_rows(0);
+    assert_eq!(rig.reads("nats.kv_keys").last().unwrap().2["after_seq"], serde_json::json!(4321));
+}
+
+/// A message row whose data was cut: `shown` is what the grid holds, `size` what the message really is.
+fn cut_message(seq: u64, subject: &str, shown: &str, size: usize) -> Vec<String> {
+    let mut row = message(seq, subject, "text", shown);
+    row[4] = size.to_string();
+    row[5] = "true".into();
+    row
 }
 
 #[gpui::test]
-fn a_cut_value_is_read_whole_when_it_is_selected(cx: &mut TestAppContext) {
+fn a_cut_value_is_read_whole_when_it_is_selected_and_never_replaced_by_another_message(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
-    {
-        let mut server = rig.server.lock().unwrap();
-        server.pages.insert("nats.messages".into(), vec![{
-            let mut row = message(7, "orders.new", "text", "cut..");
-            row[4] = "200000".into();
-            row[5] = "true".into();
-            row
-        }]);
-    }
+    rig.server.lock().unwrap().pages.insert("nats.messages".into(), vec![cut_message(7, "orders.new", "cut..", 200_000)]);
+    rig.server.lock().unwrap().whole.insert("nats.messages".into(), vec![message(7, "orders.new", "text", "the whole message")]);
     rig.open(crate::app::nats::Target::Stream("orders".into()));
     rig.wait_rows(1);
     // The grid holds the cut text; selecting the row asks for the whole message.
-    rig.server.lock().unwrap().pages.insert("nats.messages".into(), vec![message(7, "orders.new", "text", "the whole message")]);
     rig.click("nats-cell-0-1");
     let server = rig.server.clone();
     wait_until(rig.visual, "the whole message to be read", |_| server.lock().unwrap().reads.iter().any(|read| read.2.get("full").is_some()));
     assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "seq", "seq": 7, "full": true}));
     let view = rig.view();
     wait_until(rig.visual, "the detail", |visual| view.read_with(visual, |view, _| view.snapshot().detail.is_some_and(|detail| detail.value == "the whole message")));
+    // The message went (the read from its sequence finds the next one): that one is not shown in its place.
+    rig.server.lock().unwrap().whole.insert("nats.messages".into(), vec![message(9, "orders.paid", "text", "somebody else's message")]);
+    rig.click("nats-refresh");
+    rig.wait_rows(1);
+    rig.click("nats-cell-0-1");
+    wait_until(rig.visual, "the notice", |visual| view.read_with(visual, |view, _| view.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("not there"))));
+    let detail = view.read_with(rig.visual, |view, _| view.snapshot().detail).unwrap();
+    assert!(!detail.value.contains("somebody else"), "{}", detail.value);
+}
+
+#[gpui::test]
+fn exporting_reads_the_cut_values_whole_and_says_how_many_stayed_cut(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.server.lock().unwrap().pages.insert("nats.messages".into(), vec![cut_message(7, "orders.new", "cut-seven", 200_000), message(8, "orders.paid", "text", "plain")]);
+    rig.server.lock().unwrap().whole.insert("nats.messages".into(), vec![message(7, "orders.new", "text", "WHOLE-SEVEN")]);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(2);
+    let view = rig.view();
+    let directory = std::env::temp_dir().join(format!("tablex-nats-export-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("orders.json");
+    rig.visual.update(|_, cx| view.update(cx, |view, cx| view.export_to(path.clone(), cx)));
+    wait_until(rig.visual, "the export", |visual| view.read_with(visual, |view, _| view.snapshot().notice.is_some()));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("WHOLE-SEVEN") && !written.contains("cut-seven"), "{written}");
+    assert!(written.contains(r#""truncated": "false""#) && !written.contains(r#""truncated": "true""#), "{written}");
+    let notice = view.read_with(rig.visual, |view, _| view.snapshot().notice).unwrap();
+    assert!(!notice.1 && !notice.0.contains("cut at"), "{}", notice.0);
+    // A value that cannot be read whole (the message went) stays cut, and the notice says so.
+    rig.server.lock().unwrap().whole.insert("nats.messages".into(), vec![]);
+    let csv = directory.join("orders.csv");
+    rig.visual.update(|_, cx| view.update(cx, |view, cx| view.export_to(csv.clone(), cx)));
+    wait_until(rig.visual, "the second export", |visual| view.read_with(visual, |view, _| view.snapshot().notice.is_some_and(|(text, _)| text.contains("cut at 64 KiB"))));
+    assert!(std::fs::read_to_string(&csv).unwrap().contains("cut-seven"));
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 fn server_reads(server: &State, kind: &str) -> usize {

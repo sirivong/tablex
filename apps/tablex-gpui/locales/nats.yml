@@ -744,3 +744,15 @@ nats:
     en: "Send a request to %{subject}"
     vi: "Gửi request tới %{subject}"
     zh-CN: "向 %{subject} 发送请求"
+  header_rollup:
+    en: "The Nats-Rollup header deletes the messages of a stream: use Purge (in More), which asks first"
+    vi: "Header Nats-Rollup xoá các tin của stream: dùng Purge (trong Thêm), có hỏi xác nhận trước"
+    zh-CN: "Nats-Rollup 标头会删除流中的消息：请使用“更多”中的清除，它会先确认"
+  export_cut:
+    en: "%{count} values were cut at 64 KiB (not read whole)"
+    vi: "%{count} giá trị bị cắt ở 64 KiB (chưa đọc đầy đủ)"
+    zh-CN: "%{count} 个值在 64 KiB 处被截断（未完整读取）"
+  whole_value_gone:
+    en: "That message or key is not there any more (it was removed or written again): the value cannot be shown whole"
+    vi: "Tin hoặc khoá đó không còn nữa (đã bị xoá hoặc ghi lại): không thể hiện toàn bộ giá trị"
+    zh-CN: "该消息或键已不存在（已被删除或重新写入）：无法完整显示该值"

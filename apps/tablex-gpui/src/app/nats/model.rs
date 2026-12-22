@@ -363,7 +363,6 @@ pub(in crate::app) fn consumer_config(name: &str, filter: &str, deliver: &str, a
     Ok(Value::Object(config))
 }
 
-/// A header text `Name: value` per line as the JSON object a publish takes; `None` when there are none.
 /// A subject a message is sent to: not empty, and not one of the server's own (JetStream, Key-Value, Object store, system), which the
 /// driver refuses too: streams, buckets and stores change through their own actions.
 pub(in crate::app) fn publish_subject(text: &str) -> Result<String, String> {
@@ -377,6 +376,7 @@ pub(in crate::app) fn publish_subject(text: &str) -> Result<String, String> {
     Ok(subject.to_owned())
 }
 
+/// A header text `Name: value` per line as the JSON object a publish takes; `None` when there are none.
 pub(in crate::app) fn headers_of(text: &str) -> Result<Option<Value>, String> {
     let mut headers = serde_json::Map::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -384,6 +384,9 @@ pub(in crate::app) fn headers_of(text: &str) -> Result<Option<Value>, String> {
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() {
             return Err(t!("nats.header_invalid", line = line).into_owned());
+        }
+        if name.eq_ignore_ascii_case("Nats-Rollup") {
+            return Err(t!("nats.header_rollup").into_owned());
         }
         match headers.get_mut(name) {
             Some(Value::Array(values)) => values.push(json!(value)),

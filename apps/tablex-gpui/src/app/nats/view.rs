@@ -150,8 +150,12 @@ pub(in crate::app) struct NatsView {
     reply: Option<Result<Grid, String>>,
     /// Keys: the revision the page after the one shown starts after.
     keys_after: Option<u64>,
+    /// Keys: where an empty page that says there is more got to (the scan stopped over deleted keys): the next page starts after it.
+    keys_cursor: Option<u64>,
     /// Tells whether the read of the whole value of the selected row is still wanted.
     full_generation: u64,
+    /// Set when an export in progress should stop re-reading cut values (the tab read something else, or the connection went).
+    export_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// A source the app handed over for the next request.
     handed: Option<Result<Source, String>>,
     /// The text the detail's editor takes at the next draw (there is a window to set it with only then).
@@ -237,7 +241,9 @@ impl NatsView {
             send_request: false,
             reply: None,
             keys_after: None,
+            keys_cursor: None,
             full_generation: 0,
+            export_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_detail: None,
             handed: None,
             _subscriptions: subscriptions,
@@ -277,6 +283,7 @@ impl NatsView {
         self.before = None;
         self.after = None;
         self.keys_after = None;
+        self.cancel_export();
         let source = self.source(cx);
         self.disconnected &= source.is_err();
         self.read_with(source, cx);
@@ -381,6 +388,8 @@ impl NatsView {
                 if self.pane == Pane::Reply {
                     self.reply = Some(Ok(grid.clone()));
                 }
+                // A page of keys with no key that has more says, as its total, the sequence the listing got to.
+                self.keys_cursor = if self.pane == Pane::Keys && grid.rows.is_empty() && reply.truncated { reply.total } else { None };
                 self.apply(grid, reply.truncated, reply.total, cx);
             }
             Err(error) => {
@@ -480,7 +489,10 @@ impl NatsView {
                 match result {
                     Ok(reply) => {
                         let whole = Grid::of(&reply.batch);
-                        if let Some(detail) = detail_of(pane, &whole, 0) {
+                        // The message of that sequence, the key at that revision: not whatever the read found in its place.
+                        if !this.selected.is_some_and(|row| is_the_row(pane, &this.grid, row, &whole)) {
+                            this.notice = Some((t!("nats.whole_value_gone").into_owned(), true));
+                        } else if let Some(detail) = detail_of(pane, &whole, 0) {
                             this.pending_detail = Some(detail.value.clone());
                             this.detail = Some(detail);
                             if let (Pane::Keys, Some(row)) = (pane, this.selected) {
@@ -532,7 +544,7 @@ impl NatsView {
 
     /// Keys: the page after this one (the listing goes on after the last revision shown).
     fn next_keys(&mut self, cx: &mut Context<Self>) {
-        let last = (0..self.grid.rows.len()).rev().find_map(|row| self.grid.number(row, "revision"));
+        let last = (0..self.grid.rows.len()).rev().find_map(|row| self.grid.number(row, "revision")).or(self.keys_cursor);
         if let Some(last) = last {
             self.keys_after = Some(last);
             let source = self.source(cx);
@@ -655,16 +667,64 @@ impl NatsView {
         .detach();
     }
 
-    /// Writes the rows to `path`: JSON when it ends in `.json`, CSV otherwise.
+    /// Writes the rows to `path`: JSON when it ends in `.json`, CSV otherwise. A row whose value was cut at 64 KiB is read whole first
+    /// (off the UI thread, up to [`EXPORT_WHOLE_MAX`] rows, until the tab reads something else or the connection goes); one that could
+    /// not be, or is over the limit, stays cut and the notice says so.
     pub(in crate::app) fn export_to(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        let text = if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) { self.json() } else { self.csv() };
-        let rows = self.grid.rows.len();
+        let json = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        let grid = Arc::clone(&self.grid);
+        let value_column = if self.pane == Pane::Messages { "data" } else { "value" };
+        let cut_rows: Vec<usize> = (0..grid.rows.len()).filter(|row| grid.text(*row, "truncated") == Some("true")).collect();
+        let queries: Vec<(usize, &'static str, String, serde_json::Value)> =
+            cut_rows.iter().take(EXPORT_WHOLE_MAX).filter_map(|row| self.whole_query(*row).map(|(kind, object, payload)| (*row, kind, object, payload))).collect();
+        let (source, slot, pane) = (self.source(cx), Arc::clone(&self.session), self.pane);
+        self.cancel_export();
+        let cancel = Arc::clone(&self.export_cancel);
+        let rows = grid.rows.len();
+        let cut_total = cut_rows.len();
         cx.spawn(async move |this, cx| {
             let shown = path.display().to_string();
-            let result = cx.background_executor().spawn(async move { std::fs::write(&path, text) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut grid = (*grid).clone();
+                    let mut read_whole = 0usize;
+                    if !queries.is_empty() {
+                        let fetched = smol::unblock(move || {
+                            with_api(&slot, source, |api| {
+                                let mut found: Vec<(usize, Grid)> = Vec::new();
+                                for (row, kind, object, payload) in queries {
+                                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if let Ok(reply) = api.query(kind, Some(&object), payload, 1) {
+                                        found.push((row, Grid::of(&reply.batch)));
+                                    }
+                                }
+                                Ok(found)
+                            })
+                        })
+                        .await;
+                        if let (Ok(found), Some(value_at), Some(flag)) = (fetched, grid.index(value_column), grid.index("truncated")) {
+                            for (row, whole) in found {
+                                if is_the_row(pane, &grid, row, &whole) {
+                                    if let Some(text) = whole.rows.first().and_then(|cells| whole.index(value_column).and_then(|at| cells.get(at))) {
+                                        grid.rows[row][value_at] = text.clone();
+                                        grid.rows[row][flag] = "false".into();
+                                        read_whole += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let text = if json { grid_json(&grid) } else { grid_csv(&grid) };
+                    std::fs::write(&path, text).map(|()| cut_total - read_whole)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(match result {
-                    Ok(()) => (t!("nats.exported", count = rows, path = shown.as_str()).into_owned(), false),
+                    Ok(0) => (t!("nats.exported", count = rows, path = shown.as_str()).into_owned(), false),
+                    Ok(still_cut) => (format!("{} {}", t!("nats.exported", count = rows, path = shown.as_str()), t!("nats.export_cut", count = still_cut)), false),
                     Err(error) => (t!("nats.export_failed", error = error.to_string()).into_owned(), true),
                 });
                 cx.notify();
@@ -673,7 +733,14 @@ impl NatsView {
         .detach();
     }
 
+    /// Ends the whole-value reads of an export in progress.
+    fn cancel_export(&mut self) {
+        self.export_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
+        self.cancel_export();
         release(&self.session);
         self.disconnected = true;
         self.generation += 1;
@@ -685,52 +752,6 @@ impl NatsView {
     pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
         self.disconnected = false;
         self.read_with(source, cx);
-    }
-
-    /// The rows as CSV text (what the grid shows, with the whole text of each cell).
-    pub(in crate::app) fn csv(&self) -> String {
-        let quote = |text: &str| {
-            if text.contains(['"', ',', '\n', '\r']) {
-                format!("\"{}\"", text.replace('"', "\"\""))
-            } else {
-                text.to_owned()
-            }
-        };
-        let mut out = self.grid.columns.iter().map(|column| quote(&column.name)).collect::<Vec<_>>().join(",");
-        out.push('\n');
-        for row in &self.grid.rows {
-            out.push_str(&row.iter().map(|cell| quote(cell)).collect::<Vec<_>>().join(","));
-            out.push('\n');
-        }
-        out
-    }
-
-    /// The rows as a JSON array of objects.
-    pub(in crate::app) fn json(&self) -> String {
-        let rows: Vec<serde_json::Value> = self
-            .grid
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(row, cells)| {
-                let mut object = serde_json::Map::new();
-                for (column, cell) in self.grid.columns.iter().zip(cells) {
-                    let null = self.grid.nulls[row][self.grid.index(&column.name).unwrap_or(0)];
-                    object.insert(
-                        column.name.clone(),
-                        if null {
-                            serde_json::Value::Null
-                        } else if column.number {
-                            cell.parse::<i64>().map_or_else(|_| serde_json::json!(cell.to_string()), |number| serde_json::json!(number))
-                        } else {
-                            serde_json::json!(cell.to_string())
-                        },
-                    );
-                }
-                serde_json::Value::Object(object)
-            })
-            .collect();
-        serde_json::to_string_pretty(&rows).unwrap_or_default()
     }
 
     /// Selects a row as a click does (the sweep has no pointer; a test selects without one too).
@@ -782,9 +803,68 @@ pub(in crate::app) struct Snapshot {
     pub(in crate::app) loading: bool,
 }
 
+/// The rows as CSV text (what the grid shows, with the whole text of each cell).
+fn grid_csv(grid: &Grid) -> String {
+    let quote = |text: &str| {
+        if text.contains(['"', ',', '\n', '\r']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text.to_owned()
+        }
+    };
+    let mut out = grid.columns.iter().map(|column| quote(&column.name)).collect::<Vec<_>>().join(",");
+    out.push('\n');
+    for row in &grid.rows {
+        out.push_str(&row.iter().map(|cell| quote(cell)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// The rows as a JSON array of objects.
+fn grid_json(grid: &Grid) -> String {
+    let rows: Vec<serde_json::Value> = grid
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(row, cells)| {
+            let mut object = serde_json::Map::new();
+            for (column, cell) in grid.columns.iter().zip(cells) {
+                let null = grid.nulls[row][grid.index(&column.name).unwrap_or(0)];
+                object.insert(
+                    column.name.clone(),
+                    if null {
+                        serde_json::Value::Null
+                    } else if column.number {
+                        cell.parse::<i64>().map_or_else(|_| serde_json::json!(cell.to_string()), |number| serde_json::json!(number))
+                    } else {
+                        serde_json::json!(cell.to_string())
+                    },
+                );
+            }
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    serde_json::to_string_pretty(&rows).unwrap_or_default()
+}
+
+/// Whether `whole`, read for row `row` of the grid, is that row: the message of the sequence, the key at the revision. Anything else is
+/// not shown in its place (the next message is not this one).
+fn is_the_row(pane: Pane, grid: &Grid, row: usize, whole: &Grid) -> bool {
+    match pane {
+        Pane::Messages => whole.number(0, "seq").is_some() && whole.number(0, "seq") == grid.number(row, "seq"),
+        Pane::Keys => whole.text(0, "key").is_some() && whole.text(0, "key") == grid.text(row, "key") && whole.number(0, "revision") == grid.number(row, "revision"),
+        _ => false,
+    }
+}
+
+/// The rows an export re-reads whole, at most (the others stay cut, and the notice says how many).
+const EXPORT_WHOLE_MAX: usize = 500;
+
 impl Drop for NatsView {
     /// Closing the tab lets go of its session (off the UI thread).
     fn drop(&mut self) {
+        self.export_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         release(&self.session);
     }
 }
