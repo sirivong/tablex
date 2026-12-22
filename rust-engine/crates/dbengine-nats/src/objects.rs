@@ -51,9 +51,24 @@ pub(crate) async fn open_store(connection: &NatsConn, name: &str) -> Result<asyn
 }
 
 pub(crate) async fn list(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
-    let store = open_store(connection, store_of(request)?).await?;
+    let name = store_of(request)?;
+    open_store(connection, name).await?;
+    let failed = |error: &dyn std::fmt::Display| BackendError::new(format!("cannot list the object store: {error}"));
+    // Read here and not with the client's `list`: that gives the records without their messages, and an object written by the
+    // `nats` tool has no time in its record (the year 1). The time its message was stored is when it was written.
+    let stream = async_nats::jetstream::new(connection.client.clone()).get_stream(format!("OBJ_{name}")).await.map_err(|error| failed(&error))?;
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::push::OrderedConfig {
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+            deliver_subject: connection.client.new_inbox(),
+            filter_subject: format!("$O.{name}.M.>"),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| failed(&error))?;
+    let mut pending = consumer.cached_info().num_pending;
+    let mut records = consumer.messages().await.map_err(|error| failed(&error))?;
     let limit = page_rows(request.limit) as usize;
-    let mut list = store.list().await.map_err(|error| BackendError::new(format!("cannot list the object store: {error}")))?;
     let mut table = Table::new(&[
         ("name", Kind::Text),
         ("size", Kind::Int),
@@ -63,8 +78,13 @@ pub(crate) async fn list(connection: &NatsConn, request: &QueryRequest) -> Resul
         ("description", Kind::Text),
     ]);
     let mut truncated = false;
-    while let Some(info) = list.next().await {
-        let info = info.map_err(|error| BackendError::new(format!("cannot list the object store: {error}")))?;
+    while pending > 0 {
+        let Some(record) = records.next().await else { break };
+        let record = record.map_err(|error| failed(&error))?;
+        let stored = record.info().map_err(|error| failed(&error))?;
+        pending = stored.pending;
+        let published = stored.published;
+        let info: async_nats::jetstream::object_store::ObjectInfo = serde_json::from_slice(&record.payload).map_err(|error| failed(&error))?;
         if info.deleted {
             continue;
         }
@@ -76,7 +96,7 @@ pub(crate) async fn list(connection: &NatsConn, request: &QueryRequest) -> Resul
             info.name.into(),
             info.size.into(),
             info.chunks.into(),
-            info.modified.map(micros).map_or(Cell::Null, Cell::Time),
+            Cell::Time(micros(info.modified.filter(|time| time.unix_timestamp() > 0).unwrap_or(published))),
             info.digest.into(),
             info.description.filter(|text| !text.is_empty()).into(),
         ]);
