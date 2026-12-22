@@ -26,6 +26,7 @@ gpui_kit_assets::icon_assets!(
         Layers,
         MessagesSquare,
         Palette,
+        Paperclip,
         Power,
         PowerOff,
         Server,

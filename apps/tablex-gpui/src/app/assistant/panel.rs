@@ -23,16 +23,18 @@
 //!   [`AssistantPanel::detach`] bracket the time it is shown.
 
 use super::approval::{Answer, Question};
+use super::attach::{size_text, DraftUi};
 use super::history::{when, HistoryRow};
 use super::markup::{self, Destination};
 use super::mention::{self, Mention, MentionUi};
-use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, StepState, ToolStep};
+use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, FileChip, StepState, ToolStep};
 use super::session::{ChatSession, Outgoing, Readiness, SendOutcome};
 use super::*;
 use crate::theme;
 use engine_ai::RetryCause;
 use gpui::{
-    ClickEvent, ClipboardItem, ElementId, FocusHandle, Focusable, SharedString, WeakEntity,
+    ClickEvent, ClipboardItem, DragMoveEvent, ElementId, ExternalPaths, FocusHandle, Focusable,
+    SharedString, WeakEntity,
 };
 use gpui_component::alert::Alert;
 use gpui_component::bubble::{Bubble, BubbleVariant};
@@ -86,7 +88,7 @@ pub struct PanelContext {
 
 pub struct AssistantPanel {
     pub(super) root: WeakEntity<AppRoot>,
-    chat: Entity<ChatSession>,
+    pub(super) chat: Entity<ChatSession>,
     pub(super) composer: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     context: PanelContext,
@@ -126,6 +128,8 @@ pub struct AssistantPanel {
     pub(super) transcript_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The composer's `@` list.
     pub(super) mention: MentionUi,
+    /// The attachments that wait in the composer.
+    pub(super) draft: DraftUi,
     /// The scroll of the access card's text (a short dock cuts it).
     disclosure_scroll: gpui::ScrollHandle,
     /// The question the transcript was last scrolled to the top of.
@@ -606,6 +610,7 @@ impl AssistantPanel {
             chooser_open: false,
             chooser_waiting: false,
             mention: MentionUi::default(),
+            draft: DraftUi::default(),
             approval: None,
             approval_focus,
             transcript_bounds: Default::default(),
@@ -839,6 +844,7 @@ impl AssistantPanel {
         if !self.chat.read(cx).is_asking() {
             self.approval = None;
         }
+        self.sync_draft(cx);
         // The `@` list was for the chat that went.
         if self.chat.read(cx).epoch() != self.epoch_seen {
             self.close_mention(cx);
@@ -971,19 +977,24 @@ impl AssistantPanel {
             .value()
             .trim_end_matches(['\n', '\r'])
             .to_owned();
-        if text.trim().is_empty() {
+        self.sync_draft(cx);
+        let blank = text.trim().is_empty();
+        // A file still being read would be left behind.
+        if (blank && self.draft.files.is_empty()) || self.draft.reading > 0 {
             return;
         }
         self.close_mention(cx);
         let message = Outgoing {
             mentions: self.mentions_of(&text, cx),
-            text,
+            text: if blank { String::new() } else { text },
+            files: self.draft.files.as_slice().into(),
         };
         // A message the chat could not take when it was composed goes where its action meant it
         // to, not into whatever the chat is about now. That replaces the chat, which updates this
         // panel (its context): so it is done once this update is over.
         if let Some((scope, label)) = self.held.as_ref().and_then(|held| held.target.clone()) {
             let (root, panel) = (self.root.clone(), cx.entity());
+            let files = self.draft.files.clone();
             window.defer(cx, move |window, cx| {
                 let outcome = root
                     .update(cx, |root, cx| {
@@ -991,6 +1002,12 @@ impl AssistantPanel {
                     })
                     .unwrap_or(SendOutcome::Busy);
                 panel.update(cx, |panel, cx| {
+                    // The chat was replaced for the action's scope and then did not take the
+                    // message: the attachments stay.
+                    if outcome != SendOutcome::Started {
+                        panel.sync_draft(cx);
+                        panel.draft.files = files;
+                    }
                     panel.sent_from_composer(outcome, window, cx)
                 });
             });
@@ -1001,6 +1018,22 @@ impl AssistantPanel {
             .update(cx, |root, cx| root.assistant_send(message, cx))
             .unwrap_or(SendOutcome::Busy);
         self.sent_from_composer(outcome, window, cx);
+    }
+
+    /// A message that failed and will not go again by itself is put back, unless the composer
+    /// already holds something else.
+    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.chat.update(cx, |chat, _| chat.take_returned()) else {
+            return;
+        };
+        if !self.composer.read(cx).value().is_empty() || !self.draft.files.is_empty() {
+            return;
+        }
+        self.sync_draft(cx);
+        self.draft.files = message.files.to_vec();
+        self.composer
+            .update(cx, |composer, cx| composer.set_value(message.text, window, cx));
+        cx.notify();
     }
 
     /// The tables `text` (the composer's) mentions: the picked names, and each typed `@name`
@@ -1047,6 +1080,7 @@ impl AssistantPanel {
         cx: &mut Context<Self>,
     ) {
         if outcome == SendOutcome::Started {
+            self.clear_draft(cx);
             self.held = None;
             // The chooser belongs to the time between answers: a change of level ends the
             // sessions an answer in progress uses.
@@ -1269,6 +1303,7 @@ impl AssistantPanel {
             User(Result<SharedString, Arc<super::ask::Composed>>),
             /// The tables that went with a message, and those that did not.
             Tables(Vec<String>, Vec<String>),
+            Files(Vec<FileChip>),
             /// An answer's text, and whether nothing of the turn follows it (a text the model
             /// wrote before a tool call is not "the answer").
             Answer(SharedString, bool),
@@ -1287,6 +1322,7 @@ impl AssistantPanel {
                     Some(composed) => Err(composed),
                     None => Ok(self.shared_text(ix, 0, text, true)),
                 }),
+                Some(ChatItem::Files(files)) => Row::Files(files.clone()),
                 Some(ChatItem::Tables { names, left_out }) => {
                     Row::Tables(names.clone(), left_out.clone())
                 }
@@ -1327,6 +1363,8 @@ impl AssistantPanel {
         match row {
             Row::User(body) => {
                 let unsent = self.chat.read(cx).is_unsent(ix);
+                // A message of attachments alone has no bubble.
+                let blank = matches!(&body, Ok(text) if text.is_empty());
                 let body = match body {
                     Ok(text) => self
                         .markdown(("assistant-user", ix), ix << 8, text)
@@ -1338,20 +1376,23 @@ impl AssistantPanel {
                     .flex_col()
                     .items_end()
                     .gap(px(2.0))
-                    .child(
-                        Message::new()
-                            .id(("assistant-row", ix))
-                            .alignment(MessageAlignment::End)
-                            .content(
-                                MessageContent::new().bubble(
-                                    Bubble::new()
-                                        // The `Secondary` surface is the stock `muted`, near the
-                                        // background in the light theme: the tint of the accent shows.
-                                        .with_variant(BubbleVariant::Tinted)
-                                        .child(body),
+                    .when(!blank, |this| {
+                        this.child(
+                            Message::new()
+                                .id(("assistant-row", ix))
+                                .alignment(MessageAlignment::End)
+                                .content(
+                                    MessageContent::new().bubble(
+                                        Bubble::new()
+                                            // The `Secondary` surface is the stock `muted`, near
+                                            // the background in the light theme: the tint of the
+                                            // accent shows.
+                                            .with_variant(BubbleVariant::Tinted)
+                                            .child(body),
+                                    ),
                                 ),
-                            ),
-                    )
+                        )
+                    })
                     .when(unsent, |this| {
                         this.child(
                             div()
@@ -1363,6 +1404,55 @@ impl AssistantPanel {
                     })
                     .into_any_element()
             }
+            Row::Files(files) => div()
+                .debug_selector(move || format!("assistant-files-{ix}"))
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.0))
+                .children(files.into_iter().map(|file| {
+                    let icon = if file.image {
+                        "icons/image.svg"
+                    } else {
+                        "icons/file-text.svg"
+                    };
+                    let detail = if file.kept {
+                        size_text(file.size)
+                    } else {
+                        t!("assistant.image_not_kept").into_owned()
+                    };
+                    div()
+                        .max_w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_size(px(11.0))
+                        .child(
+                            Icon::default()
+                                .path(icon)
+                                .size(px(12.0))
+                                .text_color(theme::text_faint()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme::text())
+                                .child(SharedString::from(file.name)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme::text_faint())
+                                .child(SharedString::from(detail)),
+                        )
+                }))
+                .into_any_element(),
             Row::Tables(names, left_out) => div()
                 .debug_selector(move || format!("assistant-tables-{ix}"))
                 .flex()
@@ -2922,6 +3012,8 @@ impl AssistantPanel {
         };
         let ready = readiness == Readiness::Ready;
         let empty = self.composer.read(cx).value().trim().is_empty();
+        let nothing = (empty && self.draft.files.is_empty()) || self.draft.reading > 0;
+        let panel = cx.entity().downgrade();
         let asking = self.chat.read(cx).is_asking();
         // Nothing can be sent while a statement waits for the user (the run is not over), and the
         // composer says why: its Enter never answers the question.
@@ -2955,6 +3047,7 @@ impl AssistantPanel {
                 )
             })
             .when_some(reason, |this, reason| this.child(reason))
+            .children(self.chips(cx))
             .child(
                 div()
                     .relative()
@@ -3003,7 +3096,35 @@ impl AssistantPanel {
                             .on_action(|_: &InputEnter, _, _| {})
                             .flex_1()
                             .min_w_0()
-                            .child(Textarea::new(&self.composer).disabled(!ready).small()),
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .disabled(!ready)
+                                    .small()
+                                    // Images and copied files are attached; text is pasted.
+                                    .on_paste(move |item, _, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| panel.paste(item, cx))
+                                            .unwrap_or(false)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "assistant-attach".into())
+                            .child(
+                                Button::new("assistant-attach-button")
+                                    .icon(
+                                        Icon::default()
+                                            .path("icons/paperclip.svg")
+                                            .size(px(14.0)),
+                                    )
+                                    .tooltip(t!("assistant.attach"))
+                                    .small()
+                                    .disabled(!ready)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.pick_files(cx)),
+                                    ),
+                            ),
                     )
                     .child(if running {
                         Button::new("assistant-stop")
@@ -3020,7 +3141,7 @@ impl AssistantPanel {
                             .label(t!("assistant.send"))
                             .small()
                             .primary()
-                            .disabled(!ready || empty)
+                            .disabled(!ready || nothing)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                     }),
             )
@@ -3075,6 +3196,12 @@ impl Render for AssistantPanel {
         self.click_history_for_scenario(window, cx);
         #[cfg(not(any(test, feature = "ui-scenarios")))]
         let _ = &window;
+        if self.chat.read(cx).has_returned() {
+            let panel = cx.entity();
+            window.defer(cx, move |window, cx| {
+                panel.update(cx, |panel, cx| panel.take_back(window, cx));
+            });
+        }
         let readiness = self.chat.read(cx).status().readiness.clone();
         let disclosure =
             (readiness == Readiness::AccessOff && !self.disclosure_closed) || self.chooser_open;
@@ -3095,6 +3222,14 @@ impl Render for AssistantPanel {
                     .root
                     .update(cx, |root, cx| root.assistant_escape(window, cx));
             }))
+            // Files dragged over any part of the panel (see `drop_target`).
+            .relative()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                let paths = over.then(|| event.drag(cx).paths().to_vec());
+                this.drag_files(paths, cx);
+            }))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| this.drag_files(None, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -3128,6 +3263,7 @@ impl Render for AssistantPanel {
             .children(disclosure)
             .child(composer)
             .children(footer)
+            .children(self.drop_target(cx))
     }
 }
 

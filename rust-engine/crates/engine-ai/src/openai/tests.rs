@@ -692,6 +692,39 @@ fn definitions_are_joined_before_the_typed_text() {
 }
 
 #[test]
+fn images_make_the_user_content_a_list_of_parts() {
+    let rig = openai(vec![reply("ok").into(), reply("ok").into()]);
+    let image = |data: Option<&str>| crate::Attached::Image {
+        name: "a.png".into(),
+        size: 3,
+        media_type: "image/png".into(),
+        data: data.map(Into::into),
+    };
+    let message = |text: &str, attached| Message::User {
+        content: vec![UserBlock::Input {
+            text: text.into(),
+            attached,
+        }],
+    };
+    ask(&rig.provider, &[message("what is it?", vec![image(Some("QUJD"))])]).ok();
+    assert!(
+        body_of(&rig.transport, 0).contains(concat!(
+            r#"{"role":"user","content":[{"type":"text","text":"what is it?"},"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]}"#
+        )),
+        "{}",
+        body_of(&rig.transport, 0)
+    );
+    // Read back from disk the image has no data, and the content is one string again.
+    ask(&rig.provider, &[message("", vec![image(None)])]).ok();
+    assert_eq!(
+        json_body(&rig.transport, 1)["messages"][1],
+        json!({"role": "user", "content":
+            "(An image named \"a.png\" was attached here. It was not kept, so it cannot be seen.)"})
+    );
+}
+
+#[test]
 fn assistant_text_is_joined_and_an_empty_assistant_message_is_left_out() {
     let rig = openai(vec![reply("x").into()]);
     let messages = vec![

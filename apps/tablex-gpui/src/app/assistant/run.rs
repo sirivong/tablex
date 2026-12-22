@@ -289,19 +289,21 @@ pub(super) fn work(
         match kind {
             RunKind::Send(message) => {
                 let mut input = UserInput::from(message.text);
+                input.attached = message.files.iter().map(|file| file.attached()).collect();
                 // The definitions of the mentioned tables, read here through the tool layer. A
                 // cancel meanwhile is seen by the run, which then sends and keeps nothing.
                 if let Some(connection) = scope.as_deref().filter(|_| !message.mentions.is_empty()) {
                     if let Some(tables) =
                         mention::definitions(&layer, connection, &message.mentions, &cancel)
                     {
-                        match &tables {
-                            engine_ai::Attached::Tables {
-                                names, left_out, ..
-                            } => shared.update(Update::Tables {
+                        if let engine_ai::Attached::Tables {
+                            names, left_out, ..
+                        } = &tables
+                        {
+                            shared.update(Update::Tables {
                                 names: names.clone(),
                                 left_out: left_out.clone(),
-                            }),
+                            });
                         }
                         input.attached.push(tables);
                     }

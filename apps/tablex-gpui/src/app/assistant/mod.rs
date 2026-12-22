@@ -14,6 +14,7 @@
 
 mod approval;
 pub(in crate::app) mod ask;
+mod attach;
 mod blocks;
 mod dock;
 mod history;
@@ -640,7 +641,7 @@ impl AppRoot {
                 && chat.scope() != Some(&active)
         };
         if follow {
-            chat.update(cx, |chat, cx| chat.new_chat(Some(active), label, cx));
+            chat.update(cx, |chat, cx| chat.follow(Some(active), label, cx));
         }
     }
 

@@ -28,6 +28,23 @@ fn run(harness: &mut Harness, text: &str, attached: Vec<Attached>) {
         .unwrap();
 }
 
+fn file() -> Attached {
+    Attached::File {
+        name: "q.sql".into(),
+        size: 8,
+        text: "Attached file q.sql".into(),
+    }
+}
+
+fn image() -> Attached {
+    Attached::Image {
+        name: "a.png".into(),
+        size: 3,
+        media_type: "image/png".into(),
+        data: Some("QUJD".into()),
+    }
+}
+
 /// The content of the user message of request `index`, without the cache mark.
 fn sent(harness: &Harness, index: usize, message: usize) -> Value {
     let mut content = harness.transport.request(index).json()["messages"][message]["content"].clone();
@@ -103,6 +120,55 @@ fn a_message_of_additions_only_is_valid_and_an_empty_one_is_not() {
     };
     assert!(matches!(&content[0], UserBlock::Input { text, .. } if text.is_empty()));
     assert!(stored(json!({"type": "input", "text": " ", "attached": []})).is_err());
+}
+
+#[test]
+fn an_image_goes_to_anthropic_as_a_base64_block_and_a_file_as_text() {
+    let mut harness = Harness::new(vec![text_reply("A cat.").into(), text_reply("Yes.").into()]);
+    run(&mut harness, "what is it?", vec![image(), file()]);
+    let expected = json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+        {"type": "text", "text": "Attached file q.sql"},
+        {"type": "text", "text": "what is it?"},
+    ]);
+    assert_eq!(sent(&harness, 0, 0), expected);
+    run(&mut harness, "sure?", Vec::new());
+    assert_eq!(sent(&harness, 1, 0), expected, "the history sends it again");
+}
+
+#[test]
+fn attachments_alone_are_a_message_and_the_last_one_carries_the_cache_mark() {
+    let mut harness = Harness::new(vec![text_reply("A cat.").into()]);
+    run(&mut harness, "", vec![image()]);
+    assert_eq!(
+        harness.transport.request(0).json()["messages"][0]["content"],
+        json!([{"type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"},
+                "cache_control": {"type": "ephemeral"}}])
+    );
+}
+
+#[test]
+fn an_image_is_stored_by_name_only_and_sent_as_a_placeholder_once_read_back() {
+    let mut harness = Harness::new(vec![text_reply("A cat.").into()]);
+    run(&mut harness, "what is it?", vec![image()]);
+    let stored = serde_json::to_string(&harness.conversation).unwrap();
+    assert!(!stored.contains("QUJD"), "{stored}");
+    assert!(
+        stored.contains(r#"{"kind":"image","name":"a.png","size":3,"media_type":"image/png"}"#),
+        "{stored}"
+    );
+
+    let mut reopened = Harness::new(vec![text_reply("I cannot see it.").into()]);
+    reopened.conversation = serde_json::from_str(&stored).unwrap();
+    run(&mut reopened, "and now?", Vec::new());
+    assert_eq!(
+        sent(&reopened, 0, 0),
+        json!([
+            {"type": "text", "text": "(An image named \"a.png\" was attached here. It was not kept, so it cannot be seen.)"},
+            {"type": "text", "text": "what is it?"},
+        ])
+    );
 }
 
 /// What released versions wrote: text and tool results, no `input` block.

@@ -1114,6 +1114,7 @@ impl AssistantPanel {
                 self.composer
                     .update(cx, |composer, cx| composer.set_value(content, window, cx));
             }
+            ScenarioKind::AssistantAttachments => self.attach_for_scenario(window, cx),
             _ => {}
         }
     }

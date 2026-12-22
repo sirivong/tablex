@@ -15,6 +15,8 @@
 use crate::provider::Effort;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// What a conversation is about: the connection (and namespace) the user works on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,11 +70,32 @@ pub enum Attached {
         left_out: Vec<String>,
         text: String,
     },
+    /// A text file: `text` is its content as sent, named, fenced and marked as data. `size` is
+    /// the file's.
+    File {
+        name: String,
+        size: u64,
+        text: String,
+    },
+    /// An image. `data` (base64) is sent and never stored: a stored conversation keeps the name,
+    /// and once read back sends a line saying an image was there.
+    Image {
+        name: String,
+        size: u64,
+        media_type: String,
+        #[serde(skip)]
+        data: Option<Arc<str>>,
+    },
 }
 
 /// One piece of a user message as a request carries it.
 pub(crate) enum Part<'a> {
-    Text(&'a str),
+    Text(Cow<'a, str>),
+    Image {
+        media_type: &'a str,
+        /// Base64.
+        data: &'a str,
+    },
     ToolResult {
         tool_use_id: &'a str,
         content: &'a str,
@@ -83,7 +106,19 @@ pub(crate) enum Part<'a> {
 impl Attached {
     fn part(&self) -> Part<'_> {
         match self {
-            Self::Tables { text, .. } => Part::Text(text),
+            Self::Tables { text, .. } | Self::File { text, .. } => Part::Text(text.into()),
+            Self::Image {
+                media_type,
+                data: Some(data),
+                ..
+            } => Part::Image { media_type, data },
+            Self::Image { name, .. } => Part::Text(
+                format!(
+                    "(An image named {} was attached here. It was not kept, so it cannot be seen.)",
+                    Scope::quote(name)
+                )
+                .into(),
+            ),
         }
     }
 }
@@ -96,7 +131,7 @@ impl UserBlock {
     /// The pieces the block is sent as, in order: what was added goes before what was typed.
     pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
         let (added, own): (&[Attached], _) = match self {
-            Self::Text { text } => (&[], Some(Part::Text(text))),
+            Self::Text { text } => (&[], Some(Part::Text(text.into()))),
             Self::ToolResult {
                 tool_use_id,
                 content,
@@ -111,7 +146,7 @@ impl UserBlock {
             ),
             Self::Input { text, attached } => (
                 attached,
-                (!text.is_empty()).then_some(Part::Text(text)),
+                (!text.is_empty()).then(|| Part::Text(text.into())),
             ),
         };
         added.iter().map(Attached::part).chain(own)

@@ -3612,6 +3612,7 @@ fn mentioned_tables_are_read_by_the_tool_layer_and_the_ones_left_out_are_named(
     let message = Outgoing {
         text: "compare them".into(),
         mentions: mentions.into(),
+        ..Outgoing::default()
     };
     chat.update(cx, |chat, cx| chat.send(message, setup, cx));
     wait(cx, "the answer", idle(&chat));
@@ -3675,5 +3676,58 @@ fn a_restored_conversation_shows_what_was_typed_and_which_tables_went() {
             },
             ChatItem::Assistant("Fine.".into()),
         ]
+    );
+}
+
+// ---- attachments ---------------------------------------------------------------------------------
+
+/// A message of attachments alone names the conversation; the stored form keeps the image's name
+/// and not its bytes, and a conversation read back shows both files.
+#[gpui::test]
+fn attachments_name_the_conversation_and_an_image_is_not_written_to_disk(cx: &mut TestAppContext) {
+    let (rig, chat) = (rig(), chat(cx));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ConversationStore::new(dir.path().join("tablex.db")));
+    let provider = Scripted::new(vec![say("A picture.")]);
+    let setup = RunSetup {
+        persist: Some(Arc::clone(&store)),
+        ..rig.setup(&provider)
+    };
+    let files = super::attach::scenario_files();
+    let data = match &files[0].content {
+        super::attach::Content::Image { data, .. } => data.to_string(),
+        _ => panic!("an image"),
+    };
+    let message = Outgoing {
+        files: files.into(),
+        ..Outgoing::default()
+    };
+    assert_eq!(
+        chat.update(cx, |chat, cx| chat.send(message, setup, cx)),
+        SendOutcome::Started
+    );
+    wait(cx, "the answer", idle(&chat));
+    wait(cx, "the write", |cx| {
+        chat.read_with(cx, |chat, _| chat.writes_ended() == 1)
+    });
+    let listed = store.list(CONN).unwrap().entries;
+    assert_eq!(listed[0].header.title, "chart.png, revenue.sql");
+    let loaded = store.load(CONN, &listed[0].header.id).unwrap();
+    let stored = serde_json::to_string(&loaded.conversation).unwrap();
+    assert!(!stored.contains(&data), "no image bytes on disk");
+    assert!(stored.contains("chart.png") && stored.contains("date_trunc"));
+
+    let restored = Transcript::restore(&loaded.conversation);
+    let [ChatItem::User(text), ChatItem::Files(files), ChatItem::Assistant(_)] = restored.items()
+    else {
+        panic!("{:?}", restored.items())
+    };
+    assert!(text.is_empty());
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| (file.name.as_str(), file.image, file.kept))
+            .collect::<Vec<_>>(),
+        [("chart.png", true, false), ("revenue.sql", false, true)]
     );
 }

@@ -2,6 +2,7 @@
 //! (`session.rs`) feeds it [`Update`]s on the UI thread and notifies the view.
 
 use super::approval::{Answer, Question};
+use super::attach::Attachment;
 use engine_ai::{
     Attached, Conversation, DoneReason, Message, Notice, ProviderError, RetryCause, Usage,
     UserBlock,
@@ -18,6 +19,8 @@ const ARGS_CHARS: usize = 100;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatItem {
     User(String),
+    /// The files and images that went with the message before it.
+    Files(Vec<FileChip>),
     /// The tables whose definitions went with the message before it, and the mentioned ones
     /// that did not.
     Tables {
@@ -31,6 +34,27 @@ pub enum ChatItem {
     Tool(ToolStep),
     Notice(ChatNotice),
     Error(ChatError),
+}
+
+/// One attachment of a sent message, as the transcript shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChip {
+    pub name: String,
+    pub size: u64,
+    pub image: bool,
+    /// False: an image of a conversation read back, of which only the name was stored.
+    pub kept: bool,
+}
+
+impl FileChip {
+    pub(super) fn of(file: &Attachment) -> Self {
+        Self {
+            name: file.name.to_string(),
+            size: file.size,
+            image: file.is_image(),
+            kept: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -424,16 +448,38 @@ impl Transcript {
                             }
                             UserBlock::Input { text, attached } => {
                                 transcript.items.push(ChatItem::User(text.clone()));
+                                let mut files = Vec::new();
+                                let mut tables = None;
                                 for added in attached {
                                     match added {
                                         Attached::Tables {
                                             names, left_out, ..
-                                        } => transcript.items.push(ChatItem::Tables {
-                                            names: names.clone(),
-                                            left_out: left_out.clone(),
+                                        } => {
+                                            tables = Some(ChatItem::Tables {
+                                                names: names.clone(),
+                                                left_out: left_out.clone(),
+                                            })
+                                        }
+                                        Attached::File { name, size, .. } => files.push(FileChip {
+                                            name: name.clone(),
+                                            size: *size,
+                                            image: false,
+                                            kept: true,
+                                        }),
+                                        Attached::Image {
+                                            name, size, data, ..
+                                        } => files.push(FileChip {
+                                            name: name.clone(),
+                                            size: *size,
+                                            image: true,
+                                            kept: data.is_some(),
                                         }),
                                     }
                                 }
+                                if !files.is_empty() {
+                                    transcript.items.push(ChatItem::Files(files));
+                                }
+                                transcript.items.extend(tables);
                             }
                             UserBlock::ToolResult { .. } => {}
                         }
@@ -527,7 +573,8 @@ impl Transcript {
     }
 
     pub(super) fn push(&mut self, item: ChatItem) {
-        let user = matches!(item, ChatItem::User(_));
+        // A message and its attachments are what a retry keeps.
+        let user = matches!(item, ChatItem::User(_) | ChatItem::Files(_));
         self.items.push(item);
         if user {
             self.committed = self.items.len();
@@ -1040,6 +1087,7 @@ mod tests {
             .map(|item| match item {
                 ChatItem::User(_) => "user",
                 ChatItem::Tables { .. } => "tables",
+                ChatItem::Files(_) => "files",
                 ChatItem::Assistant(_) => "answer",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",

@@ -237,6 +237,10 @@ pub enum ScenarioKind {
     AssistantMention,
     /// The composer holding two picked tables.
     AssistantMentionTokens,
+    /// An image and a text file attached, not sent yet, and a file that was refused.
+    AssistantAttachments,
+    /// A sent message with an image and a text file, and the answer.
+    AssistantAttachmentsSent,
     /// Settings on the AI Assistant page.
     SettingsAi,
     /// Settings on the AI Assistant page with Ollama selected, a model chosen and an optional key.
@@ -259,7 +263,7 @@ impl ScenarioKind {
         Self::ImportSelection, Self::Redis, Self::Assistant, Self::AssistantStreaming, Self::AssistantNoKey,
         Self::AssistantAccessOff, Self::AssistantError, Self::AssistantApproval, Self::AssistantApprovalDangerous,
         Self::AssistantApprovalLong, Self::AssistantAccessWrite, Self::AssistantHistory, Self::AssistantReadonly,
-        Self::AssistantEditorAction, Self::AssistantMention, Self::AssistantMentionTokens, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
+        Self::AssistantEditorAction, Self::AssistantMention, Self::AssistantMentionTokens, Self::AssistantAttachments, Self::AssistantAttachmentsSent, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
     ];
 
     pub fn name(self) -> &'static str {
@@ -303,6 +307,8 @@ impl ScenarioKind {
             Self::AssistantEditorAction => "assistant-editor-action",
             Self::AssistantMention => "assistant-mention",
             Self::AssistantMentionTokens => "assistant-mention-tokens",
+            Self::AssistantAttachments => "assistant-attachments",
+            Self::AssistantAttachmentsSent => "assistant-attachments-sent",
             Self::SettingsAi => "settings-ai",
             Self::SettingsAiOllama => "settings-ai-ollama",
             Self::Updates => "updates",
@@ -361,6 +367,8 @@ impl ScenarioKind {
             "assistant-editor-action" => Self::AssistantEditorAction,
             "assistant-mention" => Self::AssistantMention,
             "assistant-mention-tokens" => Self::AssistantMentionTokens,
+            "assistant-attachments" => Self::AssistantAttachments,
+            "assistant-attachments-sent" => Self::AssistantAttachmentsSent,
             "settings-ai" => Self::SettingsAi,
             "settings-ai-ollama" => Self::SettingsAiOllama,
             "updates" => Self::Updates,
@@ -457,7 +465,7 @@ impl UiScenario {
                     }
                     let Some(kind) = ScenarioKind::parse(value) else {
                         return Err(format!(
-                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, assistant-mention, assistant-mention-tokens, settings-ai, settings-ai-ollama, updates, or updates-changelog"
+                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, assistant-mention, assistant-mention-tokens, assistant-attachments, assistant-attachments-sent, settings-ai, settings-ai-ollama, updates, or updates-changelog"
                         ));
                     };
                     scenario = Some(kind);
@@ -872,6 +880,14 @@ mod tests {
             (
                 "assistant-mention-tokens",
                 ScenarioKind::AssistantMentionTokens,
+            ),
+            (
+                "assistant-attachments",
+                ScenarioKind::AssistantAttachments,
+            ),
+            (
+                "assistant-attachments-sent",
+                ScenarioKind::AssistantAttachmentsSent,
             ),
             ("settings-ai", ScenarioKind::SettingsAi),
             ("settings-ai-ollama", ScenarioKind::SettingsAiOllama),

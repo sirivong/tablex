@@ -12,8 +12,9 @@
 //! from the tool results the conversation ends with.
 
 use super::approval::{Question, APPROVAL_DELAY};
+use super::attach::Attachment;
 use super::mention::Mention;
-use super::model::{ChatError, ChatItem, ChatNotice, Transcript, Update};
+use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, FileChip, Transcript, Update};
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
 use engine_agent::{AgentAccess, CancelToken};
@@ -72,6 +73,8 @@ pub struct Outgoing {
     pub text: String,
     /// The tables mentioned with `@`: their definitions go with the message.
     pub mentions: Arc<[Mention]>,
+    /// The attached files and images.
+    pub files: Arc<[Arc<Attachment>]>,
 }
 
 impl From<String> for Outgoing {
@@ -171,6 +174,12 @@ pub struct ChatSession {
     /// Counts the times the whole transcript was replaced (a new chat, a conversation opened from
     /// History): a view that cached rows of the old one starts over when this changes.
     epoch: u64,
+    /// Counts the chats this session has been, as far as what waits unsent in the composer is
+    /// concerned: a new chat or another conversation, not an empty chat that follows the tab.
+    draft_generation: u64,
+    /// A message with attachments that failed and will not be sent again by itself: the composer
+    /// takes it back, so an image the model does not take can be removed.
+    returned: Option<Outgoing>,
     /// "Keep conversations on this computer" holds for this chat right now (the setting is on,
     /// there is a place to keep them, the connection exists). Decided when a run ENDS: turning it
     /// off under a run in flight keeps that run's conversation off disk.
@@ -239,6 +248,8 @@ impl ChatSession {
             opened: false,
             too_large_said: false,
             epoch: 0,
+            draft_generation: 0,
+            returned: None,
             keeping: true,
             pinned: false,
             too_large: false,
@@ -332,6 +343,20 @@ impl ChatSession {
     /// See the `epoch` field: changes when the transcript is replaced as a whole.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// See the `draft_generation` field.
+    pub fn draft_generation(&self) -> u64 {
+        self.draft_generation
+    }
+
+    /// Whether a failed message waits to be taken back by the composer.
+    pub(super) fn has_returned(&self) -> bool {
+        self.returned.is_some()
+    }
+
+    pub(super) fn take_returned(&mut self) -> Option<Outgoing> {
+        self.returned.take()
     }
 
     /// The id of the file this chat is kept in (once it has a first message, or when it was
@@ -452,7 +477,7 @@ impl ChatSession {
         if self.run.is_some() {
             return SendOutcome::Busy;
         }
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && message.files.is_empty() {
             return SendOutcome::Empty;
         }
         if self.status.readiness != Readiness::Ready {
@@ -469,6 +494,19 @@ impl ChatSession {
                     _ => None,
                 })
                 .unwrap_or(text);
+            // A message of attachments alone is named after them.
+            let names;
+            let first = if first.is_empty() {
+                names = message
+                    .files
+                    .iter()
+                    .map(|file| &*file.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                &names
+            } else {
+                first
+            };
             self.record = Some(Record {
                 id: uuid::Uuid::new_v4().to_string().into(),
                 created: store::now_ms(),
@@ -477,6 +515,12 @@ impl ChatSession {
             });
         }
         self.transcript.push(ChatItem::User(text.clone()));
+        if !message.files.is_empty() {
+            self.transcript.push(ChatItem::Files(
+                message.files.iter().map(|file| FileChip::of(file)).collect(),
+            ));
+        }
+        self.returned = None;
         self.start(RunKind::Send(message), setup, cx);
         SendOutcome::Started
     }
@@ -573,6 +617,18 @@ impl ChatSession {
         true
     }
 
+    /// An empty chat takes the active tab's scope: what waits in the composer stays.
+    pub(super) fn follow(
+        &mut self,
+        scope: Option<Scope>,
+        label: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.draft_generation;
+        self.new_chat(scope, label, cx);
+        self.draft_generation = generation;
+    }
+
     /// Drops the conversation and starts over on `scope` (the active tab's connection and
     /// namespace). A run in flight is cancelled without waiting.
     pub fn new_chat(
@@ -600,6 +656,8 @@ impl ChatSession {
         self.pinned = false;
         self.ran_at = Arc::new(AtomicU8::new(0));
         self.epoch += 1;
+        self.draft_generation += 1;
+        self.returned = None;
         self.sync_asking(cx);
         cx.notify();
     }
@@ -652,6 +710,8 @@ impl ChatSession {
         self.write_failed_said = false;
         self.sent_seq = header.seq;
         self.epoch += 1;
+        self.draft_generation += 1;
+        self.returned = None;
         self.retry_plan = None;
         self.lowered = false;
         // The status of the chat that was here says nothing about this one.
@@ -875,6 +935,10 @@ impl ChatSession {
         // The run says whether its message is in the conversation; Retry follows that.
         let sent = self.run.as_ref().and_then(|run| run.sends.clone());
         if let Some(message) = sent {
+            let given_back = !done.input_kept
+                && !message.files.is_empty()
+                && matches!(&done.result, Err(error) if error.action != Some(ErrorAction::Retry));
+            self.returned = given_back.then(|| message.clone());
             if done.input_kept {
                 self.retry_plan = Some(RetryPlan::Resume);
             } else {

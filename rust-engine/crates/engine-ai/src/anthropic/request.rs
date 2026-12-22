@@ -389,6 +389,21 @@ impl Serialize for ReminderBlock<'_> {
     }
 }
 
+struct ImageSource<'a> {
+    media_type: &'a str,
+    data: &'a str,
+}
+
+impl Serialize for ImageSource<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("type", "base64")?;
+        map.serialize_entry("media_type", self.media_type)?;
+        map.serialize_entry("data", self.data)?;
+        map.end()
+    }
+}
+
 struct PartView<'a> {
     part: Part<'a>,
     cache: bool,
@@ -398,9 +413,13 @@ impl Serialize for PartView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         match self.part {
-            Part::Text(text) => {
+            Part::Text(ref text) => {
                 map.serialize_entry("type", "text")?;
                 map.serialize_entry("text", text)?;
+            }
+            Part::Image { media_type, data } => {
+                map.serialize_entry("type", "image")?;
+                map.serialize_entry("source", &ImageSource { media_type, data })?;
             }
             Part::ToolResult {
                 tool_use_id,

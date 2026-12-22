@@ -569,9 +569,9 @@ assistant:
     vi: "Trợ lý được làm gì trên %{subject}?"
     zh-CN: 助手在 %{subject} 上可以做什么？
   disclosure_sends:
-    en: "To answer, the assistant sends your messages and the data below to %{destination}%{model}. Choose how much it may do:"
-    vi: "Để trả lời, trợ lý gửi tin nhắn của bạn và dữ liệu dưới đây tới %{destination}%{model}. Hãy chọn mức nó được làm:"
-    zh-CN: 为了回答，助手会把你的消息和下面的数据发送到 %{destination}%{model}。请选择它可以做到什么程度：
+    en: "To answer, the assistant sends your messages, the files you attach and the data below to %{destination}%{model}. Choose how much it may do:"
+    vi: "Để trả lời, trợ lý gửi tin nhắn của bạn, các tệp bạn đính kèm và dữ liệu dưới đây tới %{destination}%{model}. Hãy chọn mức nó được làm:"
+    zh-CN: 为了回答，助手会把你的消息、你附加的文件和下面的数据发送到 %{destination}%{model}。请选择它可以做到什么程度：
   disclosure_model:
     en: " (model %{model})"
     vi: " (mô hình %{model})"
@@ -1008,3 +1008,63 @@ assistant:
     en: "Not included: %{names}"
     vi: "Không kèm được: %{names}"
     zh-CN: "未能附上：%{names}"
+  attach:
+    en: "Attach files or images"
+    vi: "Đính kèm tệp hoặc ảnh"
+    zh-CN: "附加文件或图片"
+  attach_remove:
+    en: "Remove"
+    vi: "Bỏ"
+    zh-CN: "移除"
+  attach_cut:
+    en: "first 64 KB"
+    vi: "64 KB đầu"
+    zh-CN: "仅前 64 KB"
+  attach_reading:
+    en: "Reading files…"
+    vi: "Đang đọc tệp…"
+    zh-CN: "正在读取文件…"
+  attach_not_a_file:
+    en: "%{name}: not a file."
+    vi: "%{name}: không phải là tệp."
+    zh-CN: "%{name}：不是文件。"
+  attach_unreadable:
+    en: "%{name}: could not be read (%{why})."
+    vi: "%{name}: không đọc được (%{why})."
+    zh-CN: "%{name}：无法读取（%{why}）。"
+  attach_empty:
+    en: "%{name}: the file is empty."
+    vi: "%{name}: tệp trống."
+    zh-CN: "%{name}：文件为空。"
+  attach_unsupported:
+    en: "%{name}: only text files and PNG, JPEG, WebP or GIF images can be attached."
+    vi: "%{name}: chỉ đính kèm được tệp văn bản và ảnh PNG, JPEG, WebP hoặc GIF."
+    zh-CN: "%{name}：只能附加文本文件和 PNG、JPEG、WebP 或 GIF 图片。"
+  attach_image_too_large:
+    en: "%{name}: an image can be 5 MB at most."
+    vi: "%{name}: ảnh tối đa 5 MB."
+    zh-CN: "%{name}：图片最大 5 MB。"
+  attach_too_many_text:
+    en: "%{name}: at most 5 text files per message."
+    vi: "%{name}: tối đa 5 tệp văn bản mỗi tin nhắn."
+    zh-CN: "%{name}：每条消息最多 5 个文本文件。"
+  attach_text_total:
+    en: "%{name}: the text files of a message can be 128 KB in all."
+    vi: "%{name}: các tệp văn bản trong một tin nhắn tối đa 128 KB tất cả."
+    zh-CN: "%{name}：一条消息中的文本文件总计最多 128 KB。"
+  attach_too_many_images:
+    en: "%{name}: at most 4 images per message."
+    vi: "%{name}: tối đa 4 ảnh mỗi tin nhắn."
+    zh-CN: "%{name}：每条消息最多 4 张图片。"
+  attach_too_many:
+    en: "%{count} more files were not attached."
+    vi: "Còn %{count} tệp không được đính kèm."
+    zh-CN: "另有 %{count} 个文件未附加。"
+  image_not_kept:
+    en: "image not kept"
+    vi: "ảnh không được lưu"
+    zh-CN: "图片未保存"
+  attach_drop:
+    en: "Drop to attach"
+    vi: "Thả để đính kèm"
+    zh-CN: "拖放以附加"

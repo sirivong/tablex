@@ -110,6 +110,39 @@ struct Chat<'a> {
 }
 
 #[derive(Serialize)]
+struct Illustrated<'a> {
+    role: &'static str,
+    content: Vec<ContentPart<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentPart<'a> {
+    Text { text: Cow<'a, str> },
+    ImageUrl { image_url: ImageUrl<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageUrl<'a> {
+    url: DataUrl<'a>,
+}
+
+/// `data:<type>;base64,<data>`, written without building the string first.
+struct DataUrl<'a> {
+    media_type: &'a str,
+    data: &'a str,
+}
+
+impl Serialize for DataUrl<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!(
+            "data:{};base64,{}",
+            self.media_type, self.data
+        ))
+    }
+}
+
+#[derive(Serialize)]
 struct ToolResult<'a> {
     role: &'static str,
     tool_call_id: &'a str,
@@ -178,6 +211,7 @@ fn write_user<S: SerializeSeq>(
     note: Option<&str>,
 ) -> Result<(), S::Error> {
     let mut parts: Vec<Cow<'_, str>> = Vec::new();
+    let mut images = Vec::new();
     for part in content.iter().flat_map(UserBlock::parts) {
         match part {
             Part::ToolResult {
@@ -189,19 +223,33 @@ fn write_user<S: SerializeSeq>(
                 tool_call_id: tool_use_id,
                 content,
             })?,
-            Part::Text(text) if !text.is_empty() => parts.push(Cow::Borrowed(text)),
+            Part::Text(text) if !text.is_empty() => parts.push(text),
             Part::Text(_) => {}
+            Part::Image { media_type, data } => images.push(DataUrl { media_type, data }),
         }
     }
     if let Some(note) = note {
         parts.push(Cow::Owned(Reminder(note).to_string()));
     }
-    if parts.is_empty() {
-        return Ok(());
+    if images.is_empty() {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        return seq.serialize_element(&Chat {
+            role: "user",
+            content: Cow::Owned(parts.join("\n\n")),
+        });
     }
-    seq.serialize_element(&Chat {
+    // With images the content is a list: the text as one part, then each image.
+    let text = (!parts.is_empty()).then(|| ContentPart::Text {
+        text: Cow::Owned(parts.join("\n\n")),
+    });
+    let images = images
+        .into_iter()
+        .map(|url| ContentPart::ImageUrl { image_url: ImageUrl { url } });
+    seq.serialize_element(&Illustrated {
         role: "user",
-        content: Cow::Owned(parts.join("\n\n")),
+        content: text.into_iter().chain(images).collect(),
     })
 }
 

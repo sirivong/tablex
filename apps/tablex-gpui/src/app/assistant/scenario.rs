@@ -295,6 +295,10 @@ impl AppRoot {
                 vec![Step::Fail(ProviderError::Overloaded(failure("Overloaded")))]
             }
             ScenarioKind::AssistantEditorAction => vec![say(EXPLANATION)],
+            ScenarioKind::AssistantAttachmentsSent => vec![say(
+                "The chart shows revenue falling in March. The query in `revenue.sql` groups by \
+                 day; group by month to compare it with the chart.",
+            )],
             _ => vec![
                 reasoning("Aggregate the orders by customer, then rank them."),
                 say(ANSWER),
@@ -318,7 +322,9 @@ impl AppRoot {
             self.assistant.scenario_open_chooser = kind == ScenarioKind::AssistantAccessWrite;
             self.assistant.scenario_compose = matches!(
                 kind,
-                ScenarioKind::AssistantMention | ScenarioKind::AssistantMentionTokens
+                ScenarioKind::AssistantMention
+                    | ScenarioKind::AssistantMentionTokens
+                    | ScenarioKind::AssistantAttachments
             )
             .then_some(kind);
         }
@@ -363,6 +369,17 @@ impl AppRoot {
             }
             self.assistant_send(
                 super::ask::compose(super::ask::EditorAsk::Explain, sql, None).into(),
+                cx,
+            );
+            return;
+        }
+        if kind == ScenarioKind::AssistantAttachmentsSent {
+            self.assistant_send(
+                Outgoing {
+                    text: "Why does the chart differ from what this query returns?".to_owned(),
+                    files: super::attach::scenario_files().into(),
+                    ..Outgoing::default()
+                },
                 cx,
             );
             return;
