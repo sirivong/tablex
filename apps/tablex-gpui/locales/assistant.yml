@@ -1032,6 +1032,10 @@ assistant:
     en: "%{name}: an image can be 5 MB at most."
     vi: "%{name}: ảnh tối đa 5 MB."
     zh-CN: "%{name}：图片最大 5 MB。"
+  attach_image_too_large_to_read:
+    en: "%{name}: the picture is too large to read (at most 16384 pixels a side and 64 MB uncompressed)."
+    vi: "%{name}: ảnh quá lớn, không đọc được (tối đa 16384 điểm ảnh mỗi cạnh và 64 MB khi giải nén)."
+    zh-CN: "%{name}：图片过大，无法读取（每边最多 16384 像素，解压后最多 64 MB）。"
   attach_too_many_text:
     en: "%{name}: at most 5 text files per message."
     vi: "%{name}: tối đa 5 tệp văn bản mỗi tin nhắn."

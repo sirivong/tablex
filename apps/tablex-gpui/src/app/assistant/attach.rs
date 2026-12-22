@@ -116,6 +116,8 @@ pub enum Refusal {
     Empty,
     Unsupported,
     ImageTooLarge,
+    /// A pasted bitmap over [`MAX_DECODE_SIDE`] or [`MAX_DECODE_BYTES`].
+    ImageTooLargeToRead,
     TooManyTextFiles,
     TooMuchText,
     TooManyImages,
@@ -131,6 +133,7 @@ impl Refusal {
             Self::Empty => t!("assistant.attach_empty", name = name),
             Self::Unsupported => t!("assistant.attach_unsupported", name = name),
             Self::ImageTooLarge => t!("assistant.attach_image_too_large", name = name),
+            Self::ImageTooLargeToRead => t!("assistant.attach_image_too_large_to_read", name = name),
             Self::TooManyTextFiles => t!("assistant.attach_too_many_text", name = name),
             Self::TooMuchText => t!("assistant.attach_text_total", name = name),
             Self::TooManyImages => t!("assistant.attach_too_many_images", name = name),
@@ -176,16 +179,14 @@ fn guarded<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// The first frame of the picture in `bytes`, decoded within the limits.
-fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+fn decode(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    reader.decode().ok()
+    reader.decode()
 }
 
 fn as_png(picture: &image::DynamicImage) -> Option<Vec<u8>> {
@@ -195,7 +196,7 @@ fn as_png(picture: &image::DynamicImage) -> Option<Vec<u8>> {
 }
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<gpui::Image>> {
-    let png = guarded(|| as_png(&decode(bytes)?.thumbnail(THUMBNAIL_PX, THUMBNAIL_PX)))?;
+    let png = guarded(|| as_png(&decode(bytes).ok()?.thumbnail(THUMBNAIL_PX, THUMBNAIL_PX)))?;
     Some(Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png)))
 }
 
@@ -226,10 +227,18 @@ fn pasted(bytes: Vec<u8>) -> (String, Result<Attachment, Refusal>) {
     let bitmap = [&b"BM"[..], b"II*\0", b"MM\0*"]
         .iter()
         .any(|head| bytes.starts_with(head));
-    let bytes = bitmap
-        .then(|| guarded(|| as_png(&decode(&bytes)?)))
-        .flatten()
-        .unwrap_or(bytes);
+    let converted = bitmap
+        .then(|| guarded(|| Some(decode(&bytes).map(|picture| as_png(&picture)))))
+        .flatten();
+    let bytes = match converted {
+        Some(Err(image::ImageError::Limits(_))) => {
+            let extension = if bytes.starts_with(b"BM") { "bmp" } else { "tiff" };
+            let name = format!("pasted-image.{extension}");
+            return (name, Err(Refusal::ImageTooLargeToRead));
+        }
+        Some(Ok(Some(png))) => png,
+        _ => bytes,
+    };
     let extension = match image_kind(&bytes) {
         Some(media_type) => &media_type["image/".len()..],
         None => "bin",
@@ -999,6 +1008,33 @@ mod tests {
         }
         // Not a picture after all: refused like any other file.
         assert_eq!(pasted(b"BM".to_vec()).1, Err(Refusal::Unsupported));
+    }
+
+    /// Over the decode limit is said as such: the kind is one that is taken.
+    #[test]
+    fn a_pasted_bitmap_over_the_decode_limit_is_too_large_not_unsupported() {
+        for (format, name) in [
+            (image::ImageFormat::Bmp, "pasted-image.bmp"),
+            (image::ImageFormat::Tiff, "pasted-image.tiff"),
+        ] {
+            let wide = image::DynamicImage::ImageRgb8(image::RgbImage::new(MAX_DECODE_SIDE + 1, 1));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            wide.write_to(&mut bytes, format).unwrap();
+            let (got, refused) = pasted(bytes.into_inner());
+            assert_eq!(got, name);
+            let sentence = refused.unwrap_err().sentence(&got);
+            assert!(sentence.contains("too large"), "{sentence}");
+        }
+        // Over the memory a picture may take once decoded: the header alone says so.
+        let small = image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut bytes, image::ImageFormat::Bmp).unwrap();
+        let mut bytes = bytes.into_inner();
+        for side in [18, 22] {
+            bytes[side..side + 4].copy_from_slice(&8_000i32.to_le_bytes());
+        }
+        let sentence = pasted(bytes).1.unwrap_err().sentence("x");
+        assert!(sentence.contains("too large"), "{sentence}");
     }
 
     #[test]
