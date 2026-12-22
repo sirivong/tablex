@@ -1412,13 +1412,16 @@ fn an_edited_draft_is_what_is_sent_without_the_earlier_images(cx: &mut TestAppCo
     assert_eq!(composer_value(&app, visual), "");
 }
 
-/// An action's message held for another scope starts a chat of its own: there are no earlier
-/// images there, and its own are not to be taken for them.
+/// An action's message held for another scope is not what the old error's button sends; sent by
+/// the user, it starts a chat of its own, with no earlier images there and its own not taken for
+/// them.
 #[gpui::test]
 fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
-    let (app, visual, armed, dir) =
-        with_an_earlier_image(cx, vec![refusal("images are not supported"), say("ok")]);
+    let (app, visual, armed, dir) = with_an_earlier_image(
+        cx,
+        vec![refusal("images are not supported"), say("ok"), say("explained")],
+    );
     drop_on_panel(visual, &[write(&dir, "second.png", &png(64))]);
     wait_read(&app, visual);
     typed(visual, "and this?");
@@ -1445,7 +1448,23 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
 
     click(visual, "assistant-drop-images".into());
     send_and_wait(&app, visual, &armed, 3);
-    assert!(!leaves_out(&armed, 2));
+    assert!(leaves_out(&armed, 2));
+    {
+        let requests = armed.provider.requests.lock().unwrap();
+        assert_eq!(requests[2], requests[1], "the failed message, not the held one");
+    }
+    assert_eq!(composer_value(&app, visual), "Explain this");
+
+    visual.update(|window, cx| panel.update(cx, |panel, cx| panel.focus_composer(window, cx)));
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "right");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 4);
+    assert!(!leaves_out(&armed, 3));
+    assert!(matches!(
+        user_blocks(&armed, 3).as_slice(),
+        [engine_ai::UserBlock::Input { text, attached }] if text == "Explain this" && attached.len() == 1
+    ));
 }
 
 /// The retry's rewind takes the line with the failed turn: it is said again, once.
