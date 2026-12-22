@@ -36,7 +36,7 @@ use gpui::{
 use gpui_component::alert::Alert;
 use gpui_component::bubble::{Bubble, BubbleVariant};
 use gpui_component::collapsible::Collapsible;
-use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::input::{Enter as InputEnter, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::message::{Message, MessageAlignment, MessageContent};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -941,8 +941,7 @@ impl AssistantPanel {
     // ---- what the user does ---------------------------------------------------------------
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The Enter that sends can arrive as a newline in the text as well (the key is also a
-        // character); it is not part of the message.
+        // A line end left at the end is not part of the message.
         let text = self
             .composer
             .read(cx)
@@ -2873,6 +2872,10 @@ impl AssistantPanel {
                     .child(
                         div()
                             .debug_selector(|| "assistant-composer".into())
+                            // The textarea passes on the Enter that sends, and a key nothing takes is
+                            // typed: a line end at the caret, inside the message being sent. It ends
+                            // here. (Shift+Enter is the textarea's own and does not come this far.)
+                            .on_action(|_: &InputEnter, _, _| {})
                             .flex_1()
                             .min_w_0()
                             .child(Textarea::new(&self.composer).disabled(!ready).small()),

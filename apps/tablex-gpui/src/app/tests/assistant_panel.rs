@@ -401,10 +401,12 @@ mod assistant_panel_tests {
         visual.simulate_input("how many rows?");
         settle(visual);
         assert_eq!(composer_value(&app, visual), "how many rows?");
-        visual.simulate_keystrokes("enter");
+        // Sent from inside the text: the key is not typed into the message as well.
+        visual.simulate_keystrokes("left left enter");
         wait_chat(visual, "the answer", |visual| !is_running(&app, visual));
 
         let items = items_of(&app, visual);
+        assert!(matches!(&items[0], ChatItem::User(text) if text == "how many rows?"), "{items:?}");
         let kinds: Vec<&str> = items
             .iter()
             .map(|item| match item {
