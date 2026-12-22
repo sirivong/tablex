@@ -106,8 +106,8 @@ fn the_settings_page_turns_the_master_password_on_changes_it_and_turns_it_off(cx
     // Both typed: the vault is made (off the UI thread), the modal closes and the page shows it.
     tls_type(visual, "vault-confirm", MASTER);
     click(visual, "vault-ok".into());
-    vault_wait(visual, "the vault", |_| kit.status() != VaultStatus::Off);
-    assert_eq!(kit.status(), VaultStatus::Unlocked);
+    // (Between the vault file and the key kept in memory the status is Locked for a moment.)
+    vault_wait(visual, "the vault", |_| kit.status() == VaultStatus::Unlocked);
     assert!(!vault_rendered(visual, "vault-new"), "the modal closed");
     assert!(vault_rendered(visual, "vault-lock-now") && vault_rendered(visual, "vault-auto-lock"));
     assert!(kit.vault_file().is_file());
