@@ -237,7 +237,7 @@ A statement is cancelled after the connection's query timeout (Settings, or the 
 none. `execute_query`, `execute_batch` (per statement) and `explain_query` take `timeout_secs` (1 to 600). Without a timeout of the user's
 own a call may raise it up to 600; with one, a call may only ask for less. `lock_timeout_secs` has to be smaller than the value in force.
 A timeout the database server sets for itself still applies, and on Cassandra and ScyllaDB so does the driver's `request_timeout` (30
-seconds unless the connection's address says otherwise).
+seconds unless the connection's address says otherwise). On Kafka `request_timeout` bounds each request to a broker, not the whole command.
 
 ## Finding tables: `search_schema`
 
