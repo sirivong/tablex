@@ -361,6 +361,17 @@ pub(in crate::app) fn new_stream_template(name: &str) -> String {
     .unwrap_or_default()
 }
 
+/// A stream configuration as the dialog's text. A republish destination whose first token starts with `$` is one of the server's
+/// own subjects (or the old form of a wildcard), which the driver refuses: said here, before it is sent.
+pub(in crate::app) fn typed_stream_config(text: &str) -> Result<Value, String> {
+    let config: Value = serde_json::from_str(text).map_err(|error| t!("nats.config_invalid", error = error.to_string()).into_owned())?;
+    let republish = config.pointer("/republish/dest").and_then(Value::as_str);
+    if republish.is_some_and(|to| to.trim_start().starts_with('$')) {
+        return Err(t!("nats.republish_reserved").into_owned());
+    }
+    Ok(config)
+}
+
 /// A consumer configuration from the dialog's fields.
 pub(in crate::app) fn consumer_config(name: &str, filter: &str, deliver: &str, ack: &str, durable: bool) -> Result<Value, String> {
     let name = name.trim();
@@ -400,8 +411,9 @@ pub(in crate::app) fn headers_of(text: &str) -> Result<Option<Value>, String> {
         if name.is_empty() {
             return Err(t!("nats.header_invalid", line = line).into_owned());
         }
-        if name.eq_ignore_ascii_case("Nats-Rollup") {
-            return Err(t!("nats.header_rollup").into_owned());
+        // Both make the server drop the messages before this one.
+        if name.eq_ignore_ascii_case("Nats-Rollup") || name.eq_ignore_ascii_case("Nats-Schedule-Rollup") {
+            return Err(t!("nats.header_rollup", name = name).into_owned());
         }
         match headers.get_mut(name) {
             Some(Value::Array(values)) => values.push(json!(value)),
@@ -500,6 +512,9 @@ mod tests {
         assert_eq!(headers_of("").unwrap(), None);
         assert_eq!(headers_of("A: 1\n b :two words\nA: 3").unwrap(), Some(json!({"A": ["1", "3"], "b": "two words"})));
         assert!(headers_of("no colon").is_err());
+        assert!(headers_of("nats-schedule-rollup: sub").is_err());
+        assert!(typed_stream_config(r#"{"name":"a","republish":{"dest":"$JS.x"}}"#).is_err());
+        assert!(typed_stream_config(r#"{"name":"a","republish":{"dest":"copy.>"}}"#).is_ok());
         assert!(headers_of(": x").is_err());
     }
 

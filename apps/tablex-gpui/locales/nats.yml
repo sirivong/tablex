@@ -744,14 +744,18 @@ nats:
     en: "A queue group takes messages from its workers, which is a change: this connection is read-only"
     vi: "Queue group lấy tin của các worker, đó là một thay đổi: kết nối này chỉ đọc"
     zh-CN: "队列组会取走工作进程的消息，这属于修改：此连接为只读"
+  republish_reserved:
+    en: "republish.dest cannot start with $: those are the server's own subjects"
+    vi: "republish.dest không được bắt đầu bằng $: đó là subject riêng của máy chủ"
+    zh-CN: "republish.dest 不能以 $ 开头：那是服务器自身的主题"
   request_to:
     en: "Send a request to %{subject}"
     vi: "Gửi request tới %{subject}"
     zh-CN: "向 %{subject} 发送请求"
   header_rollup:
-    en: "The Nats-Rollup header deletes the messages of a stream: use Purge (in More), which asks first"
-    vi: "Header Nats-Rollup xoá các tin của stream: dùng Purge (trong Thêm), có hỏi xác nhận trước"
-    zh-CN: "Nats-Rollup 标头会删除流中的消息：请使用“更多”中的清除，它会先确认"
+    en: "The %{name} header deletes the messages of a stream: use Purge (in More), which asks first"
+    vi: "Header %{name} xoá các tin của stream: dùng Purge (trong Thêm), có hỏi xác nhận trước"
+    zh-CN: "%{name} 标头会删除流中的消息：请使用“更多”中的清除，它会先确认"
   export_cut:
     en: "%{count} values were cut at 64 KiB (not read whole)"
     vi: "%{count} giá trị bị cắt ở 64 KiB (chưa đọc đầy đủ)"

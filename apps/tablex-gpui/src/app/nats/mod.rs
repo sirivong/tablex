@@ -21,7 +21,7 @@ use gpui_component::menu::PopupMenu;
 use super::redis::{FormField, FormOk};
 use super::*;
 use crate::navigator::NavigatorNodeId;
-use model::{consumer_config, headers_of, new_stream_template, publish_subject};
+use model::{consumer_config, headers_of, new_stream_template, publish_subject, typed_stream_config};
 pub(in crate::app) use model::Target;
 pub(in crate::app) use session::Source;
 pub(in crate::app) use subscribe::{SubscribeView, Subscription_};
@@ -425,7 +425,7 @@ impl AppRoot {
                 let fields = vec![FormField::text(tstatic!("nats.field_config"), serde_json::to_string_pretty(&config).unwrap_or_default(), "")];
                 let stream = name.clone();
                 let build: Build = Rc::new(move |values| {
-                    let config: serde_json::Value = serde_json::from_str(&values[0]).map_err(|error| t!("nats.config_invalid", error = error.to_string()).into_owned())?;
+                    let config = typed_stream_config(&values[0])?;
                     Ok(("stream_update", Some(stream.clone()), serde_json::json!({"config": config}), t!("nats.stream_updated", stream = stream.as_str()).into_owned()))
                 });
                 // Lowering a limit can discard messages for good: saving always says so (the confirmation follows the dialog).
@@ -441,7 +441,7 @@ impl AppRoot {
             Action::NewStream => {
                 let fields = vec![FormField::text(tstatic!("nats.field_config"), new_stream_template(""), "")];
                 let build: Build = Rc::new(|values| {
-                    let config: serde_json::Value = serde_json::from_str(&values[0]).map_err(|error| t!("nats.config_invalid", error = error.to_string()).into_owned())?;
+                    let config = typed_stream_config(&values[0])?;
                     let name = config.get("name").and_then(serde_json::Value::as_str).filter(|name| !name.is_empty()).ok_or_else(|| t!("nats.stream_name_needed").into_owned())?.to_owned();
                     Ok(("stream_create", Some(name.clone()), serde_json::json!({"config": config}), t!("nats.stream_created", stream = name.as_str()).into_owned()))
                 });

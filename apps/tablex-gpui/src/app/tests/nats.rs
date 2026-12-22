@@ -533,7 +533,10 @@ fn the_publish_dialog_sends_a_message_with_its_headers_and_reply_subject_and_ref
     rig.click("redis-form-ok");
     assert!(rig.dialog_open("redis-form"), "a bad header keeps the dialog open");
     assert_eq!(rig.server.lock().unwrap().changes.len(), 1);
-    // A rollup header purges the stream's messages: that is Purge, not a publish.
+    // A rollup header purges the stream's messages: that is Purge, not a publish (nor is a scheduled one).
+    rig.type_into("redis-field-1", "Nats-Schedule-Rollup: sub");
+    rig.click("redis-form-ok");
+    assert!(rig.dialog_open("redis-form"), "a schedule rollup header keeps the dialog open");
     rig.type_into("redis-field-1", "Nats-Rollup: all");
     rig.click("redis-form-ok");
     assert!(rig.dialog_open("redis-form"), "a rollup header keeps the dialog open");
