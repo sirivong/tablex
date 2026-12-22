@@ -1482,3 +1482,29 @@ fn a_retry_without_the_earlier_images_says_so_again(cx: &mut TestAppContext) {
     assert!(leaves_out(&armed, 3));
     assert_eq!(said(&app, visual), 1);
 }
+
+/// A draft that was given back and then emptied asks for the failed message again.
+#[gpui::test]
+fn an_emptied_draft_resends_the_failed_message_without_the_earlier_images(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, dir) =
+        with_an_earlier_image(cx, vec![refusal("images are not supported"), say("ok")]);
+    drop_on_panel(visual, &[write(&dir, "second.png", &png(64))]);
+    wait_read(&app, visual);
+    typed(visual, "and?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    assert_eq!(composer_value(&app, visual), "and?", "given back");
+    click(visual, "assistant-chip-remove-0".into());
+    panel_of(&app, visual).update_in_window(visual);
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "backspace");
+    assert_eq!(composer_value(&app, visual), "");
+    assert!(chips(&app, visual).is_empty());
+
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    assert!(leaves_out(&armed, 2));
+    let requests = armed.provider.requests.lock().unwrap();
+    assert_eq!(requests[2], requests[1]);
+}

@@ -1074,8 +1074,10 @@ impl AssistantPanel {
     }
 
     /// "Send without earlier images". What was given back to the composer and then changed there
-    /// is what goes; untouched, the failed message itself is sent again.
+    /// is what goes; untouched, or emptied, the failed message itself is sent again.
     fn retry_without_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let emptied =
+            self.draft.files.is_empty() && self.composer.read(cx).value().trim().is_empty();
         let given = self.draft.given_back.as_ref();
         let untouched = given.map(|message| {
             let text = message
@@ -1084,7 +1086,7 @@ impl AssistantPanel {
                 .map_or(message.text.as_str(), |content| content.text().as_ref());
             self.draft.files.as_slice() == &*message.files && self.composer.read(cx).value() == text
         });
-        if untouched == Some(false) {
+        if untouched == Some(false) && !emptied {
             self.send(true, window, cx);
             return;
         }
@@ -1093,7 +1095,7 @@ impl AssistantPanel {
             .update(cx, |root, cx| root.assistant_retry_without_images(cx))
             .unwrap_or(false);
         // It is being sent: it goes out of the composer.
-        if started && untouched == Some(true) {
+        if started && untouched.is_some() {
             self.clear_draft(cx);
             self.composer
                 .update(cx, |composer, cx| composer.set_value("", window, cx));
