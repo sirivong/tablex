@@ -88,11 +88,16 @@ impl Source {
 pub(in crate::app) type Slot = Arc<Mutex<Option<Box<dyn NatsApi>>>>;
 
 /// Runs `work` on the tab's session (opened from `source` if there is none), blocking: call it off the UI thread. A failed request
-/// drops the session, so the next one starts from a new connection.
+/// drops the session, so the next one starts from a new connection. So does an `Err` source: a connection that is not open has no
+/// session either, and nothing goes through one that is left from before.
 pub(in crate::app) fn with_api<T>(slot: &Slot, source: Result<Source, String>, work: impl FnOnce(&mut dyn NatsApi) -> Result<T, ReadError>) -> Result<T, ReadError> {
     let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let source = source.map_err(|why| {
+        *guard = None;
+        ReadError::Failed(why)
+    })?;
     if guard.is_none() {
-        *guard = Some(source.map_err(ReadError::Failed)?.open()?);
+        *guard = Some(source.open()?);
     }
     let api = guard.as_mut().expect("opened above");
     let result = work(&mut **api);
@@ -102,13 +107,11 @@ pub(in crate::app) fn with_api<T>(slot: &Slot, source: Result<Source, String>, w
     result
 }
 
-/// Lets go of the session without waiting for the server (a disconnect is a network round trip): on a worker thread, unless a request
-/// is using it, in which case that request's thread is the last to hold it and lets go.
-pub(in crate::app) fn release(slot: &Slot) {
-    let taken = slot.try_lock().ok().and_then(|mut guard| guard.take());
-    if taken.is_some() {
-        std::thread::spawn(move || drop(taken));
-    }
+/// Lets go of the session without waiting for the server (a disconnect is a network round trip). The tab gets an empty slot; the
+/// old one is dropped on a worker thread, or by the thread of the request still using it, which is then the last to hold it.
+pub(in crate::app) fn release(slot: &mut Slot) {
+    let old = std::mem::take(slot);
+    std::thread::spawn(move || drop(old));
 }
 
 /// A page as the driver answers one, for the tests: `kind` of a column is `s` text, `i` integer, `t` instant (microseconds) or `b` flag.

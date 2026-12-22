@@ -96,9 +96,13 @@ impl AppRoot {
         self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == ConnectionKind::Nats)
     }
 
-    /// The connection is open (a fixture's has no driver session to look for).
+    /// The connection is open (a fixture's has no driver session to look for: its status says).
     fn nats_connected(&self, connection: &str) -> bool {
-        self.scenario_ui.service.is_some() || self.driver_runtime.sessions.contains_key(connection)
+        if self.scenario_ui.service.is_some() {
+            self.sessions.is_connected(connection)
+        } else {
+            self.driver_runtime.sessions.contains_key(connection)
+        }
     }
 
     /// Where a tab gets its session: a second one of the connection (never a query tab's). A connection that is not open has none, so
@@ -239,6 +243,22 @@ impl AppRoot {
             view.update(cx, |view, cx| view.say(reason, true, cx));
             return;
         }
+        // A question left open may be answered after the connection went, or after it became read-only.
+        let run: FormOk = {
+            let (view, asked) = (view.clone(), view.read(cx).released());
+            Rc::new(move |this, values, cx| {
+                let refused = if view.read(cx).released() != asked {
+                    Some(t!("nats.connection_closed").into_owned())
+                } else {
+                    this.connection_action_gate(&connection, tstatic!("nats.changing_is")).read_only
+                };
+                match refused {
+                    Some(reason) => view.update(cx, |view, cx| view.say(reason, true, cx)),
+                    None => run(this, values, cx)?,
+                }
+                Ok(())
+            })
+        };
         let message = match (&confirm, gate.needs_ack) {
             (Some(confirm), true) => Some(format!("{confirm}\n\n{}", t!("nats.on_connection", subject = gate.subject.as_str()))),
             (Some(confirm), false) => Some(confirm.clone()),

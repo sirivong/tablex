@@ -108,6 +108,8 @@ pub(in crate::app) struct NatsView {
     target: Target,
     pane: Pane,
     session: Slot,
+    /// Counts the sessions let go of: the answer of a request made on one is not applied.
+    released: u64,
     /// Numbers the reads: the answer of an older one is dropped.
     generation: u64,
     loading: bool,
@@ -211,6 +213,7 @@ impl NatsView {
             target,
             pane,
             session: Slot::default(),
+            released: 0,
             generation: 0,
             loading: false,
             loaded: false,
@@ -577,12 +580,16 @@ impl NatsView {
     pub(in crate::app) fn mutate(&mut self, kind: &'static str, object: Option<String>, payload: serde_json::Value, done: String, cx: &mut Context<Self>) {
         let source = self.source(cx);
         let slot = Arc::clone(&self.session);
+        let released = self.released;
         self.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.mutate(kind, object.as_deref(), payload))).await });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if released != this.released {
+                    return;
+                }
                 match result {
                     Ok(_) => {
                         this.notice = Some((done, false));
@@ -650,6 +657,7 @@ impl NatsView {
         let source = self.source(cx);
         let slot = Arc::clone(&self.session);
         let store = self.target.name().to_owned();
+        let released = self.released;
         self.notice = Some((t!("nats.downloading", object = name.as_str()).into_owned(), false));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -657,6 +665,9 @@ impl NatsView {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.query("nats.object_get", Some(&store), payload, 0))).await });
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if released != this.released {
+                    return;
+                }
                 this.notice = Some(match result {
                     Ok(_) => (t!("nats.downloaded", object = name.as_str(), path = path.as_str()).into_owned(), false),
                     Err(error) => (error.to_string(), true),
@@ -739,18 +750,33 @@ impl NatsView {
         self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
 
+    /// The connection is closing: the session goes and what is still on its way from it is dropped. The rows stay as they were read.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.cancel_export();
-        release(&self.session);
+        release(&mut self.session);
+        self.released += 1;
         self.disconnected = true;
         self.generation += 1;
         self.loading = false;
+        self.notice = None;
+        self.config = None;
+        self.select(None, cx);
         self.error = Some(t!("nats.connection_closed").into_owned());
         cx.notify();
     }
 
+    /// How many sessions the tab has let go of: a change asked for before the last one is not run.
+    pub(in crate::app) fn released(&self) -> u64 {
+        self.released
+    }
+
     pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
         self.disconnected = false;
+        // The rows are the old session's (another server's, when the connection was edited): none stays to act on.
+        if self.pane != Pane::Reply {
+            self.error = None;
+            self.apply(Grid::default(), false, None, cx);
+        }
         self.read_with(source, cx);
     }
 
@@ -865,7 +891,7 @@ impl Drop for NatsView {
     /// Closing the tab lets go of its session (off the UI thread).
     fn drop(&mut self) {
         self.export_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        release(&self.session);
+        release(&mut self.session);
     }
 }
 

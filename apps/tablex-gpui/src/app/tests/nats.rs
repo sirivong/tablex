@@ -20,6 +20,8 @@ struct NatsServer {
     reads: Vec<Request>,
     changes: Vec<Request>,
     fail: Option<String>,
+    /// A read or a poll waits, in flight, until this is cleared.
+    held: bool,
     opened: usize,
     closed: usize,
     /// Messages the next `nats.subscribe` poll delivers, as rows of the subscribe columns.
@@ -43,8 +45,11 @@ fn message(seq: u64, subject: &str, format: &str, data: &str) -> Vec<String> {
 
 impl NatsApi for Session {
     fn query(&mut self, kind: &str, object: Option<&str>, payload: serde_json::Value, _limit: u64) -> Result<Reply, ReadError> {
+        self.0.lock().unwrap().reads.push((kind.to_owned(), object.map(str::to_owned), payload.clone()));
+        while self.0.lock().unwrap().held {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut state = self.0.lock().unwrap();
-        state.reads.push((kind.to_owned(), object.map(str::to_owned), payload.clone()));
         if let Some(message) = &state.fail {
             return Err(ReadError::from_server(message.clone()));
         }
@@ -85,6 +90,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.0.lock().unwrap().closed += 1;
     }
+}
+
+/// A message of a poll, as a row of the subscribe columns.
+fn sub_row(seq: u64, subject: &str, data: &str) -> Vec<String> {
+    vec![seq.to_string(), (1_700_000_000_000_000 + seq).to_string(), subject.into(), "orders.*".into(), String::new(), String::new(), data.len().to_string(), "text".into(), data.into(), "false".into(), "0".into()]
 }
 
 fn nats_server() -> State {
@@ -194,6 +204,49 @@ impl NatsRig<'_> {
     fn dialog_open(&mut self, selector: &'static str) -> bool {
         self.visual.debug_bounds(selector).is_some()
     }
+
+    /// Keeps the next read or poll of `server` in flight, and waits until one of `kind` is.
+    fn hold(&mut self, server: &State, kind: &str, start: impl FnOnce(&mut Self)) {
+        server.lock().unwrap().held = true;
+        let before = server_reads(server, kind);
+        start(self);
+        wait_until(self.visual, "a read to be in flight", |_| server_reads(server, kind) > before);
+    }
+
+    fn disconnect(&mut self) {
+        self.app.update(self.visual, |this, cx| this.disconnect_connection(NC, cx));
+        settle(self.visual);
+    }
+
+    /// The connection is open again, on `server` (another one, when it was edited meanwhile).
+    fn reconnect(&mut self, server: &State) {
+        let wired = server.clone();
+        self.app.update(self.visual, |this, cx| {
+            this.nats_injected = Some(std::sync::Arc::new(move || -> Box<dyn NatsApi> {
+                wired.lock().unwrap().opened += 1;
+                Box::new(Session(wired.clone()))
+            }) as std::sync::Arc<Injected>);
+            let attempt = this.sessions.begin_connect(NC).expect("disconnected");
+            this.sessions.finish_connect(NC, attempt, Ok(()));
+            this.nats_connection_reopened(NC, cx);
+        });
+        self.server = server.clone();
+        settle(self.visual);
+    }
+
+    fn publish(&mut self, subject: &str) {
+        self.click("nats-publish");
+        self.type_into("redis-field-0", subject);
+        self.click("redis-form-ok");
+        settle(self.visual);
+    }
+}
+
+/// A server of one message, to tell it from the first.
+fn other_server() -> State {
+    let server = nats_server();
+    server.lock().unwrap().pages.insert("nats.messages".into(), vec![message(1, "other.subject", "text", "from the other server")]);
+    server
 }
 
 #[gpui::test]
@@ -379,9 +432,6 @@ fn the_subscription_tab_streams_messages_pauses_filters_clears_and_ends_its_sess
     rig.click("nats-sub-subscribe");
     let server = rig.server.clone();
     wait_until(rig.visual, "the subscription to reach the server", |_| server.lock().unwrap().subscribed.contains("orders.*"));
-    let sub_row = |seq: u64, subject: &str, data: &str| -> Vec<String> {
-        vec![seq.to_string(), (1_700_000_000_000_000 + seq).to_string(), subject.into(), "orders.*".into(), String::new(), String::new(), data.len().to_string(), "text".into(), data.into(), "false".into(), "0".into()]
-    };
     rig.server.lock().unwrap().inbox.extend([sub_row(1, "orders.new", "first"), sub_row(2, "orders.paid", "second")]);
     let view = rig.subscribe_view();
     wait_until(rig.visual, "the messages", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 2));
@@ -764,4 +814,88 @@ fn exporting_reads_the_cut_values_whole_and_says_how_many_stayed_cut(cx: &mut Te
 
 fn server_reads(server: &State, kind: &str) -> usize {
     server.lock().unwrap().reads.iter().filter(|read| read.0 == kind).count()
+}
+
+#[gpui::test]
+fn after_disconnect_a_change_reaches_no_session_even_with_a_read_still_in_flight(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    let server = rig.server.clone();
+    rig.hold(&server, "nats.messages", |rig| rig.click("nats-refresh"));
+    rig.disconnect();
+    rig.publish("orders.new");
+    server.lock().unwrap().held = false;
+    let view = rig.view();
+    wait_until(rig.visual, "the refusal", |visual| view.read_with(visual, |view, _| view.snapshot().notice.is_some()));
+    assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("closed")));
+    assert!(server.lock().unwrap().changes.is_empty(), "nothing is written after Disconnect");
+    let closed = server.clone();
+    wait_until(rig.visual, "the session to be let go", |_| closed.lock().unwrap().closed == 1);
+}
+
+#[gpui::test]
+fn a_reopened_tab_reads_and_writes_the_new_server_and_drops_what_the_old_one_still_answers(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    let old = rig.server.clone();
+    rig.hold(&old, "nats.messages", |rig| rig.click("nats-refresh"));
+    rig.disconnect();
+    let new = other_server();
+    rig.reconnect(&new);
+    rig.wait_rows(1);
+    old.lock().unwrap().held = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().rows[0][1], "other.subject", "the old server's late answer is not shown");
+    rig.publish("orders.new");
+    let server = new.clone();
+    wait_until(rig.visual, "the publish", |_| !server.lock().unwrap().changes.is_empty());
+    assert!(old.lock().unwrap().changes.is_empty(), "the old server is not written to");
+}
+
+#[gpui::test]
+fn a_question_left_open_over_a_disconnect_changes_nothing_when_it_is_answered(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-cell-1-1");
+    rig.more("nats-delete-message");
+    assert!(rig.dialog_open("redis-confirm"));
+    let old = rig.server.clone();
+    rig.disconnect();
+    let new = other_server();
+    rig.reconnect(&new);
+    rig.wait_rows(1);
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("closed")));
+    assert!(old.lock().unwrap().changes.is_empty() && new.lock().unwrap().changes.is_empty());
+}
+
+#[gpui::test]
+fn a_reopened_subscriber_polls_the_new_server_and_drops_the_old_poll(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    let old = rig.server.clone();
+    let server = old.clone();
+    wait_until(rig.visual, "the subscription", |_| server.lock().unwrap().subscribed.contains("orders.*"));
+    rig.hold(&old, "nats.subscribe", |_| {});
+    rig.disconnect();
+    let new = nats_server();
+    rig.reconnect(&new);
+    new.lock().unwrap().inbox.push(sub_row(1, "orders.new", "from the new server"));
+    let view = rig.subscribe_view();
+    wait_until(rig.visual, "the new server's message", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 1));
+    old.lock().unwrap().inbox.push(sub_row(9, "orders.old", "from the old server"));
+    old.lock().unwrap().held = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    settle(rig.visual);
+    assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().shown.iter().map(|row| row.1.clone()).collect::<Vec<_>>()), ["orders.new"]);
 }

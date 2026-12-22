@@ -245,6 +245,8 @@ pub(in crate::app) struct SubscribeView {
     selected: Option<u64>,
     scroll: UniformListScrollHandle,
     session: Slot,
+    /// Counts the sessions let go of: the answer of a poll made on one is not applied.
+    released: u64,
     polling: bool,
     error: Option<String>,
     /// Why the last subscription was not added (a queue group on a read-only connection); polling goes on.
@@ -291,6 +293,7 @@ impl SubscribeView {
             selected: None,
             scroll: UniformListScrollHandle::new(),
             session: Slot::default(),
+            released: 0,
             polling: false,
             error: None,
             refused: None,
@@ -376,22 +379,22 @@ impl SubscribeView {
             "wait_ms": POLL_WAIT_MS,
         });
         let slot = Arc::clone(&self.session);
+        let released = self.released;
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 smol::unblock(move || with_api(&slot, source, |api| api.query("nats.subscribe", None, payload, POLL_ROWS)).map(|reply| rows_of(&Grid::of(&reply.batch)))).await
             });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.polled(result, cx));
+            let _ = this.update(cx, |this, cx| this.polled(released, result, cx));
         })
         .detach();
     }
 
-    fn polled(&mut self, result: Result<Polled, ReadError>, cx: &mut Context<Self>) {
-        self.polling = false;
-        if self.disconnected {
-            release(&self.session);
-            return cx.notify();
+    fn polled(&mut self, released: u64, result: Result<Polled, ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
+            return;
         }
+        self.polling = false;
         match result {
             Ok(polled) => {
                 self.error = None;
@@ -419,7 +422,9 @@ impl SubscribeView {
 
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
-        release(&self.session);
+        release(&mut self.session);
+        self.released += 1;
+        self.polling = false;
         self.error = Some(t!("nats.connection_closed").into_owned());
         cx.notify();
     }
@@ -495,7 +500,7 @@ pub(in crate::app) struct SubscribeSnapshot {
 impl Drop for SubscribeView {
     /// Closing the tab ends its session (off the UI thread), which ends its subscriptions on the server.
     fn drop(&mut self) {
-        release(&self.session);
+        release(&mut self.session);
     }
 }
 
