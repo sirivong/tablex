@@ -725,6 +725,38 @@ async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, f
     Ok(walker.next().await?.map(|_| seen))
 }
 
+/// What a page of keys still needs once its entries are listed.
+struct KeysPage<'a> {
+    stream: &'a Stream,
+    subject: &'a str,
+    /// What was written after this since the listing began is looked at on the last page.
+    after: u64,
+    take: usize,
+    full: bool,
+    keep: &'a dyn Fn(&Msg) -> bool,
+}
+
+impl KeysPage<'_> {
+    /// The values of the entries, and the keys the listing could have missed: `(entries, more, reached)` as a [`Page`] has them.
+    async fn finish(&self, listed: Vec<Msg>, mut more: bool, mut reached: u64) -> Result<(Vec<Msg>, bool, u64), BackendError> {
+        let (mut listed, over_budget, gone) = with_values(self.stream, listed, self.full).await?;
+        if over_budget {
+            more = true;
+            reached = listed.last().map_or(reached, |entry| entry.seq);
+        }
+        // The next page starts after `upto`: an entry read here must not be later than that, or keys would be skipped.
+        let mut upto = if more { reached } else { u64::MAX };
+        if !more {
+            if let Some(seen) = written_since(self.stream, self.subject, self.after, self.take, self.full, self.keep, &mut listed).await? {
+                (more, upto, reached) = (true, seen, seen);
+            }
+        }
+        read_again(self.stream, gone, self.full, upto, self.keep, &mut listed).await?;
+        listed.sort_by_key(|entry| entry.seq);
+        Ok((listed, more, reached))
+    }
+}
+
 /// Of the entries for one key only the newest, in the order of the sequences as before: a listing under way when a key with history
 /// is written again can hold both.
 fn newest_of_each_subject(listed: &mut Vec<Msg>) {
@@ -735,8 +767,9 @@ fn newest_of_each_subject(listed: &mut Vec<Msg>) {
 }
 
 /// The keys of a bucket whose retention removes messages, read without a consumer: the whole of it is walked for the last message
-/// of each key. Such a bucket is not one the Key-Value API makes, so it is small or it is paged at this cost.
-async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool) -> Result<(Vec<Msg>, bool), BackendError> {
+/// of each key, of which only what a listing needs is kept (the values of the page are read by [`with_values`], as for any bucket).
+/// Such a bucket is not one the Key-Value API makes, so it is small or it is paged at this cost.
+async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u64, take: usize, keep: &dyn Fn(&Msg) -> bool) -> Result<(Vec<Msg>, bool), BackendError> {
     let mut walker = Walker::new(stream, subject, first.max(1));
     let mut latest = std::collections::HashMap::new();
     let mut looked = 0u64;
@@ -745,21 +778,15 @@ async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u6
         if looked > MAX_SCAN {
             return Err(BackendError::new(format!("this bucket removes messages by retention and holds more than {MAX_SCAN}: list it with a filter")));
         }
-        let entry = Msg::stored(raw, full);
+        let mut entry = Msg::stored(raw, false);
+        entry.data = Vec::new();
         latest.insert(entry.subject.clone(), entry);
     }
     let mut entries: Vec<Msg> = latest.into_values().filter(|entry| entry.seq > after && keep(entry)).collect();
     entries.sort_by_key(|entry| entry.seq);
-    let mut keeper = Keeper { kept: VecDeque::new(), bytes: 0, limit: take, tail: false, left_out: false };
-    for entry in entries {
-        if !keeper.push(entry) {
-            break;
-        }
-    }
-    let more = keeper.left_out;
-    let mut listed: Vec<Msg> = keeper.kept.into();
-    listed.truncate(take);
-    Ok((listed, more))
+    let more = entries.len() > take;
+    entries.truncate(take);
+    Ok((entries, more))
 }
 
 /// What the subjects of a mirrored bucket start with: those of the bucket it copies, or of the first one when that is a mirror
@@ -871,9 +898,11 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             let keys = matches!(start, Start::LastPerSubject);
             let live_only = read.live_only;
             let keep = move |message: &Msg| !live_only || crate::kv::operation_of(message) == "PUT";
+            let keys_page = KeysPage { stream: &stream, subject: filter.unwrap_or(">"), after: last.max(read.after), take, full: read.full, keep: &keep };
             if keys && walk {
-                let (listed, more) = walk_keys(&stream, filter, first, read.after, take, read.full, &keep).await?;
+                let (listed, more) = walk_keys(&stream, filter, first, read.after, take, &keep).await?;
                 let reached = listed.last().map_or(0, |entry| entry.seq);
+                let (listed, more, reached) = keys_page.finish(listed, more, reached).await?;
                 return Ok(page(listed, more, reached));
             }
             let scan = read.scan_cap.unwrap_or(if keys { MAX_KEY_SCAN } else { MAX_SCAN });
@@ -894,28 +923,15 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             };
             let mut listed = found.kept;
             // One more than the page is asked for: its presence is what says there is a next page.
-            let mut more = listed.len() > take || !found.reached_end;
+            let more = listed.len() > take || !found.reached_end;
             if keys {
                 newest_of_each_subject(&mut listed);
             }
             listed.truncate(take);
-            let mut reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
+            let reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
             if keys {
-                let (values, over_budget, gone) = with_values(&stream, listed, read.full).await?;
-                listed = values;
-                if over_budget {
-                    more = true;
-                    reached = listed.last().map_or(reached, |entry| entry.seq);
-                }
-                // The next page starts after `upto`: an entry read here must not be later than that, or keys would be skipped.
-                let mut upto = if more { reached } else { u64::MAX };
-                if !more {
-                    if let Some(seen) = written_since(&stream, filter.unwrap_or(">"), last.max(read.after), take, read.full, &keep, &mut listed).await? {
-                        (more, upto, reached) = (true, seen, seen);
-                    }
-                }
-                read_again(&stream, gone, read.full, upto, &keep, &mut listed).await?;
-                listed.sort_by_key(|entry| entry.seq);
+                let (listed, more, reached) = keys_page.finish(listed, more, reached).await?;
+                return Ok(page(listed, more, reached));
             }
             Ok(page(listed, more, reached))
         }
@@ -1075,6 +1091,16 @@ mod tests {
         let got: Vec<u64> = found.iter().map(|message| message.seq).collect();
         assert_eq!(got, (1_501 - got.len() as u64..=1_500).collect::<Vec<_>>());
         assert!(bytes > PAGE_BYTES, "{bytes}");
+        delete(&context, &name);
+    }
+
+    #[test]
+    #[ignore = "needs a live NATS server on port 63000"]
+    fn a_walked_listing_keeps_no_value() {
+        let (context, stream, name) = live_stream(RetentionPolicy::WorkQueue, 20, 70 << 10);
+        let (listed, more) = crate::RUNTIME.block_on(walk_keys(&stream, None, 1, 0, 100, &|_| true)).unwrap();
+        assert_eq!((listed.len(), more), (20, false));
+        assert!(listed.iter().all(|entry| entry.data.is_empty() && entry.size == 70 << 10), "a value is kept for every key");
         delete(&context, &name);
     }
 
