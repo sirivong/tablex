@@ -482,10 +482,12 @@ async fn walk_messages(stream: &Stream, subject: Option<&str>, from: u64, plan: 
     Ok(keeper.end(reached_end, last_seq))
 }
 
-/// The matches in `[start, end)`, or `None` when there are more than `room`.
-async fn walk_range(stream: &Stream, subject: Option<&str>, start: u64, end: u64, room: usize, full: bool) -> Result<Option<VecDeque<Msg>>, BackendError> {
+/// The matches in `[start, end)`, or `None` when there are more than `room` of them, or, over more than one sequence, more than
+/// `bytes` of payload and headers: a span that holds too much to keep is halved like one that holds too many.
+async fn walk_range(stream: &Stream, subject: Option<&str>, start: u64, end: u64, room: usize, bytes: usize, full: bool) -> Result<Option<VecDeque<Msg>>, BackendError> {
     let mut walker = Walker::new(stream, subject, start);
     let mut found = VecDeque::new();
+    let mut held = 0usize;
     while let Some(raw) = walker.next().await? {
         if raw.sequence >= end {
             break;
@@ -493,7 +495,12 @@ async fn walk_range(stream: &Stream, subject: Option<&str>, start: u64, end: u64
         if found.len() == room {
             return Ok(None);
         }
-        found.push_back(Msg::stored(raw, full));
+        let message = Msg::stored(raw, full);
+        held += message.cost();
+        if held > bytes && end - start > 1 {
+            return Ok(None);
+        }
+        found.push_back(message);
     }
     Ok(Some(found))
 }
@@ -513,9 +520,9 @@ async fn last_match(stream: &Stream, subject: Option<&str>, start: u64, end: u64
     Ok(low.min(end.saturating_sub(1)))
 }
 
-/// The newest matches up to `end`, more than `take` of them unless the stream holds no more, without a consumer: the span below
-/// `end` is widened while it holds too few and halved when it holds more than four pages, so no more than that is ever read past
-/// what is kept. Every match walked is a request.
+/// The newest matches up to `end`, without a consumer: more than `take` of them, or past [`PAGE_BYTES`], unless the stream holds no
+/// more. The span below `end` is widened while it holds too few and halved when it holds more than four pages or more bytes than a
+/// page has room for, so no more than that is ever kept. Every match walked is a request.
 async fn walk_back(stream: &Stream, subject: Option<&str>, first: u64, end: u64, take: usize, full: bool) -> Result<VecDeque<Msg>, BackendError> {
     let floor = first.max(1);
     let room = (take + 1) * 4;
@@ -523,13 +530,15 @@ async fn walk_back(stream: &Stream, subject: Option<&str>, first: u64, end: u64,
     let (mut held, mut near, mut far) = (VecDeque::<Msg>::new(), end.saturating_add(1), None::<u64>);
     let mut width = take as u64 + 1;
     let mut located = false;
-    while held.len() <= take && near > floor {
+    let mut bytes = 0usize;
+    while held.len() <= take && bytes <= PAGE_BYTES && near > floor {
         let start = match far {
             None => near.saturating_sub(width).max(floor),
             Some(far) => far + (near - far) / 2,
         };
-        match walk_range(stream, subject, start, near, room - held.len(), full).await? {
+        match walk_range(stream, subject, start, near, room - held.len(), PAGE_BYTES - bytes, full).await? {
             Some(mut found) => {
+                bytes += found.iter().map(Msg::cost).sum::<usize>();
                 found.append(&mut held);
                 held = found;
                 near = start;
@@ -819,8 +828,9 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             let mut plan = Pull { limit: take + 1, tail: true, until: (!newest).then_some(end), after: 0, pending: 0, batch: FETCH_BATCH, scan: u64::MAX, keep: &all, full: read.full, max_bytes };
             if walk {
                 let found = walk_back(&stream, filter, first, end, take, read.full).await?;
-                // The walk goes on until it holds more than the page, unless the stream has no more.
-                let more = found.len() > take;
+                // The walk goes on until it holds more than the page, in rows or in bytes, unless the stream has no more.
+                let stopped_at_bytes = found.iter().map(Msg::cost).sum::<usize>() > PAGE_BYTES && found.front().is_some_and(|message| message.seq > first.max(1));
+                let more = found.len() > take || stopped_at_bytes;
                 let mut keeper = Keeper::new(&plan);
                 for message in found {
                     keeper.push(message);
@@ -1052,6 +1062,20 @@ mod tests {
 
     fn delete(context: &async_nats::jetstream::Context, name: &str) {
         crate::RUNTIME.block_on(async { context.delete_stream(name).await.unwrap() });
+    }
+
+    #[test]
+    #[ignore = "needs a live NATS server on port 63000"]
+    fn a_walk_back_holds_no_more_than_a_page_of_bytes() {
+        let (context, stream, name) = live_stream(RetentionPolicy::WorkQueue, 1_500, 70 << 10);
+        let found = crate::RUNTIME.block_on(walk_back(&stream, None, 1, 1_500, 1_000, false)).unwrap();
+        let bytes: usize = found.iter().map(Msg::cost).sum();
+        assert!(bytes <= PAGE_BYTES + (65 << 10), "{} messages, {bytes} bytes", found.len());
+        // The newest ones, in order, and enough of them to fill the page.
+        let got: Vec<u64> = found.iter().map(|message| message.seq).collect();
+        assert_eq!(got, (1_501 - got.len() as u64..=1_500).collect::<Vec<_>>());
+        assert!(bytes > PAGE_BYTES, "{bytes}");
+        delete(&context, &name);
     }
 
     #[test]
