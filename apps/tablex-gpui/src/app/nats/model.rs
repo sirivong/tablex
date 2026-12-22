@@ -285,9 +285,9 @@ impl Grid {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(in crate::app) struct Detail {
     /// The heading: `seq 12 · orders.new`.
-    pub(in crate::app) title: String,
+    pub(in crate::app) title: SharedString,
     /// The lines above the value: `name: value` for the other cells.
-    pub(in crate::app) facts: Vec<(String, String)>,
+    pub(in crate::app) facts: Vec<(SharedString, SharedString)>,
     /// The value, pretty-printed when it is JSON, base64 as it is.
     pub(in crate::app) value: String,
     /// The value is JSON (the panel can say so).
@@ -321,9 +321,9 @@ pub(in crate::app) fn detail_of(pane: Pane, grid: &Grid, row: usize) -> Option<D
         .enumerate()
         .filter(|(_, column)| column.name != value_column && !matches!(column.name.as_str(), "seq" | "key" | "format"))
         .filter(|(index, _)| !grid.nulls[row][*index])
-        .map(|(index, column)| (column.name.clone(), grid.rows[row][index].to_string()))
+        .map(|(index, column)| (column.name.clone().into(), grid.rows[row][index].clone()))
         .collect();
-    Some(Detail { title, facts, value: shown, json, binary: format == "base64" })
+    Some(Detail { title: title.into(), facts, value: shown, json, binary: format == "base64" })
 }
 
 /// The configuration of a stream as the JSON the server takes back, from the rows of `nats.stream_info`.

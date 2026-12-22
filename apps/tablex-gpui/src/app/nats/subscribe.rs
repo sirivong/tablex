@@ -12,7 +12,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui::{Entity, Subscription, UniformListScrollHandle, WeakEntity};
+use gpui::{Entity, SharedString, Subscription, UniformListScrollHandle, WeakEntity};
 use gpui_component::input::{InputEvent, InputState};
 
 use super::super::*;
@@ -112,6 +112,34 @@ fn new_log() -> Log {
     Log::with_limits(MAX_ROWS, MAX_BYTES)
 }
 
+/// The message the detail panel shows, made once when it is selected: a frame copies and parses nothing.
+struct Selected {
+    seq: i64,
+    subject: SharedString,
+    /// `#seq · time`.
+    heading: SharedString,
+    reply: Option<SharedString>,
+    headers: Option<SharedString>,
+    truncated: bool,
+    /// The data, pretty-printed when it is JSON.
+    body: SharedString,
+}
+
+impl Selected {
+    fn of(row: &Row) -> Self {
+        let body = crate::value_view::json_pretty(&row.data).filter(|_| row.format == "json").unwrap_or_else(|| row.data.clone());
+        Self {
+            seq: row.seq,
+            subject: row.subject.clone().into(),
+            heading: format!("#{} \u{00B7} {}", row.seq, row.time).into(),
+            reply: row.reply.as_ref().map(|reply| t!("nats.reply_to", subject = reply.as_str()).into_owned().into()),
+            headers: row.headers.clone().map(SharedString::from),
+            truncated: row.truncated,
+            body: body.into(),
+        }
+    }
+}
+
 /// A subscription of the tab: a subject, and the queue group it joins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) struct Subscription_ {
@@ -154,7 +182,7 @@ pub(in crate::app) struct SubscribeView {
     /// Unsubscribes the next poll sends once.
     unsubscribe: Vec<String>,
     log: Log,
-    selected: Option<i64>,
+    selected: Option<Selected>,
     scroll: UniformListScrollHandle,
     session: Slot,
     /// Counts the sessions let go of: the answer of a poll made on one is not applied.
@@ -354,7 +382,8 @@ impl SubscribeView {
     }
 
     fn select(&mut self, seq: i64, cx: &mut Context<Self>) {
-        self.selected = if self.selected == Some(seq) { None } else { Some(seq) };
+        let shown = self.selected.as_ref().is_some_and(|selected| selected.seq == seq);
+        self.selected = if shown { None } else { self.log.by_seq(seq).map(Selected::of) };
         cx.notify();
     }
 
@@ -396,7 +425,7 @@ impl SubscribeView {
             paused: self.log.is_paused(),
             error: self.error.clone(),
             held: self.log.len(),
-            selected_data: self.selected.and_then(|seq| self.log.by_seq(seq)).map(|row| row.data.clone()),
+            selected_data: self.selected.as_ref().map(|selected| selected.body.to_string()),
         }
     }
 }
@@ -424,7 +453,7 @@ impl Drop for SubscribeView {
 impl SubscribeView {
     fn message_row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
         let seq = row.seq;
-        let selected = self.selected == Some(seq);
+        let selected = self.selected.as_ref().is_some_and(|selected| selected.seq == seq);
         div()
             .id(("nats-sub-row", index))
             .debug_selector(move || format!("nats-sub-row-{index}"))
@@ -479,7 +508,6 @@ impl Render for SubscribeView {
         let dropped = self.log.dropped();
         let chips: Vec<AnyElement> = self.subscriptions.iter().enumerate().map(|(index, subscription)| self.chip(index, subscription, cx).into_any_element()).collect();
         let subtitle = t!("nats.subscribe_subtitle", subscriptions = self.subscriptions.len(), messages = self.log.len()).into_owned();
-        let selected = self.selected.and_then(|seq| self.log.by_seq(seq)).cloned();
         let list = if rows == 0 {
             let text = if self.subscriptions.is_empty() { t!("nats.no_subscriptions") } else { t!("nats.waiting") };
             div().flex_1().flex().items_center().justify_center().debug_selector(|| "nats-sub-empty".into()).text_size(px(12.0)).text_color(theme::text_muted()).child(text).into_any_element()
@@ -504,9 +532,7 @@ impl Render for SubscribeView {
                 .child(Scrollbar::vertical(&self.scroll))
                 .into_any_element()
         };
-        let detail = selected.map(|row| {
-            let body = crate::redis::json_pretty(&row.data).filter(|_| row.format == "json").unwrap_or_else(|| row.data.clone());
-            let copy = body.clone();
+        let detail = self.selected.as_ref().map(|selected| {
             div()
                 .debug_selector(|| "nats-sub-detail".into())
                 .w(px(DETAIL_WIDTH))
@@ -518,17 +544,22 @@ impl Render for SubscribeView {
                 .p(px(10.0))
                 .border_l_1()
                 .border_color(theme::border())
-                .child(div().text_size(px(13.0)).truncate().child(row.subject.clone()))
-                .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(format!("#{} \u{00B7} {}", row.seq, row.time)))
-                .children(row.reply.clone().map(|reply| div().text_size(px(11.5)).child(t!("nats.reply_to", subject = reply).into_owned())))
-                .children(row.headers.clone().map(|headers| div().text_size(px(11.5)).child(headers)))
-                .children(row.truncated.then(|| div().text_size(px(11.5)).text_color(theme::warning()).child(t!("nats.payload_cut"))))
-                .child(div().id("nats-sub-detail-body").debug_selector(|| "nats-sub-detail-body".into()).flex_1().min_h_0().overflow_y_scroll().text_size(px(12.0)).child(body))
+                .child(div().text_size(px(13.0)).truncate().child(selected.subject.clone()))
+                .child(div().text_size(px(11.5)).text_color(theme::text_muted()).child(selected.heading.clone()))
+                .children(selected.reply.clone().map(|reply| div().text_size(px(11.5)).child(reply)))
+                .children(selected.headers.clone().map(|headers| div().text_size(px(11.5)).child(headers)))
+                .children(selected.truncated.then(|| div().text_size(px(11.5)).text_color(theme::warning()).child(t!("nats.payload_cut"))))
+                .child(div().id("nats-sub-detail-body").debug_selector(|| "nats-sub-detail-body".into()).flex_1().min_h_0().overflow_y_scroll().text_size(px(12.0)).child(selected.body.clone()))
                 .child(
                     Button::new(("nats-sub-copy", tab_id))
+                        .debug_selector(|| "nats-sub-copy".into())
                         .label(t!("nats.copy_value"))
                         .compact()
-                        .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone())))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(selected) = &this.selected {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.body.to_string()));
+                            }
+                        })),
                 )
         });
         div()

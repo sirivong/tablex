@@ -283,7 +283,9 @@ fn a_stream_tab_reads_the_newest_page_and_shows_the_selected_message_pretty_prin
     let view = rig.view();
     rig.visual.update(|_, cx| view.update(cx, |view, cx| view.select_for_sweep(2, cx)));
     assert_eq!(rig.highlighted(), Some(2));
-    assert!(rig.visual.debug_bounds("nats-detail-value").is_some() && rig.visual.debug_bounds("nats-copy-value").is_some());
+    assert!(rig.visual.debug_bounds("nats-detail-value").is_some());
+    rig.click("nats-copy-value");
+    assert_eq!(rig.visual.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("third"));
 }
 
 #[gpui::test]
@@ -987,6 +989,8 @@ fn the_messages_of_a_retried_subscription_are_told_from_the_earlier_ones_and_its
     // Its row is its own: a click shows what it holds.
     rig.click("nats-sub-row-1");
     assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().selected_data).as_deref(), Some("after the failure"));
+    rig.click("nats-sub-copy");
+    assert_eq!(rig.visual.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("after the failure"));
     rig.click("nats-sub-pause");
     rig.server.lock().unwrap().inbox.push(sub_row(2, "orders.new", "held"));
     wait_until(rig.visual, "the held message", |visual| view.read_with(visual, |view, _| view.snapshot().held_back == 1));

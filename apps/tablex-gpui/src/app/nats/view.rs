@@ -1227,7 +1227,6 @@ impl NatsView {
                             .into_any_element()
                     })
                     .collect();
-                let value = detail.value.clone();
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1247,7 +1246,11 @@ impl NatsView {
                                     .debug_selector(|| "nats-copy-value".into())
                                     .label(t!("nats.copy_value"))
                                     .compact()
-                                    .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(detail) = &this.detail {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(detail.value.clone()));
+                                        }
+                                    })),
                             )
                             .children(self.editing.is_some().then(|| {
                                 Button::new(("nats-save-value", tab_id))
