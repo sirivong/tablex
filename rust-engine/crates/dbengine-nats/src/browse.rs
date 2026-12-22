@@ -476,7 +476,8 @@ async fn last_match(stream: &Stream, subject: Option<&str>, start: u64, end: u64
             _ => high = middle,
         }
     }
-    Ok(low)
+    // What the caller found there may be gone since, and the next match past the end: the answer stays inside the range.
+    Ok(low.min(end.saturating_sub(1)))
 }
 
 /// The newest matches up to `end`, more than `take` of them unless the stream holds no more, without a consumer: the span below
@@ -950,6 +951,53 @@ mod tests {
         assert!(stalled.retryable && stalled.message.contains("delivers none"), "{}", stalled.message);
         // More was sent than arrived, whatever is pending.
         assert!(after_short_fetch(1, 8, 9, 0, 0).unwrap_err().message.contains("did not arrive"));
+    }
+
+    /// A stream on the live server, its subjects `<name>.>`, holding `count` messages of `size` bytes: for what the readers do that a
+    /// page does not show.
+    fn live_stream(retention: RetentionPolicy, count: usize, size: usize) -> (async_nats::jetstream::Context, Stream, String) {
+        let host = std::env::var("TABLEX_TEST_NATS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        crate::RUNTIME.block_on(async {
+            let client = async_nats::connect(format!("{host}:63000")).await.unwrap();
+            let context = async_nats::jetstream::new(client.clone());
+            let name = format!("txlive_walk_{}", nuid::next());
+            let config = async_nats::jetstream::stream::Config {
+                name: name.clone(),
+                subjects: vec![format!("{name}.>")],
+                storage: async_nats::jetstream::stream::StorageType::Memory,
+                retention,
+                ..Default::default()
+            };
+            context.create_stream(config).await.unwrap();
+            let body = bytes::Bytes::from(vec![b'x'; size]);
+            for n in 0..count {
+                client.publish(format!("{name}.k{n}"), body.clone()).await.unwrap();
+            }
+            client.flush().await.unwrap();
+            let stream = loop {
+                let stream = context.get_stream(&name).await.unwrap();
+                if stream.cached_info().state.messages == count as u64 {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            (context, stream, name)
+        })
+    }
+
+    fn delete(context: &async_nats::jetstream::Context, name: &str) {
+        crate::RUNTIME.block_on(async { context.delete_stream(name).await.unwrap() });
+    }
+
+    #[test]
+    #[ignore = "needs a live NATS server on port 63000"]
+    fn the_last_match_is_never_at_or_after_the_end() {
+        let (context, stream, name) = live_stream(RetentionPolicy::Limits, 30, 1);
+        // What the range held was removed since, and the next match is past its end.
+        let found = crate::RUNTIME.block_on(last_match(&stream, Some(&format!("{name}.k20")), 5, 10)).unwrap();
+        assert!(found < 10, "{found}");
+        assert_eq!(crate::RUNTIME.block_on(last_match(&stream, None, 5, 10)).unwrap(), 9);
+        delete(&context, &name);
     }
 
     #[test]
