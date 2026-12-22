@@ -43,3 +43,5 @@ crc32c = "0.6"
 engine-driver-conformance = { path = "../engine-driver-conformance" }
 engine-driver-api = { path = "../engine-driver-api" }
 engine-driver-host = { path = "../engine-driver-host" }
+# A throwaway certificate for the TLS test (ring, as the other crates' tests).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

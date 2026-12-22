@@ -17,7 +17,7 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls::{ClientConfig, ClientConnection};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -48,32 +48,67 @@ impl Control<'_> {
     }
 }
 
-enum Stream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+/// The socket under a TLS session, which answers nothing more once the operation is cancelled or past its deadline: rustls reads and
+/// writes in loops of its own, which a peer that trickles bytes would otherwise never leave.
+struct Guard<'a> {
+    socket: &'a mut TcpStream,
+    cancelled: &'a dyn Fn() -> bool,
+    deadline: Instant,
 }
 
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.read(buf),
-            Self::Tls(stream) => stream.read(buf),
+impl Guard<'_> {
+    fn open(&self) -> std::io::Result<()> {
+        // `WouldBlock`, which rustls hands back to its caller; `Interrupted` it would try again.
+        if (self.cancelled)() || Instant::now() >= self.deadline {
+            return Err(ErrorKind::WouldBlock.into());
         }
+        Ok(())
     }
 }
 
-impl Write for Stream {
+impl Read for Guard<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.open()?;
+        self.socket.read(buf)
+    }
+}
+
+impl Write for Guard<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.write(buf),
-            Self::Tls(stream) => stream.write(buf),
-        }
+        self.open()?;
+        self.socket.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<(ClientConnection, TcpStream)>),
+}
+
+impl Stream {
+    fn read(&mut self, buf: &mut [u8], cancelled: &dyn Fn() -> bool, deadline: Instant) -> std::io::Result<usize> {
         match self {
-            Self::Plain(stream) => stream.flush(),
-            Self::Tls(stream) => stream.flush(),
+            Self::Plain(socket) => socket.read(buf),
+            Self::Tls(tls) => {
+                let (session, socket) = &mut **tls;
+                rustls::Stream::new(session, &mut Guard { socket, cancelled, deadline }).read(buf)
+            }
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8], cancelled: &dyn Fn() -> bool, deadline: Instant) -> std::io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.write_all(bytes).and_then(|()| socket.flush()),
+            Self::Tls(tls) => {
+                let (session, socket) = &mut **tls;
+                let mut socket = Guard { socket, cancelled, deadline };
+                let mut stream = rustls::Stream::new(session, &mut socket);
+                stream.write_all(bytes).and_then(|()| stream.flush())
+            }
         }
     }
 }
@@ -229,7 +264,7 @@ impl Conn {
                     .map_err(|_| BackendError::with_code("connect.tls_config", format!("`{host}` is not a valid TLS server name")))?;
                 let connection = ClientConnection::new(Arc::clone(client), name)
                     .map_err(|error| BackendError::with_code("connect.tls", error.to_string()))?;
-                Stream::Tls(Box::new(StreamOwned::new(connection, socket)))
+                Stream::Tls(Box::new((connection, socket)))
             }
         };
         let mut conn = Self {
@@ -255,14 +290,15 @@ impl Conn {
     /// Completes the TLS handshake (the first read or write would too, but a failure belongs to
     /// the connect, with the certificate's complaint in it).
     fn finish_tls(&mut self, control: &Control<'_>) -> Result<(), BackendError> {
-        let Stream::Tls(stream) = &mut self.stream else { return Ok(()) };
+        let Stream::Tls(tls) = &mut self.stream else { return Ok(()) };
+        let (session, socket) = &mut **tls;
         let deadline = Instant::now() + control.timeout;
-        while stream.conn.is_handshaking() {
+        while session.is_handshaking() {
             control.check()?;
             if Instant::now() >= deadline {
                 return Err(BackendError::with_code("connect.tls", "the TLS handshake timed out").retryable());
             }
-            match stream.conn.complete_io(&mut stream.sock) {
+            match session.complete_io(&mut Guard { socket: &mut *socket, cancelled: control.cancelled, deadline }) {
                 Ok(_) => {}
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(error) => {
@@ -274,12 +310,13 @@ impl Conn {
         Ok(())
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
-        let result = self.stream.write_all(bytes).and_then(|()| self.stream.flush());
+    fn write_all(&mut self, bytes: &[u8], control: &Control<'_>) -> Result<(), BackendError> {
+        let deadline = Instant::now() + control.timeout;
+        let result = self.stream.write_all(bytes, control.cancelled, deadline);
         result.map_err(|error| {
             self.broken = true;
             self.gone |= is_closed(&error);
-            io_failed("cannot send to the broker", &error)
+            control.check().err().unwrap_or_else(|| io_failed("cannot send to the broker", &error))
         })
     }
 
@@ -295,7 +332,7 @@ impl Conn {
                 self.broken = true;
                 return Err(BackendError::with_code("query.timeout", "the broker did not answer in time").retryable());
             }
-            match self.stream.read(&mut buf[filled..]) {
+            match self.stream.read(&mut buf[filled..], control.cancelled, deadline) {
                 Ok(0) => {
                     self.broken = true;
                     self.gone = true;
@@ -359,9 +396,9 @@ impl Conn {
         Ok((self.correlation, frame))
     }
 
-    fn send(&mut self, frame: &[u8]) -> Result<(), BackendError> {
+    fn send(&mut self, frame: &[u8], control: &Control<'_>) -> Result<(), BackendError> {
         self.answered = false;
-        self.write_all(frame)
+        self.write_all(frame, control)
     }
 
     /// The reply of the request `correlation` as bytes after the response header.
@@ -402,7 +439,7 @@ impl Conn {
         control.check()?;
         let version = self.version_of::<R>(cap)?;
         let (correlation, frame) = self.encode(request, version)?;
-        let answer = self.send(&frame).and_then(|()| self.receive::<R>(correlation, version, control)).and_then(|mut body| {
+        let answer = self.send(&frame, control).and_then(|()| self.receive::<R>(correlation, version, control)).and_then(|mut body| {
             <R::Response as Decodable>::decode(&mut body, version)
                 .map_err(|error| BackendError::with_code("connect.protocol", format!("cannot read a response: {error}")))
         });
@@ -423,7 +460,7 @@ impl Conn {
         let mut version = 3;
         loop {
             let (correlation, frame) = self.encode(&request, version)?;
-            self.send(&frame)?;
+            self.send(&frame, control)?;
             let mut body = self.receive::<ApiVersionsRequest>(correlation, version, control)?;
             let answer = body.clone();
             let response = ApiVersionsResponse::decode(&mut body, version);
@@ -578,6 +615,97 @@ mod tests {
         let error = ask(&Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
         assert_eq!(error.code.as_deref(), Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED), "{}", error.message);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A TLS broker on a local port that answers `ApiVersions` and then sends the reply to the next request a byte at a time, so that
+    /// a TLS record never completes; or, `in_handshake`, does the same with its first handshake record.
+    fn trickling_tls(in_handshake: bool) -> u16 {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::net::TcpListener;
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key)
+            .unwrap();
+        let server = Arc::new(server);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let trickle = |socket: &mut TcpStream, bytes: &mut dyn Iterator<Item = u8>| {
+            for byte in bytes {
+                if socket.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let server = Arc::clone(&server);
+                std::thread::spawn(move || {
+                    if in_handshake {
+                        // A handshake record that says it is 16 KiB long.
+                        let _ = socket.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+                        return trickle(&mut socket, &mut std::iter::repeat(0));
+                    }
+                    let mut session = rustls::ServerConnection::new(server).unwrap();
+                    let mut request = |session: &mut rustls::ServerConnection, socket: &mut TcpStream| {
+                        let mut stream = rustls::Stream::new(session, socket);
+                        let mut size = [0u8; 4];
+                        stream.read_exact(&mut size).ok()?;
+                        let mut body = vec![0; u32::from_be_bytes(size) as usize];
+                        stream.read_exact(&mut body).ok()?;
+                        Some(i32::from_be_bytes(body[4..8].try_into().ok()?))
+                    };
+                    let Some(correlation) = request(&mut session, &mut socket) else { return };
+                    let body = crate::fake::api_versions(3);
+                    let mut reply = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+                    reply.extend_from_slice(&correlation.to_be_bytes());
+                    reply.extend_from_slice(&body);
+                    session.writer().write_all(&reply).unwrap();
+                    if session.complete_io(&mut socket).is_err() || request(&mut session, &mut socket).is_none() {
+                        return;
+                    }
+                    // The next reply as TLS records, fed to the socket slowly.
+                    session.writer().write_all(&[0; 8 * 1024]).unwrap();
+                    let mut sealed = Vec::new();
+                    while session.wants_write() {
+                        session.write_tls(&mut sealed).unwrap();
+                    }
+                    trickle(&mut socket, &mut sealed.into_iter());
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn trickled_tls_records_are_ended_by_the_deadline_and_by_a_cancel_too() {
+        use kafka_protocol::messages::MetadataRequest;
+        let never = || false;
+        for in_handshake in [false, true] {
+            let port = trickling_tls(in_handshake);
+            let config = Config::parse(&format!("kafka://127.0.0.1:{port}?tls=true&tls_verify=none&connect_timeout=1")).unwrap();
+            let tls = config.tls.as_ref().map(crate::tls::client_config).transpose().unwrap();
+            let ask = |control: &Control<'_>| {
+                let started = Instant::now();
+                let error = match Conn::open(&config, tls.as_ref(), "127.0.0.1", port, &Control { cancelled: control.cancelled, timeout: control.timeout }) {
+                    Ok(mut conn) => conn.call(&MetadataRequest::default(), 9, control).unwrap_err(),
+                    Err(error) => error,
+                };
+                assert!(started.elapsed() < Duration::from_secs(5), "handshake {in_handshake}: {:?}", started.elapsed());
+                error
+            };
+            let error = ask(&Control { cancelled: &never, timeout: Duration::from_millis(400) });
+            let expected = if in_handshake { "connect.tls" } else { "query.timeout" };
+            assert_eq!(error.code.as_deref(), Some(expected), "{}", error.message);
+            let later = Instant::now() + Duration::from_millis(300);
+            let cancel = move || Instant::now() >= later;
+            let error = ask(&Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
+            assert_eq!(error.code.as_deref(), Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED), "{}", error.message);
+        }
     }
 
     #[test]

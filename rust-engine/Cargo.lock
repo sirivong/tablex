@@ -1745,6 +1745,7 @@ dependencies = [
  "kafka-protocol",
  "lz4_flex",
  "percent-encoding",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "ruzstd",
