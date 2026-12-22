@@ -24,6 +24,16 @@ impl Drop for PartFile {
     }
 }
 
+/// Where a download is written until it is whole: beside `destination`, under a name nobody can have prepared.
+fn part_path(destination: &std::path::Path) -> std::path::PathBuf {
+    destination.with_file_name(format!(".{}.tablex-part", nuid::next()))
+}
+
+/// Opened only when nothing is there, so a link put at the name is not followed.
+async fn new_part_file(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await
+}
+
 fn store_of(request: &QueryRequest) -> Result<&str, BackendError> {
     request.object.as_deref().map(str::trim).filter(|name| !name.is_empty()).ok_or_else(|| bad_request("`object` names the store"))
 }
@@ -89,12 +99,11 @@ pub(crate) async fn download(connection: &NatsConn, request: &QueryRequest) -> R
         }
     })?;
     let destination = std::path::PathBuf::from(destination);
-    // A name nobody can have prepared, opened only when nothing is there: a link put at the part file's name is not followed.
-    let partial = destination.with_file_name(format!(".{}.tablex-part", nuid::next()));
+    let partial = part_path(&destination);
     // Removes the part file when the download fails or is cancelled (the future is dropped).
     let mut guard = PartFile(Some(partial.clone()));
     let copied = async {
-        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&partial).await?;
+        let mut file = new_part_file(&partial).await?;
         let bytes = tokio::io::copy(&mut object, &mut file).await?;
         tokio::io::AsyncWriteExt::flush(&mut file).await?;
         drop(file);
@@ -112,5 +121,37 @@ pub(crate) async fn download(connection: &NatsConn, request: &QueryRequest) -> R
         Err(error) => {
             Err(BackendError::with_code("query.failed", format!("cannot download `{name}` to {}: {error}", destination.display())))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_file_has_a_name_of_its_own_beside_the_destination() {
+        let destination = std::path::Path::new("/downloads/report.csv");
+        let (a, b) = (part_path(destination), part_path(destination));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), destination.parent());
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with('.') && name.ends_with(".tablex-part") && !name.contains("report"), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_part_files_name_is_not_written_through() {
+        let folder = tempfile::tempdir().unwrap();
+        let (victim, link) = (folder.path().join("victim"), folder.path().join("link"));
+        std::fs::write(&victim, "kept").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let error = crate::RUNTIME.block_on(new_part_file(&link)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        // Nor a link to nothing, which would create it.
+        let dangling = folder.path().join("dangling");
+        std::os::unix::fs::symlink(folder.path().join("made"), &dangling).unwrap();
+        assert!(crate::RUNTIME.block_on(new_part_file(&dangling)).is_err());
+        assert!(!folder.path().join("made").exists());
     }
 }
