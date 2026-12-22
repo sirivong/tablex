@@ -1276,3 +1276,14 @@ fn the_highlighted_row_is_the_one_enter_picks(cx: &mut TestAppContext) {
     keys(visual, "enter");
     assert_eq!(composer_value(&app, visual), format!("@{} ", rows[1]));
 }
+
+#[gpui::test]
+fn the_list_stands_clear_of_the_composers_focus_ring(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    typed(visual, "@");
+    wait_rows(&app, visual, "orders");
+    let list = visual.debug_bounds("assistant-mention").expect("the list");
+    let composer = visual.debug_bounds("assistant-composer").expect("the composer");
+    assert_eq!(composer.top() - list.bottom(), gpui::px(4.0), "{list:?} {composer:?}");
+}

@@ -1214,6 +1214,8 @@ impl AssistantPanel {
                 .child(gpui::deferred(
                     gpui::anchored()
                         .anchor(Anchor::BottomLeft)
+                        // Clear of the composer's focus ring.
+                        .offset(gpui::point(px(0.0), px(-4.0)))
                         .snap_to_window_with_margin(px(8.0))
                         .child(popup),
                 ))
