@@ -6,6 +6,7 @@
 
 use crate::BackendError;
 use async_nats::{Client, Event, ServerError};
+use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::time::Duration;
@@ -146,15 +147,18 @@ impl Violations {
     }
 
     /// Waits until the violations of everything sent before this call are known: the server answers in order, so its answer to one
-    /// more message comes after them. That message is a request nobody listens to, on a new inbox: the server either says there
-    /// are no responders or refuses the publish, and both are an answer, so no permission is needed for it.
+    /// more message comes after them. That message goes to a new inbox the client subscribes to for it, so it comes back at once
+    /// whoever else listens; an account that may not publish it is told so, which is an answer too.
     pub(crate) async fn round_trip(&self, client: &Client) {
         let probe = client.new_inbox();
         let mark = self.mark();
+        let Ok(mut echo) = client.subscribe(probe.clone()).await else { return };
+        if client.publish(probe.clone(), Default::default()).await.is_err() {
+            return;
+        }
         let is_probe = |subject: &str| subject == probe;
-        let request = client.send_request(probe.clone(), async_nats::Request::new().timeout(Some(ROUND_TRIP)));
         tokio::select! {
-            _ = request => {
+            _ = tokio::time::timeout(ROUND_TRIP, echo.next()) => {
                 let _ = tokio::time::timeout(GRACE, self.wait_published(mark, &is_probe)).await;
             }
             _ = self.wait_published(mark, &is_probe) => {}

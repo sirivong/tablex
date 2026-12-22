@@ -1390,3 +1390,20 @@ fn what_an_account_may_not_do_is_said_at_once() {
     assert!(info.num_rows() > 5);
     admin.do_("stream_delete", Some(&name), json!({}));
 }
+
+/// Somebody watching `>` listens to every inbox too, so a publish cannot count on being told that nobody does.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_publish_stays_quick_while_somebody_watches_everything() {
+    let mut live = Live::open(&plain_uri());
+    let client = raw(63000);
+    let watching = rt().block_on(client.subscribe(">")).unwrap();
+    rt().block_on(client.flush()).unwrap();
+    let started = Instant::now();
+    for _ in 0..5 {
+        assert_eq!(live.do_("publish", None, json!({"subject": "a.b", "data": "x"})), 1);
+    }
+    live.rows("nats.subscribe", None, json!({"subscribe": ["a.c"], "wait_ms": 0}), 0);
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    drop(watching);
+}
