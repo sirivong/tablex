@@ -1146,6 +1146,54 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_went_through_is_not_undone_by_a_cancel_while_the_cluster_settles() {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+        use kafka_protocol::messages::{ApiKey, CreateTopicsResponse, TopicName};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let made = std::sync::Arc::new(AtomicBool::new(false));
+        let answered = std::sync::Arc::clone(&made);
+        // The metadata never lists the new topic, so the command waits for it until the cancel.
+        let fake = serve(move |seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => {
+                answered.store(true, Ordering::Relaxed);
+                reply(&CreateTopicsResponse::default().with_topics(vec![CreatableTopicResult::default().with_name(TopicName(name("new")))]), seen.version)
+            }
+        });
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        // Cancelled once the broker has said the topic is made.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = || made.load(Ordering::Relaxed) && asked.fetch_add(1, Ordering::Relaxed) > 4;
+        let control = Control { cancelled: &cancel, timeout: std::time::Duration::from_secs(5) };
+        let options = Options { offset: 0, limit: 10, show_internal: false };
+        let started = std::time::Instant::now();
+        run(&mut cluster, engine_driver_kit::kafka::parse("CREATE TOPIC new").unwrap(), &options, &control).unwrap();
+        assert!(started.elapsed() < SETTLE, "{:?}", started.elapsed());
+    }
+
+    /// A broker that stamps a record on append says when: that is the time shown.
+    #[test]
+    fn a_produce_shows_the_time_the_broker_stamped() {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+        use kafka_protocol::messages::{ApiKey, ProduceResponse, TopicName};
+        let fake = serve(|seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => {
+                let partition = PartitionProduceResponse::default().with_index(0).with_base_offset(7).with_log_append_time_ms(1234);
+                let topic = TopicProduceResponse::default().with_name(TopicName(name("t"))).with_partition_responses(vec![partition]);
+                reply(&ProduceResponse::default().with_responses(vec![topic]), seen.version)
+            }
+        });
+        let outcome = command(&fake, "PRODUCE t VALUE 'v'").unwrap();
+        assert_eq!(outcome.table.rows[0][2..4], [Cell::Int(7), Cell::Int(1234)]);
+    }
+
+    #[test]
     fn a_listing_that_leaves_a_partition_out_is_a_protocol_error_not_a_panic() {
         let mut offsets = BTreeMap::new();
         offsets.insert(0, 5);

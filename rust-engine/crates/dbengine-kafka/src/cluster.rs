@@ -1126,6 +1126,34 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_that_never_takes_the_request_is_given_up_on() {
+        use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+        use kafka_protocol::messages::CreateTopicsResponse;
+        let fake = serve(|seen: &Seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => reply(&CreateTopicsResponse::default().with_topics(vec![CreatableTopicResult::default().with_name(TopicName(name("t"))).with_error_code(NOT_CONTROLLER)]), seen.version),
+        });
+        let mut cluster = cluster(fake.port);
+        let error = quiet(SOON, |control| cluster.create_topic("t", 1, 1, &[], control)).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("kafka.not_controller"), "{}", error.message);
+        assert!(!error.message.contains("may have been applied"), "nothing was done: {}", error.message);
+        assert_eq!(fake.count(ApiKey::CreateTopics), CONTROLLER_TRIES);
+    }
+
+    #[test]
+    fn a_describe_cluster_that_is_not_answered_is_not_waited_for_twice() {
+        let fake = serve(|seen: &Seen, _| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            _ => Answer::Silence,
+        });
+        let mut cluster = cluster(fake.port);
+        let error = quiet(Duration::from_millis(300), |control| cluster.describe_cluster(control).map(|_| ())).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("query.timeout"), "{}", error.message);
+        assert_eq!((fake.count(ApiKey::DescribeCluster), fake.count(ApiKey::Metadata)), (1, 0));
+    }
+
+    #[test]
     fn a_change_goes_out_once_on_a_connection_that_was_tried_first() {
         let fake = idle_closing();
         let mut cluster = cluster(fake.port);
