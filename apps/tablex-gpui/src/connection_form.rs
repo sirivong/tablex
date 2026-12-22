@@ -3400,6 +3400,20 @@ mod tests {
         saved.uri = form.persisted_uri().unwrap();
         saved.parse_uri_fields();
         assert_eq!((saved.nats_auth, saved.username.as_str(), saved.password.as_str()), (NatsAuth::Password, "app", ""));
+        // A user that has no password: `auth=password` says so, and it reads back that way.
+        form.password.clear();
+        let empty = form.persisted_uri().unwrap();
+        assert!(empty.contains("auth=password") && form.runtime_uri().unwrap() == empty, "{empty}");
+        saved.uri = empty;
+        saved.parse_uri_fields();
+        assert_eq!((saved.nats_auth, saved.username.as_str(), saved.password.as_str()), (NatsAuth::Password, "app", ""));
+        // Without `auth=`: a user and a password are a password login, and neither is no login, as before.
+        for (uri, auth) in [("nats://app:pw@nats.example.com", NatsAuth::Password), ("nats://nats.example.com", NatsAuth::None)] {
+            let mut old = ConnectionFormState::new(ConnectionKind::Nats);
+            old.uri = uri.into();
+            old.parse_uri_fields();
+            assert_eq!(old.nats_auth, auth, "{uri}");
+        }
         // A user alone, with no `auth=`, is a token (and so is one named `auth=token`): it moves to the secret field.
         for uri in ["nats://s3cr3t-t%40ken@nats.example.com", "nats://s3cr3t-t%40ken@nats.example.com?auth=token"] {
             let mut typed = ConnectionFormState::new(ConnectionKind::Nats);

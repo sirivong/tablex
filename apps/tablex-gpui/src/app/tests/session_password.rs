@@ -890,3 +890,21 @@ fn a_kafka_or_nats_secret_that_is_not_saved_is_asked_for_when_it_connects(cx: &m
         settle(visual);
     }
 }
+
+#[gpui::test]
+fn a_nats_user_without_a_password_is_saved_and_edited_as_a_password_login(cx: &mut TestAppContext) {
+    let keys = std::sync::Arc::new(TestKeys::default());
+    let (app, visual) = broker_app(cx, keys.clone());
+    let (_, mut form, _) = broker_logins().into_iter().find(|(name, ..)| *name == "NATS password").unwrap();
+    form.password.clear();
+    let record = add_broker(&app, visual, keys.as_ref(), form);
+    assert!(record.uri.contains("auth=password") && !record.save_password, "{}", record.uri);
+    open_broker_dialog(&app, visual, &record.id);
+    tls_type(visual, "connection-config-name", "Renamed NATS");
+    click_debug_button(visual, "connection-save");
+    settle(visual);
+    assert!(visual.debug_bounds("connection-save").is_none(), "the dialog closed");
+    let stored = engine_storage::connection::get_connection(&record.id).unwrap().unwrap();
+    assert_eq!((stored.name.as_str(), stored.uri.as_str(), stored.save_password), ("Renamed NATS", record.uri.as_str(), false));
+    assert_eq!(keys.writes(), 0);
+}
