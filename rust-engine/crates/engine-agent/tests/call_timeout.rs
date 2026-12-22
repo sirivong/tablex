@@ -6,6 +6,7 @@ use engine_agent::testing::{connection, Behavior, FakeCatalog, FakeProvider, Fak
 use engine_agent::{
     AgentAccess, ApprovalDecision, ConnectionKind, Limits, ToolLayer, ToolOutcome,
 };
+use engine_agent::ports::TxControl;
 use engine_agent::result::{QueryResult, ResultColumn};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -266,4 +267,33 @@ fn a_cancel_of_the_call_still_ends_the_script_in_the_statement_it_runs() {
     });
     assert_eq!(code(&outcome), "agent.cancelled", "{}", text(&outcome));
     assert_eq!(rig.session.run_count(), 2, "the third statement never ran");
+}
+
+#[test]
+fn a_cancel_between_the_last_statement_and_the_commit_rolls_the_script_back() {
+    let rig = rig(ConnectionKind::PostgreSql, None, DEFAULT);
+    let cancel = engine_agent::CancelToken::new();
+    let late = cancel.clone();
+    // The cancel arrives as the last statement answers: it has run, the commit has not started.
+    rig.session.set_behavior(Behavior::Script(Box::new(move |request, _| {
+        if request.text.contains("last") {
+            late.cancel();
+        }
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            truncated: false,
+            truncation: None,
+            cells_truncated: 0,
+            affected_rows: Some(1),
+            row_limit: request.row_limit,
+            read_only_enforced: false,
+            elapsed_ms: 0,
+        })
+    })));
+    let args = json!({"connection_id": ID, "script": "INSERT INTO t VALUES ('first'); INSERT INTO t VALUES ('last')", "use_transaction": true});
+    let outcome = rig.layer.call_cancellable("execute_batch", args, &cancel);
+    assert_eq!(code(&outcome), "agent.cancelled", "{}", text(&outcome));
+    assert_eq!(rig.session.control_calls(), [TxControl::Begin, TxControl::Rollback]);
 }

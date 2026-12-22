@@ -2962,8 +2962,12 @@ impl ToolLayer {
                 changes = 0;
             } else {
                 drop(used);
-                // Every change was approved with the script: there is no commit question.
-                self.commit_transaction_asking(&id, false, cancel, trace)?;
+                // Every change was approved with the script: there is no commit question. A commit that does not start (the
+                // call was cancelled after the last statement, say) leaves the transaction open: it is rolled back.
+                if let Err(error) = self.commit_transaction_asking(&id, false, cancel, trace) {
+                    self.end_script_transaction_by_id(&id, trace);
+                    return Err(error);
+                }
                 outcome_transaction = Some(BatchTransaction::Committed);
             }
         }
