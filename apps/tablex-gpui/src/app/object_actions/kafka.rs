@@ -73,7 +73,7 @@ impl KafkaAction {
     }
 
     fn destructive(self) -> bool {
-        matches!(self, Self::DeleteTopic | Self::DeleteGroup | Self::ResetOffsets)
+        matches!(self, Self::DeleteTopic | Self::DeleteGroup | Self::ResetOffsets | Self::AddPartitions | Self::AlterConfigs)
     }
 
     /// Whether the command is run as soon as its tab opens (what only reads).

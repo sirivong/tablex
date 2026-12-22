@@ -623,14 +623,15 @@ pub fn kafka_statement(schema: Option<&str>, table: &str, filter: &str, position
             .map_err(|_| format!("`{table}` is not a broker id")),
         _ => {
             kafka_position(position)?;
+            // The filter comes first: a `--` comment typed at the end of the position box then hides nothing of the command.
             let mut text = format!("CONSUME {}", quote_name(table));
-            if !position.trim().is_empty() {
-                text.push(' ');
-                text.push_str(position.trim());
-            }
             if !filter.trim().is_empty() {
                 text.push_str(" FILTER ");
                 text.push_str(&quote_text(filter.trim()));
+            }
+            if !position.trim().is_empty() {
+                text.push(' ');
+                text.push_str(position.trim());
             }
             Ok(text)
         }
@@ -1394,7 +1395,7 @@ mod tests {
         // The boxes are a text to look for and a position, not SQL: nothing is stripped or quoted as a name, a quote is doubled.
         assert_eq!(
             build_table_sql(kafka, Some("topics"), "my topic", "it's", "PARTITION 1 FROM OFFSET 40").unwrap(),
-            "CONSUME \"my topic\" PARTITION 1 FROM OFFSET 40 FILTER 'it''s'"
+            "CONSUME \"my topic\" FILTER 'it''s' PARTITION 1 FROM OFFSET 40"
         );
         // What it builds is what the driver reads back.
         let built = build_table_sql(kafka, Some("topics"), "t.1", "x", "FROM OLDEST").unwrap();
@@ -1403,6 +1404,10 @@ mod tests {
         assert_eq!(build_table_sql(kafka, Some("groups"), "billing", "ignored", "").unwrap(), "LAG billing");
         assert_eq!(build_table_sql(kafka, Some("brokers"), "2", "", "").unwrap(), "SHOW CONFIGS BROKER 2");
         assert!(build_table_sql(kafka, Some("brokers"), "x", "", "").is_err());
+        // A comment at the end of the position box does not hide the filter.
+        let commented = build_table_sql(kafka, Some("topics"), "t", "x", "FROM OLDEST -- note").unwrap();
+        assert_eq!(commented, "CONSUME t FILTER 'x' FROM OLDEST -- note");
+        assert!(matches!(engine_driver_kit::kafka::parse(&commented).unwrap(), engine_driver_kit::kafka::Command::Consume(c) if c.filter.as_deref() == Some("x")));
         // The position is checked while it is typed.
         assert_eq!(where_error(kafka, "anything ; goes"), None);
         assert_eq!(order_by_error(kafka, "PARTITION 2 FROM TIMESTAMP '2026-12-01 10:00'"), None);

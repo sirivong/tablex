@@ -233,6 +233,47 @@ fn a_read_only_trino_connection_refuses_a_table_function_that_hands_a_text_to_a_
     assert!(!rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, query, cx)));
 }
 
+/// A read-only Kafka connection judges what is typed by the Kafka language, not by SQL's keywords: `CONSUME`, `LAG` and `DESCRIBE`
+/// run, and a command that produces, creates, alters, resets or deletes is refused with its verb.
+#[gpui::test]
+fn a_read_only_kafka_connection_runs_the_reads_of_the_command_language_and_refuses_the_rest(cx: &mut TestAppContext) {
+    let mut rig = ExplainRig::new(cx);
+    publish_types(&rig.app.clone(), rig.visual, false);
+    let tab = rig.tab(ConnectionKind::Kafka, "SHOW TOPICS");
+    let key = rig.key_of(tab);
+    give_profile(&rig.app.clone(), rig.visual, &key, typed("replica"));
+    let gate = |rig: &mut ExplainRig, sql: &str| rig.app.update(rig.visual, |this, cx| this.gate_editor_statement(tab, sql, cx));
+    for sql in [
+        "CONSUME orders",
+        "consume orders FROM OLDEST FILTER 'x'; ",
+        "LAG billing",
+        "DESCRIBE TOPIC x.update",
+        "DESCRIBE GROUP billing",
+        "SHOW TOPICS",
+        "SHOW CONFIGS TOPIC t",
+        "-- note\nSHOW CLUSTER",
+        // Not a command: the driver says what is wrong with it.
+        "SELECT 1",
+    ] {
+        assert!(!gate(&mut rig, sql), "{sql}");
+    }
+    for (sql, verb) in [
+        ("PRODUCE orders VALUE 'v'", "PRODUCE"),
+        ("CREATE TOPIC t", "CREATE TOPIC"),
+        ("ALTER TOPIC t ADD PARTITIONS TO 4", "ALTER TOPIC"),
+        ("DELETE TOPIC t", "DELETE TOPIC"),
+        ("DELETE GROUP g", "DELETE GROUP"),
+        ("RESET GROUP g TOPIC t TO EARLIEST", "RESET GROUP"),
+    ] {
+        assert!(gate(&mut rig, sql), "{sql}");
+        let crate::query::QueryStatus::Failed(message) = rig.status(tab) else { panic!("{sql}: {:?}", rig.status(tab)) };
+        assert!(message.contains(verb) && message.contains("read-only") && message.contains("Replica"), "{sql}: {message}");
+    }
+    // A connection that may write leaves the command to the driver.
+    give_profile(&rig.app.clone(), rig.visual, &key, typed(DEVELOPMENT));
+    assert!(!gate(&mut rig, "PRODUCE orders VALUE 'v'"));
+}
+
 #[gpui::test]
 fn a_read_only_search_connection_runs_the_console_reads_of_the_drivers_list_and_nothing_else(cx: &mut TestAppContext) {
     let mut rig = ExplainRig::new(cx);
