@@ -10,6 +10,7 @@ use kafka_protocol::records::{
     Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType, NO_TIMESTAMP,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Read;
 
 /// A cell shows at most this many bytes of a key or a value.
@@ -358,18 +359,25 @@ pub(crate) fn pretty(bytes: &[u8]) -> Option<String> {
         .flatten()
 }
 
-/// The headers as one JSON object text: `{"name":"value"}` (a binary value is base64).
+/// The headers as one JSON text: `{"name":"value"}`, or `[["name","value"],…]` when a name repeats, which an object cannot hold
+/// (a binary value is base64).
 pub(crate) fn headers_text(headers: &[(String, Option<Bytes>)]) -> Option<String> {
     if headers.is_empty() {
         return None;
     }
-    let mut text = String::from("{");
+    let mut names = HashSet::with_capacity(headers.len());
+    let pairs = headers.iter().any(|(name, _)| !names.insert(name.as_str()));
+    let (open, close) = if pairs { ('[', ']') } else { ('{', '}') };
+    let mut text = String::from(open);
     for (index, (name, value)) in headers.iter().enumerate() {
         if index > 0 {
             text.push(',');
         }
+        if pairs {
+            text.push('[');
+        }
         text.push_str(&serde_json::to_string(name).unwrap_or_default());
-        text.push(':');
+        text.push(if pairs { ',' } else { ':' });
         match value {
             None => text.push_str("null"),
             Some(value) => {
@@ -377,8 +385,11 @@ pub(crate) fn headers_text(headers: &[(String, Option<Bytes>)]) -> Option<String
                 text.push_str(&serde_json::to_string(&shown).unwrap_or_default());
             }
         }
+        if pairs {
+            text.push(']');
+        }
     }
-    text.push('}');
+    text.push(close);
     Some(text)
 }
 
@@ -463,7 +474,7 @@ mod tests {
         let read = decode(batch.clone(), 0, 0).unwrap().messages.remove(0).headers;
         let expect: Vec<(String, Option<Bytes>)> = headers.iter().map(|(name, value)| (name.clone(), Some(value.clone()))).collect();
         assert_eq!(read, expect);
-        assert_eq!(headers_text(&read).as_deref(), Some(r#"{"a":"1","b":"2","a":"3"}"#));
+        assert_eq!(headers_text(&read).as_deref(), Some(r#"[["a","1"],["b","2"],["a","3"]]"#));
         // A header name a producer wrote as raw bytes does not fail the batch.
         let mut raw = BytesMut::from(&batch[..]);
         let at = raw.windows(2).position(|pair| pair == [2, b'b']).expect("the name `b`") + 1;
@@ -490,15 +501,13 @@ mod tests {
     }
 
     #[test]
-    fn headers_are_one_json_object_with_binary_values_in_base64() {
+    fn headers_are_one_json_object_or_pairs_when_a_name_repeats_with_binary_values_in_base64() {
         assert_eq!(headers_text(&[]), None);
-        let text = headers_text(&[
-            ("a".into(), Some(Bytes::from_static(b"x\"y"))),
-            ("a".into(), None),
-            ("bin".into(), Some(Bytes::from_static(&[0xff]))),
-        ])
-        .unwrap();
-        assert_eq!(text, r#"{"a":"x\"y","a":null,"bin":"/w=="}"#);
+        let (quoted, binary) = (Some(Bytes::from_static(b"x\"y")), Some(Bytes::from_static(&[0xff])));
+        let text = headers_text(&[("a".into(), quoted.clone()), ("bin".into(), binary.clone())]).unwrap();
+        assert_eq!(text, r#"{"a":"x\"y","bin":"/w=="}"#);
+        let text = headers_text(&[("a".into(), quoted), ("a".into(), None), ("bin".into(), binary)]).unwrap();
+        assert_eq!(text, r#"[["a","x\"y"],["a",null],["bin","/w=="]]"#);
     }
 
     #[test]
