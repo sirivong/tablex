@@ -36,13 +36,12 @@
 //! A page also stops at [`PAGE_BYTES`] of payload and headers (the flag then says there is more),
 //! and with `full` it is one message.
 
-use crate::navigator::KV_PREFIX;
 use crate::payload::{cut, describe, headers_text, micros};
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
 use async_nats::jetstream::message::StreamMessage;
-use async_nats::jetstream::stream::{LastRawMessageErrorKind, RetentionPolicy, Source, Stream};
+use async_nats::jetstream::stream::{LastRawMessageErrorKind, RetentionPolicy, Stream};
 use engine_driver_kit::api::QueryRequest;
 use engine_driver_kit::{BackendError, QueryOutput};
 use futures_util::StreamExt;
@@ -705,19 +704,11 @@ async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u6
     Ok((listed, more))
 }
 
-/// The bucket whose subjects a bucket holds: a mirror keeps its origin's, and a mirror of a mirror the first one's.
-async fn origin_of(js: &async_nats::jetstream::Context, bucket: &str, mut mirror: Option<Source>) -> String {
-    let mut origin = bucket.to_owned();
-    for _ in 0..8 {
-        let Some(source) = mirror.take() else { break };
-        let Some(name) = source.name.strip_prefix(KV_PREFIX) else { break };
-        origin = name.to_owned();
-        // One in another domain is not asked about from here.
-        if source.external.is_none() {
-            mirror = js.get_stream(&source.name).await.ok().and_then(|stream| stream.cached_info().config.mirror.clone());
-        }
-    }
-    origin
+/// What the subjects of a mirrored bucket start with: those of the bucket it copies, or of the first one when that is a mirror
+/// too. A message it holds says it, so no other stream has to be asked about (an account may not ask). `None`: it holds none.
+async fn mirrored_prefix(stream: &Stream, first: u64) -> Result<Option<String>, BackendError> {
+    let held = next_stored(stream, "$KV.>", first.max(1)).await?;
+    Ok(held.and_then(|message| message.subject.split('.').nth(1).map(|bucket| format!("$KV.{bucket}."))))
 }
 
 fn policy_of(start: &Start) -> DeliverPolicy {
@@ -743,7 +734,10 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
     let state = info.state.clone();
     let (first, last) = (state.first_sequence, state.last_sequence);
     let prefix = match read.bucket {
-        Some(bucket) => Some(format!("$KV.{}.", origin_of(&js, bucket, info.config.mirror.clone()).await)),
+        Some(bucket) => {
+            let mirrored = if info.config.mirror.is_some() { mirrored_prefix(&stream, first).await? } else { None };
+            Some(mirrored.unwrap_or_else(|| format!("$KV.{bucket}.")))
+        }
         None => None,
     };
     let filter = match &prefix {
