@@ -20,12 +20,14 @@ arrow-schema = "60"
 base64 = "0.22"
 bytes = "1"
 engine-driver-kit = { path = "../engine-driver-kit" }
+# The gzip and snappy of message batches, read here (and bounded) rather than by the codec crate.
+flate2 = "1"
 # SCRAM-SHA-256 and SCRAM-SHA-512 (the RustCrypto crates the other drivers use).
 hmac = "0.12"
 # The message codecs of the wire protocol, generated from Kafka's own schemas (pure Rust). The
-# client is ours (`wire`, `cluster`; `Request` needs both codec directions): the C compressors of the default features are left out, the
-# two that Kafka also uses are decoded by `lz4_flex` and `ruzstd`.
-kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker", "gzip", "snappy"] }
+# client is ours (`wire`, `cluster`; `Request` needs both codec directions): message batches are decompressed by `flate2`, `snap`, `lz4_flex` and
+# `ruzstd` (pure Rust, bounded), not by the codec crate's C libraries.
+kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame", "safe-decode", "checked-decode"] }
 percent-encoding = "2"
 ruzstd = "0.8"
@@ -34,8 +36,10 @@ rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
+snap = "1"
 
 [dev-dependencies]
+crc32c = "0.6"
 engine-driver-conformance = { path = "../engine-driver-conformance" }
 engine-driver-api = { path = "../engine-driver-api" }
 engine-driver-host = { path = "../engine-driver-host" }

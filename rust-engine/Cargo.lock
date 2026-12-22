@@ -1676,10 +1676,12 @@ dependencies = [
  "arrow-schema",
  "base64 0.22.1",
  "bytes",
+ "crc32c",
  "engine-driver-api",
  "engine-driver-conformance",
  "engine-driver-host",
  "engine-driver-kit",
+ "flate2",
  "hmac 0.12.1",
  "kafka-protocol",
  "lz4_flex",
@@ -1690,6 +1692,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "snap",
 ]
 
 [[package]]
@@ -3453,9 +3456,7 @@ dependencies = [
  "bytes",
  "crc",
  "crc32c",
- "flate2",
  "indexmap",
- "snap",
  "uuid 1.29.3",
 ]
 

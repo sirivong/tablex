@@ -274,8 +274,13 @@ impl Conn {
                 self.broken = true;
                 BackendError::with_code("connect.protocol", format!("the broker sent a frame of {size} bytes (is it a Kafka broker, and is TLS on when it should be?)"))
             })?;
-        let mut body = vec![0u8; size];
-        self.read_exact(&mut body, deadline, control)?;
+        // The frame is read in chunks: a size that a peer made up costs what it sent, not what it said.
+        let mut body = Vec::with_capacity(size.min(1 << 20));
+        while body.len() < size {
+            let start = body.len();
+            body.resize(start + (size - start).min(64 * 1024), 0);
+            self.read_exact(&mut body[start..], deadline, control)?;
+        }
         Ok(Bytes::from(body))
     }
 

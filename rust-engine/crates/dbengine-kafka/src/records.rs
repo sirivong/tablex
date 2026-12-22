@@ -6,7 +6,6 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
 use engine_driver_kit::BackendError;
-use kafka_protocol::compression::{Decompressor, Gzip, Snappy};
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{
     Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType, NO_TIMESTAMP,
@@ -27,6 +26,7 @@ pub(crate) struct Message {
     pub headers: Vec<(String, Option<Bytes>)>,
 }
 
+#[derive(Debug)]
 pub(crate) struct Decoded {
     pub messages: Vec<Message>,
     /// The offset after the last complete batch (control batches included), if there was one.
@@ -37,48 +37,110 @@ fn protocol(message: impl std::fmt::Display) -> BackendError {
     BackendError::with_code("connect.protocol", format!("cannot read the records: {message}"))
 }
 
-/// Kafka's own compressions: gzip and snappy by the codec crate, LZ4 (frame format) and Zstandard
-/// by pure Rust decoders (the C libraries of the crate's defaults are not linked).
-fn decompress(data: &mut Bytes, compression: Compression) -> anyhow::Result<Bytes> {
-    let whole = |buf: &mut Bytes| -> anyhow::Result<Bytes> { Ok(buf.copy_to_bytes(buf.remaining())) };
+/// The most bytes the records of one fetch reply may be once decompressed. A batch is a few megabytes at most (the fetch asks for
+/// `FETCH_BYTES`), so what is far past that is a bomb, not a topic.
+pub(crate) const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
+
+/// The fewest bytes a record takes: its length, attributes, timestamp delta, offset delta, key length, value length and header count,
+/// one byte each. A batch that says it holds more records than its bytes could is refused before anything is allocated for them.
+const MIN_RECORD_BYTES: usize = 7;
+
+/// The bytes of a batch header (`base offset` to `record count`) that come before the records.
+const BATCH_HEADER: usize = 61;
+
+fn too_large() -> anyhow::Error {
+    anyhow::anyhow!("a compressed batch holds more than {MAX_DECOMPRESSED} bytes once decompressed")
+}
+
+/// Reads `reader` to its end, failing when it holds more than `limit` bytes.
+fn read_bounded(reader: impl Read, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(too_large());
+    }
+    Ok(out)
+}
+
+/// Kafka's snappy: the xerial framing of the Java client (a 16-byte header, then blocks of a 4-byte length and raw snappy) or plain raw
+/// snappy. Each block says how large it is before it is decompressed, and is refused when that takes the output past `limit`.
+fn snappy(data: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
+    const XERIAL: &[u8] = b"\x82SNAPPY\0";
+    let mut decoder = snap::raw::Decoder::new();
+    let mut out = Vec::new();
+    let mut block = |raw: &[u8], out: &mut Vec<u8>| -> anyhow::Result<()> {
+        let size = snap::raw::decompress_len(raw)?;
+        if out.len().saturating_add(size) > limit {
+            return Err(too_large());
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        decoder.decompress(raw, &mut out[start..])?;
+        Ok(())
+    };
+    if data.starts_with(XERIAL) && data.len() >= 16 {
+        let mut rest = &data[16..];
+        while !rest.is_empty() {
+            let length = rest.get(..4).map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize);
+            let Some(length) = length.filter(|length| *length <= rest.len() - 4) else {
+                anyhow::bail!("a snappy block is cut");
+            };
+            block(&rest[4..4 + length], &mut out)?;
+            rest = &rest[4 + length..];
+        }
+    } else {
+        block(data, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The records of a batch as bytes, decompressed (at most `limit`). Pure Rust for every codec: gzip, snappy, LZ4 (frame format) and
+/// Zstandard.
+fn decompress(data: &[u8], compression: Compression, limit: usize) -> anyhow::Result<Vec<u8>> {
     match compression {
-        Compression::None => whole(data),
-        Compression::Gzip => Gzip::decompress(data, whole),
-        Compression::Snappy => Snappy::decompress(data, whole),
-        Compression::Lz4 => {
-            let mut out = Vec::new();
-            lz4_flex::frame::FrameDecoder::new(data.as_ref()).read_to_end(&mut out)?;
-            Ok(Bytes::from(out))
-        }
-        Compression::Zstd => {
-            let mut out = Vec::new();
-            ruzstd::decoding::StreamingDecoder::new(data.as_ref())
-                .map_err(|error| anyhow::anyhow!("{error}"))?
-                .read_to_end(&mut out)?;
-            Ok(Bytes::from(out))
-        }
+        Compression::None if data.len() > limit => Err(too_large()),
+        Compression::None => Ok(data.to_vec()),
+        Compression::Gzip => read_bounded(flate2::read::GzDecoder::new(data), limit),
+        Compression::Snappy => snappy(data, limit),
+        Compression::Lz4 => read_bounded(lz4_flex::frame::FrameDecoder::new(data), limit),
+        Compression::Zstd => read_bounded(ruzstd::decoding::StreamingDecoder::new(data).map_err(|error| anyhow::anyhow!("{error}"))?, limit),
     }
 }
 
-/// The messages of `raw` (the `records` of a fetch reply, whole batches and maybe a cut one at the
-/// end) at `from` or after.
+/// The messages of `raw` (the `records` of a fetch reply, whole batches and maybe a cut one at the end) at `from` or after.
+/// A batch is trusted for nothing: its size once decompressed and the number of records it claims are checked against its bytes
+/// before records are read, and the timestamps of a batch the broker stamped (log append time) are the batch's own.
 pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, BackendError> {
     let mut messages = Vec::new();
     let mut next = None;
     let mut rest = raw;
+    let budget = std::cell::Cell::new(MAX_DECOMPRESSED);
     // `base offset` (8), `batch length` (4), then that many bytes.
     while rest.len() >= 12 {
         let length = i32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
         let total = usize::try_from(length).ok().and_then(|length| length.checked_add(12));
-        let Some(total) = total.filter(|total| *total <= rest.len() && *total >= 61) else {
+        let Some(total) = total.filter(|total| *total <= rest.len() && *total >= BATCH_HEADER) else {
             // The broker cuts the reply where its size limit is: the last batch may be partial.
             break;
         };
         let mut batch = rest.split_to(total);
         let base = i64::from_be_bytes(batch[0..8].try_into().expect("8 bytes"));
         let last_delta = i32::from_be_bytes(batch[23..27].try_into().expect("4 bytes"));
-        next = Some(base + i64::from(last_delta) + 1);
-        let set = RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(decompress)).map_err(protocol)?;
+        next = Some(base.checked_add(i64::from(last_delta)).and_then(|last| last.checked_add(1)).ok_or_else(|| protocol("a batch ends past the largest offset"))?);
+        let attributes = i16::from_be_bytes([batch[21], batch[22]]);
+        let log_append_time = (attributes & 0b1000) != 0;
+        let max_timestamp = i64::from_be_bytes(batch[35..43].try_into().expect("8 bytes"));
+        let count = i32::from_be_bytes(batch[57..61].try_into().expect("4 bytes"));
+        let count = usize::try_from(count).map_err(|_| protocol("a batch has a negative number of records"))?;
+        let unpack = |data: &mut Bytes, compression: Compression| -> anyhow::Result<Bytes> {
+            let bytes = decompress(data.as_ref(), compression, budget.get())?;
+            budget.set(budget.get() - bytes.len());
+            if count > bytes.len() / MIN_RECORD_BYTES {
+                anyhow::bail!("a batch claims {count} records in {} bytes", bytes.len());
+            }
+            Ok(Bytes::from(bytes))
+        };
+        let set = RecordBatchDecoder::decode_with_custom_compression(&mut batch, Some(unpack)).map_err(protocol)?;
         for record in set.records {
             if record.control || record.offset < from {
                 continue;
@@ -86,7 +148,7 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
             messages.push(Message {
                 partition,
                 offset: record.offset,
-                timestamp: record.timestamp,
+                timestamp: if log_append_time { max_timestamp } else { record.timestamp },
                 key: record.key,
                 value: record.value,
                 headers: record
@@ -369,5 +431,213 @@ mod tests {
         );
         assert!(assignment(&Bytes::new()).is_empty());
         assert!(assignment(&Bytes::from_static(&[0, 1, 0, 0, 0, 5])).is_empty());
+    }
+
+    /// `n` records `v0`, `v1`, ... in one uncompressed batch of version 2 starting at offset 0, as a producer writes it.
+    fn plain_batch(n: usize, control: bool) -> Bytes {
+        let records: Vec<Record> = (0..n)
+            .map(|i| Record {
+                transactional: false,
+                control,
+                partition_leader_epoch: -1,
+                producer_id: -1,
+                producer_epoch: -1,
+                timestamp_type: TimestampType::Creation,
+                offset: i as i64,
+                // One batch: the encoder starts another where offset minus sequence changes.
+                sequence: i as i32,
+                timestamp: 1_700_000_000_000 + i as i64,
+                key: Some(Bytes::from(format!("k{i}"))),
+                value: Some(Bytes::from(format!("v{i}"))),
+                headers: Default::default(),
+                delete_horizon: false,
+            })
+            .collect();
+        let mut buffer = BytesMut::new();
+        RecordBatchEncoder::encode(&mut buffer, records.iter(), &RecordEncodeOptions { version: 2, compression: Compression::None }).unwrap();
+        buffer.freeze()
+    }
+
+    /// `plain` with its records replaced by `payload` (compressed as `compression` says), the number of records it claims, and the
+    /// length and checksum fixed up, as a broker would send it.
+    fn rebatch(plain: &Bytes, compression: Compression, payload: &[u8], count: Option<i32>) -> BytesMut {
+        let mut batch = BytesMut::from(&plain[..BATCH_HEADER]);
+        batch.extend_from_slice(payload);
+        let code = match compression {
+            Compression::None => 0,
+            Compression::Gzip => 1,
+            Compression::Snappy => 2,
+            Compression::Lz4 => 3,
+            Compression::Zstd => 4,
+        };
+        let attributes = i16::from_be_bytes([batch[21], batch[22]]) | code;
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        if let Some(count) = count {
+            batch[57..61].copy_from_slice(&count.to_be_bytes());
+        }
+        seal(&mut batch);
+        batch
+    }
+
+    /// The length and the checksum of a batch whose bytes were changed.
+    fn seal(batch: &mut BytesMut) {
+        let length = (batch.len() - 12) as i32;
+        batch[8..12].copy_from_slice(&length.to_be_bytes());
+        let crc = crc32c::crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    fn values(decoded: &Decoded) -> Vec<String> {
+        decoded.messages.iter().map(|message| String::from_utf8(message.value.clone().unwrap().to_vec()).unwrap()).collect()
+    }
+
+    fn lz4(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// The Java client's snappy: a 16-byte header, then blocks of a 4-byte length and raw snappy.
+    fn xerial(data: &[u8]) -> Vec<u8> {
+        let mut out = b"\x82SNAPPY\0\0\0\0\x01\0\0\0\x01".to_vec();
+        for chunk in data.chunks(32 * 1024) {
+            let block = snap::raw::Encoder::new().compress_vec(chunk).unwrap();
+            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            out.extend_from_slice(&block);
+        }
+        out
+    }
+
+    #[test]
+    fn every_codec_is_read_without_a_broker() {
+        let plain = plain_batch(5, false);
+        let records = &plain[BATCH_HEADER..];
+        let expect = ["v0", "v1", "v2", "v3", "v4"];
+        let raw_snappy = snap::raw::Encoder::new().compress_vec(records).unwrap();
+        for (name, compression, payload) in [
+            ("none", Compression::None, records.to_vec()),
+            ("gzip", Compression::Gzip, gzip(records)),
+            ("snappy raw", Compression::Snappy, raw_snappy),
+            ("snappy xerial", Compression::Snappy, xerial(records)),
+            ("lz4", Compression::Lz4, lz4(records)),
+            ("zstd", Compression::Zstd, zstd(records)),
+        ] {
+            let batch = rebatch(&plain, compression, &payload, None).freeze();
+            let decoded = decode(batch, 3, 0).unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert_eq!(values(&decoded), expect, "{name}");
+            assert_eq!(decoded.next, Some(5), "{name}");
+            assert!(decoded.messages.iter().all(|message| message.partition == 3), "{name}");
+        }
+        // A batch is read in front of a second one, and a cut one at the end is left.
+        let mut two = rebatch(&plain, Compression::Lz4, &lz4(records), None);
+        two.extend_from_slice(&rebatch(&plain, Compression::Zstd, &zstd(records), None));
+        two.extend_from_slice(&plain[..40]);
+        assert_eq!(decode(two.freeze(), 0, 0).unwrap().messages.len(), 10);
+    }
+
+    #[test]
+    fn a_batch_that_inflates_past_the_limit_is_refused_by_every_codec() {
+        // Each codec, a small limit: the bytes it holds are counted as they come out, never allocated first.
+        let zeros = vec![0u8; 100_000];
+        for (name, compression, payload) in [
+            ("gzip", Compression::Gzip, gzip(&zeros)),
+            ("snappy raw", Compression::Snappy, snap::raw::Encoder::new().compress_vec(&zeros).unwrap()),
+            ("snappy xerial", Compression::Snappy, xerial(&zeros)),
+            ("lz4", Compression::Lz4, lz4(&zeros)),
+            ("zstd", Compression::Zstd, zstd(&zeros)),
+            ("none", Compression::None, zeros.clone()),
+        ] {
+            assert_eq!(decompress(&payload, compression, 100_000).unwrap().len(), 100_000, "{name} fits exactly");
+            let error = decompress(&payload, compression, 99_999).unwrap_err().to_string();
+            assert!(error.contains("decompressed"), "{name}: {error}");
+        }
+        // A snappy block that says it is larger than the limit is refused from its length, before it is decompressed.
+        let mut lie = vec![0xff, 0xff, 0xff, 0xff, 0x0f];
+        lie.extend_from_slice(&[0; 4]);
+        assert!(decompress(&lie, Compression::Snappy, 1000).is_err());
+        // A batch of the real size: 70 MiB of zeros in a few KiB of LZ4 is a bomb for the 64 MiB a fetch may inflate to.
+        let plain = plain_batch(1, false);
+        let bomb = rebatch(&plain, Compression::Lz4, &lz4(&vec![0u8; 70 * 1024 * 1024]), Some(1)).freeze();
+        assert!(bomb.len() < 1024 * 1024);
+        let error = decode(bomb, 0, 0).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"));
+        assert!(error.message.contains("decompressed"), "{}", error.message);
+        // The limit is for the whole reply: batches that each fit but do not fit together are refused.
+        let mut padded = plain[BATCH_HEADER..].to_vec();
+        padded.resize(40 * 1024 * 1024, 0);
+        let half = lz4(&padded);
+        let mut two = rebatch(&plain, Compression::Lz4, &half, None);
+        assert_eq!(decode(two.clone().freeze(), 0, 0).unwrap().messages.len(), 1, "each fits alone");
+        two.extend_from_slice(&rebatch(&plain, Compression::Lz4, &half, None));
+        assert!(decode(two.freeze(), 0, 0).unwrap_err().message.contains("decompressed"));
+    }
+
+    #[test]
+    fn a_batch_cannot_claim_more_records_than_its_bytes_hold() {
+        let plain = plain_batch(3, false);
+        let records = plain[BATCH_HEADER..].to_vec();
+        for count in [i32::MAX, 1_000_000_000, (records.len() / MIN_RECORD_BYTES + 1) as i32] {
+            let error = decode(rebatch(&plain, Compression::None, &records, Some(count)).freeze(), 0, 0).unwrap_err();
+            assert!(error.message.contains("claims"), "{count}: {}", error.message);
+            let error = decode(rebatch(&plain, Compression::Zstd, &zstd(&records), Some(count)).freeze(), 0, 0).unwrap_err();
+            assert!(error.message.contains("claims"), "{count}: {}", error.message);
+        }
+        let error = decode(rebatch(&plain, Compression::None, &records, Some(-1)).freeze(), 0, 0).unwrap_err();
+        assert!(error.message.contains("negative"), "{}", error.message);
+        // The true count is fine.
+        assert_eq!(decode(rebatch(&plain, Compression::None, &records, None).freeze(), 0, 0).unwrap().messages.len(), 3);
+    }
+
+    #[test]
+    fn control_batches_move_the_position_but_show_no_message() {
+        let control = plain_batch(2, true);
+        let decoded = decode(control.clone(), 0, 0).unwrap();
+        assert!(decoded.messages.is_empty());
+        assert_eq!(decoded.next, Some(2));
+        // After a control batch the next data batch still comes.
+        let mut both = BytesMut::from(&control[..]);
+        let mut data = BytesMut::from(&plain_batch(2, false)[..]);
+        data[0..8].copy_from_slice(&2i64.to_be_bytes());
+        both.extend_from_slice(&data);
+        let decoded = decode(both.freeze(), 0, 0).unwrap();
+        assert_eq!(values(&decoded), ["v0", "v1"]);
+        assert_eq!(decoded.messages[0].offset, 2);
+        assert_eq!(decoded.next, Some(4));
+    }
+
+    #[test]
+    fn a_batch_ending_past_the_largest_offset_is_refused() {
+        let mut batch = BytesMut::from(&plain_batch(2, false)[..]);
+        batch[0..8].copy_from_slice(&i64::MAX.to_be_bytes());
+        let error = decode(batch.freeze(), 0, 0).unwrap_err();
+        assert!(error.message.contains("largest offset"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_time_of_a_batch_the_broker_stamped_is_the_batch_s_own() {
+        let plain = plain_batch(3, false);
+        let mut batch = rebatch(&plain, Compression::None, &plain[BATCH_HEADER..], None);
+        // Log append time (attributes bit 3): every record is as late as the batch's maximum timestamp.
+        let attributes = i16::from_be_bytes([batch[21], batch[22]]) | 0b1000;
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        batch[35..43].copy_from_slice(&1_800_000_000_123i64.to_be_bytes());
+        seal(&mut batch);
+        let decoded = decode(batch.freeze(), 0, 0).unwrap();
+        assert!(decoded.messages.iter().all(|message| message.timestamp == 1_800_000_000_123));
+        // Create time keeps each record's own.
+        let created = decode(plain, 0, 0).unwrap();
+        assert_eq!(created.messages.iter().map(|message| message.timestamp).collect::<Vec<_>>(), [1_700_000_000_000, 1_700_000_000_001, 1_700_000_000_002]);
     }
 }
