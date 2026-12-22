@@ -3833,3 +3833,48 @@ fn allowed_databases_and_the_access_level_apply_to_a_mention() {
     assert!(text.contains("needs `read`"), "{text}");
     assert!(session.mongo_calls().is_empty(), "no document was sampled");
 }
+
+/// "Send without earlier images" is offered for a refusal that speaks of images, or of size.
+#[test]
+fn only_a_refusal_about_images_or_size_offers_to_leave_them_out() {
+    use super::model::ChatError;
+    let offered = |status: Option<u16>, message: &str| {
+        let failure = engine_ai::ApiFailure {
+            status,
+            message: message.into(),
+            request_id: None,
+            retry_after: None,
+        };
+        let error = match status {
+            Some(401) => ProviderError::Authentication(failure),
+            Some(404) => ProviderError::NotFound(failure),
+            Some(413) => ProviderError::TooLarge(failure),
+            Some(415 | 422) => ProviderError::Rejected(failure),
+            Some(429) => ProviderError::RateLimited(failure),
+            _ => ProviderError::BadRequest(failure),
+        };
+        ChatError::from_provider(&error).images
+    };
+    for (status, message) in [
+        (Some(400), "this model does not support images"),
+        (Some(400), "Invalid value: 'image_url'. Supported values are: 'text'."),
+        (Some(404), "No endpoints found that support Vision"),
+        (Some(415), "unsupported media-type"),
+        (Some(422), "the model is not multimodal"),
+        (Some(413), "the server answered HTTP 413"),
+        (Some(400), "request body too large"),
+        (None, "multi-modal input is not enabled"),
+    ] {
+        assert!(offered(status, message), "{status:?} {message}");
+    }
+    for (status, message) in [
+        (Some(400), "max_tokens is above the limit of this model"),
+        (Some(404), "model: claude-none"),
+        (Some(400), "see revision 2 of the division of the provision"),
+        (Some(401), "image"),
+        (Some(429), "too many images this minute"),
+        (Some(422), "unknown field"),
+    ] {
+        assert!(!offered(status, message), "{status:?} {message}");
+    }
+}

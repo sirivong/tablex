@@ -15,7 +15,7 @@ use super::approval::{Question, APPROVAL_DELAY};
 use super::attach::Attachment;
 use super::mention::Mention;
 use super::model::{
-    ChatError, ChatItem, ChatNotice, ErrorAction, ErrorKind, FileChip, Transcript, Update,
+    ChatError, ChatItem, ChatNotice, ErrorAction, FileChip, Transcript, Update,
 };
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
@@ -978,9 +978,7 @@ impl ChatSession {
         };
         let mut result = done.result;
         if let Err(error) = &mut result {
-            if matches!(error.kind, ErrorKind::BadRequest | ErrorKind::TooLarge)
-                && done.conversation.has_images_before(images_end)
-            {
+            if error.images && done.conversation.has_images_before(images_end) {
                 error.action = Some(ErrorAction::DropImages);
                 self.images_end = images_end;
             }

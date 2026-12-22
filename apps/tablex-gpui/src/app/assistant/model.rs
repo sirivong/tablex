@@ -166,6 +166,42 @@ pub struct ChatError {
     pub action: Option<ErrorAction>,
     /// The provider's request id, for a support request.
     pub request_id: Option<String>,
+    /// A refusal that leaving images out may answer: see [`may_be_about_images`].
+    pub images: bool,
+}
+
+/// Whether leaving images out of the request may answer this refusal: the request was too large,
+/// or the provider's own words speak of images.
+fn may_be_about_images(error: &ProviderError) -> bool {
+    let Some(failure) = error.api_failure() else {
+        return false;
+    };
+    let refused = match failure.status {
+        Some(status) => matches!(status, 400 | 404 | 413 | 415 | 422),
+        // An `error` event inside a stream that answered 200.
+        None => matches!(
+            error,
+            ProviderError::BadRequest(_)
+                | ProviderError::NotFound(_)
+                | ProviderError::TooLarge(_)
+                | ProviderError::Rejected(_)
+        ),
+    };
+    if !refused {
+        return false;
+    }
+    // The words of the message with one space before each: `image_url` and `media-type` are two.
+    let words: String = failure
+        .message
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| [" ", word])
+        .collect();
+    matches!(error, ProviderError::TooLarge(_))
+        || [" too large", " image", " vision", " multimodal", " multi modal", " media type"]
+            .iter()
+            .any(|said| words.contains(said))
 }
 
 /// Whether a provider's error text is only its error code ("Overloaded", "rate_limit_error", "api_error"): such
@@ -202,6 +238,7 @@ impl ChatError {
             message: message.into(),
             action: Some(ErrorAction::Retry),
             request_id: None,
+            images: false,
         }
     }
 
@@ -213,6 +250,7 @@ impl ChatError {
             message: message.into(),
             action: Some(ErrorAction::OpenSettings),
             request_id: None,
+            images: false,
         }
     }
 
@@ -316,6 +354,7 @@ impl ChatError {
             message,
             action,
             request_id: error.request_id().map(str::to_owned),
+            images: may_be_about_images(error),
         }
     }
 }
