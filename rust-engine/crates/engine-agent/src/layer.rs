@@ -2965,6 +2965,8 @@ impl ToolLayer {
                 // Every change was approved with the script: there is no commit question. A commit that does not start (the
                 // call was cancelled after the last statement, say) leaves the transaction open: it is rolled back.
                 if let Err(error) = self.commit_transaction_asking(&id, false, cancel, trace) {
+                    // The audit line of this call is the script's: the commit writes its own when it is sent.
+                    trace.statement = Some(request.script.clone());
                     self.end_script_transaction_by_id(&id, trace);
                     return Err(error);
                 }

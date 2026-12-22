@@ -4,7 +4,7 @@
 use bson::{doc, Bson};
 use engine_agent::testing::{connection, Behavior, FakeCatalog, FakeProvider, FakeSession, ScriptedApprover};
 use engine_agent::{
-    AgentAccess, ApprovalDecision, ConnectionKind, Limits, ToolLayer, ToolOutcome,
+    AgentAccess, ApprovalDecision, AuditConfig, AuditLog, ConnectionKind, Limits, ToolLayer, ToolOutcome,
 };
 use engine_agent::ports::TxControl;
 use engine_agent::result::{QueryResult, ResultColumn};
@@ -17,6 +17,9 @@ const ID: &str = "c1";
 struct Rig {
     layer: ToolLayer,
     session: Arc<FakeSession>,
+    audit: Arc<AuditLog>,
+    audit_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 /// A layer whose built-in statement timeout is `default`; `users` is the query timeout the user
@@ -30,14 +33,18 @@ fn rig(kind: ConnectionKind, users: Option<u64>, default: Duration) -> Rig {
     // The session a transaction or a pinned session gets is the same one.
     let mut info = connection(ID, kind, Some(AgentAccess::ReadWrite));
     info.statement_timeout_secs = users;
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let audit = Arc::new(AuditLog::open(&audit_path, AuditConfig::default()).unwrap());
     let layer = ToolLayer::new(FakeCatalog::new(vec![info]), provider, "test")
+        .with_audit(Arc::clone(&audit))
         .with_limits(Limits { statement_timeout: default, ..Limits::default() })
         .with_approver(ScriptedApprover::new(ApprovalDecision::Approve, true))
         .with_transactions()
         .with_pinned_sessions();
     let opened = layer.call("open_session", json!({"connection_id": ID}));
     assert!(matches!(opened, ToolOutcome::Success(_)), "{opened:?}");
-    Rig { layer, session }
+    Rig { layer, session, audit, audit_path, _dir: dir }
 }
 
 impl Rig {
@@ -296,4 +303,10 @@ fn a_cancel_between_the_last_statement_and_the_commit_rolls_the_script_back() {
     let outcome = rig.layer.call_cancellable("execute_batch", args, &cancel);
     assert_eq!(code(&outcome), "agent.cancelled", "{}", text(&outcome));
     assert_eq!(rig.session.control_calls(), [TxControl::Begin, TxControl::Rollback]);
+    // No COMMIT was sent, and the line of the call does not say one.
+    rig.audit.flush();
+    let entries = engine_agent::read_entries(&rig.audit_path, 100).unwrap().entries;
+    let entry = entries.iter().find(|entry| entry.tool == "execute_batch").unwrap();
+    assert!(entry.statement.as_deref().unwrap().contains("INSERT INTO t"), "{entry:?}");
+    assert!(!entries.iter().any(|entry| entry.statement.as_deref() == Some("COMMIT")), "{entries:?}");
 }
