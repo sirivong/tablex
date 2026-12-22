@@ -113,17 +113,7 @@ pub(crate) async fn guarded<T>(
     write: bool,
     future: impl Future<Output = Result<T, BackendError>>,
 ) -> Result<T, BackendError> {
-    let mut cancelled = connection.cancel.subscribe();
-    let wait_for_cancel = async {
-        loop {
-            if *cancelled.borrow_and_update() == id.0 {
-                return;
-            }
-            if cancelled.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let wait_for_cancel = cancelled(connection.cancel.subscribe(), id);
     let area = if write { "mutation" } else { "query" };
     tokio::select! {
         outcome = tokio::time::timeout(timeout, future) => outcome.unwrap_or_else(|_| {
@@ -138,6 +128,18 @@ pub(crate) async fn guarded<T>(
             if write { "mutation.cancelled" } else { "query.cancelled" },
             format!("{area} cancelled"),
         )),
+    }
+}
+
+/// Returns when the host cancels the operation `id`.
+async fn cancelled(mut cancel: watch::Receiver<u64>, id: OperationId) {
+    loop {
+        if *cancel.borrow_and_update() == id.0 {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -522,18 +524,7 @@ mod tests {
             let (sender, _) = watch::channel(u64::MAX);
             let sender = Arc::new(sender);
             let canceller = NatsCanceller { cancel: Arc::clone(&sender) };
-            let wait = |id: u64| {
-                let mut receiver = sender.subscribe();
-                async move {
-                    loop {
-                        if *receiver.borrow_and_update() == id {
-                            return;
-                        }
-                        receiver.changed().await.unwrap();
-                    }
-                }
-            };
-            let mine = tokio::spawn(wait(7));
+            let mine = tokio::spawn(cancelled(sender.subscribe(), OperationId(7)));
             canceller.cancel.send_replace(8);
             assert!(!mine.is_finished());
             canceller.cancel.send_replace(7);
