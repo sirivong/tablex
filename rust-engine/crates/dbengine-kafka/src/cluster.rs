@@ -42,8 +42,6 @@ pub(crate) struct PartitionMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TopicMeta {
     pub name: String,
-    /// The topic's id (a UUID), which the consumer group descriptions of the new protocol name it by.
-    pub id: String,
     pub internal: bool,
     pub error: i16,
     pub partitions: Vec<PartitionMeta>,
@@ -107,8 +105,6 @@ pub(crate) struct Cluster {
     bootstrap: Option<Conn>,
     /// The brokers of the last metadata reply.
     brokers: HashMap<i32, (String, u16)>,
-    /// Topic id -> name, from the metadata replies (the descriptions of consumer groups name topics by id).
-    topic_names: HashMap<String, String>,
 }
 
 fn utf8(bytes: &StrBytes) -> String {
@@ -125,7 +121,7 @@ fn str_bytes(text: &str) -> StrBytes {
 
 impl Cluster {
     pub(crate) fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
-        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new(), topic_names: HashMap::new() }
+        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new() }
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -281,6 +277,13 @@ impl Cluster {
         }
     }
 
+    /// The brokers of a reply are the ones later requests go to; connections to brokers that left the cluster (or changed address)
+    /// are dropped.
+    fn set_brokers(&mut self, brokers: &[Broker]) {
+        self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
+        self.conns.retain(|id, conn| self.brokers.get(id).is_some_and(|(host, port)| *host == conn.host && *port == conn.port));
+    }
+
     /// The metadata of `topics` (every topic for `None`); the brokers of the reply become the
     /// ones later requests are routed to.
     pub(crate) fn metadata(&mut self, topics: Option<&[String]>, control: &Control<'_>) -> Result<Metadata, BackendError> {
@@ -308,16 +311,13 @@ impl Cluster {
                 rack: broker.rack.as_ref().map(utf8),
             })
             .collect();
-        self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
-        // Connections to brokers that left the cluster (or changed address) are dropped.
-        self.conns.retain(|id, conn| self.brokers.get(id).is_some_and(|(host, port)| *host == conn.host && *port == conn.port));
+        self.set_brokers(&brokers);
         let topics: Vec<TopicMeta> = response
             .topics
             .iter()
             .filter_map(|topic| {
                 Some(TopicMeta {
                     name: utf8(&topic.name.as_ref()?.0),
-                    id: topic.topic_id.to_string(),
                     internal: topic.is_internal,
                     error: topic.error_code,
                     partitions: topic
@@ -334,7 +334,6 @@ impl Cluster {
                 })
             })
             .collect();
-        self.topic_names.extend(topics.iter().map(|topic: &TopicMeta| (topic.id.clone(), topic.name.clone())));
         Ok(Metadata {
             cluster_id: response.cluster_id.as_ref().map(utf8),
             controller: response.controller_id.0,
@@ -638,7 +637,13 @@ impl Cluster {
         if has {
             let mut request = DescribeClusterRequest::default();
             request.include_cluster_authorized_operations = false;
-            if let Ok(response) = self.call_any(&request, 0, control) {
+            // A broker that did not answer will not answer for the metadata either: the wait is not doubled.
+            let response = match self.call_any(&request, 0, control) {
+                Ok(response) => Some(response),
+                Err(error) if matches!(error.code.as_deref(), Some("connect.protocol" | "kafka.unsupported")) => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(response) = response {
                 if response.error_code == 0 {
                     let brokers: Vec<Broker> = response
                         .brokers
@@ -650,7 +655,7 @@ impl Cluster {
                             rack: broker.rack.as_ref().map(utf8),
                         })
                         .collect();
-                    self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
+                    self.set_brokers(&brokers);
                     return Ok(Metadata {
                         cluster_id: Some(utf8(&response.cluster_id)),
                         controller: response.controller_id.0,
@@ -721,7 +726,7 @@ impl Cluster {
             let response = self.call_broker(coordinator, &request, 1, control)?;
             if let Some(described) = response.groups.into_iter().next() {
                 match described.error_code {
-                    0 => return Ok(self.new_protocol_group(coordinator, described)),
+                    0 => return Ok(new_protocol_group(coordinator, described)),
                     // GROUP_ID_NOT_FOUND (69): not a group of the new protocol (a classic one, or none); UNSUPPORTED_VERSION (35):
                     // the broker's own refusal of the call. The classic call then answers.
                     69 | 35 => {}
@@ -758,35 +763,6 @@ impl Cluster {
                 })
                 .collect(),
         })
-    }
-
-    /// A group of the new consumer protocol from its `ConsumerGroupDescribe` entry.
-    fn new_protocol_group(&self, coordinator: i32, described: kafka_protocol::messages::consumer_group_describe_response::DescribedGroup) -> Group {
-        Group {
-            state: utf8(&described.group_state),
-            protocol_type: "consumer".to_owned(),
-            protocol: utf8(&described.assignor_name),
-            coordinator,
-            members: described
-                .members
-                .iter()
-                .map(|member| GroupMember {
-                    id: utf8(&member.member_id),
-                    client_id: utf8(&member.client_id),
-                    host: utf8(&member.client_host),
-                    assignment: member
-                        .assignment
-                        .topic_partitions
-                        .iter()
-                        .map(|entry| {
-                            let name = utf8(&entry.topic_name.0);
-                            let name = if name.is_empty() { self.topic_names.get(&entry.topic_id.to_string()).cloned().unwrap_or_else(|| entry.topic_id.to_string()) } else { name };
-                            (name, entry.partitions.clone())
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
     }
 
     /// `(topic, partition, committed offset)` of everything `group` committed.
@@ -860,6 +836,35 @@ impl Cluster {
             check_change(result.error_code, &format!("DeleteGroups {group}"), None)?;
         }
         Ok(())
+    }
+}
+
+/// A group of the new consumer protocol from its `ConsumerGroupDescribe` entry, which names each topic.
+fn new_protocol_group(coordinator: i32, described: kafka_protocol::messages::consumer_group_describe_response::DescribedGroup) -> Group {
+    Group {
+        state: utf8(&described.group_state),
+        protocol_type: "consumer".to_owned(),
+        protocol: utf8(&described.assignor_name),
+        coordinator,
+        members: described
+            .members
+            .iter()
+            .map(|member| GroupMember {
+                id: utf8(&member.member_id),
+                client_id: utf8(&member.client_id),
+                host: utf8(&member.client_host),
+                assignment: member
+                    .assignment
+                    .topic_partitions
+                    .iter()
+                    .map(|entry| {
+                        let name = utf8(&entry.topic_name.0);
+                        let name = if name.is_empty() { entry.topic_id.to_string() } else { name };
+                        (name, entry.partitions.clone())
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
 
