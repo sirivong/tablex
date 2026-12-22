@@ -221,6 +221,14 @@ and never on a production connection. On Firebird `EXECUTE BLOCK`, `EXECUTE PROC
 change or hide what runs, so the tools refuse them like other session statements; a read is a
 `SELECT` (a selectable procedure included), run in a read-only transaction.
 
+## Statement timeout: `timeout_secs`
+
+A statement is cancelled after the connection's query timeout (Settings, or the connection's own), or after 30 seconds when the user set
+none. `execute_query`, `execute_batch` (per statement) and `explain_query` take `timeout_secs` (1 to 600). Without a timeout of the user's
+own a call may raise it up to 600; with one, a call may only ask for less. `lock_timeout_secs` has to be smaller than the value in force.
+A timeout the database server sets for itself still applies, and on Cassandra and ScyllaDB so does the driver's `request_timeout` (30
+seconds unless the connection's address says otherwise).
+
 ## Finding tables: `search_schema`
 
 `search_schema` finds tables and columns by keyword, for an agent that does not know the schema: a case-insensitive substring of table names,

@@ -63,14 +63,14 @@ pub(crate) struct Call<'a> {
     pub pinned: bool,
     pub statement: &'a str,
     pub lex: Option<SqlLexOptions>,
-    /// The connection's statement timeout: what the call's watchdog gives it in all, and so what
+    /// The call's statement timeout: what its watchdog gives it in all, and so what
     /// a `COMMIT` may still use.
     pub budget: Duration,
 }
 
 impl LockTimeout {
     /// `None` for no parameter. `invalid_arguments` outside 1 to 600 or not below the
-    /// connection's statement timeout (which would cancel the call first); `unsupported` on an
+    /// call's statement timeout (which would cancel the call first); `unsupported` on an
     /// engine that has no such setting (it is never silently ignored).
     pub(crate) fn parse(
         kind: ConnectionKind,
@@ -111,7 +111,7 @@ impl LockTimeout {
         }
         if u64::from(secs) >= statement_timeout.as_secs() {
             return Err(AgentError::invalid(format!(
-                "`lock_timeout_secs` ({secs}) must be smaller than this connection's statement timeout ({} s), which would cancel the call before the lock wait ends. Use a smaller value",
+                "`lock_timeout_secs` ({secs}) must be smaller than this call's statement timeout ({} s), which would cancel the call before the lock wait ends. Use a smaller value",
                 statement_timeout.as_secs()
             )));
         }

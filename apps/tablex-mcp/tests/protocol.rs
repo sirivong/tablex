@@ -176,6 +176,20 @@ async fn access_off_refuses_open_session_with_the_typed_code() {
 }
 
 #[tokio::test]
+async fn timeout_secs_ends_a_statement_and_is_checked() {
+    let harness = Harness::start(Fixture::new()).await;
+    let conn = harness.fixture.connection(Some("read"));
+    let opened = harness.call("open_session", json!({"connection_id": conn.id})).await;
+    assert_eq!(code(&opened), "ok", "{}", text(&opened));
+    let endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 4000000000) SELECT count(*) FROM c";
+    let cut = harness.call("execute_query", json!({"connection_id": conn.id, "statement": endless, "timeout_secs": 1})).await;
+    assert_eq!(code(&cut), "agent.limit", "{}", text(&cut));
+    assert!(text(&cut).contains("1 s statement timeout; pass `timeout_secs` (up to 600)"), "{}", text(&cut));
+    let refused = harness.call("execute_query", json!({"connection_id": conn.id, "statement": "SELECT 1", "timeout_secs": 601})).await;
+    assert_eq!(code(&refused), "agent.invalid_arguments", "{}", text(&refused));
+}
+
+#[tokio::test]
 async fn search_schema_finds_a_column_and_reads_no_row() {
     let harness = Harness::start(Fixture::new()).await;
     let conn = harness.fixture.connection(Some("schema"));

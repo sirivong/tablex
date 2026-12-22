@@ -915,6 +915,10 @@ pub struct ExecuteQueryRequest {
     /// bad value gets a clear message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_timeout_secs: Option<i64>,
+    /// Seconds (1 to 600) the statement may run for, instead of the connection's statement
+    /// timeout; never more than a query timeout the user set on it. Checked by the layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<i64>,
     /// Characters to skip at the start of every string cell (to read a long value in pieces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_char_offset: Option<usize>,
@@ -948,6 +952,9 @@ pub struct ExecuteBatchRequest {
     /// As for `execute_query`: every statement of the script waits at most this long for a lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_timeout_secs: Option<i64>,
+    /// As for `execute_query`: what every statement of the script may run for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<i64>,
     /// See [`ExecuteQueryRequest::cell_char_offset`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_char_offset: Option<usize>,
@@ -964,6 +971,9 @@ pub struct ExplainQueryRequest {
     pub statement: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// As for `execute_query`: what the plan statement may run for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -65,6 +65,42 @@ const ORACLE_IMPLICIT_COMMIT: &[&str] = &[
 const DUCKDB_NOT_RUN: &str = "The query is in an editor tab but was not run: DuckDB SQL can read and write files and reach the network, so it is never run from here. Tell the user to run it in tablex (the Run button), or use execute_query, which runs it with file access turned off.";
 
 const MAX_SELECTED_TABLES: usize = 50;
+/// The most `timeout_secs` accepts.
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// Checks a call's `timeout_secs` and keeps it for the call. A query timeout the user set on the
+/// connection (or for every connection) is the most a call may ask for; the built-in default is not.
+fn set_call_timeout(info: &ConnectionInfo, requested: Option<i64>, trace: &mut Trace) -> Result<(), AgentError> {
+    let users = info.statement_timeout_secs.filter(|secs| *secs > 0);
+    trace.longest_timeout = Some(users.map_or(MAX_TIMEOUT_SECS, |secs| secs.min(MAX_TIMEOUT_SECS)));
+    let Some(secs) = requested else {
+        return Ok(());
+    };
+    let secs = u64::try_from(secs)
+        .ok()
+        .filter(|secs| (1..=MAX_TIMEOUT_SECS).contains(secs))
+        .ok_or_else(|| {
+            AgentError::invalid(format!(
+                "`timeout_secs` must be a whole number of seconds from 1 to {MAX_TIMEOUT_SECS}, not {secs}"
+            ))
+        })?;
+    if let Some(limit) = users.filter(|limit| secs > *limit) {
+        return Err(AgentError::invalid(format!(
+            "`timeout_secs` ({secs}) is more than the query timeout the user set for this connection ({limit} s): a call may only ask for less. Only the user can raise it in tablex (the connection's query timeout, or Settings)"
+        )));
+    }
+    trace.timeout = Some(Duration::from_secs(secs));
+    Ok(())
+}
+
+/// What to add to a timeout error of a call that could have asked for longer.
+fn longer_timeout(trace: &Trace, timeout: Duration) -> String {
+    trace
+        .longest_timeout
+        .filter(|longest| *longest > timeout.as_secs())
+        .map(|longest| format!("; pass `timeout_secs` (up to {longest}) to give it longer"))
+        .unwrap_or_default()
+}
 /// The most tables `max_tables` of `get_schema_context` asks for.
 const MAX_CONTEXT_TABLES_REQUESTED: usize = 20;
 
@@ -523,6 +559,11 @@ struct Trace {
     secrets: Vec<SecretText>,
     /// What the approver decided, for the audit line.
     approval: Option<String>,
+    /// The call's `timeout_secs`, checked (see `set_call_timeout`): what its statements run for
+    /// instead of the connection's statement timeout.
+    timeout: Option<Duration>,
+    /// The most `timeout_secs` could have asked for, for a tool that takes it.
+    longest_timeout: Option<u64>,
     /// The part of every string cell this call asked for (`cell_char_offset`, `cell_char_limit`).
     window: Option<crate::limits::CellWindow>,
     /// The caller (see [`ToolLayer::call_as`]).
@@ -1461,6 +1502,11 @@ impl ToolLayer {
             }
             _ => Ok(()),
         }
+    }
+
+    /// What a statement of this call may run for: its `timeout_secs`, else the connection's.
+    fn statement_timeout(&self, info: &ConnectionInfo, trace: &Trace) -> Duration {
+        trace.timeout.unwrap_or_else(|| info.statement_timeout(&self.limits))
     }
 
     /// The connection, and whether its effective access allows `tool`.
@@ -2455,10 +2501,11 @@ impl ToolLayer {
     ) -> Result<StatementResult, AgentError> {
         let (info, access) = self.authorize(ToolName::ExecuteQuery, &request.connection_id)?;
         Self::check_database(request.database.as_deref())?;
+        set_call_timeout(&info, request.timeout_secs, trace)?;
         let lock_timeout = LockTimeout::parse(
             info.kind,
             request.lock_timeout_secs,
-            info.statement_timeout(&self.limits),
+            self.statement_timeout(&info, trace),
         )?;
         trace.window = crate::limits::CellWindow::of(
             request.cell_char_offset,
@@ -2548,10 +2595,11 @@ impl ToolLayer {
         let started = Instant::now();
         let (info, access) = self.authorize(ToolName::ExecuteBatch, &request.connection_id)?;
         Self::check_database(request.database.as_deref())?;
+        set_call_timeout(&info, request.timeout_secs, trace)?;
         let lock_timeout = LockTimeout::parse(
             info.kind,
             request.lock_timeout_secs,
-            info.statement_timeout(&self.limits),
+            self.statement_timeout(&info, trace),
         )?;
         trace.window = crate::limits::CellWindow::of(
             request.cell_char_offset,
@@ -3009,6 +3057,7 @@ impl ToolLayer {
     ) -> Result<StatementResult, AgentError> {
         let (info, access) = self.authorize(ToolName::ExplainQuery, &request.connection_id)?;
         Self::check_database(request.database.as_deref())?;
+        set_call_timeout(&info, request.timeout_secs, trace)?;
         let (slot, _pinned) = self.session_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::ExplainQuery)?;
         Self::require_locked_file_access(&slot, ToolName::ExplainQuery)?;
@@ -3472,7 +3521,7 @@ impl ToolLayer {
                 }
             }
         }
-        let timeout = info.statement_timeout(&self.limits);
+        let timeout = self.statement_timeout(info, trace);
         let watchdog = Watchdog::arm(cancel, timeout);
         let windowed;
         let limits = match trace.window {
@@ -3497,9 +3546,14 @@ impl ToolLayer {
         drop(watchdog);
         outcome.map_err(|error| match error {
             AgentError::Cancelled if cancel.timed_out() => AgentError::Limit(format!(
-                "the statement was cancelled after the {} s statement timeout",
-                timeout.as_secs()
+                "the statement was cancelled after the {} s statement timeout{}",
+                timeout.as_secs(),
+                longer_timeout(trace, timeout)
             )),
+            // The server's own `maxTimeMS` (see `mongo::run`).
+            AgentError::Limit(message) if message.ends_with("statement timeout") => {
+                AgentError::Limit(format!("{message}{}", longer_timeout(trace, timeout)))
+            }
             error => error,
         })
     }
@@ -4045,7 +4099,7 @@ impl ToolLayer {
             }
             None => limits,
         };
-        let timeout = info.statement_timeout(limits);
+        let timeout = trace.timeout.unwrap_or_else(|| info.statement_timeout(limits));
         let watchdog = Watchdog::arm(cancel, timeout);
         let started = Instant::now();
         // A driver that panics inside `run` leaves a statement of unknown fate: the transaction is
@@ -4115,8 +4169,9 @@ impl ToolLayer {
             Err(error) => {
                 let error = match error {
                     AgentError::Cancelled if cancel.timed_out() => AgentError::Limit(format!(
-                        "the statement was cancelled after the {} s statement timeout",
-                        timeout.as_secs()
+                        "the statement was cancelled after the {} s statement timeout{}",
+                        timeout.as_secs(),
+                        longer_timeout(trace, timeout)
                     )),
                     error => error,
                 };
@@ -4936,7 +4991,7 @@ impl ToolLayer {
                     .into(),
             ));
         }
-        let timeout = info.statement_timeout(&self.limits);
+        let timeout = self.statement_timeout(&info, trace);
         let began = {
             let _watchdog = Watchdog::arm(cancel, timeout);
             slot.session.control(TxControl::Begin, cancel)
@@ -5186,7 +5241,7 @@ impl ToolLayer {
             }
         }
         trace.rows = Some(changes as u64);
-        let timeout = info.statement_timeout(&self.limits);
+        let timeout = self.statement_timeout(&info, trace);
         let committed = match ActiveStatement::begin(slot, cancel) {
             Ok(active) => {
                 let result = {

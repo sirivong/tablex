@@ -43,7 +43,10 @@ fn document(description: &str) -> Value {
 }
 
 /// The `lock_timeout_secs` property of `execute_query` and `execute_batch`.
-const LOCK_TIMEOUT_TEXT: &str = "Seconds (1 to 600, and below the connection's statement timeout, 30 by default) to wait for a lock another session holds before the call fails with a lock-timeout error you can retry later. tablex applies it for this call only and puts the session back afterwards: PostgreSQL, MySQL and MariaDB only (other databases reject it). Use it to run an ALTER on a busy table; `SET lock_timeout` itself is refused. On PostgreSQL the statement runs in a transaction of its own (BEGIN, SET LOCAL, COMMIT) so nothing can leak; one that cannot run in a transaction block (CREATE INDEX CONCURRENTLY, VACUUM, CREATE DATABASE, ...) gets a plain session setting instead, which a pooler in transaction mode (PgBouncer, Supavisor) may not keep on one connection.";
+const LOCK_TIMEOUT_TEXT: &str = "Seconds (1 to 600, and below the call's statement timeout, 30 by default) to wait for a lock another session holds before the call fails with a lock-timeout error you can retry later. tablex applies it for this call only and puts the session back afterwards: PostgreSQL, MySQL and MariaDB only (other databases reject it). Use it to run an ALTER on a busy table; `SET lock_timeout` itself is refused. On PostgreSQL the statement runs in a transaction of its own (BEGIN, SET LOCAL, COMMIT) so nothing can leak; one that cannot run in a transaction block (CREATE INDEX CONCURRENTLY, VACUUM, CREATE DATABASE, ...) gets a plain session setting instead, which a pooler in transaction mode (PgBouncer, Supavisor) may not keep on one connection.";
+
+/// The `timeout_secs` property of `execute_query`, `execute_batch` and `explain_query`.
+const TIMEOUT_TEXT: &str = "Seconds (1 to 600) the statement may run before tablex cancels it; default: the connection's query timeout, else 30. When the user set a query timeout for the connection, a call may only ask for less. On Cassandra and ScyllaDB the connection's own `request_timeout` (30 s unless its address says otherwise) still ends a longer statement, and a timeout the database server sets for itself still applies.";
 
 fn boolean(description: &str) -> Value {
     json!({"type": "boolean", "description": description})
@@ -703,6 +706,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 ("row_limit", integer("Rows to return (default 200, at most 1000).")),
                 ("dangerous", boolean("Ask the user to approve a dangerous statement.")),
                 ("lock_timeout_secs", integer(LOCK_TIMEOUT_TEXT)),
+                ("timeout_secs", integer(TIMEOUT_TEXT)),
                 ("cell_char_offset", integer(CELL_OFFSET)),
                 ("cell_char_limit", integer(CELL_LIMIT)),
             ];
@@ -737,6 +741,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 ("row_limit", integer("Rows to return per statement (default 200, at most 1000).")),
                 ("continue_on_error", boolean("Go on with the next statement after one fails (default: stop at the first failure).")),
                 ("lock_timeout_secs", integer(LOCK_TIMEOUT_TEXT)),
+                ("timeout_secs", integer(TIMEOUT_TEXT)),
                 ("cell_char_offset", integer(CELL_OFFSET)),
                 ("cell_char_limit", integer(CELL_LIMIT)),
             ];
@@ -820,6 +825,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     connection.clone(),
                     ("statement", string("The statement to explain, without EXPLAIN.")),
                     database("Database to run in."),
+                    ("timeout_secs", integer(TIMEOUT_TEXT)),
                 ],
                 &["connection_id", "statement"],
             ),
@@ -2446,6 +2452,7 @@ mod tests {
                     dangerous: Some(true),
                     transaction_id: Some("tx-1".into()),
                     lock_timeout_secs: Some(5),
+                    timeout_secs: Some(60),
                     cell_char_offset: Some(2),
                     cell_char_limit: Some(3),
                 })
@@ -2462,6 +2469,7 @@ mod tests {
                     use_transaction: Some(false),
                     transaction_id: Some("tx-1".into()),
                     lock_timeout_secs: Some(5),
+                    timeout_secs: Some(60),
                     cell_char_offset: Some(2),
                     cell_char_limit: Some(3),
                 })
@@ -2473,6 +2481,7 @@ mod tests {
                     connection_id: "c".into(),
                     statement: "s".into(),
                     database: Some("d".into()),
+                    timeout_secs: Some(60),
                 })
                 .unwrap(),
             ),
