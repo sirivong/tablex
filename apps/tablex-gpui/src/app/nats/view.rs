@@ -146,6 +146,8 @@ pub(in crate::app) struct NatsView {
     last_seq: Option<u64>,
     before: Option<u64>,
     after: Option<u64>,
+    /// A start was picked since Newer was pressed: its value is asked for, while the page shown stays the one after the last.
+    start_picked: bool,
     /// The key whose history is shown.
     history_key: Option<String>,
     show_deleted: bool,
@@ -207,6 +209,7 @@ impl NatsView {
                 if let SelectEvent::Confirm(Some(label)) = event {
                     if let Some(start) = Start::ALL.into_iter().find(|start| start.label() == label.as_ref()) {
                         this.start = start;
+                        this.start_picked = true;
                         cx.notify();
                     }
                 }
@@ -262,6 +265,7 @@ impl NatsView {
             last_seq: None,
             before: None,
             after: None,
+            start_picked: false,
             history_key: None,
             show_deleted: false,
             config: None,
@@ -627,6 +631,7 @@ impl NatsView {
     fn newer(&mut self, cx: &mut Context<Self>) {
         if let Some(last) = self.last_seq {
             self.after = Some(last + 1);
+            self.start_picked = false;
             self.before = None;
             let source = self.source(cx);
             self.read_with(source, cx);
@@ -1091,7 +1096,7 @@ impl NatsView {
         match self.pane {
             Pane::Messages => {
                 controls.push(div().debug_selector(|| "nats-start".into()).w(px(130.0)).child(Select::new(&self.start_select).small()).into_any_element());
-                if self.start.takes_value() && self.after.is_none() {
+                if self.start.takes_value() && (self.after.is_none() || self.start_picked) {
                     controls.push(div().debug_selector(|| "nats-start-value".into()).w(px(170.0)).child(Input::new(&self.start_value).small()).into_any_element());
                 }
                 controls.push(div().debug_selector(|| "nats-subject".into()).w(px(190.0)).child(Input::new(&self.subject).small()).into_any_element());

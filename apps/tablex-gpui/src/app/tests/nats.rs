@@ -1326,6 +1326,24 @@ fn a_reply_that_arrives_after_the_pane_changed_is_kept(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_start_picked_after_newer_shows_its_input_at_once(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.server.lock().unwrap().truncated = true;
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-newer");
+    rig.wait_rows(3);
+    // From sequence: the third choice.
+    rig.click("nats-start");
+    rig.visual.simulate_keystrokes("down down enter");
+    settle(rig.visual);
+    rig.type_into("nats-start-value", "5");
+    rig.click("nats-refresh");
+    rig.wait_rows(3);
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "seq", "seq": 5}));
+}
+
+#[gpui::test]
 fn older_says_it_reads_from_the_newest_and_an_empty_page_keeps_the_way_back(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
     rig.open(crate::app::nats::Target::Stream("orders".into()));
