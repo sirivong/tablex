@@ -1,0 +1,13 @@
+    Changes since drivers-v2026.12.22:
+    - New drivers:
+        - Kafka 0.1.0: Added the Apache Kafka driver (for tablex 0.1.25)
+        - NATS 0.1.0: Added the NATS driver (for tablex 0.1.25)
+    - AI Assistant / MCP (tablex-mcp 0.1.20):
+        - Added Kafka and NATS connections
+        - Made a Kafka or NATS change that deletes, overwrites or moves data a dangerous change
+        - Fixed the list of connections being refused by strict MCP clients once a Trino, Cassandra or Elasticsearch connection was saved
+        - Fixed a password being saved in plain text with a URI that could not be read in full
+    - Databases:
+        - SQL Server 0.1.3: Fixed a statement that takes over 30 seconds to answer losing the connection
+        - Firebird 0.1.2: Fixed a connect to a slow server, or a cancel, sometimes going on past its time limit on Windows
+        - Other drivers: Unchanged; install and update them in Driver Manager
