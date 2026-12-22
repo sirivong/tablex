@@ -6,6 +6,10 @@
 //! text when what is sent of it is UTF-8 without NUL. Text goes to the model as a fenced block
 //! marked as data; an image as the provider's image block, and a stored conversation keeps only
 //! its name (see [`engine_ai::Attached`]).
+//!
+//! A chip's thumbnail is made here too, off the UI thread: the first frame only, decoded under
+//! limits and scaled down. GPUI is never given the file itself (it decodes every frame of a GIF or
+//! an animated WebP at full size). The provider gets the file's bytes as they are.
 
 use super::panel::AssistantPanel;
 use super::*;
@@ -37,6 +41,12 @@ const MAX_BATCH: usize = MAX_TEXT_FILES + MAX_IMAGES;
 const NAME_CHARS: usize = 120;
 /// The height the chips take before they scroll.
 const CHIPS_HEIGHT: f32 = 132.0;
+/// The longest side of a thumbnail, in pixels.
+const THUMBNAIL_PX: u32 = 96;
+/// The largest picture that is decoded, and the memory decoding one may take. Past either, the
+/// chip has an icon.
+const MAX_DECODE_SIDE: u32 = 16_384;
+const MAX_DECODE_BYTES: u64 = 192 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -50,7 +60,8 @@ pub enum Content {
     Image {
         media_type: &'static str,
         data: Arc<str>,
-        preview: Arc<gpui::Image>,
+        /// A small still; `None`: the picture could not be decoded within the limits.
+        thumbnail: Option<Arc<gpui::Image>>,
     },
 }
 
@@ -129,16 +140,16 @@ pub(super) fn size_text(bytes: u64) -> String {
     }
 }
 
-/// The image the bytes start as.
-fn image_kind(head: &[u8]) -> Option<(&'static str, ImageFormat)> {
+/// The media type of the image the bytes start as.
+fn image_kind(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(("image/png", ImageFormat::Png))
+        Some("image/png")
     } else if head.starts_with(b"\xff\xd8\xff") {
-        Some(("image/jpeg", ImageFormat::Jpeg))
+        Some("image/jpeg")
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        Some(("image/gif", ImageFormat::Gif))
+        Some("image/gif")
     } else if head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
-        Some(("image/webp", ImageFormat::Webp))
+        Some("image/webp")
     } else {
         None
     }
@@ -149,9 +160,34 @@ fn file_name(name: &str) -> SharedString {
     clean(&one_line, NAME_CHARS).into()
 }
 
+/// The first frame of the picture in `bytes`, decoded within the limits.
+fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn as_png(picture: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
+fn thumbnail(bytes: &[u8]) -> Option<Arc<gpui::Image>> {
+    let small = decode(bytes)?.thumbnail(THUMBNAIL_PX, THUMBNAIL_PX);
+    let png = as_png(&small)?;
+    Some(Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png)))
+}
+
 /// The attachment of an image's bytes (a pasted one, or a file read whole).
 pub fn image(name: &str, bytes: Vec<u8>) -> Result<Attachment, Refusal> {
-    let Some((media_type, format)) = image_kind(&bytes) else {
+    let Some(media_type) = image_kind(&bytes) else {
         return Err(Refusal::Unsupported);
     };
     if bytes.len() > MAX_IMAGE_BYTES {
@@ -165,7 +201,7 @@ pub fn image(name: &str, bytes: Vec<u8>) -> Result<Attachment, Refusal> {
             data: base64::engine::general_purpose::STANDARD
                 .encode(&bytes)
                 .into(),
-            preview: Arc::new(gpui::Image::from_bytes(format, bytes)),
+            thumbnail: thumbnail(&bytes),
         },
     })
 }
@@ -438,7 +474,7 @@ impl AssistantPanel {
                     .into_iter()
                     .map(|bytes| {
                         let extension = match image_kind(&bytes) {
-                            Some((media_type, _)) => &media_type["image/".len()..],
+                            Some(media_type) => &media_type["image/".len()..],
                             None => "bin",
                         };
                         let name = format!("pasted-image.{extension}");
@@ -525,9 +561,14 @@ impl AssistantPanel {
         }
         let chips = draft.files.iter().enumerate().map(|(ix, file)| {
             let (media, note) = match &file.content {
-                Content::Image { preview, .. } => {
-                    (AttachmentMedia::new().src(preview.clone()), None)
-                }
+                Content::Image { thumbnail, .. } => (
+                    match thumbnail {
+                        Some(thumbnail) => AttachmentMedia::new().src(thumbnail.clone()),
+                        None => AttachmentMedia::new()
+                            .child(Icon::default().path("icons/image.svg")),
+                    },
+                    None,
+                ),
                 Content::Text { cut, .. } => (
                     AttachmentMedia::new().child(Icon::default().path("icons/file-text.svg")),
                     cut.then(|| t!("assistant.attach_cut").into_owned()),
@@ -646,8 +687,12 @@ impl AssistantPanel {
 
 /// Lets GPUI drop the decoded thumbnail.
 fn release(file: &Attachment, cx: &mut gpui::App) {
-    if let Content::Image { preview, .. } = &file.content {
-        preview.clone().remove_asset(cx);
+    if let Content::Image {
+        thumbnail: Some(thumbnail),
+        ..
+    } = &file.content
+    {
+        thumbnail.clone().remove_asset(cx);
     }
 }
 
@@ -737,6 +782,79 @@ mod tests {
         // A file of exactly the limit is whole.
         let whole = written("x".repeat(MAX_TEXT_BYTES).as_bytes()).unwrap();
         assert!(!block(&whole).2);
+    }
+
+    fn image_of(file: &Attachment) -> (&str, Option<&gpui::Image>) {
+        match &file.content {
+            Content::Image {
+                data, thumbnail, ..
+            } => (data, thumbnail.as_deref()),
+            Content::Text { .. } => panic!("not an image"),
+        }
+    }
+
+    fn decoded(data: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .unwrap()
+    }
+
+    /// An animation's chip is one small frame; the provider still gets the whole file.
+    #[test]
+    fn the_thumbnail_of_an_animation_is_its_first_frame_scaled_down() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for n in 0..30u8 {
+                let color = image::Rgba([if n == 0 { 255 } else { 0 }, n * 8, 0, 255]);
+                let frame = image::Frame::new(image::RgbaImage::from_pixel(600, 400, color));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        let file = written(&gif).unwrap();
+        let (data, thumbnail) = image_of(&file);
+        assert_eq!(decoded(data), gif);
+        let thumbnail = thumbnail.expect("a thumbnail");
+        assert_eq!(thumbnail.format, ImageFormat::Png);
+        let small = image::load_from_memory(&thumbnail.bytes).unwrap().into_rgba8();
+        assert_eq!(small.dimensions(), (96, 64));
+        assert_eq!(small.get_pixel(48, 32).0[0], 255, "the first frame's red");
+    }
+
+    /// A header that claims a huge picture is not decoded: an icon stands for it.
+    #[test]
+    fn a_picture_that_claims_huge_dimensions_has_no_thumbnail() {
+        let gif = b"GIF89a\xff\xff\xff\xff\x00\x00\x00,\0\0\0\0\xff\xff\xff\xff\0\x02\x02D\x01\0;".to_vec();
+        fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            png.extend((body.len() as u32).to_be_bytes());
+            let start = png.len();
+            png.extend(kind);
+            png.extend(body);
+            let mut crc = !0u32;
+            for byte in &png[start..] {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            png.extend((!crc).to_be_bytes());
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend(60_000u32.to_be_bytes());
+        header.extend(60_000u32.to_be_bytes());
+        header.extend([8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x03, 0, 0, 0, 0, 1]);
+        chunk(&mut png, b"IEND", &[]);
+        for bytes in [gif, png] {
+            let started = std::time::Instant::now();
+            let file = written(&bytes).unwrap();
+            let (data, thumbnail) = image_of(&file);
+            assert!(thumbnail.is_none());
+            assert_eq!(decoded(data), bytes, "it is still sent");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:gpui", "dep:gpui_platform", "dep:gpui-component", "dep:gpui-base", "dep:gpui-kit-assets", "dep:rust-i18n", "dep:sys-locale", "gpui-component/tree-sitter-sql", "gpui-component/tree-sitter-javascript", "dep:tree-sitter-sequel", "dep:lsp-types"]
+ui = ["dep:gpui", "dep:gpui_platform", "dep:gpui-component", "dep:gpui-base", "dep:gpui-kit-assets", "dep:rust-i18n", "dep:sys-locale", "gpui-component/tree-sitter-sql", "gpui-component/tree-sitter-javascript", "dep:tree-sitter-sequel", "dep:lsp-types", "dep:image"]
 ui-scenarios = ["ui", "engine-connect/testing"]
 # Dev-only: a scripted loop of user-level actions on the real app (`TABLEX_SOAK=<minutes>`, `scripts/soak.sh`) that samples
 # the process's memory, threads and handles and writes a verdict. Secrets stay in memory (`engine-connect/testing`).
@@ -80,6 +80,9 @@ gpui-component = { version = "=1.1.0", optional = true }
 gpui-base = { version = "=1.1.0", optional = true }
 # The shared Lucide icon names, and `icon_assets!` to embed only the icons the app picks (not re-exported by gpui-component).
 gpui-kit-assets = { version = "=1.1.0", optional = true }
+# The attachments' thumbnails: one frame, under limits (gpui decodes every frame of an animation at full size). The same
+# version and codecs gpui already builds.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 # The app's own translations (`locales/`), by the crate gpui-component uses for its strings (shared locale and
 # an `extend!` of its keys). `sys-locale` reads the macOS preferred language (already in the tree through gpui).
 rust-i18n = { version = "4.2.2", optional = true }
