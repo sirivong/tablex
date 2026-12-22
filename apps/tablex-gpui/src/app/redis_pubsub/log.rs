@@ -3,6 +3,8 @@
 //! The log keeps the newest [`MAX_MESSAGES`] messages and about [`MAX_BYTES`] of them; a message that goes is counted, never silently
 //! lost. Pause freezes what the table shows (new messages are kept and counted); Resume shows them. A text filter keeps the `seq` of
 //! each message that matches, updated as messages arrive, so a repaint never scans the log.
+//!
+//! The log numbers the messages itself: a session's own `seq` starts at 1 again after a Retry or a reconnect, while the log stays.
 
 //!
 //! The NATS subscription tab keeps its messages in one too (with its own caps): see [`LogMessage`].
@@ -22,6 +24,8 @@ const OVERHEAD: usize = 160;
 pub(in crate::app) trait LogMessage {
     /// Its number: larger for a later message.
     fn seq(&self) -> i64;
+    /// The log gives each message it takes its own number.
+    fn set_seq(&mut self, seq: i64);
     /// About how many bytes of text it holds.
     fn size(&self) -> usize;
     /// Whether one of its texts holds `needle_lower` (see [`contains_ci`]).
@@ -31,6 +35,10 @@ pub(in crate::app) trait LogMessage {
 impl LogMessage for PubMessage {
     fn seq(&self) -> i64 {
         self.seq
+    }
+
+    fn set_seq(&mut self, seq: i64) {
+        self.seq = seq;
     }
 
     fn size(&self) -> usize {
@@ -92,12 +100,13 @@ impl<M: LogMessage> MessageLog<M> {
     /// Adds the messages of one poll, and notes the driver's total of dropped ones.
     pub(in crate::app) fn push_all(&mut self, messages: Vec<M>, driver_dropped: i64) {
         self.dropped_driver = self.dropped_driver.max(driver_dropped);
-        for message in messages {
+        for mut message in messages {
+            self.last_seq += 1;
+            message.set_seq(self.last_seq);
             if !self.filter.is_empty() && self.matches_filter(&message) {
                 self.matches.push_back(message.seq());
             }
             self.bytes += cost(&message);
-            self.last_seq = self.last_seq.max(message.seq());
             self.messages.push_back(message);
             // The newest message always stays, however large.
             while self.messages.len() > 1 && (self.messages.len() > self.max_messages || self.bytes > self.max_bytes) {
@@ -120,6 +129,13 @@ impl<M: LogMessage> MessageLog<M> {
     /// Messages lost to the caps (here and in the driver) since the list was cleared.
     pub(in crate::app) fn dropped(&self) -> u64 {
         self.dropped_here + u64::try_from((self.dropped_driver - self.dropped_before_clear).max(0)).unwrap_or(0)
+    }
+
+    /// The next messages come from a new session, whose driver counts what it drops from zero again.
+    pub(in crate::app) fn new_session(&mut self) {
+        self.dropped_here += u64::try_from((self.dropped_driver - self.dropped_before_clear).max(0)).unwrap_or(0);
+        self.dropped_driver = 0;
+        self.dropped_before_clear = 0;
     }
 
     pub(in crate::app) fn clear(&mut self) {
@@ -229,6 +245,23 @@ mod tests {
         let mut log = MessageLog::default();
         log.push_all((1..=10_050).map(|n| message(n, "c", "x")).collect(), 0);
         assert_eq!((log.len(), log.dropped()), (10_000, 50));
+    }
+
+    #[test]
+    fn a_new_session_numbers_from_one_again_and_the_log_goes_on() {
+        let mut log = MessageLog::default();
+        log.push_all(vec![message(1, "c", "old one"), message(2, "c", "old two")], 5);
+        log.pause();
+        log.new_session();
+        log.push_all(vec![message(1, "c", "new one")], 3);
+        assert_eq!(rows(&log), [1, 2], "the pause holds the new message back");
+        assert_eq!(log.held_back(), 1);
+        log.resume();
+        assert_eq!(rows(&log), [1, 2, 3]);
+        assert_eq!(log.by_seq(3).unwrap().payload, b"new one");
+        assert_eq!(log.dropped(), 5 + 3, "what each session's driver dropped");
+        log.set_filter("new");
+        assert_eq!(rows(&log), [3]);
     }
 
     #[test]

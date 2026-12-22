@@ -957,3 +957,38 @@ fn deleting_a_stream_over_a_session_left_stale_by_a_wake_reloads_the_tree_after_
     let app = rig.app.clone();
     wait_until(rig.visual, "the tab to close", |visual| app.read_with(visual, |this, _| !this.workspace.tabs().iter().any(|tab| tab.kind == TabKind::Nats)));
 }
+
+#[gpui::test]
+fn the_messages_of_a_retried_subscription_are_told_from_the_earlier_ones_and_its_drops_add_up(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    let view = rig.subscribe_view();
+    let dropped = |mut row: Vec<String>, count: &str| {
+        row[10] = count.into();
+        row
+    };
+    rig.server.lock().unwrap().inbox.push(dropped(sub_row(1, "orders.new", "before the failure"), "5"));
+    wait_until(rig.visual, "the first message", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 1));
+    rig.server.lock().unwrap().fail = Some("the connection was lost".into());
+    wait_until(rig.visual, "the failure", |visual| view.read_with(visual, |view, _| view.snapshot().error.is_some()));
+    settle(rig.visual);
+    rig.server.lock().unwrap().fail = None;
+    // The new session counts from 1 again, and so does its driver's drop count.
+    rig.server.lock().unwrap().inbox.push(dropped(sub_row(1, "orders.new", "after the failure"), "3"));
+    rig.click("nats-sub-retry");
+    wait_until(rig.visual, "the message of the new session", |visual| view.read_with(visual, |view, _| view.snapshot().shown.len() == 2));
+    settle(rig.visual);
+    let snapshot = view.read_with(rig.visual, |view, _| view.snapshot());
+    assert_eq!(snapshot.shown.iter().map(|row| (row.0, row.2.as_str())).collect::<Vec<_>>(), [(1, "before the failure"), (2, "after the failure")]);
+    assert_eq!(snapshot.dropped, 8);
+    // Its row is its own: a click shows what it holds.
+    rig.click("nats-sub-row-1");
+    assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().selected_data).as_deref(), Some("after the failure"));
+    rig.click("nats-sub-pause");
+    rig.server.lock().unwrap().inbox.push(sub_row(2, "orders.new", "held"));
+    wait_until(rig.visual, "the held message", |visual| view.read_with(visual, |view, _| view.snapshot().held_back == 1));
+    assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().shown.len()), 2);
+}

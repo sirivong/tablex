@@ -264,6 +264,8 @@ impl PubSubView {
                 self.poll(None, cx);
             }
             Err(error) => {
+                // The failed request took the session with it.
+                self.log.new_session();
                 self.error = Some(error.to_string());
                 cx.notify();
             }
@@ -294,6 +296,7 @@ impl PubSubView {
         self.released += 1;
         self.polling = false;
         self.publishing = false;
+        self.log.new_session();
         self.error = Some(t!("redis.connection_closed").into_owned());
         cx.notify();
     }

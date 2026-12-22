@@ -91,6 +91,10 @@ impl LogMessage for Row {
         self.seq
     }
 
+    fn set_seq(&mut self, seq: i64) {
+        self.seq = seq;
+    }
+
     fn size(&self) -> usize {
         let text = |text: &Option<String>| text.as_ref().map_or(0, String::len);
         self.time.len() + self.subject.len() + self.pattern.len() + text(&self.reply) + text(&self.headers) + self.data.len() + self.preview.len()
@@ -316,6 +320,8 @@ impl SubscribeView {
                 self.poll(None, cx);
             }
             Err(error) => {
+                // The failed request took the session with it.
+                self.log.new_session();
                 self.error = Some(error.to_string());
                 cx.notify();
             }
@@ -333,6 +339,7 @@ impl SubscribeView {
         release(&mut self.session);
         self.released += 1;
         self.polling = false;
+        self.log.new_session();
         self.error = Some(t!("nats.connection_closed").into_owned());
         cx.notify();
     }
@@ -389,6 +396,7 @@ impl SubscribeView {
             paused: self.log.is_paused(),
             error: self.error.clone(),
             held: self.log.len(),
+            selected_data: self.selected.and_then(|seq| self.log.by_seq(seq)).map(|row| row.data.clone()),
         }
     }
 }
@@ -403,6 +411,7 @@ pub(in crate::app) struct SubscribeSnapshot {
     pub(in crate::app) paused: bool,
     pub(in crate::app) error: Option<String>,
     pub(in crate::app) held: usize,
+    pub(in crate::app) selected_data: Option<String>,
 }
 
 impl Drop for SubscribeView {
