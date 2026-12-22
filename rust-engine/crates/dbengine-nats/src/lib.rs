@@ -260,7 +260,9 @@ async fn open(config: &Config) -> Result<Client, BackendError> {
     options = options
         .name(config.name.clone().unwrap_or_else(|| "tablex".into()))
         .connection_timeout(CONNECT_TIMEOUT)
-        .request_timeout(Some(Duration::from_secs(30)));
+        .request_timeout(Some(Duration::from_secs(30)))
+        // The address's own server is tried first and `servers=` after it, as written.
+        .retain_servers_order();
     if config.require_tls {
         options = options.require_tls(true);
     }
