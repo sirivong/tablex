@@ -1,0 +1,233 @@
+{
+  "schema_version": 7,
+  "appearance": {
+    "theme": "system",
+    "language": "zh",
+    "ui_scale": 0.75,
+    "interface_font": "x",
+    "grid_font": "x",
+    "grid_font_size": 9.0,
+    "editor_font": "x",
+    "editor_font_size": 9.0,
+    "tab_group_by": "database",
+    "tab_rows": true,
+    "compact_tab_titles": true,
+    "show_fps": false,
+    "error_log_place": "bottom",
+    "error_log_float": "window",
+    "history_detail_place": "window"
+  },
+  "editor": {
+    "line_numbers": false,
+    "soft_wrap": true,
+    "tab_size": 1,
+    "auto_close": false,
+    "live_diagnostics": false,
+    "recase_keywords_on_space": true,
+    "vim_mode": true,
+    "vim_default_mode": "insert",
+    "vim_clipboard": "never",
+    "vim_escape_sequence": "x",
+    "vim_escape_timeout": 100,
+    "vim_highlight_yank": 0,
+    "vim_ctrl_keys": false,
+    "vim_ignore_case": false,
+    "vim_smart_case": false,
+    "autocomplete_auto_trigger": false,
+    "autocomplete_insert_space": true,
+    "autocomplete_max_items": 5,
+    "highlight_current_statement": true,
+    "run_scope": "all",
+    "results_position": "right",
+    "on_script_error": "continue",
+    "parameters": false,
+    "max_result_tabs": 1,
+    "confirm_dangerous": false,
+    "preview_affected_rows": false,
+    "confirm_unsaved_close": true,
+    "format_keyword_case": "keep",
+    "format_indent": 16,
+    "format_lines_between_statements": 0,
+    "formatter": "external",
+    "format_external_program": "x",
+    "format_external_args": "x",
+    "format_external_exit_codes": "0x",
+    "format_timeout": 1
+  },
+  "results": {
+    "page_size": 1,
+    "null_text": "NULLx",
+    "right_align_numbers": false,
+    "show_row_numbers": false,
+    "column_width_default": 40,
+    "column_width_min": 20,
+    "column_width_max": 40,
+    "auto_size_columns": true,
+    "boolean_display": "checkbox",
+    "datetime_format": "source",
+    "datetime_offset": true,
+    "datetime_zone": "UTC",
+    "binary_display": "base64",
+    "binary_preview_max": 8,
+    "mongo_json_mode": "canonical",
+    "default_copy_format": "markdown",
+    "export": {
+      "delimiter": ",x",
+      "header": false,
+      "null_text": "x",
+      "folder": "x",
+      "xlsx_sql_sheet": true,
+      "xlsx_comment_headers": true
+    },
+    "map_osm_tiles": true,
+    "plan_diagram": true
+  },
+  "query": {
+    "query_timeout_secs": 86400,
+    "connect_timeout_secs": 600,
+    "keep_alive_secs": 0,
+    "pg_dump_path": "x",
+    "pg_restore_path": "x",
+    "mysqldump_path": "x",
+    "mariadb_dump_path": "x",
+    "mongodump_path": "x",
+    "mongorestore_path": "x",
+    "gbak_path": "x",
+    "history_record": false,
+    "history_keep_days": 0
+  },
+  "navigation": {
+    "connection_sort": "descending",
+    "global_search": true,
+    "show_system_objects": false,
+    "table_double_click": "diagram",
+    "single_click_opens": true,
+    "restore_tabs": "none",
+    "open_data_tabs_next_to_active": true,
+    "navigator_page_size": 10,
+    "connection_double_click": "new_query",
+    "expand_on_connect": true,
+    "group_by_driver": true,
+    "restore_tree_state": false,
+    "show_table_stats": true,
+    "partitions_under_table": false
+  },
+  "ai": {
+    "provider": "openai_compatible",
+    "providers": {
+      "anthropic": {
+        "model": "claude-example-1",
+        "base_url": "https://api.anthropic.com"
+      },
+      "openai": {
+        "model": "gpt-example",
+        "base_url": "https://api.openai.com/v1"
+      },
+      "openai_compatible": {
+        "model": "llm-example",
+        "base_url": "https://llm.example.com/v1"
+      },
+      "ollama": {
+        "model": "qwen-example",
+        "base_url": "http://localhost:11434/v1"
+      }
+    },
+    "effort": "high",
+    "fallback": false,
+    "keep_conversations": false,
+    "mcp_writes": true,
+    "agent_access": "read_write",
+    "approve_in_app_only": false,
+    "ask_every_change": false,
+    "agent_changes": "schema_and_dangerous",
+    "approvals_in": "client_only",
+    "approval_wait_minutes": 30,
+    "access_notice_pending": true,
+    "mcp_tools": [
+      "list_connections",
+      "list_tables",
+      "execute_query"
+    ],
+    "mcp_databases": {
+      "Orders DB": [
+        "shop",
+        "reports"
+      ],
+      "aaaaaaaa-0000-4000-8000-000000000001": [
+        "analytics"
+      ]
+    }
+  },
+  "updates": {
+    "check_automatically": false
+  },
+  "security": {
+    "auto_lock_minutes": 15
+  },
+  "connection_types": [
+    {
+      "id": "development",
+      "name": "Development",
+      "color": "#22c55e",
+      "confirm_execute": false,
+      "confirm_data_change": false,
+      "read_only": false,
+      "auto_commit": true,
+      "smart_commit": false,
+      "smart_commit_recover": false,
+      "auto_close_idle_transactions": false,
+      "agent_access": "off"
+    },
+    {
+      "id": "test",
+      "name": "Test",
+      "color": "#3b82f6",
+      "confirm_execute": false,
+      "confirm_data_change": false,
+      "read_only": false,
+      "auto_commit": true,
+      "smart_commit": false,
+      "smart_commit_recover": false,
+      "auto_close_idle_transactions": false,
+      "agent_access": "off"
+    },
+    {
+      "id": "production",
+      "name": "Production",
+      "color": "#ef4444",
+      "confirm_execute": true,
+      "confirm_data_change": true,
+      "read_only": false,
+      "auto_commit": true,
+      "smart_commit": false,
+      "smart_commit_recover": false,
+      "auto_close_idle_transactions": false,
+      "agent_access": "off"
+    },
+    {
+      "id": "staging",
+      "name": "Staging",
+      "color": "#f59e0b",
+      "confirm_execute": true,
+      "confirm_data_change": false,
+      "read_only": true,
+      "auto_commit": false,
+      "smart_commit": true,
+      "smart_commit_recover": false,
+      "auto_close_idle_transactions": false,
+      "idle_transaction_secs": 120,
+      "agent_access": "schema",
+      "agent_changes": "never"
+    }
+  ],
+  "shortcuts": {
+    "example.removed_action": [
+      "secondary-alt-k",
+      "f13"
+    ],
+    "workspace.close_tab": [
+      "secondary-shift-w"
+    ],
+    "workspace.toggle_assistant": []
+  }
+}

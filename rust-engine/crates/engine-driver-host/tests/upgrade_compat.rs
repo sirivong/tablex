@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
 
 /// The releases whose records say how the install was accepted (`source`, `previousSource`).
-const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
+const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
 
 /// The MongoDB record of a set: `(version, previous version, previous source)`. The v0.1.18 to v0.1.21 sets hold 0.2.8, a catalog install over
 /// 0.2.0 (a catalog install too); the sets before hold 0.2.0 over a developer-installed 0.1.0.
 fn mongodb_of(version: &str) -> (&'static str, &'static str, InstallSource) {
-    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22" | "v0.1.23") {
+    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22" | "v0.1.23" | "v0.1.24") {
         ("0.2.8", "0.2.0", InstallSource::Catalog)
     } else {
         ("0.2.0", "0.1.0", InstallSource::Developer)
@@ -603,4 +603,45 @@ fn the_trino_and_cassandra_drivers_of_v0_1_23_are_read_as_installed_and_the_rest
     for name in ["installed.json", "tablex-mcp"] {
         assert_eq!(fs::read(tool("v0.1.22").join(name)).unwrap(), fs::read(tool("v0.1.23").join(name)).unwrap(), "{name}");
     }
+}
+
+/// What the v0.1.24 set holds beside the v0.1.23 one: the Elasticsearch driver 0.1.0 (a catalog install under the URI schemes of both
+/// servers) and `tablex-mcp` 0.1.19 as the installed tool. The format of the records did not change and the other drivers are the
+/// v0.1.23 ones; the update-check marker of the app (`last-update-check-app`) says `0.1.24`.
+#[test]
+fn the_elasticsearch_driver_and_the_mcp_tool_of_v0_1_24_are_read_as_installed_and_the_rest_is_the_v0_1_23_set() {
+    let (_temp, base, _old) = rig("v0.1.24", |temp| temp.join("tablex"));
+    let store = InstalledDriverStore::new(&base);
+    let records = store.load_all().unwrap();
+    assert_eq!(
+        records.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["cassandra", "db2", "duckdb", "elasticsearch", "mariadb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "sqlite", "trino"]
+    );
+    let record = &records["elasticsearch"];
+    assert_eq!((record.version.as_str(), record.previous_version.as_deref(), record.source, record.disabled, record.app_abi_version), ("0.1.0", None, Some(InstallSource::Catalog), false, 2));
+    assert_eq!(record.uri_schemes, ["elasticsearch", "opensearch"]);
+    assert!(record.path.starts_with(&base) && record.path.is_file());
+    // The records of the release before are as they were, and a write that touches another record keeps the new one.
+    let (_old_temp, old_base, _) = rig("v0.1.23", |temp| temp.join("tablex"));
+    let before = InstalledDriverStore::new(&old_base).load_all().unwrap();
+    for (id, old) in &before {
+        let new = &records[id];
+        assert_eq!((&new.version, &new.previous_version, new.source, new.previous_source, new.disabled, &new.uri_schemes), (&old.version, &old.previous_version, old.source, old.previous_source, old.disabled, &old.uri_schemes), "{id}");
+    }
+    assert!(store.set_disabled("sqlite", false).unwrap());
+    assert!(store.set_disabled("sqlite", true).unwrap());
+    assert_eq!(store.load_all().unwrap()["elasticsearch"], records["elasticsearch"]);
+    let marker = |dir: &Path| fs::read_to_string(dir.join("Drivers/v2/last-update-check-app")).unwrap();
+    assert_eq!((marker(&base).as_str(), marker(&old_base).as_str()), ("0.1.24\n", "0.1.23\n"));
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/compat/v0.1.24/tablex/tools/tablex-mcp");
+    let temp = tempfile::tempdir().unwrap();
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(tools.join("tablex-mcp")).unwrap();
+    let store = engine_driver_host::ToolStore::new(&tools);
+    fs::copy(fixture.join("installed.json"), tools.join("tablex-mcp/installed.json")).unwrap();
+    // The executable is `tablex-mcp.exe` on Windows: the stub is put where the store looks for it.
+    fs::copy(fixture.join("tablex-mcp"), store.executable_path("tablex-mcp").unwrap()).unwrap();
+    let record = store.installed("tablex-mcp").unwrap().expect("the tool of 0.1.24 is installed");
+    assert_eq!((record.version.as_str(), record.size_bytes, record.installed_at.as_str()), ("0.1.19", 55, "2026-12-22T09:20:00Z"));
 }

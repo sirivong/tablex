@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
 /// The data of a release only grows: change no value below once a fixture set holds it, add new
 /// rows (the checks look each expected row up, so a later set may hold more).
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
 
 /// The master key of the fixtures' secrets: made up, used only here (base64 of 32 bytes `0x24`).
 const FIXTURE_KEY: &str = "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=";
@@ -384,6 +384,36 @@ fn secrets_v0_1_23() -> Vec<(SecretKind, String, &'static str)> {
     ]
 }
 
+/// What v0.1.24 saves that the releases before did not. Expected in the sets from v0.1.24 on.
+const ELASTICSEARCH: &str = "AAAAAAAA-0000-4000-8000-000000000027";
+const ELASTICSEARCH_KEYED: &str = "AAAAAAAA-0000-4000-8000-000000000028";
+const OPENSEARCH: &str = "AAAAAAAA-0000-4000-8000-000000000029";
+const OPENSEARCH_URL: &str = "AAAAAAAA-0000-4000-8000-00000000002A";
+
+/// Connections of v0.1.24, all of the Elasticsearch kind: one with a password over HTTPS with a CA file, a path prefix and the system
+/// indices listed; one whose secret is an API key (`api_key=` without a value) and whose certificate is not checked; an OpenSearch one
+/// with the `opensearch` preset; and an `opensearch://` URL with no preset, no TLS and no password, as an agent adds it from a URI.
+/// The options are in the order the connection form writes them.
+fn connections_v0_1_24() -> Vec<SavedConnectionRecord> {
+    use engine_connect::preset;
+    vec![
+        record(ELASTICSEARCH, "Search Elasticsearch", "elasticsearch://elastic@es.example.com:9200/search?system_indices=true&secure=true&ca_cert=%2Fetc%2Fssl%2Fexample-ca.pem", "elasticsearch", "#FEC514", false, "test", "", "{}"),
+        record(ELASTICSEARCH_KEYED, "Logs Elasticsearch", "elasticsearch://es-logs.example.com:9243?tls_verify=false&secure=true&api_key=", "elasticsearch", "#00BFB3", false, "development", "", "{}"),
+        record(OPENSEARCH, "Catalog OpenSearch", "opensearch://admin@opensearch.example.com:9200?secure=true", "elasticsearch", "#005EB8", false, "development", "", &preset::write_into("{}", preset::by_id("opensearch"))),
+        record(OPENSEARCH_URL, "Scratch OpenSearch", "opensearch://opensearch-dev.example.com:9200", "elasticsearch", "", false, "", "", "{}"),
+    ]
+}
+
+/// The passwords of `ELASTICSEARCH` and `OPENSEARCH` and the API key of `ELASTICSEARCH_KEYED` (with characters a URI escapes), each
+/// under the connection's own account, all of the kind `SecretKind::Database`.
+fn secrets_v0_1_24() -> Vec<(SecretKind, String, &'static str)> {
+    vec![
+        (SecretKind::Database, ELASTICSEARCH.into(), "example-elasticsearch-password"),
+        (SecretKind::Database, ELASTICSEARCH_KEYED.into(), "example+api/key=="),
+        (SecretKind::Database, OPENSEARCH.into(), "example-opensearch-password"),
+    ]
+}
+
 /// The secrets a set of `version` holds.
 fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     let mut all = secrets();
@@ -404,6 +434,9 @@ fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     }
     if since(version, "v0.1.23") {
         all.extend(secrets_v0_1_23());
+    }
+    if since(version, "v0.1.24") {
+        all.extend(secrets_v0_1_24());
     }
     all
 }
@@ -664,6 +697,8 @@ fn generate_fixture_set() {
     connection::upsert_connections_batch(&connections_v0_1_21()).unwrap();
     // Since v0.1.23: a Trino connection, a Cassandra one with a list of contact points and a ScyllaDB one.
     connection::upsert_connections_batch(&connections_v0_1_23()).unwrap();
+    // Since v0.1.24: Elasticsearch with a password and with an API key, OpenSearch with its preset and as a plain URL.
+    connection::upsert_connections_batch(&connections_v0_1_24()).unwrap();
     for (conn, state) in VIEW_STATE {
         view_state::save_state(conn, state).unwrap();
     }
@@ -675,7 +710,7 @@ fn generate_fixture_set() {
         pinned_nodes::pin(&db, conn, node).unwrap();
     }
     let store = secret_store(&db);
-    for (kind, account, value) in secrets_of("v0.1.23") {
+    for (kind, account, value) in secrets_of("v0.1.24") {
         store.write(kind, &account, value).unwrap();
     }
     // Since v0.1.11 (Linux without a keyring): the key in a file of the data dir, chosen once.
@@ -867,6 +902,28 @@ fn assert_connections(version: &str) {
         assert_eq!((scylla.kind, scylla.preset.map(|found| found.id)), (ConnectionKind::Cassandra, Some("scylladb")), "{version}");
         let record = loaded.iter().find(|record| record.id == SCYLLADB).unwrap();
         assert_eq!((record.db_type.as_str(), serde_json::from_str::<serde_json::Value>(&record.network_settings_json).unwrap()), ("cassandra", serde_json::json!({ "preset": "scylladb" })), "{version}");
+    }
+    if since(version, "v0.1.24") {
+        for expected in connections_v0_1_24() {
+            let found = loaded.iter().find(|record| record.id == expected.id);
+            assert_eq!(found, Some(&expected), "{version}: saved connection {}", expected.name);
+            assert!(records::validate_uri(by_id[expected.id.as_str()].kind, &expected.uri).is_ok(), "{version}: {}", expected.uri);
+            assert_eq!(records::sanitized_uri(&expected.uri).unwrap(), expected.uri, "{version}: {}", expected.uri);
+            assert_eq!(records::public_connection_uri(&expected.uri).unwrap(), expected.uri, "{version}: a shared URL keeps the routing options");
+            // One kind for both servers; no password and no API key value in the URI.
+            let saved = &by_id[expected.id.as_str()];
+            assert_eq!((saved.kind, saved.disabled), (ConnectionKind::Elasticsearch, false), "{version}: {}", expected.name);
+            assert!(records::password_option_of_uri(&saved.uri).is_none(), "{version}: {}", saved.uri);
+            assert!(secrets_v0_1_24().iter().all(|(_, _, secret)| !saved.uri.contains(secret)), "{version}: {}", saved.uri);
+            assert_eq!(records::uri_uses_api_key(&saved.uri), expected.id == ELASTICSEARCH_KEYED, "{version}: {}", saved.uri);
+            let preset = (expected.id == OPENSEARCH).then_some("opensearch");
+            assert_eq!(saved.preset.map(|found| found.id), preset, "{version}: {}", expected.name);
+        }
+        // The path is the prefix the cluster is served under, not a database of the endpoint.
+        assert_eq!(engine_connect::profile::endpoint_of(&by_id[ELASTICSEARCH].uri).as_deref(), Some("es.example.com:9200"), "{version}");
+        // The preset is the one key `preset` beside which the driver kind stays.
+        let record = loaded.iter().find(|record| record.id == OPENSEARCH).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&record.network_settings_json).unwrap(), serde_json::json!({ "preset": "opensearch" }), "{version}");
     }
     // A connection of an earlier release states neither a level nor a production database: Default, and none.
     for older in loaded.iter().filter(|record| record.id != GUARDED) {
@@ -1113,7 +1170,7 @@ fn assert_presets_change_nothing_for_old_connections(version: &str) {
     use engine_connect::preset;
     use engine_connect::tunnel::ssh::SshSettings;
 
-    // The sets before 0.1.16 name no preset; the v0.1.16 one has two connections that do, the v0.1.17 one five more, the v0.1.21 one three, the v0.1.23 one ScyllaDB.
+    // The sets before 0.1.16 name no preset; the v0.1.16 one has two connections that do, the v0.1.17 one five more, the v0.1.21 one three, the v0.1.23 one ScyllaDB, the v0.1.24 one OpenSearch.
     let mut named: Vec<(&str, &str)> = Vec::new();
     if since(version, "v0.1.16") {
         named.extend([(TIDB, "tidb"), (COCKROACH, "cockroachdb")]);
@@ -1126,6 +1183,9 @@ fn assert_presets_change_nothing_for_old_connections(version: &str) {
     }
     if since(version, "v0.1.23") {
         named.push((SCYLLADB, "scylladb"));
+    }
+    if since(version, "v0.1.24") {
+        named.push((OPENSEARCH, "opensearch"));
     }
     let before = connection::list_connections().unwrap();
     for record in &before {
@@ -1348,6 +1408,35 @@ fn assert_passwords_of_0_1_23(version: &str, db: &Path) {
     }
 }
 
+/// 0.1.24 (Elasticsearch, OpenSearch): a connection of an earlier release is none; the v0.1.24 set holds two passwords and one API key,
+/// rows of `secrets` of the usual kind. What the driver is given is built from the saved URI and the stored secret: a password goes into
+/// the userinfo, an API key into its `api_key` option, and saving that URI again gives the saved one back. Deleting the connection's
+/// secrets takes them.
+fn assert_search_secrets_of_0_1_24(version: &str, db: &Path) {
+    let store = secret_store(db);
+    if !since(version, "v0.1.24") {
+        for id in [ELASTICSEARCH, ELASTICSEARCH_KEYED, OPENSEARCH, OPENSEARCH_URL] {
+            assert!(connection::get_connection(id).unwrap().is_none(), "{version}: no connection {id}");
+            assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+        }
+        return;
+    }
+    for (id, secret, expected) in [
+        (ELASTICSEARCH, "example-elasticsearch-password", "elasticsearch://elastic:example-elasticsearch-password@es.example.com:9200/search?system_indices=true&secure=true&ca_cert=%2Fetc%2Fssl%2Fexample-ca.pem"),
+        (ELASTICSEARCH_KEYED, "example+api/key==", "elasticsearch://es-logs.example.com:9243?tls_verify=false&secure=true&api_key=example%2Bapi%2Fkey%3D%3D"),
+        (OPENSEARCH, "example-opensearch-password", "opensearch://admin:example-opensearch-password@opensearch.example.com:9200?secure=true"),
+    ] {
+        let saved = SavedConnection::from_record(&connection::get_connection(id).unwrap().unwrap());
+        assert_eq!(store.load(SecretKind::Database, id).unwrap().as_deref(), Some(secret), "{version}");
+        let runtime = records::runtime_uri(&saved.uri, secret).unwrap();
+        assert_eq!(runtime, expected, "{version}: what the driver connects with");
+        assert_eq!(records::sanitized_uri(&runtime).unwrap(), saved.uri, "{version}: a save puts the secret into the store, not the URI");
+        store.delete_all(id).unwrap();
+        assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+    }
+    assert_eq!(store.load(SecretKind::Database, OPENSEARCH_URL).unwrap(), None, "{version}: no password was saved for the plain URL");
+}
+
 fn check_version(version: &str) {
     let _turn = serial();
     let (_dir, db) = use_fixture(version);
@@ -1395,4 +1484,5 @@ fn check_version(version: &str) {
     assert_sentinel_password_of_0_1_19(version, &db);
     assert_firebird_password_of_0_1_21(version, &db);
     assert_passwords_of_0_1_23(version, &db);
+    assert_search_secrets_of_0_1_24(version, &db);
 }

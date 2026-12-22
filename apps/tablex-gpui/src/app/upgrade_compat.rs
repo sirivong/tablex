@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
 
 /// `(version, json path)` of values a later migration rewrites on purpose (a settings migration, say):
 /// the survival checks skip them. Settings migration 7 moves `schema_version` of every release that wrote
@@ -996,7 +996,7 @@ fn named_diagrams_are_added_to_the_database_of_every_release_without_touching_it
         let tablex = dir.path().join("tablex");
         let store = LayoutStore::new(tablex.clone());
         let before = store.list_named().unwrap();
-        assert_eq!(before.is_empty(), !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"].contains(version), "{version}: only a release from 0.1.16 on wrote a named diagram");
+        assert_eq!(before.is_empty(), !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"].contains(version), "{version}: only a release from 0.1.16 on wrote a named diagram");
         let layouts = super::results::diagram::store::stored_diagrams(&tablex);
         assert!(layouts > 0, "{version}");
         let mut diagram = NamedDiagram::new(SHOP, "Orders and customers", Some(Home { database: "shop".into(), schema: Some("public".into()) }));
@@ -1863,7 +1863,7 @@ fn the_column_time_documents_of_v0_1_16_read_back_and_an_earlier_set_gains_one_w
         let dir = copy_of(version);
         let tablex = dir.path().join("tablex");
         let db = tablex.join(engine_storage::app_db::FILE_NAME);
-        let has = ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"].contains(version);
+        let has = ["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"].contains(version);
         assert_eq!(documents::count(&db, COLUMN_TIME).unwrap(), if has { 2 } else { 0 }, "{version}");
         let layouts = super::results::diagram::store::stored_diagrams(&tablex);
         if has {
@@ -1912,7 +1912,7 @@ fn the_task_of_v0_1_16_reads_with_its_schedule_and_body_and_keeps_the_keys_it_do
         let dir = copy_of(version);
         let db = dir.path().join("tablex").join(engine_storage::app_db::FILE_NAME);
         let tasks = engine_storage::tasks::list(&db).unwrap();
-        if !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"].contains(version) {
+        if !["v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"].contains(version) {
             assert!(tasks.is_empty(), "{version}");
             continue;
         }
@@ -2176,6 +2176,60 @@ fn a_project_folder_of_format_1_reads_with_every_value_and_keeps_what_it_does_no
     assert!(after.contains("[[ssh.jumps]]") && after.contains("private_key_path = \"~/.ssh/id_ed25519\"") && !after.contains("localhost") && !after.contains("save_password"), "local values never reach the shared file:\n{after}");
     // The unknown manifest key is still there after the manifest is written by this build (a new connection rewrites nothing of it).
     assert!(std::fs::read_to_string(root.join("tablex-project.toml")).unwrap().contains("team_note"));
+}
+
+/// Elasticsearch and OpenSearch (0.1.24): the edit form reads every option of the saved URI (path prefix, system indices, HTTPS, CA
+/// file, unchecked certificate, API key, the OpenSearch preset) and a save without a change writes the record as it was, with the saved
+/// password or key in the form as the dialog loads it. Not checked here, both the same in 0.1.24: a save without the key loaded writes
+/// the options of an API key URI in another order, and the form spells an `opensearch://` URL with no preset `elasticsearch://`.
+#[test]
+fn the_search_connections_of_v0_1_24_open_in_the_edit_form_and_save_as_they_were() {
+    use crate::connection_form::ConnectionFormState;
+    use engine_connect::records::SavedConnection;
+    use engine_storage::connection::SavedConnectionRecord;
+    for version in VERSIONS.iter().filter(|version| since(version, "v0.1.24")) {
+        let dir = copy_of(version);
+        let db = engine_storage::app_db::open(&dir.path().join("tablex").join(engine_storage::app_db::FILE_NAME)).unwrap();
+        for (suffix, secret) in [("27", "example-elasticsearch-password"), ("28", "example+api/key=="), ("29", "example-opensearch-password")] {
+            let id = format!("AAAAAAAA-0000-4000-8000-0000000000{suffix}");
+            let record = db
+                .query_row(
+                    "SELECT name, uri, db_type, color_hex, save_password, network_settings_json, created_at, updated_at, connection_type, overrides_json, \
+                     last_connected FROM saved_connections WHERE id = ?1",
+                    [&id],
+                    |row| {
+                        Ok(SavedConnectionRecord {
+                            id: id.clone(),
+                            name: row.get(0)?,
+                            uri: row.get(1)?,
+                            db_type: row.get(2)?,
+                            color_hex: row.get(3)?,
+                            save_password: row.get(4)?,
+                            save_proxy_password: false,
+                            network_settings_json: row.get(5)?,
+                            is_pinned: false,
+                            created_at: row.get(6)?,
+                            updated_at: row.get(7)?,
+                            connection_type: row.get(8)?,
+                            overrides_json: row.get(9)?,
+                            last_connected: row.get(10)?,
+                        })
+                    },
+                )
+                .unwrap();
+            let mut form = ConnectionFormState::from_saved(&SavedConnection::from_record(&record));
+            assert!(!form.use_uri, "{version}: {} is read into the fields", record.name);
+            let fields = (form.host.as_str(), form.port.as_str(), form.username.as_str(), form.database.as_str(), form.secure, form.ca_cert.as_str());
+            let options = (form.search_api_key, form.search_skip_verify, form.search_system_indices);
+            match suffix {
+                "27" => assert_eq!((fields, options), (("es.example.com", "9200", "elastic", "search", true, "/etc/ssl/example-ca.pem"), (false, false, true)), "{version}"),
+                "28" => assert_eq!((fields, options), (("es-logs.example.com", "9243", "", "", true, ""), (true, true, false)), "{version}"),
+                _ => assert_eq!((fields, options), (("opensearch.example.com", "9200", "admin", "", true, ""), (false, false, false)), "{version}"),
+            }
+            form.password = secret.into();
+            assert_eq!(form.to_record_saving(record.updated_at, Some(&record), true).unwrap(), record, "{version}: saved as it was");
+        }
+    }
 }
 
 /// Dashboards (0.1.22): the files of a project's `dashboards/` folder. One written by this format reads with every value and keeps the

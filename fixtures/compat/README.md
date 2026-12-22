@@ -126,6 +126,15 @@ in the driver store the Trino 0.1.0 and Cassandra 0.1.0 drivers, and `Drivers/v2
 the `v0.1.22..v0.1.23` diff touches no setting, no sidebar field, no session field, no migration and no table (the schema is still 11,
 `min_reader_version` 5), so `settings.json`, the sidebar preferences and the session are what the v0.1.22 build writes.
 
+From v0.1.24 on: in `tablex.db` four connections of the Elasticsearch kind (`db_type` `elasticsearch`, for OpenSearch too): one with a
+password over HTTPS (`secure=true`, `ca_cert`, `system_indices=true`, the path the prefix the cluster is served under, not a database), one
+with an API key (`api_key=` without a value in the saved URI, which says that the sealed secret is a key; `tls_verify=false`), an
+`opensearch://` one with the preset `opensearch` as the one key `preset` of `network_settings_json`, and an `opensearch://` URL with no
+preset, no TLS and no password, as an agent adds it from a URI; three sealed secrets, two passwords and the API key, all of the kind
+`SecretKind::Database`; in the driver store the Elasticsearch driver 0.1.0 (URI schemes `elasticsearch` and `opensearch`), `tablex-mcp`
+0.1.19 as the installed tool and `Drivers/v2/last-update-check-app` saying `0.1.24`. Nothing else is new: the `v0.1.23..v0.1.24` diff
+touches no setting, no sidebar field, no session field, no migration and no table (the schema is still 11, `min_reader_version` 5).
+
 The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
 changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
 find tab with a filter, sort, projection and the query builder's rules (`tabs[].mongo_query`, left out of the file while the tab is what a new
@@ -324,6 +333,19 @@ connections and the two sealed passwords). By hand: `Drivers/v2/` is the v0.1.22
 installs, made-up digests), `tools/tablex-mcp/` is the v0.1.22 one (`tablex-mcp` stays 0.1.13) and `last-update-check-app` says `0.1.23`.
 What the set checks: `assert_connections` and `assert_passwords_of_0_1_23` (`engine-connect`), `the_trino_and_cassandra_drivers_of_v0_1_23_...`
 (`engine-driver-host`); everything else runs over it through `VERSIONS`.
+
+### v0.1.24 was generated from the v0.1.24 tag
+
+The two generators (the engine-connect one with the connections and secrets of 0.1.24, above; the app one unchanged) were run on the Linux
+box in an export of the `v0.1.24` tag, so `tablex.db`, the settings, the sidebar preferences, the session, the audit log, `master.vault`
+and the documents are what that build writes; the same build reads the set back (`engine-connect` and `app::upgrade_compat`, its edit form
+saving the search connections unchanged). The vault has a random salt and nonce: do not generate the set a second time, edit the files
+that need it. By hand: `Drivers/v2/` is the v0.1.23 one with the Elasticsearch 0.1.0 record added (a catalog install, made-up digest, ids
+sorted), the two markers moved on and `last-update-check-app` saying `0.1.24`; `tools/tablex-mcp/installed.json` is the v0.1.23 one at
+version 0.1.19 (same 55-byte stub). What the set checks: `the_v0_1_24_set_is_at_the_schema_of_v0_1_23_and_only_holds_more_rows`
+(`engine-storage`), `assert_connections` and `assert_search_secrets_of_0_1_24` (`engine-connect`),
+`the_elasticsearch_driver_and_the_mcp_tool_of_v0_1_24_are_read_as_installed_...` (`engine-driver-host`), and in `tablex-gpui`
+`the_search_connections_of_v0_1_24_open_in_the_edit_form_and_save_as_they_were`; everything else runs over it through `VERSIONS`.
 
 ### v0.1.22 was generated from the 0.1.22 tree, before its tag
 

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
 
 /// Whether a set was written by `first` or later.
 fn since(version: &str, first: &str) -> bool {
@@ -727,4 +727,40 @@ fn the_v0_1_21_set_is_at_the_schema_of_v0_1_20_and_only_holds_more_rows() {
     }
     // The Firebird kind is the text `firebird` in `db_type`, no new column.
     assert!(before["saved_connections"].iter().any(|row| format!("{row:?}").contains(r#"Text(\"firebird\")"#)), "the Firebird connection");
+}
+
+/// 0.1.24 added no migration (`SCHEMA_VERSION` is still 11, `min_reader_version` still 5): its set has the tables and columns of the
+/// v0.1.23 one, opens unchanged, and what is new in it is rows: four more connections (Elasticsearch and OpenSearch) and three more
+/// sealed secrets (two passwords and an API key). Every saved connection and pinned row of v0.1.23 is in it.
+#[test]
+fn the_v0_1_24_set_is_at_the_schema_of_v0_1_23_and_only_holds_more_rows() {
+    let (_old_dir, old_path) = copy_of("v0.1.23");
+    let (_dir, path) = copy_of("v0.1.24");
+    assert_eq!((user_version(&path), user_version(&old_path)), (app_db::SCHEMA_VERSION, app_db::SCHEMA_VERSION));
+    assert_eq!(app_db::SCHEMA_VERSION, 11, "a migration of 0.1.24 needs a test of its own: the set says it added none");
+    assert_eq!((min_reader_version(&path), min_reader_version(&old_path)), (5, 5), "no migration of 0.1.24 raised the minimum");
+    assert_eq!(columns(&path), columns(&old_path));
+    assert_eq!(schema(&path), schema(&old_path));
+    let before = dump(&path);
+    drop(app_db::open(&path).unwrap());
+    assert_eq!(dump(&path), before, "opening the set changed rows");
+    assert_eq!(min_reader_version(&path), 5);
+
+    let old = dump(&old_path);
+    assert_eq!(before.keys().collect::<Vec<_>>(), old.keys().collect::<Vec<_>>(), "the same tables");
+    assert_eq!(before["saved_connections"].len(), old["saved_connections"].len() + 4);
+    assert_eq!(before["secrets"].len(), old["secrets"].len() + 3, "the two passwords and the API key are items of the same table");
+    for (table, rows) in &old {
+        if !["saved_connections", "secrets"].contains(&table.as_str()) {
+            assert_eq!(before[table].len(), rows.len(), "`{table}`: the same number of rows");
+        }
+    }
+    for table in ["saved_connections", "pinned_nodes"] {
+        for row in &old[table] {
+            assert!(before[table].contains(row), "`{table}`: {row:?}");
+        }
+    }
+    // The kind is the text `elasticsearch` in `db_type`, for OpenSearch too: no new column.
+    let search = before["saved_connections"].iter().filter(|row| format!("{row:?}").contains(r#"Text(\"elasticsearch\")"#)).count();
+    assert_eq!(search, 4, "the Elasticsearch and OpenSearch connections");
 }
