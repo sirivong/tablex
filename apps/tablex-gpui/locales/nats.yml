@@ -637,9 +637,9 @@ nats:
     vi: "Subject và queue group không có khoảng trắng"
     zh-CN: "主题和队列组不能包含空格"
   subscribe_queue_placeholder:
-    en: "Queue group (optional; takes messages from its workers)"
-    vi: "Queue group (tuỳ chọn; lấy tin của các worker)"
-    zh-CN: "队列组（可选；会取走工作进程的消息）"
+    en: "Queue group (shares messages)"
+    vi: "Queue group (chia tin)"
+    zh-CN: "队列组（分摊消息）"
   subscribe_subject_placeholder:
     en: "Subject: orders.*  or  orders.>"
     vi: "Subject: orders.*  hoặc  orders.>"
