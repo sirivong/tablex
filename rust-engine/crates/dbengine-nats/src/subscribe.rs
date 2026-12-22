@@ -23,7 +23,7 @@
 //! The buffer keeps 10 000 messages and 16 MiB; past that the oldest go and are counted: a slow
 //! reader costs messages, never memory.
 
-use crate::payload::{describe, headers_text};
+use crate::payload::{cut, describe, headers_text};
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, payload_of, NatsConn, PageSource};
 use engine_driver_kit::api::QueryRequest;
@@ -81,7 +81,8 @@ impl Buffer {
     }
 
     pub(crate) fn push(&mut self, message: &async_nats::Message, pattern: &str) {
-        let truncated = message.payload.len() > MAX_PAYLOAD;
+        let payload = cut(&message.payload, MAX_PAYLOAD);
+        let truncated = payload.len() < message.payload.len();
         let received = Received {
             seq: self.next_seq,
             received_us: now_us(),
@@ -90,7 +91,7 @@ impl Buffer {
             reply: message.reply.as_ref().map(ToString::to_string),
             headers: headers_text(message.headers.as_ref()),
             size: message.payload.len(),
-            payload: message.payload[..message.payload.len().min(MAX_PAYLOAD)].to_vec(),
+            payload: payload.to_vec(),
             truncated,
         };
         self.next_seq += 1;
@@ -337,6 +338,13 @@ mod tests {
         assert!(taken[0].truncated);
         assert_eq!(taken[0].payload.len(), MAX_PAYLOAD);
         assert_eq!(taken[0].size, MAX_PAYLOAD + 10);
+        // A cut inside a character drops the character, so a text stays a text.
+        buffer.push(&message("a", "é".repeat(MAX_PAYLOAD).as_bytes()), "a");
+        buffer.push(&message("a", format!("a{}", "é".repeat(MAX_PAYLOAD)).as_bytes()), "a");
+        for taken in buffer.take(10) {
+            assert!(taken.truncated);
+            assert_eq!(describe(&taken.payload).1, "text");
+        }
     }
 
     #[test]
