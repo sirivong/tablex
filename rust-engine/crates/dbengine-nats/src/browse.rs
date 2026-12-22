@@ -565,11 +565,24 @@ async fn count_from(stream: &Stream, filter: Option<&str>, start: u64) -> Result
     open_consumer(stream, filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await
 }
 
+/// What [`window_by_count`] looks for.
+struct Search<'a> {
+    stream: &'a Stream,
+    filter: Option<&'a str>,
+    first: u64,
+    end: u64,
+    /// Count what is above `end` and leave it out. Without, what a consumer says is pending is the span's: true of the newest page,
+    /// whose later messages are part of it, and of a page back from the stream's end until something is written.
+    count_above: bool,
+    take: usize,
+    cleanup: &'a Cleanup<'a>,
+}
+
 /// The span below `near` (which holds at most `take` matches up to `end`) that holds more than `take` of them, or starts at the
-/// stream's first message, and at most four pages: found by count alone. `newest` pages have no `end` to count past: what is
-/// written meanwhile is newer still and part of them.
-#[allow(clippy::too_many_arguments)]
-async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end: u64, newest: bool, near: u64, take: usize, cleanup: &Cleanup<'_>) -> Result<Window, BackendError> {
+/// stream's first message, and at most four pages: found by count alone. One consumer exists at a time, so a stream with room for
+/// one is enough.
+async fn window_by_count(search: &Search<'_>, near: u64) -> Result<Window, BackendError> {
+    let &Search { stream, filter, first, end, count_above, take, cleanup } = search;
     let floor = first.max(1);
     let room = ((take as u64 + 1) * 4).max(256);
     let (mut near, mut far, mut width) = (near, None::<u64>, room);
@@ -579,15 +592,16 @@ async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end:
             Some(far) => far + (near - far) / 2,
         };
         let (consumer, pending, guard) = count_from(stream, filter, start).await?;
-        let above = if newest {
-            0
-        } else {
+        let (mut open, mut within) = (Some((consumer, pending, guard)), pending);
+        if count_above {
+            if let Some((_, _, guard)) = open.take() {
+                guard.finish(cleanup).await;
+            }
             // Counted after `start`, so what is written meanwhile can only make the span look emptier, never fuller.
             let (_, above, counted) = count_from(stream, filter, end.saturating_add(1)).await?;
             counted.finish(cleanup).await;
-            above
-        };
-        let within = pending.saturating_sub(above);
+            within = pending.saturating_sub(above);
+        }
         // With `far` next to `near` one sequence is left: whatever it holds is the span.
         if within > room && far.is_none_or(|_| near - start > 1) {
             far = Some(start);
@@ -598,9 +612,15 @@ async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end:
                 width = width.saturating_mul(4);
             }
         } else {
+            let (consumer, pending, guard) = match open {
+                Some(open) => open,
+                None => count_from(stream, filter, start).await?,
+            };
             return Ok(Window { start, consumer, pending, within, guard });
         }
-        guard.finish(cleanup).await;
+        if let Some((_, _, guard)) = open {
+            guard.finish(cleanup).await;
+        }
     }
 }
 
@@ -812,8 +832,9 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             }
             // A start that holds at most a page: none at first.
             let mut near = end.saturating_add(1);
+            let mut search = Search { stream: &stream, filter, first, end, count_above: !newest && end < last, take, cleanup: &cleanup };
             loop {
-                let window = window_by_count(&stream, filter, first, end, newest, near, take, &cleanup).await?;
+                let window = window_by_count(&search, near).await?;
                 plan.pending = window.pending;
                 // A fetch past the end of the span brings no more than the span itself holds.
                 plan.batch = window.within.saturating_add(1);
@@ -828,7 +849,9 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
                 if found.left_out || window.start <= first.max(1) {
                     return Ok(page(kept, found.left_out, 0));
                 }
-                // Fewer than were counted (removed since): look further back, so a page with no row never says there is more.
+                // Fewer than were counted (removed since, or written past `end` and counted): count what is above from now on and
+                // look further back, so a page with no row never says there is more.
+                search.count_above = !newest;
                 near = window.start;
             }
         }
