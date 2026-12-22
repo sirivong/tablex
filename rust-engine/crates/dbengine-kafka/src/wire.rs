@@ -24,8 +24,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often a blocked read or write looks at the deadline and the cancel flag.
+/// How often a blocked read looks at the deadline and the cancel flag.
 const POLL: Duration = Duration::from_millis(100);
+/// How long a write waits for the peer to make room before it tries, and looks, again.
+const WRITE_PAUSE: Duration = Duration::from_millis(1);
 /// No frame is larger than this (a fetch reply is bounded by what the request asks for).
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
@@ -100,9 +102,25 @@ impl Stream {
         }
     }
 
-    /// Sends all of `bytes`, looking at the cancel and the deadline between the writes: the socket's write timeout is a poll, so a
-    /// peer that stops reading is seen.
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Tls(tls) => &tls.1,
+        }
+    }
+
+    /// Sends all of `bytes`, looking at the cancel and the deadline between the writes. The socket does not block meanwhile, so a
+    /// peer that stops reading is seen: a send that ran into a send timeout would leave a Windows socket in a state nobody can tell
+    /// (how much of it went out), and one that returns at once says exactly what it took.
     fn write_all(&mut self, bytes: &[u8], cancelled: &dyn Fn() -> bool, deadline: Instant) -> std::io::Result<()> {
+        self.socket().set_nonblocking(true)?;
+        let sent = self.send(bytes, cancelled, deadline);
+        // Reads poll with their timeout, on a socket that blocks.
+        let restored = self.socket().set_nonblocking(false);
+        sent.and(restored)
+    }
+
+    fn send(&mut self, bytes: &[u8], cancelled: &dyn Fn() -> bool, deadline: Instant) -> std::io::Result<()> {
         let mut sent = 0;
         loop {
             if cancelled() || Instant::now() >= deadline {
@@ -128,8 +146,11 @@ impl Stream {
                 }
             };
             match written {
-                Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => return Err(error),
-                _ => {}
+                Ok(()) => {}
+                // The peer has not made room yet.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::sleep(WRITE_PAUSE),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
     }
@@ -282,7 +303,7 @@ impl Conn {
         let _ = socket.set_nodelay(true);
         socket
             .set_read_timeout(Some(POLL))
-            .and_then(|()| socket.set_write_timeout(Some(POLL)))
+            .and_then(|()| socket.set_write_timeout(Some(config.request_timeout)))
             .map_err(|error| io_failed("cannot set the socket timeouts", &error))?;
         let stream = match tls {
             None => Stream::Plain(socket),
@@ -783,6 +804,83 @@ mod tests {
         let error = send(&Control { cancelled: &never, timeout: Duration::from_millis(400) });
         assert_eq!(error.code.as_deref(), Some("query.timeout"), "{}", error.message);
         assert!(!error.retryable && is_outcome_unknown(&error), "{}", error.message);
+    }
+
+    /// Answers `ApiVersions`, then takes the next request a little at a time, hands its records over and answers it as a produce.
+    fn sip(mut stream: impl Read + Write, records: &std::sync::mpsc::Sender<Bytes>) {
+        use kafka_protocol::messages::{ProduceRequest, ProduceResponse};
+        use kafka_protocol::protocol::Encodable;
+        let request = |stream: &mut dyn Read, pause: Duration| {
+            let mut size = [0u8; 4];
+            stream.read_exact(&mut size).ok()?;
+            let mut body = vec![0; u32::from_be_bytes(size) as usize];
+            for piece in body.chunks_mut(32 * 1024) {
+                stream.read_exact(piece).ok()?;
+                std::thread::sleep(pause);
+            }
+            Some(body)
+        };
+        let answer = |stream: &mut dyn Write, correlation: &[u8], body: &[u8]| {
+            let mut reply = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+            reply.extend_from_slice(correlation);
+            reply.extend_from_slice(body);
+            stream.write_all(&reply).and_then(|()| stream.flush()).ok()
+        };
+        let Some(versions) = request(&mut stream, Duration::ZERO) else { return };
+        if answer(&mut stream, &versions[4..8], &crate::fake::api_versions(3)).is_none() {
+            return;
+        }
+        let Some(frame) = request(&mut stream, Duration::from_millis(1)) else { return };
+        let mut frame = Bytes::from(frame);
+        let correlation = frame.slice(4..8);
+        RequestHeader::decode(&mut frame, ProduceRequest::header_version(7)).unwrap();
+        let mut asked = ProduceRequest::decode(&mut frame, 7).unwrap();
+        assert!(frame.is_empty(), "{} bytes past the request", frame.len());
+        records.send(asked.topic_data.remove(0).partition_data.remove(0).records.unwrap()).unwrap();
+        let mut body = BytesMut::new();
+        ProduceResponse::default().encode(&mut body, 7).unwrap();
+        answer(&mut stream, &correlation, &body);
+    }
+
+    #[test]
+    fn a_peer_that_reads_slowly_gets_a_large_request_byte_for_byte() {
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::ProduceRequest;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        // No four bytes repeat, so a piece sent twice or left out shows.
+        let sent = Bytes::from((0..4u32 << 20).flat_map(u32::to_le_bytes).collect::<Vec<u8>>());
+        let data = PartitionProduceData::default().with_records(Some(sent.clone()));
+        let request = ProduceRequest::default().with_topic_data(vec![TopicProduceData::default().with_partition_data(vec![data])]);
+        for encrypted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (records, received) = std::sync::mpsc::channel();
+            let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                if encrypted {
+                    let mut session = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+                    sip(rustls::Stream::new(&mut session, &mut socket), &records);
+                } else {
+                    sip(socket, &records);
+                }
+            });
+            let options = if encrypted { "?tls=true&tls_verify=none" } else { "" };
+            let config = Config::parse(&format!("kafka://127.0.0.1:{port}{options}")).unwrap();
+            let tls = config.tls.as_ref().map(crate::tls::client_config).transpose().unwrap();
+            let never = || false;
+            let control = Control { cancelled: &never, timeout: Duration::from_secs(30) };
+            let mut conn = Conn::open(&config, tls.as_ref(), "127.0.0.1", port, &control).unwrap();
+            conn.call(&request, 7, &control).unwrap_or_else(|error| panic!("tls {encrypted}: {}", error.message));
+            assert!(received.recv().unwrap() == sent, "tls {encrypted}");
+        }
     }
 
     #[test]
