@@ -468,14 +468,19 @@ fn from_uri(kind: ConnectionKind, uri: &str) -> Result<String, String> {
         return Err("the `uri` has a password in it; leave it out of the `uri` and give it as `password`".into());
     }
     if let Some((_, query)) = uri.split_once('?') {
-        for (key, _) in url::form_urlencoded::parse(query.as_bytes()) {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let lower = key.to_ascii_lowercase();
-            if lower == "ca_cert" || !SHAREABLE_OPTIONS.contains(&lower.as_str()) {
+            // A NATS credentials file or client key is a sign-in read from this machine: chosen in the app, like a CA.
+            let file = lower == "ca_cert" || (kind == ConnectionKind::Nats && matches!(lower.as_str(), "creds" | "credentials" | "client_cert" | "client_key"));
+            if file || !records::is_shareable_option(&uri, &lower) {
                 let shown: String = key.chars().take(40).collect();
                 return Err(format!(
                     "the `uri` option `{shown}` is not accepted here; options are limited to routing and TLS choices ({}), set the rest in the tablex app",
                     SHAREABLE_OPTIONS.iter().filter(|option| **option != "ca_cert").copied().collect::<Vec<_>>().join(", ")
                 ));
+            }
+            if kind == ConnectionKind::Nats && lower == "servers" && value.contains('@') {
+                return Err("`servers` lists host:port only; the sign-in is that of the `uri`, its secret given as `password`".into());
             }
         }
     }
@@ -706,6 +711,20 @@ mod tests {
         input.kind = ConnectionKind::Mongodb;
         input.uri = Some("mongodb+srv://app@cluster.local/shop?authSource=admin&tls=true".into());
         assert!(build_record(&input, ID, 0.0).is_ok());
+    }
+
+    #[test]
+    fn a_nats_uri_takes_its_sign_in_mode_and_no_file_or_secret() {
+        let add = |uri: &str| build_record(&NewConnection { uri: Some(uri.into()), ..new(ConnectionKind::Nats) }, ID, 0.0).map(|record| record.uri);
+        let uri = "nats://h:4222?auth=token&tls_first=true&discover=false&tls_server_name=n.example.com&name=x&servers=b:4222";
+        assert!(add(uri).unwrap().contains("auth=token"));
+        for uri in ["nats://h?auth=creds&creds=/home/a.creds", "nats://h?client_cert=/c.pem", "nats://h?ca_cert=/ca.pem"] {
+            assert!(add(uri).unwrap_err().contains("not accepted"), "{uri}");
+        }
+        let error = add("nats://h?servers=u:hunter2@h2").unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
+        // The options are a NATS matter.
+        assert!(build_record(&NewConnection { uri: Some("redis://h?auth=token".into()), ..new(ConnectionKind::Redis) }, ID, 0.0).is_err());
     }
 
     #[test]

@@ -257,10 +257,16 @@ impl SavedConnection {
     }
 
     /// The connection does not save its password and its URI names a user: the password has to
-    /// be typed (a no-user connection, `redis://:@host`, a file database, needs none).
+    /// be typed (a no-user connection, `redis://:@host`, a file database, needs none). A NATS
+    /// token or seed is the password of a connection with no user.
     pub fn expects_password(&self) -> bool {
         if self.save_password || self.kind.is_file_database() {
             return false;
+        }
+        if self.kind == ConnectionKind::Nats
+            && url::Url::parse(&self.uri).is_ok_and(|url| url.query_pairs().any(|(key, value)| key.eq_ignore_ascii_case("auth") && (value.eq_ignore_ascii_case("token") || value.eq_ignore_ascii_case("nkey"))))
+        {
+            return true;
         }
         let Some((_, rest)) = self.uri.split_once("://") else {
             return false;
@@ -557,7 +563,31 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
         url.set_password(None)
             .map_err(|_| "Invalid connection URI".to_string())?;
     }
+    if url.scheme() == "nats" {
+        sanitize_nats(&mut url);
+    }
     Ok(without_password_option(url.as_str()))
+}
+
+/// What a saved or shared `nats://` URI must not hold beside its password: a `servers=` entry with user information, an `auth=` that
+/// names no way to sign in (a secret typed in the wrong place) and, for a sign-in that takes no user name, whatever stands there (a
+/// token written as other clients write it, `nats://token@host`).
+fn sanitize_nats(url: &mut url::Url) {
+    let mode = url.query_pairs().filter(|(key, _)| key.eq_ignore_ascii_case("auth")).last().map(|(_, value)| value.to_ascii_lowercase());
+    if matches!(mode.as_deref(), Some("none" | "token" | "nkey" | "creds" | "credentials")) {
+        let _ = url.set_username("");
+    }
+    let secret = |key: &str, value: &str| {
+        (key.eq_ignore_ascii_case("servers") && value.contains('@'))
+            || (key.eq_ignore_ascii_case("auth") && !["none", "password", "user", "userpass", "token", "nkey", "creds", "credentials"].contains(&value.to_ascii_lowercase().as_str()))
+    };
+    if url.query_pairs().any(|(key, value)| secret(&key, &value)) {
+        let kept: Vec<(String, String)> = url.query_pairs().into_owned().filter(|(key, value)| !secret(key, value)).collect();
+        url.set_query(None);
+        if !kept.is_empty() {
+            url.query_pairs_mut().extend_pairs(kept);
+        }
+    }
 }
 
 /// The URI options (lowercase) that [`public_connection_uri`] keeps: routing and TLS choices, never
@@ -614,9 +644,19 @@ pub const SHAREABLE_OPTIONS: [&str; 40] = [
     "show_internal",
 ];
 
+/// The options of a `nats://` URI kept beside [`SHAREABLE_OPTIONS`]: how it signs in (the mode, and the path of the credentials file,
+/// never a secret: a token and a seed are the password), the other servers (without user information, see [`sanitized_uri`]) and
+/// how the server is reached. Without them a copy would sign in another way or not at all.
+pub const NATS_SHAREABLE_OPTIONS: [&str; 8] = ["auth", "creds", "credentials", "servers", "tls_first", "tls_server_name", "discover", "name"];
+
+/// Whether the option `key` (lowercase) of `uri` is a routing or TLS choice that a shared URI keeps.
+pub fn is_shareable_option(uri: &str, key: &str) -> bool {
+    SHAREABLE_OPTIONS.contains(&key) || (uri.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("nats://")) && NATS_SHAREABLE_OPTIONS.contains(&key))
+}
+
 /// A shareable URI: no userinfo password, secret-valued query option, or fragment.
 pub fn public_connection_uri(uri: &str) -> Result<String, String> {
-    public_connection_uri_keeping(uri, |key| SHAREABLE_OPTIONS.contains(&key))
+    public_connection_uri_keeping(uri, |key| is_shareable_option(uri, key))
 }
 
 /// [`public_connection_uri`] with `keep` saying which query options (lowercase name) stay.
@@ -2527,6 +2567,66 @@ mod tests {
         }
         assert!(is_auth_failure("NATS authentication failed: Authorization Violation"));
         assert!(is_auth_failure("nats: authorization violation"));
+    }
+
+    #[test]
+    fn a_nats_copy_signs_in_the_way_the_original_does_and_holds_no_secret() {
+        let routing = "tls=true&tls_first=true&tls_verify=false&ca_cert=%2Fca.pem&client_cert=%2Fc.pem&client_key=%2Fc.key&tls_server_name=n.example.com&discover=false&name=tablex&servers=b%3A4222%2Cc%3A4222";
+        for (user, auth) in [
+            ("", "auth=none"),
+            ("alice@", ""),
+            ("alice@", "auth=password"),
+            ("", "auth=token"),
+            ("", "auth=nkey"),
+            ("", "auth=creds&creds=%2Fhome%2Fa.creds"),
+        ] {
+            let options = [auth, routing].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("&");
+            let uri = format!("nats://{user}n1.internal:4222?{options}");
+            // As the form saves it (with no password) and as one with its password still in it.
+            let with_password = uri.replacen(&format!("//{user}"), &format!("//{}:hunter2@", user.trim_end_matches('@')), 1);
+            for original in [uri.clone(), with_password] {
+                let mut record = record(&Uuid::new_v4().to_string(), "n", DB_TYPE_NATS, &original);
+                record.save_password = false;
+                let copy = duplicate_record(&record, &Uuid::new_v4().to_string(), 1.0).unwrap();
+                let exported = export_connection_configs_with(&[record.clone()], &|_| Ok(None)).unwrap();
+                let imported = stage_connection_configs_with(&exported, 1.0, &[]).unwrap();
+                for shared in [&copy.uri, &imported[0].uri] {
+                    assert_eq!(shared, &uri, "{original}");
+                }
+                assert_eq!(SavedConnection::from_record(&copy).expects_password(), auth == "auth=token" || auth == "auth=nkey" || !user.is_empty(), "{auth}");
+            }
+        }
+        // What can carry a secret never leaves: user information among the servers, a secret where a mode or a user stands.
+        for (uri, shared) in [
+            ("nats://h?servers=u%3Ahunter2%40h2%3A4222&tls=true", "nats://h?tls=true"),
+            ("nats://h?servers=b,u:hunter2@h2&tls=true", "nats://h?tls=true"),
+            ("nats://h?auth=hunter2", "nats://h"),
+            ("nats://hunter2@h?auth=token", "nats://h?auth=token"),
+            ("nats://:hunter2@h?auth=nkey&jwt=hunter2", "nats://h?auth=nkey"),
+        ] {
+            assert_eq!(public_connection_uri(uri).unwrap(), shared, "{uri}");
+            assert!(!sanitized_uri(uri).unwrap().replace("jwt=hunter2", "").contains("hunter2"), "{uri}");
+        }
+        // The options are a NATS matter: another kind's `auth` or `servers` stays out of its copy.
+        assert_eq!(public_connection_uri("redis://h?auth=hunter2&servers=x&name=y").unwrap(), "redis://h");
+    }
+
+    /// Every option the NATS driver reads is one a copy keeps: a new one has to be decided on here.
+    #[test]
+    fn every_option_the_nats_driver_parses_is_shareable() {
+        let source = include_str!("../../dbengine-nats/src/config.rs");
+        let arms = source.split_once("match key.to_ascii_lowercase().as_str() {").expect("the driver's option match").1;
+        let arms = arms.split_once("_ => {}").expect("its last arm").0;
+        let parsed: Vec<&str> = arms
+            .lines()
+            .filter_map(|line| line.trim().split_once("=>").map(|(pattern, _)| pattern))
+            .filter(|pattern| pattern.starts_with('"'))
+            .flat_map(|pattern| pattern.split('|').map(|name| name.trim().trim_matches('"')))
+            .collect();
+        assert!(parsed.len() >= 14 && parsed.contains(&"auth") && parsed.contains(&"name"), "{parsed:?}");
+        for option in parsed {
+            assert!(is_shareable_option("nats://h", option), "the NATS driver reads `{option}`: decide whether a shared URI keeps it");
+        }
     }
 
     #[test]
