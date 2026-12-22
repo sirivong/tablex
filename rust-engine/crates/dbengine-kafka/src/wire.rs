@@ -24,7 +24,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often a blocked read looks at the deadline and the cancel flag.
+/// How often a blocked read or write looks at the deadline and the cancel flag.
 const POLL: Duration = Duration::from_millis(100);
 /// No frame is larger than this (a fetch reply is bounded by what the request asks for).
 const MAX_FRAME: usize = 256 * 1024 * 1024;
@@ -100,14 +100,36 @@ impl Stream {
         }
     }
 
+    /// Sends all of `bytes`, looking at the cancel and the deadline between the writes: the socket's write timeout is a poll, so a
+    /// peer that stops reading is seen.
     fn write_all(&mut self, bytes: &[u8], cancelled: &dyn Fn() -> bool, deadline: Instant) -> std::io::Result<()> {
-        match self {
-            Self::Plain(socket) => socket.write_all(bytes).and_then(|()| socket.flush()),
-            Self::Tls(tls) => {
-                let (session, socket) = &mut **tls;
-                let mut socket = Guard { socket, cancelled, deadline };
-                let mut stream = rustls::Stream::new(session, &mut socket);
-                stream.write_all(bytes).and_then(|()| stream.flush())
+        let mut sent = 0;
+        loop {
+            if cancelled() || Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let written = match self {
+                Self::Plain(socket) if sent == bytes.len() => return socket.flush(),
+                Self::Plain(socket) => socket.write(&bytes[sent..]).and_then(|count| match count {
+                    0 => Err(ErrorKind::WriteZero.into()),
+                    count => {
+                        sent += count;
+                        Ok(())
+                    }
+                }),
+                Self::Tls(tls) => {
+                    let (session, socket) = &mut **tls;
+                    // The session takes what its buffer has room for, and the socket what it can of that.
+                    sent += session.writer().write(&bytes[sent..])?;
+                    if sent == bytes.len() && !session.wants_write() {
+                        return socket.flush();
+                    }
+                    session.write_tls(socket).map(|_| ())
+                }
+            };
+            match written {
+                Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => return Err(error),
+                _ => {}
             }
         }
     }
@@ -260,7 +282,7 @@ impl Conn {
         let _ = socket.set_nodelay(true);
         socket
             .set_read_timeout(Some(POLL))
-            .and_then(|()| socket.set_write_timeout(Some(config.request_timeout)))
+            .and_then(|()| socket.set_write_timeout(Some(POLL)))
             .map_err(|error| io_failed("cannot set the socket timeouts", &error))?;
         let stream = match tls {
             None => Stream::Plain(socket),
@@ -323,7 +345,13 @@ impl Conn {
         result.map_err(|error| {
             self.broken = true;
             self.gone |= is_closed(&error);
-            control.check().err().unwrap_or_else(|| io_failed("cannot send to the broker", &error))
+            control.check().err().unwrap_or_else(|| {
+                if Instant::now() >= deadline {
+                    BackendError::with_code("query.timeout", "the broker did not take the request in time").retryable()
+                } else {
+                    io_failed("cannot send to the broker", &error)
+                }
+            })
         })
     }
 
@@ -624,9 +652,18 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// A TLS broker on a local port that answers `ApiVersions` and then sends the reply to the next request a byte at a time, so that
-    /// a TLS record never completes; or, `in_handshake`, does the same with its first handshake record.
-    fn trickling_tls(in_handshake: bool) -> u16 {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Slow {
+        /// The first handshake record comes a byte at a time, so it never completes.
+        Handshake,
+        /// After `ApiVersions`, the reply to the next request does the same.
+        Reply,
+        /// After `ApiVersions`, nothing more is read.
+        Deaf,
+    }
+
+    /// A TLS broker on a local port that is slow in the way `slow` says.
+    fn slow_tls(slow: Slow) -> u16 {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::net::TcpListener;
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -652,7 +689,7 @@ mod tests {
             for mut socket in listener.incoming().flatten() {
                 let server = Arc::clone(&server);
                 std::thread::spawn(move || {
-                    if in_handshake {
+                    if slow == Slow::Handshake {
                         // A handshake record that says it is 16 KiB long.
                         let _ = socket.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
                         return trickle(&mut socket, &mut std::iter::repeat(0));
@@ -672,7 +709,13 @@ mod tests {
                     reply.extend_from_slice(&correlation.to_be_bytes());
                     reply.extend_from_slice(&body);
                     session.writer().write_all(&reply).unwrap();
-                    if session.complete_io(&mut socket).is_err() || request(&mut session, &mut socket).is_none() {
+                    if session.complete_io(&mut socket).is_err() {
+                        return;
+                    }
+                    if slow == Slow::Deaf {
+                        return std::thread::sleep(Duration::from_secs(60));
+                    }
+                    if request(&mut session, &mut socket).is_none() {
                         return;
                     }
                     // The next reply as TLS records, fed to the socket slowly.
@@ -693,7 +736,7 @@ mod tests {
         use kafka_protocol::messages::MetadataRequest;
         let never = || false;
         for in_handshake in [false, true] {
-            let port = trickling_tls(in_handshake);
+            let port = slow_tls(if in_handshake { Slow::Handshake } else { Slow::Reply });
             let config = Config::parse(&format!("kafka://127.0.0.1:{port}?tls=true&tls_verify=none&connect_timeout=1")).unwrap();
             let tls = config.tls.as_ref().map(crate::tls::client_config).transpose().unwrap();
             let ask = |control: &Control<'_>| {
@@ -713,6 +756,33 @@ mod tests {
             let error = ask(&Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
             assert_eq!(error.code.as_deref(), Some(engine_driver_kit::api::sql::codes::QUERY_CANCELLED), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn a_blocked_tls_write_is_ended_by_a_cancel_and_by_the_deadline() {
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::ProduceRequest;
+        let port = slow_tls(Slow::Deaf);
+        let config = Config::parse(&format!("kafka://127.0.0.1:{port}?tls=true&tls_verify=none")).unwrap();
+        let tls = config.tls.as_ref().map(crate::tls::client_config).transpose().unwrap();
+        // Far more than the socket buffers hold.
+        let data = PartitionProduceData::default().with_records(Some(Bytes::from(vec![0; 64 << 20])));
+        let request = ProduceRequest::default().with_topic_data(vec![TopicProduceData::default().with_partition_data(vec![data])]);
+        let never = || false;
+        let send = |control: &Control<'_>| {
+            let mut conn = Conn::open(&config, tls.as_ref(), "127.0.0.1", port, &Control { cancelled: &never, timeout: Duration::from_secs(5) }).unwrap();
+            let started = Instant::now();
+            let error = conn.call(&request, 7, control).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            error
+        };
+        let later = Instant::now() + Duration::from_millis(500);
+        let cancel = move || Instant::now() >= later;
+        let error = send(&Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
+        assert_eq!(error.code.as_deref(), Some(CHANGE_UNCONFIRMED), "{}", error.message);
+        let error = send(&Control { cancelled: &never, timeout: Duration::from_millis(400) });
+        assert_eq!(error.code.as_deref(), Some("query.timeout"), "{}", error.message);
+        assert!(!error.retryable && is_outcome_unknown(&error), "{}", error.message);
     }
 
     #[test]
