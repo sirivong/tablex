@@ -15,6 +15,7 @@ async fn tools_list_is_exactly_what_the_layer_says() {
     let specs = harness.fixture.layer.tools();
     assert_eq!(listed.len(), specs.len());
     for name in [
+        "search_schema",
         "execute_batch",
         "mongo_find",
         "mongo_aggregate",
@@ -90,6 +91,7 @@ async fn the_server_identifies_itself_and_says_where_access_is_set() {
         "mongo_insert",
         "mongo_update",
         "mongo_delete",
+        "search_schema",
         "execute_batch",
         "add_connection",
         "duplicate_connection",
@@ -171,6 +173,23 @@ async fn access_off_refuses_open_session_with_the_typed_code() {
         .call("open_session", json!({"connection_id": unset.id}))
         .await;
     assert_eq!(code(&result), "agent.access_denied");
+}
+
+#[tokio::test]
+async fn search_schema_finds_a_column_and_reads_no_row() {
+    let harness = Harness::start(Fixture::new()).await;
+    let conn = harness.fixture.connection(Some("schema"));
+    let opened = harness.call("open_session", json!({"connection_id": conn.id})).await;
+    assert_eq!(code(&opened), "ok", "{}", text(&opened));
+    let found = harness.call("search_schema", json!({"connection_id": conn.id, "keyword": "LAB"})).await;
+    let body = structured(&found);
+    validate(&output_schema(&harness, "search_schema"), &body).expect("matches the schema");
+    assert_eq!(body["matches"][0]["table"], "items", "{body}");
+    assert_eq!(body["matches"][0]["column"], "label", "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+    assert!(!text(&found).contains("alpha"), "{}", text(&found));
+    let blank = harness.call("search_schema", json!({"connection_id": conn.id, "keyword": " "})).await;
+    assert_eq!(code(&blank), "agent.invalid_arguments");
 }
 
 #[tokio::test]

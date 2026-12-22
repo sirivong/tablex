@@ -909,3 +909,28 @@ fn a_macro_in_the_file_cannot_make_an_unlocked_instance_look_locked() {
     locked.ok("open_session", json!({"connection_id": ID}));
     assert_eq!(locked.count("users"), "3");
 }
+
+#[test]
+fn search_schema_reads_the_duckdb_catalog_with_its_comments() {
+    let mut extra = "COMMENT ON TABLE users IS 'People who bought at 100% price';\
+        COMMENT ON COLUMN orders.note IS 'gift message';\
+        CREATE TABLE sales.gift_cards(code VARCHAR);"
+        .to_owned();
+    // More tables than listing and describing would search: the answer comes from the catalog.
+    extra.extend((0..260).map(|at| format!("CREATE TABLE sales.w{at}(a INTEGER);")));
+    let rig = rig_seeded(AgentAccess::SchemaOnly, None, true, &extra, |layer| layer);
+    rig.ok("open_session", json!({"connection_id": ID}));
+    let found = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "gift"}));
+    assert_eq!(
+        found["matches"],
+        json!([
+            {"schema": "sales", "table": "gift_cards", "matched": ["name"]},
+            {"schema": "main", "table": "orders", "column": "note", "type": "VARCHAR", "comment": "gift message", "matched": ["comment"]},
+        ]),
+        "{found}"
+    );
+    assert_eq!((found["complete"].as_bool(), found["tables_searched"].as_u64()), (Some(true), Some(3 + 2 + 260)), "{found}");
+    let percent = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "100%", "schema": "main"}));
+    assert_eq!(percent["matches"][0]["table"], "users");
+    assert_eq!(percent["total_matches"], 1);
+}

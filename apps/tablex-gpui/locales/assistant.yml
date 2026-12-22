@@ -92,6 +92,10 @@ assistant:
     en: Read schema
     vi: Đọc schema
     zh-CN: 读取模式
+  tool_search_schema:
+    en: Search schema
+    vi: Tìm trong schema
+    zh-CN: 搜索模式
   tool_execute_query:
     en: Run query
     vi: Chạy truy vấn

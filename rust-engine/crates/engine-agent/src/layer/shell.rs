@@ -576,7 +576,7 @@ fn note_fields(document: &Document, prefix: &str, depth: usize, seen: &mut Vec<(
 
 /// A description of a collection from a sample of its documents: a field is a column, its type the
 /// BSON types seen, nullable when some document lacks it or holds null.
-fn describe_sample(collection: &str, database: &str, documents: &[Bson]) -> DescribeTableResult {
+pub(super) fn describe_sample(collection: &str, database: &str, documents: &[Bson]) -> DescribeTableResult {
     use crate::table::{ColumnDescription, TableDescription};
     let mut seen: Vec<(String, Vec<String>, usize)> = Vec::new();
     let mut sampled = 0usize;
@@ -622,41 +622,42 @@ fn describe_sample(collection: &str, database: &str, documents: &[Bson]) -> Desc
     }
 }
 
+/// A collection and the documents of its sample; `None` when it could not be read.
+type Sample = (String, Option<Vec<Bson>>);
+
 impl ToolLayer {
-    /// `get_schema_context` on a MongoDB connection: the fields of each collection (at most
-    /// [`MAX_SAMPLED_COLLECTIONS`] of the `names`, and `cap`) from a sample of its documents.
+    /// A sample of the documents of each of `names`. With `partial`, a statement timeout ends the
+    /// sampling with what was read, instead of failing the call.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn mongo_schema_context(
+    pub(super) fn sample_collections(
         &self,
+        tool: ToolName,
         info: &ConnectionInfo,
         slot: &OpenSession,
         database: &str,
-        label: &str,
-        names: Vec<String>,
-        cap: usize,
-        budget: usize,
+        names: &[String],
+        partial: bool,
         cancel: &CancelToken,
         trace: &mut Trace,
-    ) -> Result<GetSchemaContextResult, AgentError> {
+    ) -> Result<Vec<Sample>, AgentError> {
         Self::check_database(Some(database))?;
-        let cap = cap.min(MAX_SAMPLED_COLLECTIONS);
-        let (sampled_names, rest) = names.split_at(names.len().min(cap));
-        let mut undescribed: Vec<String> = rest.to_vec();
         let command = json!({"find": "", "limit": SAMPLE_DOCUMENTS});
         let call = MongoCall {
-            tool: ToolName::GetSchemaContext,
+            tool,
             connection_id: &info.id,
             database,
-            collection: sampled_names.first().map_or("", String::as_str),
+            collection: names.first().map_or("", String::as_str),
             command: &command,
             dangerous: None,
             schema: false,
         };
-        let mut described = Vec::new();
-        let found = self.run_mongo_slot(&call, false, info, slot, cancel, trace, |target| {
+        self.run_mongo_slot(&call, false, info, slot, cancel, trace, |target| {
             let mut found = Vec::new();
-            for name in sampled_names {
+            for name in names {
                 if target.cancel.is_cancelled() {
+                    if partial && target.cancel.timed_out() {
+                        break;
+                    }
                     return Err(AgentError::Cancelled);
                 }
                 let one = mongo::Target {
@@ -680,6 +681,7 @@ impl ToolLayer {
                         };
                         found.push((name.clone(), Some(documents)));
                     }
+                    Err(AgentError::Cancelled) if partial && target.cancel.timed_out() => break,
                     Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
                     // One collection that cannot be read (a view without rights, say) does not
                     // sink the digest.
@@ -687,7 +689,29 @@ impl ToolLayer {
                 }
             }
             Ok(found)
-        })?;
+        })
+    }
+
+    /// `get_schema_context` on a MongoDB connection: the fields of each collection (at most
+    /// [`MAX_SAMPLED_COLLECTIONS`] of the `names`, and `cap`) from a sample of its documents.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mongo_schema_context(
+        &self,
+        info: &ConnectionInfo,
+        slot: &OpenSession,
+        database: &str,
+        label: &str,
+        names: Vec<String>,
+        cap: usize,
+        budget: usize,
+        cancel: &CancelToken,
+        trace: &mut Trace,
+    ) -> Result<GetSchemaContextResult, AgentError> {
+        let cap = cap.min(MAX_SAMPLED_COLLECTIONS);
+        let (sampled_names, rest) = names.split_at(names.len().min(cap));
+        let mut undescribed: Vec<String> = rest.to_vec();
+        let mut described = Vec::new();
+        let found = self.sample_collections(ToolName::GetSchemaContext, info, slot, database, sampled_names, false, cancel, trace)?;
         for (name, documents) in found {
             match documents {
                 Some(documents) => {

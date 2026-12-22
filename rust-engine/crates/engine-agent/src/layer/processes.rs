@@ -41,6 +41,24 @@ impl ToolLayer {
         change: bool,
         cancel: &CancelToken,
     ) -> Result<QueryResult, AgentError> {
+        // The text of one cell may be all of `CLIENT LIST` or `INFO`: the cell limit is the result's.
+        let limits = Limits { max_cell_bytes: self.limits.max_result_bytes, ..self.limits.clone() };
+        self.run_own_statement_within(info, slot, text, database, self.limits.rows_for(Some(rows)), &limits, change, cancel)
+    }
+
+    /// [`run_own_statement_in`](Self::run_own_statement_in) with result limits of the caller's own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_own_statement_within(
+        &self,
+        info: &ConnectionInfo,
+        slot: &OpenSession,
+        text: &str,
+        database: Option<&str>,
+        row_limit: usize,
+        limits: &Limits,
+        change: bool,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, AgentError> {
         let Some(_busy) = BusyGuard::acquire(&slot.busy) else {
             return Err(AgentError::Limit(
                 "another statement is still running on this connection; wait for it or cancel it".into(),
@@ -49,15 +67,13 @@ impl ToolLayer {
         let _active = ActiveStatement::begin(slot, cancel)?;
         let timeout = info.statement_timeout(&self.limits);
         let watchdog = Watchdog::arm(cancel, timeout);
-        // The text of one cell may be all of `CLIENT LIST` or `INFO`: the cell limit is the result's.
-        let limits = Limits { max_cell_bytes: self.limits.max_result_bytes, ..self.limits.clone() };
         let outcome = slot.session.run(
             &RunRequest {
                 language: slot.info.language,
                 text,
                 database,
-                limits: &limits,
-                row_limit: self.limits.rows_for(Some(rows)),
+                limits,
+                row_limit,
                 confirmed: change,
                 read_only: !change,
             },

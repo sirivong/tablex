@@ -24,6 +24,7 @@ pub enum ToolName {
     ListTables,
     DescribeTable,
     GetSchemaContext,
+    SearchSchema,
     ExecuteQuery,
     ExecuteBatch,
     ExplainQuery,
@@ -63,7 +64,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::ListConnections,
         Self::OpenSession,
         Self::CloseSession,
@@ -71,6 +72,7 @@ impl ToolName {
         Self::ListTables,
         Self::DescribeTable,
         Self::GetSchemaContext,
+        Self::SearchSchema,
         Self::ExecuteQuery,
         Self::ExecuteBatch,
         Self::ExplainQuery,
@@ -118,6 +120,7 @@ impl ToolName {
                 | Self::ListTables
                 | Self::DescribeTable
                 | Self::GetSchemaContext
+                | Self::SearchSchema
                 | Self::ListRoutines
                 | Self::GetRoutineSource
                 | Self::ExecuteQuery
@@ -201,6 +204,7 @@ impl ToolName {
             Self::ListTables => "list_tables",
             Self::DescribeTable => "describe_table",
             Self::GetSchemaContext => "get_schema_context",
+            Self::SearchSchema => "search_schema",
             Self::ExecuteQuery => "execute_query",
             Self::ExecuteBatch => "execute_batch",
             Self::ExplainQuery => "explain_query",
@@ -274,6 +278,7 @@ impl ToolName {
             | Self::ListTables
             | Self::DescribeTable
             | Self::GetSchemaContext
+            | Self::SearchSchema
             | Self::ListRoutines
             | Self::GetRoutineSource
             | Self::GetDdl
@@ -341,6 +346,7 @@ impl ToolName {
             | Self::ListTables
             | Self::DescribeTable
             | Self::GetSchemaContext
+            | Self::SearchSchema
             | Self::ExplainQuery
             | Self::MongoFind
             | Self::MongoAggregate
@@ -825,6 +831,64 @@ pub struct GetSchemaContextRequest {
     /// Describe at most this many tables, from 1 to 20 (larger or smaller values are clamped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tables: Option<usize>,
+}
+
+/// `search_schema`: tables and columns by keyword.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchSchemaRequest {
+    pub connection_id: String,
+    /// Plain text, matched without regard to case; no character is a wildcard.
+    pub keyword: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Search these tables (collections) only, by exact name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<String>>,
+    /// Matches to return, from 1 to 100 (default 30; larger or smaller values are clamped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Where the keyword was found: in the name of the table (or column), or in its comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedIn {
+    Name,
+    Comment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaMatch {
+    /// The schema of the table, on engines with schemas (NATS: `streams`, `kv` or `objects`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub table: String,
+    /// Present when the match is a column (a MongoDB field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub matched: Vec<MatchedIn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSchemaResult {
+    /// Table names first, then column names, then matches in comments only.
+    pub matches: Vec<SchemaMatch>,
+    /// Matches found, `matches` included.
+    pub total_matches: usize,
+    /// Tables whose names, columns and comments were searched.
+    pub tables_searched: usize,
+    /// Everything asked for was searched and every match is in `matches`. When false, `notes` says
+    /// what is missing.
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

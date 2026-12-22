@@ -44,6 +44,7 @@ mod local;
 mod nats;
 mod dependencies;
 mod processes;
+mod search;
 mod shell;
 
 /// The first words of the statements that make MySQL and MariaDB commit the open transaction.
@@ -1235,6 +1236,10 @@ impl ToolLayer {
                 let request: GetSchemaContextRequest = self.parse(tool, arguments)?;
                 to_value(self.get_schema_context(request, cancel, trace)?)
             }
+            ToolName::SearchSchema => {
+                let request: SearchSchemaRequest = self.parse(tool, arguments)?;
+                to_value(self.search_schema(request, cancel, trace)?)
+            }
             ToolName::ExecuteQuery => {
                 let request: ExecuteQueryRequest = self.parse(tool, arguments)?;
                 to_value(self.execute_query(request, cancel, trace)?)
@@ -2073,32 +2078,33 @@ impl ToolLayer {
         database: Option<String>,
         schema: Option<String>,
     ) -> Result<(Option<String>, Option<String>), AgentError> {
-        let database = match database {
-            Some(database) => database,
-            None => {
-                let page = slot.session.list_nodes(
-                    NodeLevel::Databases,
-                    &NodeQuery {
-                        limit: 2,
-                        ..NodeQuery::default()
-                    },
-                )?;
-                match page.nodes.as_slice() {
-                    [only] if page.next_cursor.is_none() => only.name.clone(),
-                    _ => {
-                        return Err(AgentError::invalid(
-                            "`database` is required; call list_namespaces to see the databases",
-                        ))
-                    }
-                }
-            }
-        };
+        let database = self.resolve_database(slot, database)?;
         if schema.is_none() && slot.info.supports_schemas {
             return Err(AgentError::invalid(
                 "`schema` is required for this connection; call list_namespaces with the database to see its schemas",
             ));
         }
         Ok((Some(database), schema))
+    }
+
+    /// `database`, else the connection's only one.
+    fn resolve_database(&self, slot: &OpenSession, database: Option<String>) -> Result<String, AgentError> {
+        if let Some(database) = database {
+            return Ok(database);
+        }
+        let page = slot.session.list_nodes(
+            NodeLevel::Databases,
+            &NodeQuery {
+                limit: 2,
+                ..NodeQuery::default()
+            },
+        )?;
+        match page.nodes.as_slice() {
+            [only] if page.next_cursor.is_none() => Ok(only.name.clone()),
+            _ => Err(AgentError::invalid(
+                "`database` is required; call list_namespaces to see the databases",
+            )),
+        }
     }
 
     fn require_sql(slot: &OpenSession, tool: ToolName) -> Result<(), AgentError> {

@@ -646,6 +646,55 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             ),
             example: json!({"connection_id": "c1", "budget": 2000}),
         },
+        ToolName::SearchSchema => ToolSpec {
+            name: tool.as_str(),
+            description: "Find tables and columns by keyword when you do not know the schema: a \
+                case-insensitive substring of table names, table comments, column names and column \
+                comments (no character is a wildcard). `database` may be omitted when the connection \
+                has a single database; without `schema` every schema of the database is searched. When \
+                `complete` is false, `notes` says what was not searched or not shown. MongoDB: \
+                collection names, and with access `read` the field names of a sample of documents. \
+                Kafka and NATS: the names of topics, streams and buckets. Redis has no schema: use \
+                SCAN with MATCH through execute_redis_command.",
+            input_schema: object(
+                vec![
+                    connection.clone(),
+                    ("keyword", string("Text to look for, at most 128 characters.")),
+                    database("Database name."),
+                    ("schema", string("Search this schema only.")),
+                    ("tables", array(string("Table name."), "Search these tables only, by exact name (at most 50).")),
+                    ("limit", integer("Matches to return (default 30, at most 100).")),
+                ],
+                &["connection_id", "keyword"],
+            ),
+            output_schema: object(
+                vec![
+                    (
+                        "matches",
+                        array(
+                            object(
+                                vec![
+                                    ("schema", string("Schema of the table (NATS: streams, kv or objects).")),
+                                    ("table", string("Table, view or collection.")),
+                                    ("column", string("Present when the match is a column.")),
+                                    ("type", string("Data type of the column.")),
+                                    ("comment", string("Comment of the column, or of the table.")),
+                                    ("matched", array(string_enum(&["name", "comment"], "Where."), "Where the keyword was found.")),
+                                ],
+                                &["table", "matched"],
+                            ),
+                            "Table names first, then column names, then comments.",
+                        ),
+                    ),
+                    ("total_matches", integer("Matches found, those shown included.")),
+                    ("tables_searched", integer("Tables whose names, columns and comments were searched.")),
+                    ("complete", boolean("Everything was searched and every match is shown.")),
+                    ("notes", names("What was not searched or not shown.")),
+                ],
+                &["matches", "total_matches", "tables_searched", "complete"],
+            ),
+            example: json!({"connection_id": "c1", "keyword": "email", "limit": 30}),
+        },
         ToolName::ExecuteQuery => {
             let mut properties = vec![
                 connection.clone(),
@@ -2116,6 +2165,7 @@ mod tests {
                 "list_tables",
                 "describe_table",
                 "get_schema_context",
+                "search_schema",
                 "execute_query",
                 "execute_batch",
                 "explain_query",
@@ -2156,20 +2206,20 @@ mod tests {
         );
         // Off by default: neither the tools nor `transaction_id` exist for the model.
         let plain = tool_specs_for(false, false, false, false, false);
-        assert_eq!(plain.len(), 22);
-        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 25);
+        assert_eq!(plain.len(), 23);
+        assert_eq!(tool_specs_for(true, false, false, false, false).len(), 26);
         let with_app: Vec<_> = tool_specs_for(false, true, false, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_app.len(), 24);
-        assert_eq!(&with_app[22..], ["open_table", "execute_and_show"]);
+        assert_eq!(with_app.len(), 25);
+        assert_eq!(&with_app[23..], ["open_table", "execute_and_show"]);
         let with_admin: Vec<_> = tool_specs_for(false, false, true, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_admin.len(), 27);
+        assert_eq!(with_admin.len(), 28);
         assert_eq!(
-            &with_admin[22..],
+            &with_admin[23..],
             ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
         );
         let with_server: Vec<_> = tool_specs_for(false, false, false, false, true).iter().map(|spec| spec.name).collect();
-        assert_eq!(&with_server[22..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
-        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 43);
+        assert_eq!(&with_server[23..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
+        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 44);
         let execute = plain.iter().find(|spec| spec.name == "execute_query").unwrap();
         assert!(execute.input_schema["properties"].get("transaction_id").is_none());
         assert!(!execute.description.contains("transaction"));
@@ -2209,6 +2259,7 @@ mod tests {
                 ToolName::ListTables => parses::<ListTablesRequest>(example),
                 ToolName::DescribeTable => parses::<DescribeTableRequest>(example),
                 ToolName::GetSchemaContext => parses::<GetSchemaContextRequest>(example),
+                ToolName::SearchSchema => parses::<SearchSchemaRequest>(example),
                 ToolName::ExecuteQuery => parses::<ExecuteQueryRequest>(example),
                 ToolName::ExecuteBatch => parses::<ExecuteBatchRequest>(example),
                 ToolName::ExplainQuery => parses::<ExplainQueryRequest>(example),
@@ -2370,6 +2421,18 @@ mod tests {
                     budget: Some(10),
                     tables: Some(vec!["t".into()]),
                     max_tables: Some(5),
+                })
+                .unwrap(),
+            ),
+            (
+                ToolName::SearchSchema,
+                serde_json::to_value(SearchSchemaRequest {
+                    connection_id: "c".into(),
+                    keyword: "k".into(),
+                    database: Some("d".into()),
+                    schema: Some("s".into()),
+                    tables: Some(vec!["t".into()]),
+                    limit: Some(5),
                 })
                 .unwrap(),
             ),

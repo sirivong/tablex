@@ -1298,3 +1298,34 @@ fn a_batch_in_a_transaction_commits_all_or_leaves_nothing() {
     }
     assert_eq!(rig.count("users"), "6");
 }
+
+#[test]
+fn search_schema_reads_the_sqlite_catalog() {
+    let rig = rig_with(
+        Some(AgentAccess::ReadWrite),
+        Some(ScriptedApprover::new(ApprovalDecision::Approve, true)),
+        Limits::default(),
+        Vec::new(),
+    );
+    rig.ok("open_session", json!({"connection_id": ID}));
+    // More tables than listing and describing would search: the answer comes from the catalog.
+    for batch in 0..6 {
+        let script: String = (0..50).map(|at| format!("CREATE TABLE w{batch}_{at:02}(sku_code TEXT);")).collect();
+        rig.ok("execute_batch", json!({"connection_id": ID, "script": script}));
+    }
+    let found = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "SKU_", "limit": 2}));
+    assert_eq!(found["total_matches"], 300);
+    assert_eq!(found["tables_searched"], 300 + 4);
+    assert_eq!(found["matches"][0], json!({"table": "w0_00", "column": "sku_code", "type": "TEXT", "matched": ["name"]}));
+    assert_eq!(found["complete"], false);
+    let one = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "total", "tables": ["big_orders", "orders"]}));
+    assert_eq!(one["total_matches"], 2);
+    assert_eq!(one["complete"], true);
+    // A view over a dropped table fails the one catalog statement: the tables are then described one by one, and it is named.
+    rig.ok("execute_batch", json!({"connection_id": ID, "script": "CREATE TABLE base(a); CREATE VIEW broken AS SELECT a FROM base"}));
+    let dropped = rig.call("execute_query", json!({"connection_id": ID, "statement": "DROP TABLE base", "dangerous": true}));
+    assert!(matches!(dropped, ToolOutcome::Success(_)), "{dropped:?}");
+    let partial = rig.ok("search_schema", json!({"connection_id": ID, "keyword": "total", "tables": ["orders", "broken"]}));
+    assert_eq!(partial["matches"][0]["column"], "total");
+    assert!(partial["notes"].to_string().contains("could not be read: broken"), "{partial}");
+}

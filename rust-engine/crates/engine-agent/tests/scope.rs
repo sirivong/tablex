@@ -284,6 +284,8 @@ fn a_connection_limited_to_some_databases_keeps_every_tool_inside_them() {
         ("list_tables", json!({"connection_id": SQL, "database": "secrets"})),
         ("list_tables", json!({"connection_id": SQL})),
         ("get_schema_context", json!({"connection_id": SQL, "database": "secrets"})),
+        ("search_schema", json!({"connection_id": SQL, "database": "secrets", "keyword": "mail"})),
+        ("search_schema", json!({"connection_id": SQL, "keyword": "mail"})),
         ("list_routines", json!({"connection_id": SQL, "database": "secrets", "kind": "function"})),
         ("list_namespaces", json!({"connection_id": SQL, "database": "secrets"})),
         ("mongo_find", json!({"connection_id": MONGO, "database": "secrets", "collection": "c"})),

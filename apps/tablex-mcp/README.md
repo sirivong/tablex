@@ -221,6 +221,18 @@ and never on a production connection. On Firebird `EXECUTE BLOCK`, `EXECUTE PROC
 change or hide what runs, so the tools refuse them like other session statements; a read is a
 `SELECT` (a selectable procedure included), run in a read-only transaction.
 
+## Finding tables: `search_schema`
+
+`search_schema` finds tables and columns by keyword, for an agent that does not know the schema: a case-insensitive substring of table names,
+table comments, column names and column comments (`%`, `_` and quotes are plain characters). It needs `schema_only`, keeps to the databases
+agents may use, and searches every schema of the database unless `schema` names one; `tables` narrows it and `limit` is 30 (at most 100).
+When not everything was searched or shown, `complete` is false and `notes` says why.
+
+PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server and Oracle are answered by one read of the catalog; the others
+(and any of these whose catalog read fails) by listing and describing the tables, at most 250 of them. MongoDB matches collection names, and
+with `read` the field names of a sample of documents; Kafka and NATS match the names of topics, streams and buckets. Redis keys have no
+schema: use `SCAN` with `MATCH` through `execute_redis_command`.
+
 ## Sessions of the server: `list_processes` and `kill_process`
 
 | | PostgreSQL | MySQL, MariaDB | ClickHouse | SQL Server | Oracle | Db2 | Firebird | Trino | Cassandra, ScyllaDB, Elasticsearch, OpenSearch, SQLite, DuckDB, MongoDB, Redis |

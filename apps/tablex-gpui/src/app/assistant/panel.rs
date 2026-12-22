@@ -226,6 +226,7 @@ pub(in crate::app) fn tool_label(name: &str) -> std::borrow::Cow<'_, str> {
         "list_tables" => t!("assistant.tool_list_tables"),
         "describe_table" => t!("assistant.tool_describe_table"),
         "get_schema_context" => t!("assistant.tool_get_schema_context"),
+        "search_schema" => t!("assistant.tool_search_schema"),
         "execute_query" => t!("assistant.tool_execute_query"),
         "execute_batch" => t!("assistant.tool_execute_batch"),
         "explain_query" => t!("assistant.tool_explain_query"),

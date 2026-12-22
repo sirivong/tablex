@@ -199,6 +199,8 @@ pub struct FakeSession {
     pub properties: Mutex<HashMap<String, TableProperties>>,
     /// The comment `list_nodes` gives a table, by name.
     pub table_comments: Mutex<std::collections::HashMap<String, String>>,
+    /// Tables `list_nodes` names that `describe_table` refuses.
+    pub unreadable: Mutex<Vec<String>>,
     /// Functions, procedures, triggers and events, each with its source text.
     pub routines: Mutex<Vec<(SchemaObjectRef, String)>>,
     /// Every reference `routine_source` was asked for, in order.
@@ -249,6 +251,7 @@ impl FakeSession {
             tables: Mutex::new(Vec::new()),
             properties: Mutex::new(HashMap::new()),
             table_comments: Mutex::new(std::collections::HashMap::new()),
+            unreadable: Mutex::new(Vec::new()),
             routines: Mutex::new(Vec::new()),
             routine_lookups: Mutex::new(Vec::new()),
             databases: vec!["main".into()],
@@ -379,6 +382,9 @@ impl Session for FakeSession {
     }
 
     fn describe_table(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
+        if lock(&self.unreadable).contains(&table.name) {
+            return Err(AgentError::driver("describe.denied", "permission denied", false));
+        }
         lock(&self.tables)
             .iter()
             .find(|t| t.name == table.name && t.schema == table.schema)
