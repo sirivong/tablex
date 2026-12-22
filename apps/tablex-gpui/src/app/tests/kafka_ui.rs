@@ -143,3 +143,90 @@ fn a_double_click_on_a_message_cell_opens_no_editor_and_says_why(cx: &mut TestAp
     );
     assert!(app.read_with(visual, |this, _| this.view(tab).grid_ui.inline_edit.is_none()));
 }
+
+/// The PostgreSQL fixture made a Kafka one before anything of its tree is listed: a schema has one group, which has no row.
+fn make_kafka_tree(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) {
+    app.update(visual, |this, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = ConnectionKind::Kafka;
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    collapse_tree(app, visual);
+}
+
+/// Forgets what the tree had listed of the connection, so the next walk down to a table lists it again.
+fn collapse_tree(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) {
+    app.update(visual, |this, cx| {
+        let connection = NavigatorNodeId::Connection { connection: crate::ui_fixture::POSTGRES_ID.into() };
+        this.navigator.reset_node(&connection);
+        this.navigator.select_visible(&connection, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+        this.notify_chrome(cx);
+    });
+    settle(visual);
+}
+
+/// The tree has walked down to the `orders` topic and selected it, under its schema with no group row between.
+fn assert_orders_revealed(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, how: &str) {
+    settle(visual);
+    let orders = NavigatorNodeId::Object { connection: crate::ui_fixture::POSTGRES_ID.into(), database: "warehouse".into(), schema: "public".into(), object: "orders".into() };
+    app.read_with(visual, |this, _| {
+        assert_eq!(this.sidebar.locate_error, None, "{how}");
+        assert_eq!(this.navigator.selected(), Some(&orders), "{how}");
+        assert!(!this.navigator.visible_rows().iter().any(|row| matches!(row.id, NavigatorNodeId::ObjectGroup { .. })), "{how}: a group row");
+    });
+}
+
+#[gpui::test]
+fn go_to_table_an_agents_open_and_locate_in_sidebar_find_a_kafka_topic(cx: &mut TestAppContext) {
+    let (app, visual) = nav_click_app(cx);
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.activate_window();
+    });
+    app.update(visual, |this, _| this.seed_connection_tree_scenario());
+    connect_postgres_fixture(&app, visual);
+    settle(visual);
+    make_kafka_tree(&app, visual);
+    // An agent's "open object".
+    let reply = channel_request(
+        &app,
+        visual,
+        Request::OpenObject { connection_id: crate::ui_fixture::POSTGRES_ID.into(), database: Some("warehouse".into()), schema: Some("public".into()), object: "orders".into(), nonce: String::new(), mac: String::new() },
+    );
+    assert!(reply.ok, "{reply:?}");
+    assert_orders_revealed(&app, visual, "an agent's open");
+    let tab = active_tab(&app, visual);
+    // "Locate in Sidebar" of the tab's menu.
+    collapse_tree(&app, visual);
+    tb_pick_tab_menu(&app, visual, tab, "Locate in Sidebar");
+    assert_orders_revealed(&app, visual, "Locate in Sidebar of the tab");
+    // Go to Table: the dialog by its shortcut, the name typed, Enter.
+    collapse_tree(&app, visual);
+    app.update(visual, |this, cx| this.close_tab(tab, cx));
+    settle(visual);
+    goto_open(visual);
+    visual.simulate_input("orders");
+    // The dialog searches what is not loaded after its debounce.
+    settle_search(visual);
+    settle(visual);
+    visual.simulate_keystrokes("enter");
+    assert_orders_revealed(&app, visual, "Go to Table");
+    assert_eq!(app.read_with(visual, |this, _| this.workspace.active_tab().map(|tab| tab.collection.clone())).as_deref(), Some("orders"));
+}
+
+#[gpui::test]
+fn locate_in_sidebar_from_the_editor_finds_a_kafka_topic(cx: &mut TestAppContext) {
+    let (app, visual, editor) = new_query_in_fixture_schema(cx);
+    make_kafka_tree(&app, visual);
+    type_in_editor(visual, "CONSUME orders");
+    visual.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(10..10, cx);
+            state.focus(window, cx);
+        })
+    });
+    visual.update(|window, cx| window.dispatch_action(Box::new(LocateInSidebar), cx));
+    assert_orders_revealed(&app, visual, "Locate in Sidebar of the editor");
+}

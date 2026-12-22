@@ -543,6 +543,11 @@ impl AppRoot {
                 return;
             }
             let parent = &pending.path[index - 1];
+            // The only group of a schema (a Kafka cluster's) has no row: what is in it stands under the schema.
+            if self.navigator.flat_group_of(parent).as_ref() == Some(&pending.path[index]) {
+                pending.path.remove(index);
+                continue;
+            }
             let Some(row) = self
                 .navigator
                 .visible_index(parent)
