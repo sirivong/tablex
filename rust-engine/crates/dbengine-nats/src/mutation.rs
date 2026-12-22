@@ -280,7 +280,8 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
     let subject = publish_subject(text_of(payload, "subject").ok_or_else(|| bad("`subject` is missing"))?).map_err(|error| bad(error.message))?;
     let data = bytes_of(payload).map_err(bad)?;
     let headers = header_map(payload.get("headers")).map_err(bad)?;
-    let reply = text_of(payload, "reply");
+    // A reply subject is a place the answer goes to: `$JS.ACK.…` would acknowledge somebody's message.
+    let reply = text_of(payload, "reply").map(|reply| publish_subject(reply).map_err(|error| bad(error.message))).transpose()?;
     if payload.get("jetstream").and_then(Value::as_bool) == Some(true) {
         if reply.is_some() {
             return Err(bad("a JetStream publish takes no reply subject"));

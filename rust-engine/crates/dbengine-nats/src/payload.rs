@@ -9,6 +9,18 @@ pub(crate) const JSON: &str = "json";
 pub(crate) const TEXT: &str = "text";
 pub(crate) const BASE64: &str = "base64";
 
+/// `bytes` cut to at most `max` bytes, not inside a UTF-8 character (a text keeps being a text).
+pub(crate) fn cut(bytes: &[u8], max: usize) -> &[u8] {
+    if bytes.len() <= max {
+        return bytes;
+    }
+    let head = &bytes[..max];
+    match std::str::from_utf8(head) {
+        Err(error) if error.error_len().is_none() => &head[..error.valid_up_to()],
+        _ => head,
+    }
+}
+
 /// The payload as a cell and its format.
 pub(crate) fn describe(bytes: &[u8]) -> (String, &'static str) {
     match std::str::from_utf8(bytes) {
@@ -102,6 +114,15 @@ mod tests {
         assert_eq!(describe(b"hello").0, "hello");
         assert_eq!(describe(&[0xff, 0xfe, 0x00]), ("//4A".to_owned(), BASE64));
         assert_eq!(describe(b"").1, TEXT);
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        assert_eq!(cut(b"abc", 10), b"abc");
+        assert_eq!(cut(b"abcdef", 4), b"abcd");
+        let text = "aé".as_bytes(); // 61 c3 a9
+        assert_eq!(cut(text, 2), b"a", "half of é is dropped");
+        assert_eq!(cut(&[0xff, 0xfe, 0xfd], 2), [0xff, 0xfe], "binary is cut where it is");
     }
 
     #[test]

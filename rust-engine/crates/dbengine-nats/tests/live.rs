@@ -688,3 +688,186 @@ fn an_account_without_jetstream_still_lists_the_server() {
     // A kind the driver does not advertise never reaches it: the host refuses.
     assert!(matches!(live.mutate("bogus", None, json!({})), Err(LoaderError::UnsupportedFeature { .. })));
 }
+
+/// A memory stream of `count` messages of 64 bytes on `<name>.a`, `.b`, `.c` in turn, published without waiting for acknowledgements.
+fn big_stream(live: &mut Live, count: u64) -> Stream {
+    let stream = Stream::new(live);
+    let name = stream.name.clone();
+    rt().block_on(async {
+        let client = async_nats::connect(format!("{}:63000", host())).await.unwrap();
+        let body = bytes::Bytes::from(vec![b'x'; 64]);
+        for n in 0..count {
+            let kind = ["a", "b", "c"][(n % 3) as usize];
+            client.publish(format!("{name}.{kind}"), body.clone()).await.unwrap();
+        }
+        client.flush().await.unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, info) = live.rows("nats.stream_info", Some(&stream.name), json!({}), 0);
+        let names = column(&info, "name");
+        let messages = column(&info, "value")[names.iter().position(|n| n == "messages").unwrap()].parse::<u64>().unwrap();
+        if messages == count {
+            return stream;
+        }
+        assert!(Instant::now() < deadline, "the stream holds {messages} of {count}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_deep_page_of_a_big_stream_costs_the_page_and_not_the_stream() {
+    let mut live = Live::open(&plain_uri());
+    let stream = big_stream(&mut live, 30_000);
+    for (payload, wanted) in [
+        (json!({"start": "last"}), (29_981..=30_000).collect::<Vec<u64>>()),
+        (json!({"start": "last", "before_seq": 15_001}), (14_981..=15_000).collect()),
+        (json!({"start": "last", "before_seq": 101}), (81..=100).collect()),
+        (json!({"start": "last", "before_seq": 21}), (1..=20).collect()),
+    ] {
+        let started = Instant::now();
+        let (page, batch) = live.rows("nats.messages", Some(&stream.name), payload.clone(), 20);
+        assert_eq!(seqs(&batch), wanted, "{payload}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{payload}: {:?}", started.elapsed());
+        assert_eq!(page.flags.truncated, wanted[0] > 1, "{payload}");
+    }
+    // A filter that matches every third message widens the window until the page is full.
+    let started = Instant::now();
+    let (_, sparse) = live.rows("nats.messages", Some(&stream.name), json!({"start": "last", "before_seq": 20_001, "subject": format!("{}.c", stream.name)}), 10);
+    let wanted: Vec<u64> = (0..10u64).map(|n| 19_998 - 3 * (9 - n)).collect();
+    assert_eq!(seqs(&sparse), wanted);
+    assert_eq!(sparse.num_rows(), 10);
+    assert!(column(&sparse, "subject").iter().all(|subject| subject.ends_with(".c")));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    // Forward from the middle: the page, not the rest of the stream.
+    let started = Instant::now();
+    let (_, forward) = live.rows("nats.messages", Some(&stream.name), json!({"start": "seq", "seq": 12_345}), 50);
+    assert_eq!(seqs(&forward), (12_345..12_395).collect::<Vec<u64>>());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    // Nothing of the reads is left on the server.
+    let (_, consumers) = live.rows("nats.consumers", Some(&stream.name), json!({}), 0);
+    assert_eq!(consumers.num_rows(), 0);
+    let (_, info) = live.rows("nats.stream_info", Some(&stream.name), json!({}), 0);
+    let names = column(&info, "name");
+    assert_eq!(column(&info, "value")[names.iter().position(|n| n == "consumer_count").unwrap()], "0");
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_cancel_in_the_middle_of_a_browse_ends_it_and_leaves_no_consumer() {
+    let mut live = Live::open(&plain_uri());
+    let stream = big_stream(&mut live, 30_000);
+    let operation = live.session.begin_operation().unwrap();
+    let id = operation.id();
+    let request = json!({"kind": "nats.messages", "operation_id": id.0, "database": null, "object": stream.name, "offset": 0, "limit": 10_000, "payload": {"start": "first"}});
+    let runner = live.session.query_runner().unwrap();
+    let thread = std::thread::spawn(move || runner.open_query(&request.to_string()));
+    std::thread::sleep(Duration::from_millis(3));
+    let started = Instant::now();
+    live.handle.cancel_operation(live.session.connection_id(), &CancelRequest { operation_id: id }).expect("cancel");
+    // Either it was cancelled, or it had finished by then: never a hang.
+    match thread.join().unwrap() {
+        Ok(_) => {}
+        Err(error) => assert_eq!(rejected::<()>(Err(error)).0, "query.cancelled"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    drop(operation);
+    // The consumer of a browse that was dropped is deleted from the drop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, consumers) = live.rows("nats.consumers", Some(&stream.name), json!({}), 0);
+        if consumers.num_rows() == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "a consumer is left behind");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The connection is usable afterwards.
+    let (_, info) = live.rows("nats.info", None, json!({}), 0);
+    assert!(info.num_rows() > 5);
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_key_listing_pages_on_live_keys_and_deleted_ones_do_not_count() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 1, "storage": "memory"}}));
+    for n in 0..30 {
+        live.do_("kv_put", Some(&bucket), json!({"key": format!("k{n:02}"), "data": format!("v{n}")}));
+    }
+    for n in 0..20 {
+        live.do_("kv_delete", Some(&bucket), json!({"key": format!("k{n:02}")}));
+    }
+    let (page, first) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 4);
+    assert_eq!(column(&first, "key"), ["k20", "k21", "k22", "k23"], "twenty deleted keys do not eat the page");
+    assert!(page.flags.truncated, "there is a next page");
+    let mut seen = column(&first, "key");
+    let mut after = *seqs_of(&first, "revision").last().unwrap();
+    loop {
+        let (page, next) = live.rows("nats.kv_keys", Some(&bucket), json!({"after_seq": after}), 4);
+        seen.extend(column(&next, "key"));
+        if !page.flags.truncated {
+            break;
+        }
+        after = *seqs_of(&next, "revision").last().unwrap();
+    }
+    assert_eq!(seen, (20..30).map(|n| format!("k{n:02}")).collect::<Vec<_>>());
+    let (_, with_deleted) = live.rows("nats.kv_keys", Some(&bucket), json!({"include_deleted": true}), 100);
+    assert_eq!(with_deleted.num_rows(), 30);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+fn seqs_of(batch: &RecordBatch, name: &str) -> Vec<u64> {
+    column(batch, name).iter().map(|value| value.parse().unwrap()).collect()
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_value_larger_than_the_grid_holds_is_cut_and_read_whole_on_request() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"storage": "memory"}}));
+    let big = "y".repeat(200_000);
+    live.do_("kv_put", Some(&bucket), json!({"key": "big", "data": big}));
+    let (_, cut) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 0);
+    assert_eq!(text(&cut, "truncated", 0).as_deref(), Some("true"));
+    assert_eq!(text(&cut, "size", 0).as_deref(), Some("200000"));
+    assert_eq!(text(&cut, "value", 0).unwrap().len(), 64 << 10);
+    let (_, whole) = live.rows("nats.kv_keys", Some(&bucket), json!({"filter": "big", "full": true}), 0);
+    assert_eq!(text(&whole, "truncated", 0).as_deref(), Some("false"));
+    assert_eq!(text(&whole, "value", 0).unwrap().len(), 200_000);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn the_servers_own_subjects_are_not_for_a_publish_or_a_request() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    for subject in [format!("$JS.API.STREAM.DELETE.{}", stream.name), "$KV.cfg.k".to_owned(), "$SYS.REQ.SERVER.PING".to_owned(), "$JS.ACK.x".to_owned()] {
+        let (code, message) = rejected(live.mutate("publish", None, json!({"subject": subject, "data": ""})).map(|_| ()));
+        assert_eq!(code, "mutation.bad_request", "{subject}");
+        assert!(message.contains("own subjects"), "{message}");
+        let (code, _) = rejected(live.query("nats.request", None, json!({"subject": subject, "data": ""}), 0));
+        assert_eq!(code, "query.bad_request", "{subject}");
+    }
+    let (code, _) = rejected(live.mutate("publish", None, json!({"subject": "a.b", "reply": "$JS.ACK.x", "data": ""})).map(|_| ()));
+    assert_eq!(code, "mutation.bad_request");
+    // The stream is still there.
+    let (_, info) = live.rows("nats.stream_info", Some(&stream.name), json!({}), 0);
+    assert!(info.num_rows() > 5);
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_tunnelled_address_names_the_server_the_certificate_is_checked_against() {
+    let host = host();
+    let ca = dir().join("ca.pem");
+    // The address is an IP the certificate also names; the name it is checked against is the one given.
+    Live::open(&format!("nats://{host}:63020?tls=true&ca_cert={}&tls_server_name=localhost", ca.display()));
+    assert!(Live::connect(&format!("nats://{host}:63020?tls=true&ca_cert={}&tls_server_name=wrong.example.com", ca.display())).is_err(), "a name the certificate does not carry is refused");
+    // A certificate that is not checked is TLS without saying so.
+    Live::open(&format!("nats://{host}:63020?tls_verify=false"));
+}

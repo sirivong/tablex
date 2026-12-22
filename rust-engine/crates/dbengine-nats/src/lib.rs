@@ -262,6 +262,12 @@ async fn open(config: &Config) -> Result<Client, BackendError> {
     if config.require_tls {
         options = options.require_tls(true);
     }
+    if let Some(name) = &config.tls_server_name {
+        options = options.tls_server_name(name);
+    }
+    if config.ignore_discovered() {
+        options = options.ignore_discovered_servers();
+    }
     if config.tls_first {
         options = options.tls_first();
     }
@@ -332,7 +338,8 @@ impl DriverBackend for NatsBackend {
 
     fn disconnect(connection: &NatsConn) {
         connection.closed.store(true, Ordering::Release);
-        // Ends the subscriptions of the session now; the client closes with its last handle.
+        // Ends the subscriptions of the session now; the client closes with its last handle. A poll that holds the lock is ending the
+        // same way: the subscriptions go with the connection when the last handle of it does.
         if let Ok(mut subscriptions) = connection.subscriptions.try_lock() {
             subscriptions.take();
         }

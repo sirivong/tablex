@@ -7,8 +7,10 @@
 //!
 //! * `nats.kv_keys` (`object` is the bucket): `payload.filter` is a key pattern (`app.*`,
 //!   `app.>`), `payload.include_deleted` keeps the keys whose last operation is a delete or a
-//!   purge. Columns `key`, `value`, `format`, `revision`, `created`, `operation` (`PUT`, `DEL`,
-//!   `PURGE`) and `size`.
+//!   purge (without it they do not count toward the page), `payload.after_seq` starts after a
+//!   revision (the page after the last one shown; the page's `truncated` says there is one),
+//!   `payload.full` keeps `value` whole. Columns `key`, `value` (cut at 64 KiB: then `truncated`),
+//!   `revision`, `created`, `operation` (`PUT`, `DEL`, `PURGE`), `size`, `truncated` and `format`.
 //! * `nats.kv_history`: `payload.key`; every revision the bucket still holds, oldest first,
 //!   with the same columns.
 
@@ -41,11 +43,12 @@ fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
     let mut table = Table::new(&[
         ("key", Kind::Text),
         ("value", Kind::Text),
-        ("format", Kind::Text),
         ("revision", Kind::Int),
         ("created", Kind::Time),
         ("operation", Kind::Text),
         ("size", Kind::Int),
+        ("truncated", Kind::Bool),
+        ("format", Kind::Text),
     ]);
     for entry in entries {
         let key = entry.subject.strip_prefix(&prefix).unwrap_or(&entry.subject).to_owned();
@@ -54,11 +57,12 @@ fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
         table.push(vec![
             key.into(),
             if operation == "PUT" { value.into() } else { Cell::Null },
-            format.into(),
             entry.seq.into(),
             Cell::Time(entry.time_us),
             operation.into(),
-            entry.data.len().into(),
+            entry.size.into(),
+            entry.truncated().into(),
+            format.into(),
         ]);
     }
     table
@@ -69,10 +73,16 @@ pub(crate) async fn keys(connection: &NatsConn, request: &QueryRequest) -> Resul
     let payload = payload_of(request);
     let filter = format!("$KV.{bucket}.{}", text_of(payload, "filter").unwrap_or(">"));
     let include_deleted = payload.get("include_deleted").and_then(serde_json::Value::as_bool) == Some(true);
+    let full = payload.get("full").and_then(serde_json::Value::as_bool) == Some(true);
+    let after = payload.get("after_seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let stream = stream_of(bucket);
-    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, take: page_rows(request.limit) as usize }).await?;
-    let entries: Vec<Msg> = page.messages.into_iter().filter(|entry| include_deleted || crate::kv::operation_of(entry) == "PUT").collect();
-    output(entry_table(bucket, &entries), None, page.more, PageSource::Kv(bucket.to_owned()))
+    // The page is `take` keys that count: a deleted one is left out before the count, and the next page starts after the last revision.
+    let page = read(
+        connection,
+        &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, after, live_only: !include_deleted, full, take: page_rows(request.limit) as usize },
+    )
+    .await?;
+    output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
 pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
@@ -80,7 +90,7 @@ pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Re
     let key = text_of(payload_of(request), "key").ok_or_else(|| bad_request("`key` names the key"))?;
     let stream = stream_of(bucket);
     let filter = format!("$KV.{bucket}.{key}");
-    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, take: page_rows(request.limit) as usize }).await?;
+    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, after: 0, live_only: false, full: false, take: page_rows(request.limit) as usize }).await?;
     output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
@@ -95,7 +105,7 @@ mod tests {
             headers.insert("KV-Operation", operation);
             headers
         });
-        Msg { seq, subject: subject.into(), time_us: 10, headers, data: data.to_vec() }
+        Msg { seq, subject: subject.into(), time_us: 10, headers, data: data.to_vec(), size: data.len() }
     }
 
     #[test]
@@ -105,8 +115,8 @@ mod tests {
             .unwrap();
         assert_eq!(batch.column(0).as_string::<i32>().value(0), "app.name");
         assert_eq!(batch.column(1).as_string::<i32>().value(0), "x");
-        assert_eq!(batch.column(5).as_string::<i32>().value(1), "DEL");
-        assert_eq!(batch.column(5).as_string::<i32>().value(2), "PURGE");
+        assert_eq!(batch.column(4).as_string::<i32>().value(1), "DEL");
+        assert_eq!(batch.column(4).as_string::<i32>().value(2), "PURGE");
         assert!(batch.column(1).is_null(1), "a deleted key has no value");
     }
 }

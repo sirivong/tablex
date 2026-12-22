@@ -20,7 +20,12 @@ pub(crate) fn request_timeout(payload: &serde_json::Value) -> Duration {
     Duration::from_millis(millis.clamp(100, 60_000))
 }
 
-/// A subject a message can be sent to: tokens separated by dots, no wildcards, no whitespace.
+/// The subjects of the server's own APIs: JetStream (`$JS.API.STREAM.DELETE.orders` deletes a stream), the Key-Value and Object stores and
+/// the system account. A message to one is a change the typed ones make with their own rules (and their approval), so a publish or a
+/// request that names one is refused whatever it carries.
+const RESERVED: [&str; 4] = ["$JS.", "$KV.", "$O.", "$SYS."];
+
+/// A subject a message can be sent to: tokens separated by dots, no wildcards, no whitespace, not one of the server's own APIs.
 pub(crate) fn publish_subject(subject: &str) -> Result<&str, BackendError> {
     let subject = subject.trim();
     if subject.is_empty() {
@@ -31,6 +36,11 @@ pub(crate) fn publish_subject(subject: &str) -> Result<&str, BackendError> {
     }
     if subject.split('.').any(|token| token == "*" || token == ">") {
         return Err(bad_request("a message is sent to one subject: wildcards (`*`, `>`) are for subscribing"));
+    }
+    if let Some(prefix) = RESERVED.iter().find(|prefix| subject.starts_with(**prefix) || subject == prefix.trim_end_matches('.')) {
+        return Err(bad_request(format!(
+            "`{subject}` is one of the server's own subjects (`{prefix}…`): streams, buckets and stores are changed by their own changes, which are approved as what they are"
+        )));
     }
     Ok(subject)
 }
@@ -82,6 +92,12 @@ mod tests {
             assert!(publish_subject(bad).is_err(), "{bad:?}");
         }
         assert!(publish_subject("a*b").is_ok(), "a star inside a token is a literal");
+        // The server's own APIs are not for a publish or a request, whatever they carry.
+        for reserved in ["$JS.API.STREAM.DELETE.orders", "$JS.ACK.x", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS"] {
+            let error = publish_subject(reserved).unwrap_err();
+            assert!(error.message.contains("own subjects"), "{reserved}: {}", error.message);
+        }
+        assert!(publish_subject("$custom.x").is_ok() && publish_subject("js.api").is_ok() && publish_subject("$js.api").is_ok());
     }
 
     #[test]

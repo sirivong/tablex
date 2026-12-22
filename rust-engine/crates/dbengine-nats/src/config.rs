@@ -9,6 +9,11 @@
 //! * `secure=true` (or `tls=true`) requires TLS (the server's `tls://` form), `tls_first=true` starts the handshake
 //!   before the server's INFO, `tls_verify=false` accepts any server certificate,
 //!   `ca_cert=`, `client_cert=` and `client_key=` are PEM files.
+//! * `tls_server_name=` the name the server's certificate is checked against (a tunnel makes the
+//!   address `127.0.0.1`; the connection planner writes the real host here). `tls_verify=false`
+//!   alone also means TLS: a certificate that is not checked is one that is not there to check.
+//! * `discover=false` never dials a server the cluster announces; a loopback address (a tunnel's
+//!   local end, a server of this machine) does so without being asked (see [`Config::ignore_discovered`]).
 //! * `name=` the client name the server lists for this connection.
 
 use crate::BackendError;
@@ -50,6 +55,9 @@ pub(crate) struct Config {
     pub ca_cert: Option<PathBuf>,
     pub client_cert: Option<PathBuf>,
     pub client_key: Option<PathBuf>,
+    pub tls_server_name: Option<String>,
+    /// `discover=false`.
+    pub no_discovery: bool,
     pub name: Option<String>,
 }
 
@@ -88,6 +96,12 @@ fn server_address(text: &str) -> Result<String, BackendError> {
     Ok(if has_port { text.to_owned() } else { format!("{text}:{DEFAULT_PORT}") })
 }
 
+/// `host:port` whose host is this machine (`localhost`, `127.x.x.x`, `::1`).
+fn is_loopback(server: &str) -> bool {
+    let host = server.rsplit_once(':').map_or(server, |(host, _)| host).trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 impl Config {
     pub(crate) fn parse(uri: &str) -> Result<Self, BackendError> {
         let url = Url::parse(uri.trim()).map_err(|error| bad(format!("not a NATS address: {error}")))?;
@@ -111,6 +125,8 @@ impl Config {
             ca_cert: None,
             client_cert: None,
             client_key: None,
+            tls_server_name: None,
+            no_discovery: false,
             name: None,
         };
         let path = |value: &str| (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()));
@@ -132,11 +148,14 @@ impl Config {
                 "ca_cert" => config.ca_cert = path(&value),
                 "client_cert" => config.client_cert = path(&value),
                 "client_key" => config.client_key = path(&value),
+                "tls_server_name" => config.tls_server_name = Some(value.trim().to_owned()).filter(|name| !name.is_empty()),
+                "discover" => config.no_discovery = !flag(&value, "discover")?,
                 "name" => config.name = Some(value.into_owned()).filter(|name| !name.is_empty()),
                 _ => {}
             }
         }
-        if config.tls_first {
+        // `tls_first` is TLS from the first byte, and a certificate left unchecked is a TLS connection that skips the check.
+        if config.tls_first || !config.tls_verify {
             config.require_tls = true;
         }
         if config.client_cert.is_some() != config.client_key.is_some() {
@@ -163,6 +182,13 @@ impl Config {
         };
         config.servers = servers;
         Ok(config)
+    }
+
+    /// The client must not dial the servers the cluster announces (`connect_urls` of its INFO): they are addresses of the cluster's own
+    /// network, which a tunnelled connection (the address is its local end, `127.0.0.1`) cannot reach but a direct dial would, with the
+    /// credentials, bypassing the tunnel. A loopback address says it is such a connection; `discover=false` says it for any other.
+    pub(crate) fn ignore_discovered(&self) -> bool {
+        self.no_discovery || self.servers.iter().any(|server| is_loopback(server))
     }
 
     /// The `nats://` / `tls://` addresses the client dials.
@@ -229,6 +255,33 @@ mod tests {
         assert!(Config::parse("nats://").is_err());
         assert!(Config::parse("nats://h?auth=magic").is_err());
         assert_eq!(Config::parse("nats://[::1]:4333").unwrap().servers, ["[::1]:4333"]);
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_checked_is_still_tls_and_a_tunnel_names_its_server() {
+        let config = Config::parse("nats://h?tls_verify=false").unwrap();
+        assert!(config.require_tls && !config.tls_verify);
+        assert_eq!(config.urls(), ["tls://h:4222"]);
+        let tunnelled = Config::parse("nats://u:p@127.0.0.1:40001?tls=true&tls_server_name=nats.example.com").unwrap();
+        assert_eq!(tunnelled.tls_server_name.as_deref(), Some("nats.example.com"));
+        assert!(Config::parse("nats://h?tls=true").unwrap().tls_server_name.is_none());
+    }
+
+    #[test]
+    fn a_loopback_address_or_discover_false_never_dials_what_the_cluster_announces() {
+        for (uri, ignored) in [
+            ("nats://127.0.0.1:40001", true),
+            ("nats://localhost", true),
+            ("nats://[::1]:4222", true),
+            ("nats://h?servers=127.0.0.1:4223", true),
+            ("nats://nats.example.com", false),
+            ("nats://nats.example.com?discover=false", true),
+            ("nats://nats.example.com?discover=true", false),
+            ("nats://10.0.0.5:4222", false),
+        ] {
+            assert_eq!(Config::parse(uri).unwrap().ignore_discovered(), ignored, "{uri}");
+        }
+        assert!(Config::parse("nats://h?discover=maybe").is_err());
     }
 
     #[test]

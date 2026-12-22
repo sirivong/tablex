@@ -3,7 +3,9 @@
 //!
 //! The reader asks the server for an **ephemeral pull consumer** (no durable name, memory
 //! storage, a short inactive threshold), reads one page through it and deletes it, so browsing
-//! leaves nothing behind on the server, and a stream's consumers list never shows a browse.
+//! leaves nothing behind on the server, and a stream's consumers list never shows a browse. A read
+//! that is cancelled (its future dropped) deletes its consumer from the drop; the server's inactive
+//! threshold is the net under that.
 //!
 //! `payload` of `nats.messages` (`object` is the stream):
 //!
@@ -12,21 +14,38 @@
 //! * `subject`: a filter, wildcards allowed (`orders.*`, `orders.>`);
 //! * `before_seq`: with `start: last`, the newest messages with a sequence below it (the page
 //!   before the one shown);
+//! * `full`: do not cut `data` (a page of one message, to show it whole);
 //! * `limit` of the request: how many messages (default 100, at most 10 000).
 //!
-//! Columns: `seq`, `subject`, `time`, `headers` (a JSON object text), `size`, `format` (`json`,
-//! `text` or `base64`), `data`. `truncated` says there are more messages in the direction read.
+//! Columns: `seq`, `subject`, `time`, `size` (bytes of the message), `data` (cut at 64 KiB: then
+//! `truncated`), `truncated`, `format` (`json`, `text` or `base64`) and `headers` (a JSON object
+//! text). The page's `truncated` flag says there are more messages in the direction read.
+//!
+//! A read looks at no more than a window it can name: going back it reads the span `[start, end]`
+//! below the page it was asked for (widening it by four while the filter finds too few), going
+//! forward it stops at the page, so a deep page of a huge stream costs the page, not the stream.
 
-use crate::payload::{describe, headers_text, micros};
+use crate::payload::{cut, describe, headers_text, micros};
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
+use async_nats::jetstream::stream::Stream;
 use engine_driver_kit::api::QueryRequest;
 use engine_driver_kit::{BackendError, QueryOutput};
 use futures_util::StreamExt;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::time::Duration;
 use time::OffsetDateTime;
+
+/// The bytes of a message's data the grid holds; the rest is read when the row is opened (`full`).
+pub(crate) const MAX_DATA: usize = 64 << 10;
+/// Messages one fetch asks for, and the bytes it may carry.
+const FETCH_BATCH: u64 = 1_000;
+const FETCH_BYTES: usize = 32 << 20;
+const FETCH_WAIT: Duration = Duration::from_secs(5);
+/// The most messages one read looks at; past it the read stops and says there is more.
+const MAX_SCAN: u64 = 200_000;
 
 /// A message read from a stream.
 #[derive(Debug, Clone)]
@@ -35,7 +54,16 @@ pub(crate) struct Msg {
     pub subject: String,
     pub time_us: i64,
     pub headers: Option<async_nats::HeaderMap>,
+    /// The data, cut at [`MAX_DATA`] unless the read asked for it whole.
     pub data: Vec<u8>,
+    /// The size of the message's data before the cut.
+    pub size: usize,
+}
+
+impl Msg {
+    pub(crate) fn truncated(&self) -> bool {
+        self.data.len() < self.size
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +81,12 @@ pub(crate) struct Read<'a> {
     pub start: Start,
     /// With [`Start::Last`]: only messages below this sequence.
     pub before: Option<u64>,
+    /// With [`Start::LastPerSubject`]: only messages above this sequence (the page after the one shown).
+    pub after: u64,
+    /// With [`Start::LastPerSubject`]: leave out a key's delete and purge markers (they do not count toward the page).
+    pub live_only: bool,
+    /// Keep `data` whole.
+    pub full: bool,
     pub take: usize,
 }
 
@@ -64,77 +98,131 @@ pub(crate) struct Page {
     pub stream_messages: u64,
 }
 
-/// The most messages one attempt of a backward read pulls in.
-const MAX_WINDOW_READ: u64 = 20_000;
-const FETCH_WAIT: Duration = Duration::from_secs(5);
-
 fn consumer_name() -> String {
     format!("tablex-browse-{}", nuid::next())
 }
 
-async fn open_consumer(
-    stream: &async_nats::jetstream::stream::Stream,
-    filter: Option<&str>,
-    policy: DeliverPolicy,
-) -> Result<(async_nats::jetstream::consumer::Consumer<pull::Config>, u64), BackendError> {
+type Consumer = async_nats::jetstream::consumer::Consumer<pull::Config>;
+
+/// An ephemeral consumer that is deleted when the read ends: by [`Browse::finish`] when it does, by the drop when the read was
+/// cancelled (the delete then goes to the runtime, which is still there while a driver call runs).
+struct Browse {
+    stream: Stream,
+    name: String,
+    live: bool,
+}
+
+impl Browse {
+    async fn finish(mut self) {
+        self.live = false;
+        // Best effort: one that is not deleted goes by itself after its inactive threshold.
+        let _ = self.stream.delete_consumer(&self.name).await;
+    }
+}
+
+impl Drop for Browse {
+    fn drop(&mut self) {
+        if self.live {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let (stream, name) = (self.stream.clone(), self.name.clone());
+                runtime.spawn(async move {
+                    let _ = stream.delete_consumer(&name).await;
+                });
+            }
+        }
+    }
+}
+
+async fn open_consumer(stream: &Stream, filter: Option<&str>, policy: DeliverPolicy, headers_only: bool) -> Result<(Consumer, u64, Browse), BackendError> {
     let name = consumer_name();
     let config = pull::Config {
-        name: Some(name),
+        name: Some(name.clone()),
         deliver_policy: policy,
         ack_policy: AckPolicy::None,
         filter_subject: filter.unwrap_or_default().to_owned(),
         inactive_threshold: Duration::from_secs(30),
         memory_storage: true,
         num_replicas: 1,
+        headers_only,
         ..Default::default()
     };
     let consumer = stream.create_consumer(config).await.map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
     let pending = consumer.cached_info().num_pending;
-    Ok((consumer, pending))
+    Ok((consumer, pending, Browse { stream: stream.clone(), name, live: true }))
 }
 
-async fn drop_consumer(stream: &async_nats::jetstream::stream::Stream, name: &str) {
-    // Best effort: an ephemeral consumer that is not deleted goes by itself after its inactive threshold.
-    let _ = stream.delete_consumer(name).await;
-}
-
-/// Reads up to `count` messages of the consumer, and stops at `until` (a stream sequence).
-async fn pull_messages(
-    consumer: &async_nats::jetstream::consumer::Consumer<pull::Config>,
-    count: usize,
+/// What a pull keeps and where it stops.
+struct Pull<'a> {
+    /// At most this many kept messages (see `tail`).
+    limit: usize,
+    /// Keep the last `limit`, dropping the earliest, instead of stopping at the first `limit`.
+    tail: bool,
+    /// Stop after this stream sequence.
     until: Option<u64>,
-) -> Result<Vec<Msg>, BackendError> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut batch = consumer
-        .fetch()
-        .max_messages(count)
-        .expires(FETCH_WAIT)
-        .messages()
-        .await
-        .map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
-    let mut messages = Vec::with_capacity(count.min(4096));
-    while let Some(next) = batch.next().await {
-        let message = next.map_err(|error| BackendError::new(format!("reading the stream failed: {error}")))?;
-        let info = message.info().map_err(|error| BackendError::new(format!("a message without its stream position: {error}")))?;
-        let (seq, published) = (info.stream_sequence, info.published);
-        if until.is_some_and(|until| seq > until) {
+    /// Skip messages up to this sequence.
+    after: u64,
+    /// The consumer's `num_pending` when it was made: what there is to read at most.
+    pending: u64,
+    /// Look at no more than this many messages.
+    scan: u64,
+    keep: &'a dyn Fn(&Msg) -> bool,
+    full: bool,
+}
+
+/// Reads the consumer in fetches of at most [`FETCH_BATCH`] messages; the messages kept, and whether the read reached the end of what
+/// there was to read (`false`: it stopped at its limit or its scan cap).
+async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<(Vec<Msg>, bool), BackendError> {
+    let mut kept: VecDeque<Msg> = VecDeque::new();
+    let mut scanned = 0u64;
+    let mut stopped_early = false;
+    let mut drained = false;
+    'fetches: while scanned < plan.pending.min(plan.scan) {
+        let want = (plan.pending.min(plan.scan) - scanned).min(FETCH_BATCH);
+        let mut batch = consumer
+            .fetch()
+            .max_messages(usize::try_from(want).unwrap_or(usize::MAX))
+            .max_bytes(FETCH_BYTES)
+            .expires(FETCH_WAIT)
+            .messages()
+            .await
+            .map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
+        let mut got = 0u64;
+        while let Some(next) = batch.next().await {
+            let message = next.map_err(|error| BackendError::new(format!("reading the stream failed: {error}")))?;
+            let info = message.info().map_err(|error| BackendError::new(format!("a message without its stream position: {error}")))?;
+            let (seq, published) = (info.stream_sequence, info.published);
+            got += 1;
+            scanned += 1;
+            if plan.until.is_some_and(|until| seq > until) {
+                break 'fetches;
+            }
+            if seq <= plan.after {
+                continue;
+            }
+            let inner = message.message;
+            let size = inner.payload.len();
+            let data = if plan.full { inner.payload.to_vec() } else { cut(&inner.payload, MAX_DATA).to_vec() };
+            let item = Msg { seq, subject: inner.subject.to_string(), time_us: micros(published), headers: inner.headers, data, size };
+            if !(plan.keep)(&item) {
+                continue;
+            }
+            kept.push_back(item);
+            if kept.len() > plan.limit {
+                if plan.tail {
+                    kept.pop_front();
+                } else {
+                    stopped_early = true;
+                    break 'fetches;
+                }
+            }
+        }
+        // A fetch that brought nothing is a server with nothing more to say (or one that did not answer in time).
+        if got == 0 {
+            drained = true;
             break;
         }
-        let inner = message.message;
-        messages.push(Msg {
-            seq,
-            subject: inner.subject.to_string(),
-            time_us: micros(published),
-            headers: inner.headers,
-            data: inner.payload.to_vec(),
-        });
-        if messages.len() >= count {
-            break;
-        }
     }
-    Ok(messages)
+    Ok((kept.into(), !stopped_early && (scanned >= plan.pending || drained)))
 }
 
 fn policy_of(start: &Start) -> DeliverPolicy {
@@ -158,33 +246,34 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
     })?;
     let state = stream.cached_info().state.clone();
     let (first, last) = (state.first_sequence, state.last_sequence);
+    let empty = |messages: u64| Page { messages: Vec::new(), more: false, stream_messages: messages };
     if state.messages == 0 {
-        return Ok(Page { messages: Vec::new(), more: false, stream_messages: 0 });
+        return Ok(empty(0));
     }
     let take = read.take.max(1);
     // A start after the newest message has nothing to read (the server would not say so itself).
     if matches!(&read.start, Start::Time(start) if *start > state.last_timestamp) {
-        return Ok(Page { messages: Vec::new(), more: false, stream_messages: state.messages });
+        return Ok(empty(state.messages));
     }
+    let all = |_: &Msg| true;
     match read.start {
         Start::Last => {
             let end = read.before.map_or(last, |before| before.saturating_sub(1).min(last));
             if end < first {
-                return Ok(Page { messages: Vec::new(), more: false, stream_messages: state.messages });
+                return Ok(empty(state.messages));
             }
             let mut window = (take as u64).saturating_mul(4).max(256);
+            let mut scanned_total = 0u64;
             loop {
                 let start = end.saturating_sub(window - 1).max(first).max(1);
-                let (consumer, pending) = open_consumer(&stream, read.filter, DeliverPolicy::ByStartSequence { start_sequence: start }).await?;
-                let name = consumer.cached_info().name.clone();
-                if pending > MAX_WINDOW_READ && window > 4 {
-                    drop_consumer(&stream, &name).await;
-                    window = (window / 4).max(take as u64);
-                    continue;
-                }
-                let found = pull_messages(&consumer, usize::try_from(pending).unwrap_or(usize::MAX), Some(end)).await;
-                drop_consumer(&stream, &name).await;
-                let mut found = found?;
+                let (consumer, pending, guard) = open_consumer(&stream, read.filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await?;
+                // The consumer counts to the end of the stream; the window is `[start, end]`.
+                let span = end - start + 1;
+                let plan = Pull { limit: take + 1, tail: true, until: Some(end), after: 0, pending, scan: span.min(pending), keep: &all, full: read.full };
+                let found = pull_messages(&consumer, &plan).await;
+                guard.finish().await;
+                let (mut found, _) = found?;
+                scanned_total += span.min(pending);
                 if found.len() > take {
                     let skip = found.len() - take;
                     found.drain(..skip);
@@ -193,17 +282,23 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
                 if start <= first {
                     return Ok(Page { messages: found, more: false, stream_messages: state.messages });
                 }
+                if scanned_total >= MAX_SCAN {
+                    // The filter is sparse here: what was found, and the older part left unread.
+                    return Ok(Page { messages: found, more: true, stream_messages: state.messages });
+                }
                 window = window.saturating_mul(4);
             }
         }
         ref start => {
-            let (consumer, pending) = open_consumer(&stream, read.filter, policy_of(start)).await?;
-            let name = consumer.cached_info().name.clone();
-            let want = usize::try_from(pending).unwrap_or(usize::MAX).min(take + 1);
-            let found = pull_messages(&consumer, want, None).await;
-            drop_consumer(&stream, &name).await;
-            let mut found = found?;
-            let more = found.len() > take;
+            let (consumer, pending, guard) = open_consumer(&stream, read.filter, policy_of(start), false).await?;
+            let live_only = read.live_only;
+            let keep = move |message: &Msg| !live_only || crate::kv::operation_of(message) == "PUT";
+            let plan = Pull { limit: take, tail: false, until: None, after: read.after, pending, scan: MAX_SCAN, keep: &keep, full: read.full };
+            let found = pull_messages(&consumer, &plan).await;
+            guard.finish().await;
+            let (mut found, exhausted) = found?;
+            // One more than the page is asked for: its presence is what says there is a next page.
+            let more = found.len() > take || !exhausted;
             found.truncate(take);
             Ok(Page { messages: found, more, stream_messages: state.messages })
         }
@@ -228,10 +323,11 @@ pub(crate) fn message_table(messages: &[Msg]) -> Table {
         ("seq", Kind::Int),
         ("subject", Kind::Text),
         ("time", Kind::Time),
-        ("headers", Kind::Text),
         ("size", Kind::Int),
-        ("format", Kind::Text),
         ("data", Kind::Text),
+        ("truncated", Kind::Bool),
+        ("format", Kind::Text),
+        ("headers", Kind::Text),
     ]);
     for message in messages {
         let (data, format) = describe(&message.data);
@@ -239,10 +335,11 @@ pub(crate) fn message_table(messages: &[Msg]) -> Table {
             message.seq.into(),
             message.subject.clone().into(),
             Cell::Time(message.time_us),
-            headers_text(message.headers.as_ref()).into(),
-            message.data.len().into(),
-            format.into(),
+            message.size.into(),
             data.into(),
+            message.truncated().into(),
+            format.into(),
+            headers_text(message.headers.as_ref()).into(),
         ]);
     }
     table
@@ -260,7 +357,8 @@ pub(crate) async fn messages(connection: &NatsConn, request: &QueryRequest) -> R
     };
     let before = payload.get("before_seq").and_then(Value::as_u64).filter(|seq| *seq > 0);
     let filter = text_of(payload, "subject");
-    let page = read(connection, &Read { stream, filter, start: start.clone(), before, take: page_rows(request.limit) as usize }).await?;
+    let full = payload.get("full").and_then(Value::as_bool) == Some(true);
+    let page = read(connection, &Read { stream, filter, start: start.clone(), before, after: 0, live_only: false, full, take: page_rows(request.limit) as usize }).await?;
     let whole = filter.is_none() && before.is_none() && matches!(start, Start::First | Start::Last);
     let total = whole.then_some(page.stream_messages);
     output(message_table(&page.messages), total, page.more, PageSource::Messages(stream.to_owned()))
@@ -285,16 +383,27 @@ mod tests {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Content-Type", "application/json");
         let table = message_table(&[
-            Msg { seq: 4, subject: "a.b".into(), time_us: 5, headers: Some(headers), data: br#"{"x":1}"#.to_vec() },
-            Msg { seq: 5, subject: "a.c".into(), time_us: 6, headers: None, data: vec![0xff] },
+            Msg { seq: 4, subject: "a.b".into(), time_us: 5, headers: Some(headers), data: br#"{"x":1}"#.to_vec(), size: 7 },
+            Msg { seq: 5, subject: "a.c".into(), time_us: 6, headers: None, data: vec![0xff], size: 1 },
         ]);
         assert_eq!(table.len(), 2);
         let batch = table.finish().unwrap();
         use arrow_array::cast::AsArray;
-        assert_eq!(batch.column(5).as_string::<i32>().value(0), "json");
-        assert_eq!(batch.column(3).as_string::<i32>().value(0), r#"{"Content-Type":"application/json"}"#);
-        assert!(batch.column(3).is_null(1));
-        assert_eq!(batch.column(5).as_string::<i32>().value(1), "base64");
-        assert_eq!(batch.column(6).as_string::<i32>().value(1), "/w==");
+        assert_eq!(batch.column(6).as_string::<i32>().value(0), "json");
+        assert_eq!(batch.column(7).as_string::<i32>().value(0), r#"{"Content-Type":"application/json"}"#);
+        assert!(batch.column(7).is_null(1));
+        assert_eq!(batch.column(6).as_string::<i32>().value(1), "base64");
+        assert_eq!(batch.column(4).as_string::<i32>().value(1), "/w==");
+        assert!(!batch.column(5).as_boolean().value(0));
+    }
+
+    #[test]
+    fn a_cut_message_says_so_and_keeps_its_real_size() {
+        let message = Msg { seq: 1, subject: "a".into(), time_us: 0, headers: None, data: b"abc".to_vec(), size: 200_000 };
+        assert!(message.truncated());
+        use arrow_array::cast::AsArray;
+        let batch = message_table(&[message]).finish().unwrap();
+        assert!(batch.column(5).as_boolean().value(0));
+        assert_eq!(batch.column(3).as_primitive::<arrow_array::types::Int64Type>().value(0), 200_000);
     }
 }
