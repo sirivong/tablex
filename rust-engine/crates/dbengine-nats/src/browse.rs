@@ -17,8 +17,8 @@
 //! * `full`: do not cut `data` (a page of one message, to show it whole);
 //! * `limit` of the request: how many messages (default 100, at most 10 000).
 //!
-//! Columns: `seq`, `subject`, `time`, `size` (bytes of the message), `data` (cut at 64 KiB: then
-//! `truncated`), `truncated`, `format` (`json`, `text` or `base64`) and `headers` (a JSON object
+//! Columns: `seq`, `subject`, `data` (cut at 64 KiB: then `truncated`), `time`, `size` (bytes of the
+//! whole message), `truncated`, `format` (`json`, `text` or `base64`) and `headers` (a JSON object
 //! text). The page's `truncated` flag says there are more messages in the direction read.
 //!
 //! A read looks at no more than a window it can name: going back it reads the span `[start, end]`
@@ -322,9 +322,10 @@ pub(crate) fn message_table(messages: &[Msg]) -> Table {
     let mut table = Table::new(&[
         ("seq", Kind::Int),
         ("subject", Kind::Text),
+        // The payload comes right after the subject: in a narrow window it is what is seen next to them.
+        ("data", Kind::Text),
         ("time", Kind::Time),
         ("size", Kind::Int),
-        ("data", Kind::Text),
         ("truncated", Kind::Bool),
         ("format", Kind::Text),
         ("headers", Kind::Text),
@@ -334,9 +335,9 @@ pub(crate) fn message_table(messages: &[Msg]) -> Table {
         table.push(vec![
             message.seq.into(),
             message.subject.clone().into(),
+            data.into(),
             Cell::Time(message.time_us),
             message.size.into(),
-            data.into(),
             message.truncated().into(),
             format.into(),
             headers_text(message.headers.as_ref()).into(),
@@ -393,7 +394,7 @@ mod tests {
         assert_eq!(batch.column(7).as_string::<i32>().value(0), r#"{"Content-Type":"application/json"}"#);
         assert!(batch.column(7).is_null(1));
         assert_eq!(batch.column(6).as_string::<i32>().value(1), "base64");
-        assert_eq!(batch.column(4).as_string::<i32>().value(1), "/w==");
+        assert_eq!(batch.column(2).as_string::<i32>().value(1), "/w==");
         assert!(!batch.column(5).as_boolean().value(0));
     }
 
@@ -404,6 +405,6 @@ mod tests {
         use arrow_array::cast::AsArray;
         let batch = message_table(&[message]).finish().unwrap();
         assert!(batch.column(5).as_boolean().value(0));
-        assert_eq!(batch.column(3).as_primitive::<arrow_array::types::Int64Type>().value(0), 200_000);
+        assert_eq!(batch.column(4).as_primitive::<arrow_array::types::Int64Type>().value(0), 200_000);
     }
 }

@@ -29,12 +29,12 @@ type State = std::sync::Arc<std::sync::Mutex<NatsServer>>;
 
 struct Session(State);
 
-const MESSAGE_COLUMNS: [(&str, char); 8] = [("seq", 'i'), ("subject", 's'), ("time", 't'), ("size", 'i'), ("data", 's'), ("truncated", 'b'), ("format", 's'), ("headers", 's')];
+const MESSAGE_COLUMNS: [(&str, char); 8] = [("seq", 'i'), ("subject", 's'), ("data", 's'), ("time", 't'), ("size", 'i'), ("truncated", 'b'), ("format", 's'), ("headers", 's')];
 const KEY_COLUMNS: [(&str, char); 8] = [("key", 's'), ("value", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i'), ("truncated", 'b'), ("format", 's')];
 const SUBSCRIBE_COLUMNS: [(&str, char); 11] = [("seq", 'i'), ("received", 't'), ("subject", 's'), ("pattern", 's'), ("reply", 's'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's'), ("truncated", 'b'), ("dropped", 'i')];
 
 fn message(seq: u64, subject: &str, format: &str, data: &str) -> Vec<String> {
-    vec![seq.to_string(), subject.into(), (1_700_000_000_000_000 + seq).to_string(), data.len().to_string(), data.into(), "false".into(), format.into(), String::new()]
+    vec![seq.to_string(), subject.into(), data.into(), (1_700_000_000_000_000 + seq).to_string(), data.len().to_string(), "false".into(), format.into(), String::new()]
 }
 
 impl NatsApi for Session {
@@ -199,8 +199,8 @@ fn a_stream_tab_reads_the_newest_page_and_shows_the_selected_message_pretty_prin
     let snapshot = rig.snapshot();
     assert_eq!(snapshot.pane, crate::app::nats::Pane::Messages);
     // The payload is in the grid (cut at 64 KiB by the driver), with its size, next to the subject and the time.
-    assert_eq!(snapshot.columns, ["seq", "subject", "time", "size", "data", "truncated", "format", "headers"]);
-    assert_eq!(snapshot.rows[1][4], "plain\nbody");
+    assert_eq!(snapshot.columns, ["seq", "subject", "data", "time", "size", "truncated", "format", "headers"]);
+    assert_eq!(snapshot.rows[1][2], "plain\nbody");
     assert_eq!((snapshot.rows[1][0].as_str(), snapshot.rows[1][1].as_str()), ("8", "orders.paid"));
     // The first read asks for the newest messages of the stream.
     assert_eq!(rig.reads("nats.messages"), [("nats.messages".to_owned(), Some("orders".to_owned()), serde_json::json!({"start": "last"}))]);
@@ -685,7 +685,7 @@ fn a_cut_value_is_read_whole_when_it_is_selected(cx: &mut TestAppContext) {
         let mut server = rig.server.lock().unwrap();
         server.pages.insert("nats.messages".into(), vec![{
             let mut row = message(7, "orders.new", "text", "cut..");
-            row[3] = "200000".into();
+            row[4] = "200000".into();
             row[5] = "true".into();
             row
         }]);
