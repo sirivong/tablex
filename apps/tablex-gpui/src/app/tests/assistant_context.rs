@@ -535,6 +535,16 @@ fn a_paste_of_an_image_or_copied_files_attaches_and_text_still_pastes(cx: &mut T
 
     click(visual, "assistant-chip-remove-0".into());
     assert_eq!(chips(&app, visual), ["notes.md"]);
+
+    // Text that comes with a picture of itself (copied spreadsheet cells on Windows) is text.
+    let mut cells = gpui::ClipboardItem::new_string(" a\tb".into());
+    cells
+        .entries
+        .push(gpui::ClipboardEntry::Image(image.clone()));
+    visual.update(|_, cx| cx.write_to_clipboard(cells));
+    keys(visual, &chord("secondary-v"));
+    assert!(composer_value(&app, visual).contains("a\tb"), "{:?}", composer_value(&app, visual));
+    assert_eq!(chips(&app, visual), ["notes.md"]);
 }
 
 #[gpui::test]

@@ -206,6 +206,25 @@ pub fn image(name: &str, bytes: Vec<u8>) -> Result<Attachment, Refusal> {
     })
 }
 
+/// A pasted picture and its name. A bitmap (BMP, what Windows keeps a screenshot as, or TIFF) is
+/// made a PNG first, within the decoding limits: providers take neither.
+fn pasted(bytes: Vec<u8>) -> (String, Result<Attachment, Refusal>) {
+    let bitmap = [&b"BM"[..], b"II*\0", b"MM\0*"]
+        .iter()
+        .any(|head| bytes.starts_with(head));
+    let bytes = bitmap
+        .then(|| decode(&bytes).and_then(|picture| as_png(&picture)))
+        .flatten()
+        .unwrap_or(bytes);
+    let extension = match image_kind(&bytes) {
+        Some(media_type) => &media_type["image/".len()..],
+        None => "bin",
+    };
+    let name = format!("pasted-image.{extension}");
+    let read = image(&name, bytes);
+    (name, read)
+}
+
 /// The attachment of a text file from its first bytes (`size`: of the whole file).
 fn text_file(name: &str, size: u64, mut bytes: Vec<u8>) -> Result<Attachment, Refusal> {
     let longer = bytes.len() > MAX_TEXT_BYTES || size > MAX_TEXT_BYTES as u64;
@@ -470,18 +489,7 @@ impl AssistantPanel {
         let cleared = self.draft.cleared;
         let work = cx.background_executor().spawn(async move {
             smol::unblock(move || {
-                images
-                    .into_iter()
-                    .map(|bytes| {
-                        let extension = match image_kind(&bytes) {
-                            Some(media_type) => &media_type["image/".len()..],
-                            None => "bin",
-                        };
-                        let name = format!("pasted-image.{extension}");
-                        let read = image(&name, bytes);
-                        (name, read)
-                    })
-                    .collect::<Vec<_>>()
+                images.into_iter().map(pasted).collect::<Vec<_>>()
             })
             .await
         });
@@ -501,25 +509,27 @@ impl AssistantPanel {
         cx.notify();
     }
 
-    /// A paste into the composer. Images and copied files are attached (true); anything else is
-    /// text for the composer (false).
+    /// A paste into the composer. Copied files are attached, and so is a picture that comes
+    /// without text (true). Text is left to the composer (false), also when the clipboard holds a
+    /// picture of it too, as copied spreadsheet cells do.
     pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let mut paths = Vec::new();
         let mut images = Vec::new();
+        let mut text = false;
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::ExternalPaths(external) => {
                     paths.extend_from_slice(external.paths());
                 }
                 ClipboardEntry::Image(image) => images.push(image.bytes.clone()),
-                ClipboardEntry::String(_) => {}
+                ClipboardEntry::String(string) => text |= !string.text().is_empty(),
             }
         }
         // Copied files come with their names as text too: the files are what was copied.
         if !paths.is_empty() {
             self.attach_paths(paths, cx);
             true
-        } else if !images.is_empty() {
+        } else if !text && !images.is_empty() {
             images.truncate(MAX_BATCH);
             self.attach_images(images, cx);
             true
@@ -855,6 +865,28 @@ mod tests {
             assert_eq!(decoded(data), bytes, "it is still sent");
             assert!(started.elapsed() < std::time::Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn a_pasted_bitmap_is_sent_as_png() {
+        for format in [image::ImageFormat::Bmp, image::ImageFormat::Tiff] {
+            let picture = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                300,
+                200,
+                image::Rgb([10, 200, 30]),
+            ));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            picture.write_to(&mut bytes, format).unwrap();
+            let (name, file) = pasted(bytes.into_inner());
+            assert_eq!(name, "pasted-image.png", "{format:?}");
+            let file = file.unwrap();
+            let (data, thumbnail) = image_of(&file);
+            let sent = image::load_from_memory(&decoded(data)).unwrap().into_rgb8();
+            assert_eq!((sent.dimensions(), sent.get_pixel(0, 0).0), ((300, 200), [10, 200, 30]));
+            assert!(thumbnail.is_some());
+        }
+        // Not a picture after all: refused like any other file.
+        assert_eq!(pasted(b"BM".to_vec()).1, Err(Refusal::Unsupported));
     }
 
     #[test]
