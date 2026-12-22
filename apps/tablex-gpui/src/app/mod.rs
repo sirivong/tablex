@@ -999,6 +999,7 @@ impl AppRoot {
                 | crate::ui_scenario::ScenarioKind::AssistantReadonly
                 | crate::ui_scenario::ScenarioKind::AssistantEditorAction
                 | crate::ui_scenario::ScenarioKind::AssistantMention
+                | crate::ui_scenario::ScenarioKind::AssistantMentionLoading
                 | crate::ui_scenario::ScenarioKind::AssistantMentionTokens
                 | crate::ui_scenario::ScenarioKind::AssistantAttachments
                 | crate::ui_scenario::ScenarioKind::AssistantAttachmentsSent),

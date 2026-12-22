@@ -158,6 +158,74 @@ impl Drop for ScenarioFolder {
 }
 
 impl AppRoot {
+    /// The tree the `@` list reads, for a connection that is up: with `loaded`, two schemas of
+    /// `database` with a few tables and a view; without, a first load still on its way.
+    fn seed_mention_tables(
+        &mut self,
+        connection: &str,
+        database: &str,
+        loaded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::navigator::{self, KindOfObject, LoadedChild, NavigatorNodeId, ObjectGroup};
+        if let Some(attempt) = self.sessions.begin_connect(connection) {
+            self.sessions.finish_connect(connection, attempt, Ok(()));
+            self.sync_sidebar_connections(cx);
+        }
+        let mut load = |node: NavigatorNodeId, children: Option<Vec<LoadedChild>>| {
+            let Some(request) = self.navigator.begin_background_load(&node) else {
+                return;
+            };
+            if let (Some(generation), Some(children)) =
+                (self.navigator.load_generation(&request), children)
+            {
+                self.navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let root = NavigatorNodeId::Connection {
+            connection: connection.into(),
+        };
+        if !loaded {
+            load(root, None);
+            return;
+        }
+        load(root, Some(vec![navigator::database_child(connection, database)]));
+        load(
+            NavigatorNodeId::Database {
+                connection: connection.into(),
+                database: database.into(),
+            },
+            Some(
+                ["public", "analytics"]
+                    .map(|schema| navigator::schema_child(connection, database, schema))
+                    .into(),
+            ),
+        );
+        let objects: [(&str, ObjectGroup, &[&str]); 6] = [
+            ("public", ObjectGroup::Tables, &["customers", "order_items", "orders"]),
+            ("public", ObjectGroup::Views, &["order_totals"]),
+            ("public", ObjectGroup::MaterializedViews, &[]),
+            ("analytics", ObjectGroup::Tables, &["orders_daily"]),
+            ("analytics", ObjectGroup::Views, &[]),
+            ("analytics", ObjectGroup::MaterializedViews, &[]),
+        ];
+        for (schema, group, names) in objects {
+            let kind = if group == ObjectGroup::Views {
+                KindOfObject::View
+            } else {
+                KindOfObject::Table
+            };
+            let children = names
+                .iter()
+                .map(|name| navigator::object_child(connection, database, schema, name, kind))
+                .collect();
+            load(
+                navigator::object_group_id(connection, database, schema, group),
+                Some(children),
+            );
+        }
+    }
+
     /// A store with three conversations for the Settings scenario (so its delete button is on).
     #[cfg(any(test, feature = "ui-scenarios"))]
     pub(in crate::app) fn seed_conversation_store(&mut self) {
@@ -320,9 +388,16 @@ impl AppRoot {
         #[cfg(any(test, feature = "ui-scenarios"))]
         {
             self.assistant.scenario_open_chooser = kind == ScenarioKind::AssistantAccessWrite;
+            if matches!(
+                kind,
+                ScenarioKind::AssistantMention | ScenarioKind::AssistantMentionLoading
+            ) {
+                self.seed_mention_tables(id, database, kind == ScenarioKind::AssistantMention, cx);
+            }
             self.assistant.scenario_compose = matches!(
                 kind,
                 ScenarioKind::AssistantMention
+                    | ScenarioKind::AssistantMentionLoading
                     | ScenarioKind::AssistantMentionTokens
                     | ScenarioKind::AssistantAttachments
             )

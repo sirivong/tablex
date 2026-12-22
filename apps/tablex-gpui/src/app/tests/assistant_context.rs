@@ -404,8 +404,19 @@ fn a_picked_and_a_typed_table_go_to_the_model_with_their_definitions(cx: &mut Te
 fn the_mention_scenarios_show_the_open_list_and_the_tokens(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     let (app, visual) = scenario_app(cx, "assistant-mention");
-    wait_rows(&app, visual, "orders");
-    assert!(shown(visual, "assistant-mention"));
+    wait_rows(&app, visual, "order_items");
+    let (rows, selected) = mention_rows(&app, visual).unwrap();
+    // Tables, a view and a table of another schema, the first one chosen.
+    assert_eq!(rows, ["order_items", "orders", "order_totals", "orders_daily"]);
+    assert_eq!(selected, Some(0));
+}
+
+#[gpui::test]
+fn the_loading_scenario_shows_the_loading_row(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = scenario_app(cx, "assistant-mention-loading");
+    assert!(shown(visual, "assistant-mention-loading"));
+    assert!(mention_rows(&app, visual).unwrap().0.is_empty());
 }
 
 #[gpui::test]

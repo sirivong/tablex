@@ -1129,11 +1129,16 @@ impl AssistantPanel {
         use crate::ui_scenario::ScenarioKind;
         self.focus_composer(window, cx);
         match kind {
-            ScenarioKind::AssistantMention => {
+            ScenarioKind::AssistantMention | ScenarioKind::AssistantMentionLoading => {
                 self.composer.update(cx, |composer, cx| {
                     composer.insert("Which columns matter in @", window, cx)
                 });
                 self.mention_sync(true, window, cx);
+                if kind == ScenarioKind::AssistantMention {
+                    self.composer
+                        .update(cx, |composer, cx| composer.insert("ord", window, cx));
+                    self.mention_sync(true, window, cx);
+                }
             }
             ScenarioKind::AssistantMentionTokens => {
                 let text = "Which customers in @customers have no @orders yet?";
