@@ -131,6 +131,11 @@ impl Violations {
         }
     }
 
+    /// Returns when a publish to `subject` is refused after `mark`.
+    pub(crate) async fn refused(&self, mark: u64, subject: &str) {
+        self.wait_for(|log| Self::find_publish(log, mark, &|refused| refused == subject)).await;
+    }
+
     /// `future`, ended at once when the server refuses a publish it made (the request would only time out).
     pub(crate) async fn watched<T>(
         &self,

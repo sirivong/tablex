@@ -37,6 +37,7 @@
 //! and with `full` it is one message.
 
 use crate::payload::{cut, describe, headers_text, micros};
+use crate::permissions::Violations;
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
@@ -47,6 +48,7 @@ use engine_driver_kit::{BackendError, QueryOutput};
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -167,11 +169,37 @@ struct Browse {
     live: bool,
 }
 
+/// What a read has learnt about deleting its consumers: once one could not be deleted the others are not waited for.
+struct Cleanup<'a> {
+    violations: &'a Violations,
+    failed: AtomicBool,
+}
+
+impl<'a> Cleanup<'a> {
+    fn new(violations: &'a Violations) -> Self {
+        Self { violations, failed: AtomicBool::new(false) }
+    }
+}
+
 impl Browse {
-    async fn finish(mut self) {
+    async fn finish(mut self, cleanup: &Cleanup<'_>) {
+        // Left armed, it is deleted by the drop, which waits for nothing.
+        if cleanup.failed.load(Ordering::Relaxed) {
+            return;
+        }
         self.live = false;
-        // Best effort, and not for long (an account may not delete consumers): one left goes by itself after its inactive threshold.
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.stream.delete_consumer(&self.name)).await;
+        // Best effort: one that is not deleted goes by itself after its inactive threshold. An account that may not delete is told
+        // so at once, where the request would wait out its time.
+        let subject = format!("$JS.API.CONSUMER.DELETE.{}.{}", self.stream.cached_info().config.name, self.name);
+        let mark = cleanup.violations.mark();
+        let deleted = tokio::select! {
+            biased;
+            outcome = tokio::time::timeout(Duration::from_secs(2), self.stream.delete_consumer(&self.name)) => matches!(outcome, Ok(Ok(_))),
+            () = cleanup.violations.refused(mark, &subject) => false,
+        };
+        if !deleted {
+            cleanup.failed.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -540,7 +568,8 @@ async fn count_from(stream: &Stream, filter: Option<&str>, start: u64) -> Result
 /// The span below `near` (which holds at most `take` matches up to `end`) that holds more than `take` of them, or starts at the
 /// stream's first message, and at most four pages: found by count alone. `newest` pages have no `end` to count past: what is
 /// written meanwhile is newer still and part of them.
-async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end: u64, newest: bool, near: u64, take: usize) -> Result<Window, BackendError> {
+#[allow(clippy::too_many_arguments)]
+async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end: u64, newest: bool, near: u64, take: usize, cleanup: &Cleanup<'_>) -> Result<Window, BackendError> {
     let floor = first.max(1);
     let room = ((take as u64 + 1) * 4).max(256);
     let (mut near, mut far, mut width) = (near, None::<u64>, room);
@@ -555,7 +584,7 @@ async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end:
         } else {
             // Counted after `start`, so what is written meanwhile can only make the span look emptier, never fuller.
             let (_, above, counted) = count_from(stream, filter, end.saturating_add(1)).await?;
-            counted.finish().await;
+            counted.finish(cleanup).await;
             above
         };
         let within = pending.saturating_sub(above);
@@ -571,7 +600,7 @@ async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end:
         } else {
             return Ok(Window { start, consumer, pending, within, guard });
         }
-        guard.finish().await;
+        guard.finish(cleanup).await;
     }
 }
 
@@ -759,6 +788,7 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
         return Ok(page(Vec::new(), false, 0));
     }
     let all = |_: &Msg| true;
+    let cleanup = Cleanup::new(&connection.violations);
     match read.start {
         Start::Last => {
             let newest = read.before.is_none();
@@ -783,12 +813,12 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             // A start that holds at most a page: none at first.
             let mut near = end.saturating_add(1);
             loop {
-                let window = window_by_count(&stream, filter, first, end, newest, near, take).await?;
+                let window = window_by_count(&stream, filter, first, end, newest, near, take, &cleanup).await?;
                 plan.pending = window.pending;
                 // A fetch past the end of the span brings no more than the span itself holds.
                 plan.batch = window.within.saturating_add(1);
                 let found = pull_messages(&window.consumer, &plan).await;
-                window.guard.finish().await;
+                window.guard.finish(&cleanup).await;
                 let found = found?;
                 let mut kept = found.kept;
                 if kept.len() > take {
@@ -826,7 +856,7 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
                 let (consumer, pending, guard) = open_consumer(&stream, filter, policy_of(start), keys).await?;
                 plan.pending = pending;
                 let found = pull_messages(&consumer, &plan).await;
-                guard.finish().await;
+                guard.finish(&cleanup).await;
                 found?
             };
             let mut listed = found.kept;
