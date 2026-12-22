@@ -13,7 +13,6 @@
 //! strict form for outputs: a `null` is only accepted where the schema's
 //! type allows one.
 
-use crate::ports::ConnectionKind;
 use crate::tools::ToolName;
 use serde_json::{json, Map, Value};
 
@@ -1271,7 +1270,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     ("connection_id", string("The connection to change; not with `host`.")),
                     ("host", string("Change every saved connection to this host.")),
                     ("port", integer("With `host`: only connections on this port.")),
-                    ("kind", string_enum(&ConnectionKind::ALL.map(ConnectionKind::driver_id), "With `host`: only connections of this engine.")),
+                    ("kind", string_enum(&KINDS, "With `host`: only connections of this engine.")),
                     ("user", string("New user name.")),
                     ("password", string("New password, saved in the credential store; never shown to the user or logged.")),
                 ],
