@@ -2,7 +2,8 @@
 //!
 //! * `servers=h2:4222,h3:4222`: more servers of the same cluster, tried after the first.
 //! * `auth=none|password|token|nkey|creds`: how to authenticate. Absent: `password` when the
-//!   address names a user, `none` otherwise. The secret is the address's password, so the
+//!   address has a user and a password, `none` when it has neither; one without the other is
+//!   refused. The secret is the address's password, so the
 //!   credential store keeps it like any other connection's: the token (`auth=token`) and the
 //!   NKey seed (`auth=nkey`) are passed as the password with no user name.
 //! * `creds=/path/user.creds`: the credentials file (JWT and seed) of `auth=creds`.
@@ -65,6 +66,15 @@ fn bad(message: impl Into<String>) -> BackendError {
     BackendError::with_code("connect.bad_request", message)
 }
 
+/// `text` as an error may repeat it: never anything that holds `@`, which can be a password.
+fn shown(text: &str) -> &str {
+    if text.contains('@') {
+        "..."
+    } else {
+        text
+    }
+}
+
 fn decode(text: &str) -> String {
     percent_encoding::percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
@@ -73,7 +83,7 @@ fn flag(value: &str, option: &str) -> Result<bool, BackendError> {
     match value.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(bad(format!("`{option}` must be true or false, got `{value}`"))),
+        _ => Err(bad(format!("`{option}` must be true or false, got `{}`", shown(value)))),
     }
 }
 
@@ -84,7 +94,10 @@ fn server_address(text: &str) -> Result<String, BackendError> {
         .strip_prefix("nats://")
         .or_else(|| text.strip_prefix("tls://"))
         .unwrap_or(text);
-    if text.is_empty() || text.contains(['/', '@', ' ']) {
+    if text.contains('@') {
+        return Err(bad("an entry of `servers=` has user information: the servers are host:port, and the sign-in is that of the address"));
+    }
+    if text.is_empty() || text.contains(['/', ' ']) {
         return Err(bad(format!("`{text}` is not a server address (host:port)")));
     }
     let has_port = match text.rsplit_once(':') {
@@ -162,7 +175,17 @@ impl Config {
             return Err(bad("a client certificate needs its key (client_cert and client_key go together)"));
         }
         let secret = password.filter(|password| !password.is_empty());
-        let mode = auth_mode.unwrap_or_else(|| if !user.is_empty() { "password".into() } else { "none".into() });
+        // Without `auth=` the address has to say what it means: `nats://xyz@host` is how other clients write a token, and a password
+        // with no user would be dropped and the connection made with no sign-in.
+        let mode = match auth_mode {
+            Some(mode) => mode,
+            None => match (user.is_empty(), secret.is_some()) {
+                (false, true) => "password".into(),
+                (false, false) => return Err(bad("the address names a user and no password: give a token as the password with auth=token, or add auth=password for a user that has none")),
+                (true, true) => return Err(bad("the address has a password and no user: add auth=token or auth=nkey, or name the user")),
+                (true, false) => "none".into(),
+            },
+        };
         config.auth = match mode.as_str() {
             "none" => Auth::None,
             "password" | "user" | "userpass" => match (user.is_empty(), secret) {
@@ -178,7 +201,7 @@ impl Config {
                 Auth::NKey(seed)
             }
             "creds" | "credentials" => Auth::Credentials(creds.ok_or_else(|| bad("credentials authentication needs creds=<file>"))?),
-            other => return Err(bad(format!("unknown auth `{other}` (none, password, token, nkey or creds)"))),
+            other => return Err(bad(format!("unknown auth `{}` (none, password, token, nkey or creds)", shown(other)))),
         };
         config.servers = servers;
         Ok(config)
@@ -307,6 +330,31 @@ mod tests {
             assert_eq!(Config::parse(uri).unwrap().ignore_discovered(), ignored, "{uri}");
         }
         assert!(Config::parse("nats://h?discover=maybe").is_err());
+    }
+
+    #[test]
+    fn an_address_that_does_not_say_how_it_signs_in_is_refused() {
+        for uri in ["nats://s3cretTOKEN@h", "nats://:hunter2@h"] {
+            let error = Config::parse(uri).unwrap_err();
+            assert!(error.message.contains("auth="), "{}", error.message);
+            assert!(!error.message.contains("hunter2") && !error.message.contains("s3cretTOKEN"), "{}", error.message);
+        }
+        assert_eq!(Config::parse("nats://u@h?auth=password").unwrap().auth, Auth::UserPassword { user: "u".into(), password: String::new() });
+        assert_eq!(Config::parse("nats://:p@h?auth=none").unwrap().auth, Auth::None);
+    }
+
+    #[test]
+    fn no_error_repeats_what_holds_user_information() {
+        for uri in [
+            "nats://a?servers=u:hunter2@h2:4222",
+            "nats://a?servers=nats://u:hunter2@h2",
+            "nats://a?servers=b,u:hunter2%40h2",
+            "nats://a?tls=u:hunter2@h2",
+            "nats://a?auth=u:hunter2@h2",
+        ] {
+            let error = Config::parse(uri).unwrap_err();
+            assert!(!error.message.contains("hunter2"), "{uri}: {}", error.message);
+        }
     }
 
     #[test]
