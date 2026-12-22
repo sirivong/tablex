@@ -119,6 +119,22 @@ fn snake(name: &str) -> String {
     out
 }
 
+/// Whether a request changes something in the cluster: it is never sent twice.
+pub(crate) fn mutates(api_key: i16) -> bool {
+    use kafka_protocol::messages::ApiKey as Key;
+    [Key::Produce, Key::OffsetCommit, Key::CreateTopics, Key::DeleteTopics, Key::CreatePartitions, Key::DeleteGroups, Key::IncrementalAlterConfigs]
+        .iter()
+        .any(|key| *key as i16 == api_key)
+}
+
+/// Whether the error of a read or a write says the peer is gone, not that it is slow or wrong.
+fn is_closed(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::NotConnected
+    )
+}
+
 fn io_failed(what: &str, error: &std::io::Error) -> BackendError {
     BackendError::with_code("connect.io", format!("{what}: {error}")).retryable()
 }
@@ -132,6 +148,10 @@ pub(crate) struct Conn {
     pub(crate) port: u16,
     /// Set once a request failed half way: the stream may hold the rest of a reply.
     pub(crate) broken: bool,
+    /// The broker closed the connection.
+    gone: bool,
+    /// Something of the reply of the last request arrived.
+    answered: bool,
 }
 
 impl Conn {
@@ -192,6 +212,8 @@ impl Conn {
             host: host.to_owned(),
             port,
             broken: false,
+            gone: false,
+            answered: false,
         };
         let deadline = Control { cancelled: control.cancelled, timeout: config.connect_timeout };
         conn.finish_tls(&deadline)?;
@@ -228,6 +250,7 @@ impl Conn {
         let result = self.stream.write_all(bytes).and_then(|()| self.stream.flush());
         result.map_err(|error| {
             self.broken = true;
+            self.gone |= is_closed(&error);
             io_failed("cannot send to the broker", &error)
         })
     }
@@ -247,12 +270,17 @@ impl Conn {
             match self.stream.read(&mut buf[filled..]) {
                 Ok(0) => {
                     self.broken = true;
+                    self.gone = true;
                     return Err(BackendError::with_code("connect.io", "the broker closed the connection").retryable());
                 }
-                Ok(count) => filled += count,
+                Ok(count) => {
+                    filled += count;
+                    self.answered = true;
+                }
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(error) => {
                     self.broken = true;
+                    self.gone |= is_closed(&error);
                     return Err(io_failed("cannot read from the broker", &error));
                 }
             }
@@ -299,6 +327,7 @@ impl Conn {
         let size = i32::try_from(frame.len() - 4)
             .map_err(|_| BackendError::with_code("kafka.encode", "the request is too large"))?;
         frame[..4].copy_from_slice(&size.to_be_bytes());
+        self.answered = false;
         self.write_all(&frame)?;
         Ok(self.correlation)
     }
@@ -378,6 +407,17 @@ impl Conn {
                 .collect();
             return Ok(());
         }
+    }
+
+    /// The broker closed the connection and sent nothing of a reply to the last request. It does so to an idle one, and to one whose
+    /// sign-in expired; a read that found that out can be asked again on a new connection.
+    pub(crate) fn closed_before_reply(&self) -> bool {
+        self.gone && !self.answered
+    }
+
+    /// Asks the cheapest thing, so a connection the broker closed is found before a change is sent on it.
+    pub(crate) fn ping(&mut self, control: &Control<'_>) -> Result<(), BackendError> {
+        self.negotiate(control)
     }
 
     /// The version range the broker speaks for an API, for the cluster summary.

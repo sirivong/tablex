@@ -6,7 +6,7 @@
 
 use crate::config::Config;
 use crate::records::{self, Message};
-use crate::wire::{check, Conn, Control};
+use crate::wire::{cancelled, check, mutates, Conn, Control};
 use bytes::Bytes;
 use engine_driver_kit::BackendError;
 use kafka_protocol::messages::{
@@ -86,6 +86,14 @@ pub(crate) struct ConfigEntry {
 
 pub(crate) const RESOURCE_TOPIC: i8 = 2;
 pub(crate) const RESOURCE_BROKER: i8 = 4;
+
+/// Which broker a request goes to.
+#[derive(Clone, Copy)]
+enum To {
+    /// Whichever is at hand.
+    Any,
+    Broker(i32),
+}
 
 pub(crate) struct Cluster {
     config: Arc<Config>,
@@ -188,8 +196,7 @@ impl Cluster {
         cap: i16,
         control: &Control<'_>,
     ) -> Result<R::Response, BackendError> {
-        let conn = self.bootstrap_conn(control)?;
-        conn.call(request, cap, control)
+        self.call(To::Any, request, cap, control)
     }
 
     pub(crate) fn call_broker<R: kafka_protocol::protocol::Request>(
@@ -199,8 +206,48 @@ impl Cluster {
         cap: i16,
         control: &Control<'_>,
     ) -> Result<R::Response, BackendError> {
-        let conn = self.broker_conn(id, control)?;
-        conn.call(request, cap, control)
+        self.call(To::Broker(id), request, cap, control)
+    }
+
+    fn conn(&mut self, to: To, control: &Control<'_>) -> Result<&mut Conn, BackendError> {
+        match to {
+            To::Any => self.bootstrap_conn(control),
+            To::Broker(id) => self.broker_conn(id, control),
+        }
+    }
+
+    fn open_conn(&self, to: To) -> Option<&Conn> {
+        match to {
+            To::Any => self.bootstrap.as_ref(),
+            To::Broker(id) => self.conns.get(&id),
+        }
+    }
+
+    /// Sends a request. A connection kept from an earlier command may have been closed by the broker since (it closes idle ones and
+    /// expired sign-ins): a read that got no reply at all is asked once more on a new one; a change is never sent twice, so the
+    /// connection is tried before the change goes out on it.
+    fn call<R: kafka_protocol::protocol::Request>(
+        &mut self,
+        to: To,
+        request: &R,
+        cap: i16,
+        control: &Control<'_>,
+    ) -> Result<R::Response, BackendError> {
+        let reused = self.open_conn(to).is_some_and(|conn| !conn.broken);
+        let write = mutates(R::KEY);
+        if reused && write {
+            // A ping that fails leaves the connection broken, and `conn` below opens another.
+            match self.conn(to, control)?.ping(control) {
+                Err(error) if error.code == cancelled().code => return Err(error),
+                _ => {}
+            }
+        }
+        match self.conn(to, control)?.call(request, cap, control) {
+            Err(_) if reused && !write && self.open_conn(to).is_some_and(Conn::closed_before_reply) => {
+                self.conn(to, control)?.call(request, cap, control)
+            }
+            other => other,
+        }
     }
 
     /// The metadata of `topics` (every topic for `None`); the brokers of the reply become the
@@ -838,6 +885,63 @@ pub(crate) struct Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{api_versions, metadata, name, reply, serve, Answer, Fake, Seen};
+    use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+    use kafka_protocol::messages::ProduceResponse;
+    use std::time::Duration;
+
+    fn cluster(port: u16) -> Cluster {
+        Cluster::new(Arc::new(Config::parse(&format!("kafka://127.0.0.1:{port}")).unwrap()), None)
+    }
+
+    /// `run` with a control that never cancels.
+    fn quiet<T>(timeout: Duration, run: impl FnOnce(&Control<'_>) -> T) -> T {
+        run(&Control { cancelled: &|| false, timeout })
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    fn produced(code: i16, version: i16) -> Answer {
+        let partition = PartitionProduceResponse::default().with_index(0).with_error_code(code).with_base_offset(5);
+        let topic = TopicProduceResponse::default().with_name(TopicName(name("t"))).with_partition_responses(vec![partition]);
+        reply(&ProduceResponse::default().with_responses(vec![topic]), version)
+    }
+
+    /// A broker whose first connection is closed right after it answered for the metadata, as an idle one is.
+    fn idle_closing() -> Fake {
+        serve(|seen: &Seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata if seen.conn < 2 => Answer::ReplyThenClose(metadata(port, seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => produced(0, seen.version),
+        })
+    }
+
+    #[test]
+    fn a_read_on_a_connection_the_broker_closed_is_asked_again_on_a_new_one() {
+        let fake = idle_closing();
+        let mut cluster = cluster(fake.port);
+        quiet(SOON, |control| {
+            cluster.metadata(Some(&[]), control).unwrap();
+            cluster.metadata(Some(&[]), control).unwrap();
+        });
+        let asked: Vec<usize> = fake.seen().iter().filter(|(_, api)| *api == ApiKey::Metadata).map(|(conn, _)| *conn).collect();
+        assert_eq!(asked, [0, 1], "one on each connection: the second never reached the closed one");
+    }
+
+    #[test]
+    fn a_change_goes_out_once_on_a_connection_that_was_tried_first() {
+        let fake = idle_closing();
+        let mut cluster = cluster(fake.port);
+        quiet(SOON, |control| {
+            let (_, topic) = cluster.topic_meta("t", control).unwrap();
+            // The leader's connection, then closed: the next request on it finds out.
+            cluster.conns.insert(1, Conn::open(&cluster.config.clone(), None, "127.0.0.1", fake.port, control).unwrap());
+            cluster.call_broker(1, &MetadataRequest::default(), 9, control).unwrap();
+            assert_eq!(cluster.produce(&topic, 0, Bytes::new(), control).unwrap(), 5);
+        });
+        assert_eq!(fake.seen().into_iter().filter(|(_, api)| *api == ApiKey::Produce).collect::<Vec<_>>(), [(2, ApiKey::Produce)]);
+    }
 
     #[test]
     fn a_listoffsets_reply_that_misses_a_partition_or_carries_an_error_is_refused() {
