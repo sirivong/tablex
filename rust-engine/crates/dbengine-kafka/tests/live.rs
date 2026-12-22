@@ -1,5 +1,5 @@
 //! Live tests against dedicated Kafka brokers (never a real cluster: the tests create and delete topics and groups, and one fills a
-//! topic with 300 000 messages). They are `#[ignore]`d like the other drivers' live tests. `tests/live-brokers.sh` starts the two
+//! topic with 300 000 messages and one with 1 GB). They are `#[ignore]`d like the other drivers' live tests. `tests/live-brokers.sh` starts the two
 //! containers they need (`apache/kafka:4.0.0`, KRaft, one node each) and prints the environment:
 //!
 //! ```text
@@ -406,6 +406,8 @@ fn a_group_with_no_member_has_lag_and_its_offsets_can_be_reset_then_deleted() {
     assert_eq!(code, "query.confirmation_required");
     run(&mut conn, &format!("DELETE GROUP {group}"));
     assert!(!run(&mut conn, "SHOW GROUPS").iter().any(|row| row[0] == group));
+    let (code, _, _) = rejected(conn.open_page(&format!("LAG {group}"), 0, 10, false));
+    assert_eq!(code, "kafka.group_id_not_found");
 }
 
 #[test]
@@ -585,9 +587,10 @@ fn a_scan_of_a_large_topic_reads_only_the_page_and_a_cancel_stops_a_slow_one() {
     // A filter nothing matches reads one partition (about 100 MB) whole and finds nothing: not cut, nothing more to show.
     let (none, rows) = page(&mut conn, &format!("CONSUME {name} PARTITION 0 FILTER 'no-such-text'"), 0, 10);
     assert!(rows.is_empty() && !none.flags.truncated, "{:?}", none.flags);
-    // On all three (300 MB) it stops at the budget of 256 MiB of keys and values, and the page says it was cut.
-    let (cut, rows) = page(&mut conn, &format!("CONSUME {name} FILTER 'no-such-text'"), 0, 10);
-    assert!(rows.is_empty() && cut.flags.truncated, "{:?}", cut.flags);
+    // On all three (300 MB) it stops at the budget of 256 MiB, and with nothing to show it says why.
+    let (code, _, message) = rejected(conn.open_page(&format!("CONSUME {name} FILTER 'no-such-text'"), 0, 10, false));
+    assert_eq!(code, "kafka.read_stopped_early", "{message}");
+    assert!(message.contains("256 MiB"), "{message}");
     // A page deeper than one request reads is refused with the way out.
     let (code, _, message) = rejected(conn.open_page(&format!("CONSUME {name}"), 200_000, 200, false));
     assert_eq!(code, "query.not_pageable");
@@ -613,6 +616,96 @@ fn a_scan_of_a_large_topic_reads_only_the_page_and_a_cancel_stops_a_slow_one() {
     assert_eq!((code.as_str(), message.as_str()), ("query.cancelled", "operation cancelled"));
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
     assert_eq!(page(&mut throttled, "SHOW CLUSTER", 0, 10).1.len(), 4);
+}
+
+/// Creation times that go back within a partition (normal with several producers): one message a page, every one once.
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn out_of_order_times_are_paged_one_at_a_time_without_a_repeat_or_a_gap() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 1, "CONFIG 'retention.ms' = '-1'");
+    let name = &topic.name;
+    for time in ["100000", "50000", "10000"] {
+        let output = docker(
+            &container,
+            &["/opt/kafka/bin/kafka-verifiable-producer.sh", "--bootstrap-server", "localhost:9094", "--topic", name, "--max-messages", "1", "--message-create-time", time],
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let times: Vec<String> = run(&mut conn, &format!("CONSUME {name} FROM OLDEST")).iter().map(|row| row[2].clone()).collect();
+    assert!(times.len() == 3 && times[0] > times[1] && times[1] > times[2], "{times:?}");
+    for (from, order) in [("OLDEST", ["0", "1", "2"]), ("NEWEST", ["2", "1", "0"])] {
+        let mut seen = Vec::new();
+        for offset in 0..3 {
+            let (shown, rows) = page(&mut conn, &format!("CONSUME {name} FROM {from}"), offset, 1);
+            assert_eq!((rows.len(), shown.flags.truncated), (1, offset < 2), "{from} {offset}");
+            seen.push(rows[0][1].clone());
+        }
+        assert_eq!(seen, order, "{from}");
+    }
+}
+
+/// A thousand messages of 1 MB, far more than one request reads: newest first starts at the last one.
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn large_messages_are_browsed_from_the_true_end() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 1, "");
+    let name = &topic.name;
+    let output = docker(
+        &container,
+        &["/opt/kafka/bin/kafka-producer-perf-test.sh", "--topic", name, "--num-records", "1000", "--record-size", "1000000", "--throughput", "-1", "--producer-props", "bootstrap.servers=localhost:9094"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (first, rows) = page(&mut conn, &format!("CONSUME {name}"), 0, 200);
+    assert_eq!((rows.len(), rows[0][1].as_str(), rows[199][1].as_str()), (200, "999", "800"));
+    assert!(first.flags.truncated);
+    // A page larger than a request reads is the start of the list, short and said to be cut.
+    let (cut, rows) = page(&mut conn, &format!("CONSUME {name}"), 0, 500);
+    assert!(rows.len() > 100 && rows.len() < 500 && cut.flags.truncated, "{} rows", rows.len());
+    assert!(rows.iter().enumerate().all(|(n, row)| row[1] == (999 - n).to_string()));
+    let (_, rows) = page(&mut conn, &format!("CONSUME {name} FROM OLDEST"), 0, 10);
+    assert_eq!((rows.len(), rows[0][1].as_str()), (10, "0"));
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn the_last_partitions_of_a_wide_topic_are_read() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 100, "");
+    let name = &topic.name;
+    for n in 0..20 {
+        run(&mut conn, &format!("PRODUCE {name} PARTITION {} VALUE 'm{n}'", 95 + n % 5));
+    }
+    for from in ["OLDEST", "NEWEST"] {
+        let (shown, rows) = page(&mut conn, &format!("CONSUME {name} FROM {from}"), 0, 200);
+        assert_eq!((rows.len(), shown.flags.truncated), (20, false), "{from}");
+    }
+}
+
+/// The plain broker closes a connection that is idle for 10 seconds (`connections.max.idle.ms`): the next command opens another.
+#[test]
+#[ignore = "needs a Kafka broker: see the top of this file"]
+fn a_connection_the_broker_closed_while_idle_is_opened_again() {
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 1, "");
+    let name = &topic.name;
+    let idle = || std::thread::sleep(Duration::from_secs(13));
+    run(&mut conn, &format!("PRODUCE {name} VALUE 'a'"));
+    idle();
+    // Reads first, then changes first, each on connections the broker closed.
+    assert_eq!(run(&mut conn, &format!("CONSUME {name}")).len(), 1);
+    idle();
+    run(&mut conn, &format!("PRODUCE {name} VALUE 'b'"));
+    idle();
+    run(&mut conn, &format!("ALTER TOPIC {name} ADD PARTITIONS TO 2"));
+    assert_eq!(run(&mut conn, &format!("CONSUME {name}")).len(), 2, "each message was sent once");
 }
 
 #[test]
