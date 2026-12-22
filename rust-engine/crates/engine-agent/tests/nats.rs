@@ -5,7 +5,7 @@ mod common;
 
 use common::recorder::Recorder;
 use engine_agent::testing::{connection, FakeCatalog, FakeProvider, FakeSession};
-use engine_agent::{AgentAccess, ApprovalDecision, ConnectionKind, ConnectionTypeInfo, Language, ToolLayer, ToolOutcome};
+use engine_agent::{read_entries, AgentAccess, ApprovalDecision, AuditConfig, AuditLog, ConnectionKind, ConnectionTypeInfo, Language, ToolLayer, ToolOutcome};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -209,4 +209,31 @@ fn a_production_connection_is_refused_by_a_front_end_that_says_so() {
     assert!(outcome.is_error(), "{outcome:?}");
     assert!(rig.changes().is_empty());
     assert!(rig.approver.asked()[0].production);
+}
+
+#[test]
+fn the_audit_line_of_a_change_names_what_was_changed() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("audit.jsonl");
+    let audit = Arc::new(AuditLog::open(&path, AuditConfig::default()).unwrap());
+    let nats = FakeSession::new(ConnectionKind::Nats).arc();
+    let provider = FakeProvider::new();
+    provider.with_session(NATS, Arc::clone(&nats));
+    let mut recorder = Recorder::new(ApprovalDecision::Approve);
+    recorder.allow_dangerous = true;
+    let catalog = FakeCatalog::new(vec![connection(NATS, ConnectionKind::Nats, Some(AgentAccess::ReadWrite))]);
+    let layer = ToolLayer::new(catalog, provider, "test").with_audit(Arc::clone(&audit)).with_approver(recorder.arc());
+    assert!(!layer.call("open_session", json!({"connection_id": NATS})).is_error());
+    for change in [
+        json!({"kind": "stream_delete", "name": "orders", "dangerous": true}),
+        json!({"kind": "kv_delete_bucket", "name": "settings", "dangerous": true}),
+    ] {
+        assert!(!layer.call("nats_write", read(change)).is_error());
+    }
+    audit.flush();
+    let entries = read_entries(&path, 100).unwrap().entries;
+    for (kind, name) in [("stream_delete", "orders"), ("kv_delete_bucket", "settings")] {
+        let wanted = format!("{kind} {name} ");
+        assert!(entries.iter().any(|entry| entry.statement.as_deref().is_some_and(|statement| statement.starts_with(&wanted))), "{wanted}: {entries:?}");
+    }
 }

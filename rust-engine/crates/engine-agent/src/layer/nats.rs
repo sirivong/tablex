@@ -74,7 +74,11 @@ impl ToolLayer {
         let shown = serde_json::to_string_pretty(&plan.shown)
             .map_err(|error| AgentError::Internal(format!("the change cannot be shown: {error}")))?;
         self.check_length(&shown)?;
-        trace.statement = Some(format!("{} {}", plan.kind, plan.payload));
+        // The record says what was changed, not only how: `stream_delete {}` names nothing.
+        trace.statement = Some(match &plan.object {
+            Some(object) => format!("{} {object} {}", plan.kind, plan.payload),
+            None => format!("{} {}", plan.kind, plan.payload),
+        });
         self.approve_nats_write(&plan, &shown, &info, &slot, cancel, trace)?;
         let Some(_busy) = BusyGuard::acquire(&slot.busy) else {
             return Err(AgentError::Limit(
