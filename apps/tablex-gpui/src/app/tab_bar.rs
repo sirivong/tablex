@@ -328,13 +328,22 @@ pub(super) fn tab_label(tab: &Tab, compact: bool) -> String {
 }
 
 impl AppRoot {
-    /// [`tab_label_parts`] as the tab of its connection is titled: the table tab of a Kafka topic, group or broker is named by it
-    /// alone (the cluster is the only database, and `topics`, `groups` and `brokers` are what the tree shows, not part of its name).
+    /// [`tab_label_parts`] as the tab of its connection is titled. A Kafka tab has no database or schema to show: a topic is named by
+    /// itself alone, a consumer group says it is one (`orders · group`: a group and a topic may share a name) and a broker is
+    /// `broker 1`, whatever the width of the tab.
     pub(super) fn tab_label_parts_of<'a>(&self, tab: &'a Tab, compact: bool) -> (std::borrow::Cow<'a, str>, Option<String>) {
         let (name, suffix) = tab_label_parts(tab, compact);
-        let kafka = suffix.is_some()
+        let kafka = tab.kind == TabKind::Query
+            && !tab.collection.is_empty()
             && self.saved_connections.iter().any(|saved| saved.matches_id(&tab.connection_id) && saved.kind == crate::connections::ConnectionKind::Kafka);
-        (name, suffix.filter(|_| !kafka))
+        if !kafka {
+            return (name, suffix);
+        }
+        match tab.schema.as_deref() {
+            Some(crate::sql_table::KAFKA_GROUPS) => (name, Some(format!(" \u{b7} {}", t!("tab_bar.kafka_group")))),
+            Some(crate::sql_table::KAFKA_BROKERS) => (std::borrow::Cow::Owned(t!("tab_bar.kafka_broker", id = name).into_owned()), None),
+            _ => (name, None),
+        }
     }
 
     /// [`tab_label`] with [`Self::tab_label_parts_of`].

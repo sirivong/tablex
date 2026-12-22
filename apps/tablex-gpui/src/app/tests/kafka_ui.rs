@@ -36,6 +36,22 @@ fn a_kafka_table_tab_is_named_by_its_topic_alone_and_other_kinds_keep_their_name
     let (name, window) = label(&app, visual);
     assert_eq!(name, "orders");
     assert!(window.contains(" - orders") && !window.contains('@'), "{window}");
+    // A consumer group of the same name says it is one, and a broker is `broker 1`: no two tabs of a cluster read alike.
+    let titled = |app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, schema: &str, object: &str, compact: bool| {
+        app.update(visual, |this, _| {
+            let target = this.workspace.tab_mut(tab).unwrap();
+            target.schema = Some(schema.into());
+            target.collection = object.into();
+            target.title = object.into();
+        });
+        app.read_with(visual, |this, _| this.tab_label_of(this.workspace.tab(tab).unwrap(), compact))
+    };
+    for compact in [false, true] {
+        assert_eq!(titled(&app, visual, "topics", "orders", compact), "orders");
+        assert_eq!(titled(&app, visual, "groups", "orders", compact), "orders \u{b7} group");
+        assert_eq!(titled(&app, visual, "brokers", "1", compact), "broker 1");
+    }
+    assert!(app.read_with(visual, |this, _| this.window_title().contains("broker 1")));
 }
 
 #[gpui::test]

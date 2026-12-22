@@ -1,5 +1,13 @@
 _version: 2
 tab_bar:
+  kafka_group:
+    en: group
+    vi: nhóm
+    zh-CN: 消费组
+  kafka_broker:
+    en: "broker %{id}"
+    vi: "broker %{id}"
+    zh-CN: "broker %{id}"
   search_tabs:
     en: Search open tabs...
     vi: Tìm tab đang mở...
