@@ -1,6 +1,7 @@
 //! The connection address: `nats://[user[:password]@]host[:port]/?option=value&...`.
 //!
-//! * `servers=h2:4222,h3:4222`: more servers of the same cluster, tried after the first.
+//! * `servers=h2:4222,h3:4222`: more servers of the same cluster, tried after the first. One written
+//!   `tls://` requires TLS, of every server.
 //! * `auth=none|password|token|nkey|creds`: how to authenticate. Absent: `password` when the
 //!   address has a user and a password, `none` when it has neither; one without the other is
 //!   refused. The secret is the address's password, so the
@@ -143,10 +144,13 @@ impl Config {
             name: None,
         };
         let path = |value: &str| (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()));
+        let mut asks_tls = false;
         for (key, value) in url.query_pairs() {
             match key.to_ascii_lowercase().as_str() {
                 "servers" => {
                     for server in value.split(',').filter(|part| !part.trim().is_empty()) {
+                        // Written as TLS it asks for TLS; the client has one switch for all of them.
+                        asks_tls |= server.trim_start().starts_with("tls://");
                         let server = server_address(server)?;
                         if !servers.contains(&server) {
                             servers.push(server);
@@ -168,7 +172,7 @@ impl Config {
             }
         }
         // `tls_first` is TLS from the first byte, and a certificate left unchecked is a TLS connection that skips the check.
-        if config.tls_first || !config.tls_verify {
+        if config.tls_first || !config.tls_verify || asks_tls {
             config.require_tls = true;
         }
         if config.client_cert.is_some() != config.client_key.is_some() {
@@ -279,6 +283,8 @@ mod tests {
         assert!(Config::parse("nats://a?client_cert=/x/c.pem").is_err());
         assert!(Config::parse("nats://a?tls=maybe").is_err());
         assert!(Config::parse("nats://a?servers=b/c").is_err());
+        assert!(Config::parse("nats://a?servers=b,tls://c").unwrap().require_tls);
+        assert!(!Config::parse("nats://a?servers=b,nats://c").unwrap().require_tls);
     }
 
     #[test]
