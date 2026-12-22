@@ -1057,3 +1057,31 @@ menu:
     en: Delete Group…
     vi: Xoá nhóm…
     zh-CN: 删除消费组…
+  kafka_note_new_topic:
+    en: "Name the topic, its partitions and its replication factor, then run the command."
+    vi: "Đặt tên topic, số partition và hệ số sao chép, rồi chạy lệnh."
+    zh-CN: "填写主题名称、分区数和副本因子，然后运行命令。"
+  kafka_note_produce:
+    en: "Give the key, the value and the headers of the message, then run the command."
+    vi: "Điền key, value và header của tin, rồi chạy lệnh."
+    zh-CN: "填写消息的键、值和标头，然后运行命令。"
+  kafka_note_add_partitions:
+    en: "Partitions are only added: give the new total, then run the command."
+    vi: "Partition chỉ thêm được, không bớt: điền tổng số mới, rồi chạy lệnh."
+    zh-CN: "分区只能增加：填写新的总数，然后运行命令。"
+  kafka_note_alter_configs:
+    en: "Set configs (or RESET CONFIG 'name' to go back to the default), then run the command."
+    vi: "Đặt config (hoặc RESET CONFIG 'name' để về mặc định), rồi chạy lệnh."
+    zh-CN: "设置配置（或用 RESET CONFIG 'name' 恢复默认值），然后运行命令。"
+  kafka_note_delete_topic:
+    en: "Deletes the topic and every message in it for good. Run the command to confirm it."
+    vi: "Xoá vĩnh viễn topic và mọi tin trong đó. Chạy lệnh để xác nhận."
+    zh-CN: "将永久删除主题及其中的所有消息。运行命令以确认。"
+  kafka_note_reset_offsets:
+    en: "Only while the group has no member. TO EARLIEST | LATEST | OFFSET <n> | TIMESTAMP '2026-12-01 10:00'."
+    vi: "Chỉ khi nhóm không còn thành viên. TO EARLIEST | LATEST | OFFSET <n> | TIMESTAMP '2026-12-01 10:00'."
+    zh-CN: "仅当消费组没有成员时。TO EARLIEST | LATEST | OFFSET <n> | TIMESTAMP '2026-12-01 10:00'。"
+  kafka_note_delete_group:
+    en: "Deletes the group and its committed offsets. Run the command to confirm it."
+    vi: "Xoá nhóm và các offset đã commit. Chạy lệnh để xác nhận."
+    zh-CN: "将删除消费组及其已提交的偏移量。运行命令以确认。"

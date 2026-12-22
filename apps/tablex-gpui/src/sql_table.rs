@@ -605,7 +605,7 @@ pub fn kafka_position(position: &str) -> Result<(), String> {
     }
     match engine_driver_kit::kafka::parse(&format!("CONSUME t {position}")) {
         Ok(engine_driver_kit::kafka::Command::Consume(_)) => Ok(()),
-        Ok(_) => Err("expected PARTITION <n> and FROM NEWEST | OLDEST | OFFSET <n> | TIMESTAMP <time>".into()),
+        Ok(_) => Err(t!("grid.kafka_position_expected").into_owned()),
         Err(error) => Err(error),
     }
 }
@@ -620,7 +620,7 @@ pub fn kafka_statement(schema: Option<&str>, table: &str, filter: &str, position
         Some(KAFKA_BROKERS) => table
             .parse::<i32>()
             .map(|id| format!("SHOW CONFIGS BROKER {id}"))
-            .map_err(|_| format!("`{table}` is not a broker id")),
+            .map_err(|_| t!("grid.kafka_not_broker", name = table).into_owned()),
         _ => {
             kafka_position(position)?;
             // The filter comes first: a `--` comment typed at the end of the position box then hides nothing of the command.

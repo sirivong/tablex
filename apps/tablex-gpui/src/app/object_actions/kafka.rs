@@ -86,18 +86,20 @@ impl KafkaAction {
         let quoted = name.map(quote_name);
         let topic = quoted.clone().unwrap_or_else(|| "topic_name".to_owned());
         let group = quoted.unwrap_or_else(|| "group_id".to_owned());
+        // The comment above a command that changes something, in the interface language.
+        let note = |note: std::borrow::Cow<'static, str>| format!("-- {note}\n");
         let (text, placeholder) = match self {
             Self::ClusterInfo => ("SHOW CLUSTER".to_owned(), "SHOW CLUSTER"),
-            Self::NewTopic => ("-- Name the topic, its partitions and its replication factor, then run the command.\nCREATE TOPIC topic_name PARTITIONS 3 REPLICATION 1\n  CONFIG 'retention.ms' = '604800000';".to_owned(), "topic_name"),
+            Self::NewTopic => (format!("{}CREATE TOPIC topic_name PARTITIONS 3 REPLICATION 1\n  CONFIG 'retention.ms' = '604800000';", note(t!("menu.kafka_note_new_topic"))), "topic_name"),
             Self::TopicPartitions => (format!("DESCRIBE TOPIC {topic}"), ""),
             Self::TopicConfigs => (format!("SHOW CONFIGS TOPIC {topic}"), ""),
-            Self::Produce => (format!("-- Give the key, the value and the headers of the message, then run the command.\nPRODUCE {topic}\n  KEY 'key'\n  VALUE '{{\"id\": 1}}'\n  HEADER 'name' = 'value';"), "key"),
-            Self::AddPartitions => (format!("-- Partitions are only added: give the new total, then run the command.\nALTER TOPIC {topic} ADD PARTITIONS TO 6;"), "6"),
-            Self::AlterConfigs => (format!("-- Set configs (or RESET CONFIG 'name' to go back to the default), then run the command.\nALTER TOPIC {topic} SET CONFIG 'retention.ms' = '604800000';"), "retention.ms"),
-            Self::DeleteTopic => (format!("-- Deletes the topic and every message in it for good. Run the command to confirm it.\nDELETE TOPIC {topic};"), ""),
+            Self::Produce => (format!("{}PRODUCE {topic}\n  KEY 'key'\n  VALUE '{{\"id\": 1}}'\n  HEADER 'name' = 'value';", note(t!("menu.kafka_note_produce"))), "key"),
+            Self::AddPartitions => (format!("{}ALTER TOPIC {topic} ADD PARTITIONS TO 6;", note(t!("menu.kafka_note_add_partitions"))), "6"),
+            Self::AlterConfigs => (format!("{}ALTER TOPIC {topic} SET CONFIG 'retention.ms' = '604800000';", note(t!("menu.kafka_note_alter_configs"))), "retention.ms"),
+            Self::DeleteTopic => (format!("{}DELETE TOPIC {topic};", note(t!("menu.kafka_note_delete_topic"))), ""),
             Self::GroupMembers => (format!("DESCRIBE GROUP {group}"), ""),
-            Self::ResetOffsets => (format!("-- Only while the group has no member. TO EARLIEST | LATEST | OFFSET <n> | TIMESTAMP '2026-12-01 10:00'.\nRESET GROUP {group} TOPIC topic_name TO EARLIEST;"), "topic_name"),
-            Self::DeleteGroup => (format!("-- Deletes the group and its committed offsets. Run the command to confirm it.\nDELETE GROUP {group};"), ""),
+            Self::ResetOffsets => (format!("{}RESET GROUP {group} TOPIC topic_name TO EARLIEST;", note(t!("menu.kafka_note_reset_offsets"))), "topic_name"),
+            Self::DeleteGroup => (format!("{}DELETE GROUP {group};", note(t!("menu.kafka_note_delete_group"))), ""),
         };
         let from = text.find('\n').unwrap_or(0);
         let start = if placeholder.is_empty() { text.len() } else { text[from..].find(placeholder).map_or(0, |at| from + at) };
