@@ -478,6 +478,10 @@ impl AppRoot {
                 self.locate_and_open_in_sidebar(path, None, cx)
             }
             NavigatorNodeId::Provider { connection: c, .. } => {
+                // A NATS node may be known to the dialog's catalog only: its tab is opened from what that says.
+                if let Some(target) = provider.as_ref().and_then(|provider| super::super::nats::Target::of_node(&provider.kind, &provider.payload)) {
+                    return self.open_nats_deferred(c.clone(), target, cx);
+                }
                 let target = provider.as_ref().and_then(|provider| {
                     let text = |key: &str| provider.payload.get(key)?.as_str().map(str::to_string);
                     match provider.kind.as_str() {

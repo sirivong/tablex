@@ -63,14 +63,9 @@ impl AppRoot {
     pub(in crate::app) fn nats_node(&self, id: &NavigatorNodeId) -> Option<NatsNode> {
         let NavigatorNodeId::Provider { connection, .. } = id else { return None };
         let node = self.navigator.provider_node(id)?;
-        let name = text(&node.payload, "name").unwrap_or_default();
         Some(match node.kind.as_str() {
             "nats_group" => NatsNode::Group { connection: connection.clone(), group: text(&node.payload, "group")? },
-            "nats_stream" => NatsNode::Item { connection: connection.clone(), target: Target::Stream(name) },
-            "nats_kv" => NatsNode::Item { connection: connection.clone(), target: Target::Bucket(name) },
-            "nats_objects" => NatsNode::Item { connection: connection.clone(), target: Target::Store(name) },
-            "nats_server" => NatsNode::Item { connection: connection.clone(), target: Target::Server },
-            _ => return None,
+            kind => NatsNode::Item { connection: connection.clone(), target: Target::of_node(kind, &node.payload)? },
         })
     }
 

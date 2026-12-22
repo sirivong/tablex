@@ -1241,3 +1241,46 @@ fn a_create_from_the_tree_opens_its_dialog_on_its_own_connection_or_not_at_all(c
     settle(rig.visual);
     assert!(rig.dialog_open("redis-form"));
 }
+
+/// Puts the tree's rows of the NATS connection there, as the driver lists them: groups under the connection, their items under them.
+fn list_nats_nodes(rig: &mut NatsRig<'_>, groups: &[(&str, &str, &str)]) {
+    let node = |kind: &str, name: &str, has_children: bool, payload: serde_json::Value| engine_driver_api::NavigatorNode { id: format!("{kind}:{name}"), kind: kind.to_owned(), label: name.to_owned(), subtitle: None, icon: None, has_children, payload, actions: Vec::new() };
+    let top: Vec<_> = groups.iter().map(|(group, ..)| node("nats_group", group, true, serde_json::json!({ "group": group }))).collect();
+    let items: Vec<_> = groups.iter().map(|(_, kind, name)| vec![node(kind, name, false, serde_json::json!({ "name": name }))]).collect();
+    rig.app.update(rig.visual, |this, cx| {
+        let connection = NavigatorNodeId::Connection { connection: NC.into() };
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.enable_provider(NC);
+        let apply = |this: &mut AppRoot, parent: &NavigatorNodeId, nodes: Vec<engine_driver_api::NavigatorNode>| {
+            this.navigator.toggle_expansion(parent);
+            let request = this.navigator.provider_load_request(parent, None).expect("it lists nodes");
+            let generation = this.navigator.load_generation(&request).expect("a load is under way");
+            this.navigator.apply_provider_page(&request, generation, Ok(engine_driver_api::NavigatorPage { nodes, next_cursor: None }));
+        };
+        let names: Vec<String> = top.iter().map(|group| group.id.clone()).collect();
+        apply(this, &connection, top);
+        for (group, items) in names.into_iter().zip(items) {
+            apply(this, &crate::navigator::provider_child_id(&connection, &group), items);
+        }
+        this.navigator_ui.generation = this.navigator.generation();
+        this.notify_chrome(cx);
+    });
+    settle(rig.visual);
+}
+
+#[gpui::test]
+fn the_palette_finds_streams_buckets_and_stores_and_opens_their_tabs(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|_, cx| actions::bind_keys(cx));
+    list_nats_nodes(&mut rig, &[("streams", "nats_stream", "billing"), ("kv", "nats_kv", "appconfig")]);
+    for (typed, target) in [("billing", crate::app::nats::Target::Stream("billing".into())), ("appconfig", crate::app::nats::Target::Bucket("appconfig".into()))] {
+        rig.visual.update(|window, _| window.activate_window());
+        rig.visual.simulate_keystrokes("secondary-k");
+        settle(rig.visual);
+        rig.visual.simulate_input(typed);
+        settle(rig.visual);
+        rig.visual.simulate_keystrokes("enter");
+        settle(rig.visual);
+        assert_eq!(rig.view().read_with(rig.visual, |view, _| view.target().clone()), target, "{typed}");
+    }
+}

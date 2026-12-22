@@ -27,6 +27,8 @@ pub(super) enum Kind {
     Collection,
     /// A function or procedure ("Go to object" only).
     Routine,
+    /// A NATS stream, Key-Value bucket or Object store.
+    Nats,
 }
 
 impl Kind {
@@ -45,6 +47,7 @@ impl Kind {
             Self::View => "View",
             Self::Collection => "Collection",
             Self::Routine => "Routine",
+            Self::Nats => "NATS",
         }
     }
 
@@ -62,6 +65,7 @@ impl Kind {
             Self::View => t!("command_palette.badge_view"),
             Self::Collection => t!("command_palette.badge_collection"),
             Self::Routine => t!("command_palette.badge_routine"),
+            Self::Nats => "NATS".into(),
         }
     }
 
@@ -79,6 +83,7 @@ impl Kind {
             Self::View => "Views",
             Self::Collection => "Collections",
             Self::Routine => "Routines",
+            Self::Nats => "NATS",
         }
     }
 
@@ -91,7 +96,7 @@ impl Kind {
             Self::Connection => 4,
             Self::Script | Self::Pipeline => 3,
             Self::Database | Self::Schema => 2,
-            Self::Table | Self::View | Self::Collection | Self::Routine => 0,
+            Self::Table | Self::View | Self::Collection | Self::Routine | Self::Nats => 0,
         }
     }
 }
@@ -601,7 +606,7 @@ mod tests {
 
     #[test]
     fn section_headings_and_badges_follow_the_interface_language() {
-        for kind in [Kind::Tab, Kind::Action, Kind::Connection, Kind::Script, Kind::Pipeline, Kind::Database, Kind::Schema, Kind::Table, Kind::View, Kind::Collection, Kind::Routine] {
+        for kind in [Kind::Tab, Kind::Action, Kind::Connection, Kind::Script, Kind::Pipeline, Kind::Database, Kind::Schema, Kind::Table, Kind::View, Kind::Collection, Kind::Routine, Kind::Nats] {
             assert_eq!(kind.badge_text(), kind.badge(), "English reads as the stable name");
             assert_eq!(section_text(kind.section()), kind.section());
         }

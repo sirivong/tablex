@@ -1189,14 +1189,17 @@ impl NavigatorState {
                         let Some(provider) = self.provider_nodes.get(id) else {
                             continue;
                         };
-                        if node.starts_with(LOAD_MORE_PREFIX)
-                            || provider.payload.get("group").is_some()
-                            || !matches!(provider.kind.as_str(), "database" | "collection")
-                        {
-                            continue;
-                        }
-                        if let Some(label) = label {
-                            visit(id, label, None, Some(provider));
+                        // A NATS group (Streams, Key-Value, Object Stores) is no result itself, but what is listed under it is.
+                        if provider.kind != "nats_group" {
+                            if node.starts_with(LOAD_MORE_PREFIX)
+                                || provider.payload.get("group").is_some()
+                                || !matches!(provider.kind.as_str(), "database" | "collection" | "nats_stream" | "nats_kv" | "nats_objects")
+                            {
+                                continue;
+                            }
+                            if let Some(label) = label {
+                                visit(id, label, None, Some(provider));
+                            }
                         }
                     }
                     _ => {}

@@ -726,6 +726,18 @@ command_palette:
     en: View
     vi: View
     zh-CN: 视图
+  nats_stream:
+    en: Stream
+    vi: Stream
+    zh-CN: 流
+  nats_bucket:
+    en: Key-Value bucket
+    vi: Bucket Key-Value
+    zh-CN: 键值存储桶
+  nats_store:
+    en: Object store
+    vi: Object store
+    zh-CN: 对象存储
   badge_collection:
     en: Collection
     vi: Collection

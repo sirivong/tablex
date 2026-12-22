@@ -21,6 +21,18 @@ pub(in crate::app) enum Target {
 }
 
 impl Target {
+    /// What a row of the tree opens, from the driver's node kind and payload.
+    pub(in crate::app) fn of_node(kind: &str, payload: &Value) -> Option<Self> {
+        let name = payload.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        Some(match kind {
+            "nats_stream" => Self::Stream(name),
+            "nats_kv" => Self::Bucket(name),
+            "nats_objects" => Self::Store(name),
+            "nats_server" => Self::Server,
+            _ => return None,
+        })
+    }
+
     /// The name of the stream, bucket or store; empty for the server.
     pub(in crate::app) fn name(&self) -> &str {
         match self {

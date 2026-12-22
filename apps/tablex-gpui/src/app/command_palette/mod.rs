@@ -233,7 +233,10 @@ impl AppRoot {
                         }
                     }
                     "database" => self.reveal_node_in_sidebar(node, cx),
-                    _ => {}
+                    // A stream, a bucket or a store of NATS opens its tab.
+                    _ => {
+                        self.open_nats_node(node, cx);
+                    }
                 }
             }
             _ => {}
@@ -433,12 +436,24 @@ impl AppRoot {
                     );
                 }
                 NavigatorNodeId::Provider { .. } => {
-                    if !matches!(kind, ConnectionKind::Mongodb | ConnectionKind::Redis) {
-                        return;
-                    }
                     let Some(provider) = provider else {
                         return;
                     };
+                    if kind == ConnectionKind::Nats {
+                        let what = match provider.kind.as_str() {
+                            "nats_stream" => t!("command_palette.nats_stream"),
+                            "nats_kv" => t!("command_palette.nats_bucket"),
+                            "nats_objects" => t!("command_palette.nats_store"),
+                            _ => return,
+                        };
+                        let detail = join_detail(name, &what);
+                        let scope = builder.scope(&detail, "", connection, "", "");
+                        builder.push(Kind::Nats, icon_of(Kind::Nats), scope, label, Some(Command::Node(id.clone())));
+                        return;
+                    }
+                    if !matches!(kind, ConnectionKind::Mongodb | ConnectionKind::Redis) {
+                        return;
+                    }
                     // Redis: its databases only (a key list can hold millions).
                     if kind == ConnectionKind::Redis && provider.kind != "database" {
                         return;
@@ -569,6 +584,7 @@ fn icon_of(kind: Kind) -> TabIcon {
         Kind::View => TabIcon::Colored("icons/eye.svg", theme::icon_view()),
         Kind::Collection => TabIcon::Colored("icons/table.svg", theme::icon_collection()),
         Kind::Routine => TabIcon::Colored("icons/braces.svg", theme::icon_schema()),
+        Kind::Nats => TabIcon::Plain("icons/nats.svg"),
         Kind::Pipeline => TabIcon::Colored("icons/list-ordered.svg", theme::icon_schema()),
         Kind::Script => TabIcon::Plain("icons/square-terminal.svg"),
         Kind::Connection => TabIcon::Plain("icons/building-2.svg"),
