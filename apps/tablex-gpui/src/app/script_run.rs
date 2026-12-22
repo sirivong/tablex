@@ -88,15 +88,18 @@ impl AppRoot {
             return;
         }
         let lex = self.sql_lex(tab_id);
-        let dangers: Vec<(usize, &'static str)> = statements
-            .iter()
-            .enumerate()
-            .filter_map(|(index, statement)| {
-                engine_driver_kit::sql::classify(&statement.sql, &lex)
-                    .danger
-                    .map(|danger| (index, danger.reason))
-            })
-            .collect();
+        // As the driver judges it: `RESET GROUP` is no SQL.
+        let kafka = self.saved_connections.iter().any(|saved| saved.matches_id(&connection) && saved.kind == crate::connections::ConnectionKind::Kafka);
+        let danger = |sql: &str| {
+            if kafka {
+                return match engine_driver_kit::kafka::parse(sql).ok()?.class() {
+                    engine_driver_kit::kafka::Class::Dangerous(reason) => Some(reason),
+                    _ => None,
+                };
+            }
+            engine_driver_kit::sql::classify(sql, &lex).danger.map(|danger| danger.reason)
+        };
+        let dangers: Vec<(usize, &'static str)> = statements.iter().enumerate().filter_map(|(index, statement)| Some((index, danger(&statement.sql)?))).collect();
         if dangers.is_empty() {
             self.run_planned_script(tab_id, statements, cx);
             return;

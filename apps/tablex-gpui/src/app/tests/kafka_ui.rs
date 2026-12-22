@@ -263,6 +263,27 @@ fn a_run_that_deletes_a_topic_notes_the_topics_to_be_listed_again(cx: &mut TestA
     assert_eq!(noted, [crate::ddl_refresh::DdlTarget { scope: crate::ddl_refresh::DdlScope::Group(ObjectGroup::Tables), qualifier: Some("topics".into()) }]);
 }
 
+/// The driver refuses a dangerous command that was not confirmed, so a script asks about each of them first: also the one that is no
+/// SQL (`RESET GROUP`), which would else fail in the middle of the script.
+#[gpui::test]
+fn a_kafka_script_asks_about_the_commands_the_driver_calls_dangerous(cx: &mut TestAppContext) {
+    let db = SqliteDb::new("CREATE TABLE t (a int);");
+    let mut rig = SqlRig::sqlite(cx, &db);
+    let key = rig.key.clone();
+    rig.app.update(rig.visual, |this, _| this.saved_connections.iter_mut().find(|saved| saved.matches_id(&key)).unwrap().kind = ConnectionKind::Kafka);
+    for command in ["RESET GROUP billing TOPIC orders TO EARLIEST", "DELETE TOPIC orders", "DELETE GROUP billing", "ALTER TOPIC orders ADD PARTITIONS TO 3"] {
+        rig.run(&format!("{command};\nDESCRIBE TOPIC orders;"));
+        settle(rig.visual);
+        assert!(rig.visual.debug_bounds("script-confirm-run").is_some(), "{command}");
+        click_debug_button(rig.visual, "script-confirm-cancel");
+        settle(rig.visual);
+    }
+    // One that only adds or reads is not asked about.
+    rig.run("PRODUCE orders VALUE 'DROP TABLE t';\nDESCRIBE TOPIC orders;");
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("script-confirm-run").is_none());
+}
+
 /// A change stopped by the user after it went to the driver: the run is dropped with its answer, so the tab says at once that the
 /// change may have been made. A read that is stopped says nothing of the kind.
 #[gpui::test]
