@@ -3612,6 +3612,9 @@ fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
         "firebird" => ConnectionKind::Firebird,
         "trino" => ConnectionKind::Trino,
         "cassandra" => ConnectionKind::Cassandra,
+        "elasticsearch" | "opensearch" => ConnectionKind::Elasticsearch,
+        "kafka" => ConnectionKind::Kafka,
+        "nats" => ConnectionKind::Nats,
         _ => return None,
     })
 }

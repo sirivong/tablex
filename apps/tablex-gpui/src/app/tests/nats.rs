@@ -1284,3 +1284,13 @@ fn the_palette_finds_streams_buckets_and_stores_and_opens_their_tabs(cx: &mut Te
         assert_eq!(rig.view().read_with(rig.visual, |view, _| view.target().clone()), target, "{typed}");
     }
 }
+
+#[gpui::test]
+fn an_agents_show_query_opens_no_editor_on_a_nats_connection_and_a_nats_url_names_its_kind(cx: &mut TestAppContext) {
+    let rig = nats_rig(cx);
+    allow_agents(&rig.app, rig.visual, engine_connect::profile::AgentLevel::Read);
+    let before = rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().len());
+    let reply = channel_request(&rig.app, rig.visual, show(NC, None, "SELECT 1", false));
+    assert!(channel_error(&reply).contains("NATS"), "{reply:?}");
+    assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().len()), before);
+}

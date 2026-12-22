@@ -259,6 +259,10 @@ impl AppRoot {
                 saved.name
             ));
         }
+        // NATS has no query language: an agent reads and changes it with its own tools.
+        if saved.kind == ConnectionKind::Nats {
+            return Err("a NATS connection has no query editor: use nats_read and nats_write".into());
+        }
         // With `run`, only one read goes through the Run button's path. DuckDB SQL reads and writes
         // files and URLs, and this tab runs on the instance of the user's own connection, with file
         // access on: a query from an MCP client is only put in the editor, whatever the client asked.
