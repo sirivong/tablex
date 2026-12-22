@@ -41,12 +41,8 @@ name: CI
 # display). The Linux packages below are only needed to COMPILE the Wayland/X11
 # backends, fontconfig, vulkan and the keyring (libsecret/dbus) crates.
 #
-# Known-unfinished pieces (`experimental: true` below): the app's Linux / Windows
-# driver loading and Authenticode verification are typed stubs, and the crate
-# has not been compiled on Linux / Windows before this workflow. So on those two
-# OSes `cargo check` still FAILS the job loudly, while the TEST steps are
-# allowed to fail (continue-on-error) until a first green run flips the flag.
-# macOS (the only fully supported platform) is strict everywhere.
+# The tests are strict on every OS: a failed test fails its job. (They used to be allowed to fail on
+# Linux and Windows, and a green run hid failed Windows tests.)
 on:
   workflow_dispatch:
   # A change that only touches notes or docs runs no build: nothing it changes is compiled or tested.
@@ -86,15 +82,12 @@ jobs:
         include:
           - name: macos-arm64
             os: macos-15
-            experimental: false
             timeout: 120
           - name: linux
             os: ubuntu-latest
-            experimental: true
             timeout: 130
           - name: windows
             os: windows-latest
-            experimental: true
             timeout: 105
     defaults:
       run:
@@ -164,7 +157,6 @@ jobs:
       # here once, in the open, instead of by the first tests that need a driver while the others
       # wait for them.
       - name: Pre-build the drivers the app tests load
-        continue-on-error: ${{ matrix.experimental }}
         env:
           CARGO_PROFILE_RELEASE_STRIP: none
         run: |
@@ -174,7 +166,6 @@ jobs:
           cargo build --release --manifest-path rust-engine/Cargo.toml -p dbengine-redis --target-dir target/test-drivers --features abi-v2
 
       - name: cargo nextest run -p tablex-gpui
-        continue-on-error: ${{ matrix.experimental }}
         # The debug-build window render (`AppRoot::render` + `render_navigator`) has ~1 MiB of stack
         # frames; with the rest of the draw chain that is ~2 MiB on macOS and more on MSVC, so the
         # 2 MiB default test-thread stack overflows on Windows. The stack is reserved, not committed.
@@ -196,15 +187,12 @@ jobs:
         include:
           - name: macos-arm64
             os: macos-15
-            experimental: false
             timeout: 60
           - name: linux
             os: ubuntu-latest
-            experimental: true
             timeout: 60
           - name: windows
             os: windows-latest
-            experimental: true
             timeout: 105
     defaults:
       run:
@@ -259,7 +247,6 @@ jobs:
       # (CARGO_PKG_NAME, ...), which differs per test crate, so ring, rustls and the driver itself
       # are rebuilt by the first test of each crate that builds it (engine-connect, tablex-mcp).
       - name: Pre-build the drivers the engine and MCP tests load
-        continue-on-error: ${{ matrix.experimental }}
         run: |
           export CARGO_PROFILE_DEV_STRIP=none
           cargo build --manifest-path rust-engine/Cargo.toml -p dbengine-sqlite --target-dir rust-engine/target/test-drivers
@@ -271,18 +258,15 @@ jobs:
       # Builds the SQLite driver itself (a nested cargo build into rust-engine/target/test-drivers)
       # and uses an in-memory credential store, so it needs no installed drivers and no keychain.
       - name: cargo nextest run -p tablex-mcp
-        continue-on-error: ${{ matrix.experimental }}
         env:
           TABLEX_TEST_SKIP_DRIVER_BUILD: "1"
         run: cargo nextest run --profile ci --config-file .config/nextest.toml -p tablex-mcp --no-fail-fast
 
       # Live-database tests are #[ignore]d, so they are skipped by default.
       - name: cargo nextest run (rust-engine workspace)
-        continue-on-error: ${{ matrix.experimental }}
         run: cargo nextest run --profile ci --config-file .config/nextest.toml --manifest-path rust-engine/Cargo.toml --workspace --no-fail-fast
 
       - name: cargo test --doc
-        continue-on-error: ${{ matrix.experimental }}
         run: |
           cargo test --doc -p tablex-mcp
           cargo test --doc --manifest-path rust-engine/Cargo.toml --workspace
@@ -301,11 +285,9 @@ jobs:
         include:
           - name: linux
             os: ubuntu-latest
-            experimental: true
             timeout: 60
           - name: windows
             os: windows-latest
-            experimental: true
             timeout: 105
     defaults:
       run:
@@ -339,7 +321,6 @@ jobs:
           workspaces: rust-engine -> target
 
       - name: cargo test (driver unload)
-        continue-on-error: ${{ matrix.experimental }}
         env:
           TABLEX_TEST_DRIVER_UNLOAD: "1"
         run: cargo test --manifest-path rust-engine/Cargo.toml -p engine-driver-host --test unload -- --ignored
