@@ -89,6 +89,9 @@ const NOT_CONTROLLER: i16 = 41;
 pub(crate) const RESOURCE_TOPIC: i8 = 2;
 pub(crate) const RESOURCE_BROKER: i8 = 4;
 
+/// `(group id, protocol type, state)` of each group, and whether some are missing.
+pub(crate) type Groups = (Vec<(String, String, String)>, bool);
+
 /// Which broker a request goes to.
 #[derive(Clone, Copy)]
 enum To {
@@ -689,7 +692,7 @@ impl Cluster {
 
     /// Every group of every broker, and whether a broker could not be asked (its groups are missing). With no broker answering it
     /// is that error.
-    pub(crate) fn list_groups(&mut self, metadata: &Metadata, control: &Control<'_>) -> Result<(Vec<(String, String, String)>, bool), BackendError> {
+    pub(crate) fn list_groups(&mut self, metadata: &Metadata, control: &Control<'_>) -> Result<Groups, BackendError> {
         let mut groups: BTreeMap<String, (String, String)> = BTreeMap::new();
         let request = ListGroupsRequest::default();
         let (mut answered, mut failure) = (false, None);
@@ -1018,7 +1021,7 @@ mod tests {
         // Broker 2 is the controller. It says once, for each kind of change, that it is not.
         let asked = Arc::new(AtomicUsize::new(0));
         let controller = serve(move |seen: &Seen, _| {
-            let code = if seen.api != ApiKey::ApiVersions && asked.fetch_add(1, Ordering::Relaxed) % 2 == 0 { NOT_CONTROLLER } else { 0 };
+            let code = if seen.api != ApiKey::ApiVersions && asked.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) { NOT_CONTROLLER } else { 0 };
             match seen.api {
                 ApiKey::CreateTopics => reply(&CreateTopicsResponse::default().with_topics(vec![CreatableTopicResult::default().with_name(TopicName(name("t"))).with_error_code(code)]), seen.version),
                 ApiKey::DeleteTopics => reply(&DeleteTopicsResponse::default().with_responses(vec![DeletableTopicResult::default().with_name(Some(TopicName(name("t")))).with_error_code(code)]), seen.version),

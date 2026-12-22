@@ -538,7 +538,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
     let page = merge::read(&mut ClusterLog { cluster, topic: &topic, control }, &ranges, &query, control)?;
     let page = finish(page, leaderless, options.offset)?;
     // A filter or a missing partition hides how many messages there are.
-    let total = Some(total).filter(|_| consume.filter.is_none() && leaderless.is_none());
+    let total = (consume.filter.is_none() && leaderless.is_none()).then_some(total);
     let mut table = Table::new(&[
         ("partition", Ty::Int),
         ("offset", Ty::Long),
