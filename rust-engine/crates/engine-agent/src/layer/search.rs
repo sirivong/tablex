@@ -133,6 +133,9 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The type of a row of [`catalog_sql`] that stands for a partition whose columns were left out.
+const PARTITION: &str = "partition";
+
 /// One statement that reads every column with its table, ordered by table: (schema, table, table
 /// comment, column, type, column comment), with `''` for what is not there. `None`: the engine has
 /// no such statement here, or a name cannot be written in a literal. Only the database, schema and
@@ -157,15 +160,17 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
     };
     Some(match kind {
         ConnectionKind::PostgreSql => {
-            // A partition has its parent's columns, so without `tables` it is matched by its name only.
-            let own_columns = if tables.is_none() { " AND NOT c.relispartition" } else { "" };
+            // A partition has its parent's columns, so where neither `schema` nor `tables` narrows the search it is
+            // matched by its name only, and its row says so.
+            let own_columns = if tables.is_none() && in_schema.is_none() { " AND NOT c.relispartition" } else { "" };
             let place = in_schema.map_or_else(
                 || "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'".to_owned(),
                 |schema| format!("n.nspname = {schema}"),
             );
             format!(
                 "SELECT n.nspname, c.relname, COALESCE(obj_description(c.oid, 'pg_class'), ''), COALESCE(a.attname, ''), \
-                 COALESCE(format_type(a.atttypid, a.atttypmod), ''), COALESCE(col_description(c.oid, a.attnum), '') \
+                 CASE WHEN a.attname IS NULL AND c.relispartition THEN '{PARTITION}' ELSE COALESCE(format_type(a.atttypid, a.atttypmod), '') END, \
+                 COALESCE(col_description(c.oid, a.attnum), '') \
                  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped{own_columns} \
                  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND {place}{} \
@@ -434,6 +439,7 @@ impl ToolLayer {
         };
         let mut current: Option<(&str, &str)> = None;
         let mut seen: Vec<&str> = Vec::new();
+        let mut partitions = 0;
         for row in &result.rows {
             let [schema, table, table_comment, column, data_type, comment] = row.as_slice() else {
                 return Err(AgentError::Internal("the catalog answered with other columns than asked".into()));
@@ -452,7 +458,14 @@ impl ToolLayer {
             }
             if !column.is_empty() {
                 search.add(shown, table, Some((column, data_type)), Some(comment));
+            } else if data_type == PARTITION {
+                partitions += 1;
             }
+        }
+        if partitions > 0 {
+            search.notes.push(format!(
+                "{partitions} partition(s) were matched by name only: their columns are their parent table's (with `schema` or `tables` they are searched)"
+            ));
         }
         if result.truncated {
             search.unsearched(format!(
@@ -805,9 +818,10 @@ mod tests {
         let sqlite = sql(ConnectionKind::Sqlite, None, None);
         assert!(sqlite.contains("pragma_table_xinfo(m.name, 'shop') p ON p.hidden <> 1"), "{sqlite}");
         let postgres = sql(ConnectionKind::PostgreSql, None, None);
-        assert!(postgres.contains("NOT a.attisdropped AND NOT c.relispartition WHERE") && postgres.matches("relispartition").count() == 1, "{postgres}");
-        let narrowed = sql(ConnectionKind::PostgreSql, None, Some(&tables));
-        assert!(!narrowed.contains("relispartition"), "{narrowed}");
+        assert!(postgres.contains("NOT a.attisdropped AND NOT c.relispartition WHERE"), "{postgres}");
+        for narrowed in [sql(ConnectionKind::PostgreSql, None, Some(&tables)), sql(ConnectionKind::PostgreSql, Some("sales"), None)] {
+            assert!(!narrowed.contains("AND NOT c.relispartition"), "{narrowed}");
+        }
         let oracle = sql(ConnectionKind::Oracle, Some("hr"), None);
         assert!(oracle.contains("EXISTS (SELECT 1 FROM all_users WHERE username = 'hr') THEN 'hr' ELSE 'HR' END"), "{oracle}");
         assert!(oracle.contains("all_mview_comments"), "{oracle}");

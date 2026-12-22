@@ -316,3 +316,23 @@ fn a_passing_failure_of_the_catalog_read_is_an_error_and_a_refusal_is_said() {
     assert_eq!(names(&result), ["orders.total"]);
     assert!(notes(&result).contains("listed and described one by one") && notes(&result).contains("permission denied"), "{result}");
 }
+
+#[test]
+fn partitions_matched_by_name_only_are_counted_in_a_note() {
+    let rig = rig_with(ConnectionKind::PostgreSql, AgentAccess::SchemaOnly, |session| session.info.supports_schemas = true);
+    rig.session.set_behavior(Behavior::Script(Box::new(|_, _| {
+        Ok(catalog_rows(
+            &[
+                ["public", "events", "", "happened", "date", ""],
+                ["public", "events_p1", "", "", "partition", ""],
+                ["public", "events_p2", "", "", "partition", ""],
+                ["public", "empty", "", "", "", ""],
+            ],
+            false,
+        ))
+    })));
+    let result = rig.found(json!({"keyword": "events_p"}));
+    assert_eq!(names(&result), ["events_p1", "events_p2"]);
+    assert_eq!(result["complete"], true);
+    assert!(notes(&result).contains("2 partition(s) were matched by name only"), "{result}");
+}

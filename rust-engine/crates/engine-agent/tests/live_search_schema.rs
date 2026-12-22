@@ -472,10 +472,16 @@ impl Live {
             self.keyword("total_amount", &["mv_totals.total_amount"]);
         }
         if kind == ConnectionKind::PostgreSql {
-            // A partition is matched by its name; its columns are the parent's.
+            // A partition is matched by its name; its columns are the parent's, and the answer says so.
             let found = self.keyword("events", &["events", "events_p2025", "events_p2026"]);
             self.field(&found, "sales.events", "comment", json!("Partitioned event log"));
-            self.keyword("happened", &["events.happened"]);
+            let found = self.keyword("happened", &["events.happened"]);
+            let noted = found["complete"] == true && found["notes"].to_string().contains("2 partition(s) were matched by name only");
+            self.check("partitions noted", noted, &found);
+            // With a schema, its partitions are searched like its other tables.
+            let args = self.sales(json!({"keyword": "happened", "schema": "sales"}));
+            let found = self.finds(args, ["events", "events_p2025", "events_p2026"].map(|table| format!("sales.{table}.happened")).to_vec());
+            self.check("nothing left to note", found["complete"] == true && found["notes"].is_null(), &found);
             // Asked for by name, it has its columns.
             let args = self.sales(json!({"keyword": "happened", "tables": ["events_p2025"]}));
             self.finds(args, vec!["sales.events_p2025.happened".into()]);
