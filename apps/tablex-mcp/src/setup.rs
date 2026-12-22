@@ -63,7 +63,7 @@ pub fn build_layer_with_app(
 }
 
 /// [`build_layer_with_app`] with the client that tells the app its connections changed
-/// (`add_connection`, `duplicate_connection`, `remove_connection`) given too (`None`: nobody to tell).
+/// (`add_connection`, `duplicate_connection`, `remove_connection`, `update_connection`) given too (`None`: nobody to tell).
 pub fn build_layer_with_channel(
     connector: Connector,
     audit: Arc<AuditLog>,
@@ -116,7 +116,7 @@ pub fn build_layer_with_channel(
         // `open_table` and `execute_and_show`: shown in the running app, which applies its own
         // rules to a query it is asked to run.
         .with_app(app)
-        // `add_connection`, `duplicate_connection`, `remove_connection`: each put to the user.
+        // `add_connection`, `duplicate_connection`, `remove_connection`, `update_connection`: each put to the user.
         .with_connection_admin(Arc::new(admin))
         // The tools only this server has: the sessions and numbers of the database server (a kill is
         // put to the user every time), the DDL, dependencies and code of an object, and the user's

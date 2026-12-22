@@ -250,6 +250,7 @@ pub(in crate::app) fn tool_label(name: &str) -> std::borrow::Cow<'_, str> {
         "add_connection" => t!("assistant.tool_add_connection"),
         "duplicate_connection" => t!("assistant.tool_duplicate_connection"),
         "remove_connection" => t!("assistant.tool_remove_connection"),
+        "update_connection" => t!("assistant.tool_update_connection"),
         other => std::borrow::Cow::Borrowed(other),
     }
 }

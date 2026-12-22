@@ -274,7 +274,7 @@ pub const ANSWER_NO_TITLE: &str = "Do not run it";
 pub const COMMIT_TITLE: &str = engine_connect::app_channel::COMMIT_TITLE;
 pub const COMMIT_NO_TITLE: &str = "Do not commit it";
 /// The title when the question is a change to the saved connections (`add_connection`,
-/// `duplicate_connection`, `remove_connection`).
+/// `duplicate_connection`, `remove_connection`, `update_connection`).
 pub const CONNECTION_TITLE: &str = "Make this change to your connections";
 pub const CONNECTION_NO_TITLE: &str = "Do not make this change";
 /// The question budget (declines, open questions) the connection tools share, in place of a

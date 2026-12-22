@@ -188,6 +188,10 @@ assistant:
     en: Remove connection
     vi: Xoá kết nối
     zh-CN: 移除连接
+  tool_update_connection:
+    en: Change connection sign-in
+    vi: Đổi thông tin đăng nhập kết nối
+    zh-CN: 修改连接登录信息
   spelled:
     en: "%{count} invisible or direction-changing character(s) are shown as <U+XXXX>."
     vi: "%{count} ký tự vô hình hoặc đổi chiều chữ được hiển thị dưới dạng <U+XXXX>."

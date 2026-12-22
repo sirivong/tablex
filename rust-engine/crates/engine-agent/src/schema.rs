@@ -13,6 +13,7 @@
 //! strict form for outputs: a `null` is only accepted where the schema's
 //! type allows one.
 
+use crate::ports::ConnectionKind;
 use crate::tools::ToolName;
 use serde_json::{json, Map, Value};
 
@@ -1254,6 +1255,66 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             output_schema: connection_change_output(),
             example: json!({"connection_id": "c1"}),
         },
+        ToolName::UpdateConnection => ToolSpec {
+            name: tool.as_str(),
+            description: concat!("Change the saved user name and/or password of a connection (`connection_id`), \
+                or of every saved connection to a server (`host`, with `port` and `kind` to narrow): for a \
+                rotated credential. Nothing else can be changed, never the address, type, access or options. \
+                The user is asked to approve every call and sees each connection and its old and new user \
+                name (never the password); a refusal or a decline is final: do not retry it, tell the user. \
+                Without `user` the saved user name stays. SQLite and DuckDB files, and connections that sign \
+                in another way (a token, an NKey, a certificate, an API key), are refused, or listed in \
+                `skipped` when selected by `host`. Check `connections` in the answer: one can fail while \
+                others are changed.", refusal_text!()),
+            input_schema: object(
+                vec![
+                    ("connection_id", string("The connection to change; not with `host`.")),
+                    ("host", string("Change every saved connection to this host.")),
+                    ("port", integer("With `host`: only connections on this port.")),
+                    ("kind", string_enum(&ConnectionKind::ALL.map(ConnectionKind::driver_id), "With `host`: only connections of this engine.")),
+                    ("user", string("New user name.")),
+                    ("password", string("New password, saved in the credential store; never shown to the user or logged.")),
+                ],
+                &[],
+            ),
+            output_schema: object(
+                vec![
+                    (
+                        "connections",
+                        array(
+                            object(
+                                vec![
+                                    ("connection_id", string("Connection id (unchanged).")),
+                                    ("name", string("Connection name.")),
+                                    ("changed", names("What was saved: user, password.")),
+                                    ("error", string("Why this connection failed.")),
+                                ],
+                                &["connection_id", "name", "changed"],
+                            ),
+                            "Each connection that was to change.",
+                        ),
+                    ),
+                    (
+                        "skipped",
+                        array(
+                            object(
+                                vec![
+                                    ("connection_id", string("Connection id.")),
+                                    ("name", string("Connection name.")),
+                                    ("reason", string("Why it was left alone.")),
+                                ],
+                                &["connection_id", "name", "reason"],
+                            ),
+                            "Connections to the host that sign in another way.",
+                        ),
+                    ),
+                    ("app_notified", boolean("The running tablex was told to reload its connections.")),
+                    ("warning", string("Something to tell the user about the change.")),
+                ],
+                &["connections", "app_notified"],
+            ),
+            example: json!({"connection_id": "c1", "password": "s3cret"}),
+        },
         ToolName::ListProcesses => ToolSpec {
             name: tool.as_str(),
             description: "List the sessions a database server is running now, as the user's Process List shows them: \
@@ -2195,6 +2256,7 @@ mod tests {
                 "add_connection",
                 "duplicate_connection",
                 "remove_connection",
+                "update_connection",
                 "get_agent_settings",
                 "update_agent_settings",
                 "list_processes",
@@ -2218,14 +2280,14 @@ mod tests {
         assert_eq!(with_app.len(), 25);
         assert_eq!(&with_app[23..], ["open_table", "execute_and_show"]);
         let with_admin: Vec<_> = tool_specs_for(false, false, true, false, false).iter().map(|spec| spec.name).collect();
-        assert_eq!(with_admin.len(), 28);
+        assert_eq!(with_admin.len(), 29);
         assert_eq!(
             &with_admin[23..],
-            ["add_connection", "duplicate_connection", "remove_connection", "get_agent_settings", "update_agent_settings"]
+            ["add_connection", "duplicate_connection", "remove_connection", "update_connection", "get_agent_settings", "update_agent_settings"]
         );
         let with_server: Vec<_> = tool_specs_for(false, false, false, false, true).iter().map(|spec| spec.name).collect();
         assert_eq!(&with_server[23..], ["list_processes", "kill_process", "server_stats", "get_ddl", "object_dependencies", "query_history", "list_snippets", "get_snippet", "list_dashboards", "get_dashboard", "generate_code"]);
-        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 44);
+        assert_eq!(tool_specs_for(true, true, true, false, true).len(), 45);
         let execute = plain.iter().find(|spec| spec.name == "execute_query").unwrap();
         assert!(execute.input_schema["properties"].get("transaction_id").is_none());
         assert!(!execute.description.contains("transaction"));
@@ -2290,6 +2352,7 @@ mod tests {
                 ToolName::AddConnection => parses::<AddConnectionRequest>(example),
                 ToolName::DuplicateConnection => parses::<DuplicateConnectionRequest>(example),
                 ToolName::RemoveConnection => parses::<ConnectionRequest>(example),
+                ToolName::UpdateConnection => parses::<UpdateConnectionRequest>(example),
                 ToolName::ListProcesses => parses::<ListProcessesRequest>(example),
                 ToolName::KillProcess => parses::<KillProcessRequest>(example),
                 ToolName::ServerStats => parses::<ConnectionRequest>(example),

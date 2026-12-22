@@ -721,10 +721,11 @@ impl ToolLayer {
     }
 
     /// Replaces [`DEFAULT_TRANSACTION_IDLE`].
-    /// Offers `add_connection`, `duplicate_connection` and `remove_connection`, which change the
-    /// user's saved connections through `admin`. Off by default: the in-app assistant leaves that to
-    /// the user's own dialogs. `admin` puts every call to the user before anything changes (see
-    /// [`ConnectionAdmin`]); a declined or unanswered question changes nothing.
+    /// Offers `add_connection`, `duplicate_connection`, `remove_connection` and
+    /// `update_connection`, which change the user's saved connections through `admin`. Off by
+    /// default: the in-app assistant leaves that to the user's own dialogs. `admin` puts every call
+    /// to the user before anything changes (see [`ConnectionAdmin`]); a declined or unanswered
+    /// question changes nothing.
     ///
     /// None of them needs access on the connection it names (a removal or a copy is the user's
     /// decision, asked every time), but `duplicate_connection` is refused when the copy, which has
@@ -1377,6 +1378,12 @@ impl ToolLayer {
             ToolName::RemoveConnection => {
                 let request: ConnectionRequest = self.parse(tool, arguments)?;
                 to_value(self.remove_connection(&request.connection_id, cancel, trace)?)
+            }
+            ToolName::UpdateConnection => {
+                // Kept out of every error and audit line from the start.
+                let request: UpdateConnectionRequest = self.parse(tool, arguments)?;
+                trace.secrets.extend(request.password.iter().map(|text| SecretText::new(text.as_str())));
+                to_value(self.update_connection(&request, cancel, trace)?)
             }
             ToolName::ListProcesses => {
                 let request: ListProcessesRequest = self.parse(tool, arguments)?;
@@ -4760,6 +4767,67 @@ impl ToolLayer {
         Ok(self.change_result(changed, false))
     }
 
+    fn update_connection(
+        &self,
+        request: &UpdateConnectionRequest,
+        cancel: &CancelToken,
+        trace: &mut Trace,
+    ) -> Result<UpdateConnectionResult, AgentError> {
+        Self::check_update_request(request)?;
+        let admin = self.admin.as_ref().ok_or_else(|| AgentError::UnknownTool("update_connection".into()))?;
+        let targets = admin
+            .update_targets(request)?
+            .iter()
+            .map(|id| self.known_connection(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let [only] = targets.as_slice() {
+            trace.connection_id = Some(only.id.clone());
+        }
+        let change = ConnectionChange::Update { request, targets: &targets };
+        let changed = self.change_connections(&change, cancel, trace)?;
+        // The agent's session was opened with the old sign-in.
+        for one in changed.updated.iter().filter(|one| !one.changed.is_empty()) {
+            self.revoke(&one.connection_id);
+        }
+        Ok(UpdateConnectionResult {
+            connections: changed
+                .updated
+                .into_iter()
+                .map(|one| UpdatedConnection {
+                    name: clean_name(&one.name, MAX_NAME_CHARS),
+                    error: one.error.map(|error| clean(&redact(&error, &trace.secrets), 400)),
+                    ..one
+                })
+                .collect(),
+            skipped: changed.skipped,
+            app_notified: changed.app_notified,
+            warning: changed.warning.map(|warning| clean(&warning, 400)),
+        })
+    }
+
+    /// One selector, and something to change.
+    fn check_update_request(request: &UpdateConnectionRequest) -> Result<(), AgentError> {
+        let blank = |text: &Option<String>| text.as_deref().is_some_and(|text| text.trim().is_empty());
+        let problem = if request.connection_id.is_some() == request.host.is_some() {
+            "give either `connection_id` or `host`, not both and not neither"
+        } else if blank(&request.host) {
+            "`host` is empty"
+        } else if request.connection_id.is_some() && (request.port.is_some() || request.kind.is_some()) {
+            "`port` and `kind` go with `host`"
+        } else if request.port.is_some_and(|port| !(1..=65535).contains(&port)) {
+            "`port` must be between 1 and 65535"
+        } else if request.user.is_none() && request.password.is_none() {
+            "give `user`, `password` or both"
+        } else if blank(&request.user) {
+            "`user` is empty"
+        } else if request.password.as_deref() == Some("") {
+            "`password` is empty"
+        } else {
+            return Ok(());
+        };
+        Err(AgentError::invalid(problem))
+    }
+
     /// A saved connection by id, whatever its access.
     fn known_connection(&self, connection_id: &str) -> Result<ConnectionInfo, AgentError> {
         self.catalog.get(connection_id).ok_or_else(|| {
@@ -4813,12 +4881,13 @@ impl ToolLayer {
             trace.approval = Some(format!("approved, then refused: {why}"));
             Err(error)
         };
-        let asked = match change {
-            ConnectionChange::Duplicate { source, .. } => Some(*source),
-            ConnectionChange::Remove { connection } => Some(*connection),
-            ConnectionChange::Add(_) => None,
+        let asked: Vec<&ConnectionInfo> = match change {
+            ConnectionChange::Duplicate { source, .. } => vec![source],
+            ConnectionChange::Remove { connection } => vec![connection],
+            ConnectionChange::Add(_) => Vec::new(),
+            ConnectionChange::Update { targets, .. } => targets.iter().collect(),
         };
-        if let Some(asked) = asked {
+        for asked in asked {
             match self.catalog.get(&asked.id) {
                 None => {
                     return refuse(
@@ -4839,6 +4908,20 @@ impl ToolLayer {
                     )
                 }
                 Some(_) => {}
+            }
+        }
+        // What is applied is what was approved: not one connection to that server more or less.
+        if let ConnectionChange::Update { request, targets } = change {
+            let approved: std::collections::BTreeSet<&str> = targets.iter().map(|target| target.id.as_str()).collect();
+            let now = admin.update_targets(request);
+            if !now.is_ok_and(|now| now.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>() == approved) {
+                return refuse(
+                    trace,
+                    "the connections that match changed",
+                    AgentError::NotConnected(
+                        "the saved connections this selects changed while the question was open, so nothing was changed; ask again".into(),
+                    ),
+                );
             }
         }
         if cancel.is_cancelled() {

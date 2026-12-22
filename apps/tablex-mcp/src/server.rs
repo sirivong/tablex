@@ -48,7 +48,7 @@ user runs it. Neither returns data: use \
 execute_query when you need the rows yourself. To change the user's saved connections, add_connection \
 adds one (a uri or host, port, database and user; SQLite or DuckDB a path; the password as its own argument, \
 never inside the uri), duplicate_connection copies one under a new name and remove_connection removes \
-one with its saved passwords. The user is asked to approve every call, once per call, in your client \
+one with its saved passwords, and update_connection changes only the saved user name and/or password (a rotated credential) of one connection or of every saved one to a host. The user is asked to approve every call, once per call, in your client \
 (an \
 unanswered or declined question changes nothing and is final: do not retry it). A new or copied \
 connection has no access setting of its own and follows the user's settings for its type, so you may \

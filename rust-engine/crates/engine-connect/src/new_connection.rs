@@ -117,6 +117,86 @@ fn check_database_file_outside(path: &str, owned: &[std::path::PathBuf]) -> Resu
     Ok(canonical)
 }
 
+/// The port a driver dials when the URI writes none.
+fn scheme_port(scheme: &str) -> u16 {
+    match scheme {
+        "postgresql" | "postgres" => 5432,
+        "mysql" | "mariadb" => 3306,
+        "mongodb" | "mongodb+srv" => 27017,
+        "redis" | "rediss" => 6379,
+        "clickhouse" | "http" => 8123,
+        "https" => 8443,
+        "sqlserver" | "mssql" => 1433,
+        "oracle" => 1521,
+        "db2" => 50000,
+        "firebird" => 3050,
+        "trino" => 8080,
+        "cassandra" => 9042,
+        "elasticsearch" | "opensearch" => 9200,
+        "kafka" => 9092,
+        "nats" => 4222,
+        _ => 0,
+    }
+}
+
+/// A host as [`servers_of`] writes it: lowercase, without brackets or a root dot, and a name of
+/// this machine as `localhost`.
+pub fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if is_local_host(&host) {
+        "localhost".to_owned()
+    } else {
+        host
+    }
+}
+
+/// Every server a saved URI names, with its port: the hosts of the authority (a replica set, a
+/// cluster's contact points) and of the options that list more (`servers` of NATS, `nodes` of
+/// Redis, `host` of PostgreSQL). Empty for a database file.
+pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Vec::new();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if matches!(scheme.as_str(), "sqlite" | "duckdb") {
+        return Vec::new();
+    }
+    let sentinel = records::redis_mode_of_uri(uri) == Some("sentinel");
+    let port = if sentinel { 26379 } else { scheme_port(&scheme) };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
+    let mut entries: Vec<String> = hosts.split(',').map(str::to_owned).collect();
+    let listing = match scheme.as_str() {
+        "nats" => "servers",
+        "redis" | "rediss" => "nodes",
+        "postgresql" | "postgres" => "host",
+        _ => "",
+    };
+    if let Some((_, query)) = rest.split_once('?') {
+        for (key, value) in url::form_urlencoded::parse(query.split('#').next().unwrap_or_default().as_bytes()) {
+            if key.eq_ignore_ascii_case(listing) {
+                entries.extend(value.split(',').map(|entry| entry.rsplit("://").next().unwrap_or_default().to_owned()));
+            }
+        }
+    }
+    let mut servers = Vec::new();
+    for entry in entries.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty()) {
+        let (host, written) = match entry.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((host, after)) => (host, after.strip_prefix(':')),
+            // One colon is a port; several are a bare IPv6 address.
+            None => match entry.split_once(':') {
+                Some((host, written)) if !written.contains(':') => (host, Some(written)),
+                _ => (entry, None),
+            },
+        };
+        let server = (normalize_host(host), written.and_then(|written| written.parse().ok()).unwrap_or(port));
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    servers
+}
+
 /// Where a saved URI goes, as one comparable text: the canonical file for SQLite and DuckDB, else
 /// `host:port` (a name of this machine is `localhost`, a missing port is the scheme's own). The host is
 /// compared **by name** (lowercase, without a trailing dot): two names that resolve to one server are
@@ -162,22 +242,8 @@ pub fn address_key(uri: &str) -> String {
     // Trino's own default is 8080, and 443 with TLS.
     let trino_tls = url.query_pairs().any(|(key, value)| matches!(key.as_ref(), "secure" | "ssl") && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"));
     let port = url.port().unwrap_or(match url.scheme() {
-        "postgresql" | "postgres" => 5432,
-        "mysql" | "mariadb" => 3306,
-        "mongodb" | "mongodb+srv" => 27017,
-        "redis" | "rediss" => 6379,
-        "clickhouse" | "http" => 8123,
-        "https" => 8443,
-        "sqlserver" | "mssql" => 1433,
-        "oracle" => 1521,
-        "db2" => 50000,
-        "firebird" => 3050,
         "trino" if trino_tls => 443,
-        "trino" => 8080,
-        "cassandra" => 9042,
-        "elasticsearch" | "opensearch" => 9200,
-        "nats" => 4222,
-        _ => 0,
+        scheme => scheme_port(scheme),
     });
     format!("{host}:{port}")
 }
@@ -880,5 +946,26 @@ mod tests {
         })
         .unwrap();
         assert!(uri.starts_with("postgresql://a%2541@db.local:5432/d%2542"), "{uri}");
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    fn servers(uri: &str) -> Vec<String> {
+        servers_of(uri).into_iter().map(|(host, port)| format!("{host} {port}")).collect()
+    }
+
+    #[test]
+    fn every_server_of_a_uri_is_named_with_its_port() {
+        assert_eq!(servers("postgresql://app@DB.example.com./shop"), ["db.example.com 5432"]);
+        assert_eq!(servers("mongodb://u@a.example.com:27018,b.example.com/db?replicaSet=r"), ["a.example.com 27018", "b.example.com 27017"]);
+        assert_eq!(servers("kafka://u@b1.example.com,b2.example.com:9093?sasl=plain"), ["b1.example.com 9092", "b2.example.com 9093"]);
+        assert_eq!(servers("nats://u@n1.example.com?servers=n2.example.com:4333,tls://n3.example.com"), ["n1.example.com 4222", "n2.example.com 4333", "n3.example.com 4222"]);
+        assert_eq!(servers("redis://s1.example.com?mode=sentinel&master=m&nodes=s2.example.com"), ["s1.example.com 26379", "s2.example.com 26379"]);
+        assert_eq!(servers("redis://:@[::1]:6380/0"), ["localhost 6380"]);
+        assert_eq!(servers("sqlserver://sa@127.0.0.1/master"), ["localhost 1433"]);
+        assert!(servers("sqlite:///tmp/a.db").is_empty());
     }
 }

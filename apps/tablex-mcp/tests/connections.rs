@@ -1,4 +1,4 @@
-//! `add_connection`, `duplicate_connection` and `remove_connection` end to end: the real server
+//! `add_connection`, `duplicate_connection`, `remove_connection` and `update_connection` end to end: the real server
 //! and tool layer over a temporary connection store (`TABLEX_DATA_DIR`), an in-memory credential
 //! store and a fake app on a temporary socket. Every call is put to the user through MCP
 //! elicitation; nothing touches the user's Keychain, data directory or a running tablex.
@@ -810,4 +810,188 @@ async fn cancelling_the_request_while_the_question_waits_adds_nothing_even_if_it
     question.accept(true);
     assert!(stored(&name).is_none());
     app.expect_changed(0);
+}
+
+// --------------------------------------------------------------------------------------- update
+
+const ROTATED: &str = "Rot8-Zq81 p@ss:/?#";
+
+fn shown_id(record: &SavedConnectionRecord) -> String {
+    engine_connect::records::display_connection_id(&record.id)
+}
+
+fn record_of(id: &str) -> SavedConnectionRecord {
+    get_connection(id).unwrap().expect("the record stays")
+}
+
+#[tokio::test]
+async fn an_update_by_id_changes_the_user_and_the_password_and_nothing_else() {
+    let rig = approving().await;
+    let name = unique("rotate-one");
+    let before = save_connection(&name, "postgresql://old_app@one.example.test:5432/shop?sslmode=require&application_name=a%20b", "postgresql", "test", r#"{"agent.access":"read"}"#);
+    let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&before), "user": "new app@dom", "password": ROTATED})).await;
+    assert_eq!(
+        structured(&result),
+        json!({"connections": [{"connection_id": shown_id(&before), "name": name, "changed": ["user", "password"]}], "app_notified": true})
+    );
+    let after = record_of(&before.id);
+    assert_eq!(after.uri, "postgresql://new%20app%40dom@one.example.test:5432/shop?sslmode=require&application_name=a%20b");
+    assert!(after.save_password);
+    assert_eq!(
+        after,
+        SavedConnectionRecord { uri: after.uri.clone(), save_password: true, updated_at: after.updated_at, ..before.clone() }
+    );
+    assert_eq!(rig.secret(&before.id).as_deref(), Some(ROTATED));
+    rig.app.expect_changed(1);
+
+    let asked = rig.seen.asked();
+    assert_eq!(asked.len(), 1);
+    let question = &asked[0].0;
+    for part in ["CHANGE", &name, "one.example.test", "User name: `old_app` -> `new app@dom`", "a new one is given", "not shown here", "`Test`"] {
+        assert!(question.contains(part), "{part}: {question}");
+    }
+    assert!(!question.contains("PRODUCTION"));
+    let all = rig.everything(&result);
+    assert!(!all.contains("Zq81") && !all.contains("Rot8"), "{all}");
+    let entries = rig.harness.fixture.audit_entries();
+    let entry = entries.iter().find(|entry| entry.tool == "update_connection").unwrap();
+    assert_eq!((entry.outcome.as_str(), entry.approval.as_deref()), ("ok", Some("approved")));
+    assert!(entry.statement.as_deref().unwrap().contains(&name), "{entry:?}");
+}
+
+#[tokio::test]
+async fn an_update_by_host_changes_every_connection_of_the_server_and_says_what_it_leaves_alone() {
+    let rig = approving().await;
+    let (a, b, c, d) = (unique("fleet-a"), unique("fleet-b"), unique("fleet-c"), unique("fleet-d"));
+    let mut pg = save_connection(&a, "postgresql://reader@fleet.example.test:5432/main", "postgresql", "production", "");
+    // A record whose id is in lowercase, with its password saved under that spelling.
+    engine_storage::connection::delete_connection(&pg.id).unwrap();
+    pg.id = pg.id.to_lowercase();
+    pg.save_password = true;
+    engine_storage::connection::upsert_connection(&pg).unwrap();
+    rig.harness.fixture.keys.write(SecretKind::Database, &pg.id, PASSWORD).unwrap();
+    let mongo = save_connection(&b, "mongodb://writer@other.example.test:27017,FLEET.example.test.:27018/app?replicaSet=r0", "mongodb", "development", "");
+    let nats = save_connection(&c, "nats://fleet.example.test:4222?auth=token", "nats", "development", "");
+    let elsewhere = save_connection(&d, "postgresql://reader@fleet2.example.test:5432/main", "postgresql", "development", "");
+
+    let result = rig.harness.call("update_connection", json!({"host": "Fleet.Example.Test", "password": ROTATED})).await;
+    let body = structured(&result);
+    let changed: Vec<(&str, &Value)> = body["connections"].as_array().unwrap().iter().map(|one| (one["name"].as_str().unwrap(), &one["changed"])).collect();
+    assert_eq!(changed, [(a.as_str(), &json!(["password"])), (b.as_str(), &json!(["password"]))], "{body}");
+    assert_eq!(body["skipped"][0]["name"], c.as_str(), "{body}");
+    assert!(body["skipped"][0]["reason"].as_str().unwrap().contains("token"), "{body}");
+    // Without `user` the saved users stay, and so does every byte of the addresses.
+    assert_eq!(record_of(&pg.id).uri, pg.uri);
+    assert_eq!(record_of(&mongo.id).uri, mongo.uri);
+    assert!(record_of(&mongo.id).save_password);
+    // Under the spelling the connection used.
+    assert_eq!(rig.harness.fixture.keys.load(SecretKind::Database, &pg.id).unwrap().as_deref(), Some(ROTATED));
+    assert_eq!(rig.secret(&pg.id), None);
+    assert_eq!(rig.secret(&mongo.id).as_deref(), Some(ROTATED));
+    for untouched in [&nats, &elsewhere] {
+        assert_eq!(&record_of(&untouched.id), untouched);
+        assert_eq!(rig.secret(&untouched.id), None);
+    }
+    let question = rig.seen.asked()[0].0.clone();
+    for part in ["2 saved connections", &a, &b, "Not changed", &c, "PRODUCTION", "`reader` (unchanged)", "`writer` (unchanged)"] {
+        assert!(question.contains(part), "{part}: {question}");
+    }
+    assert!(!question.contains(&d));
+    assert!(!rig.everything(&result).contains("Zq81"));
+
+    // `port` and `kind` narrow the choice.
+    let narrowed = rig.harness.call("update_connection", json!({"host": "fleet.example.test", "port": 27018, "user": "writer2"})).await;
+    assert_eq!(structured(&narrowed)["connections"].as_array().unwrap().len(), 1);
+    assert!(record_of(&mongo.id).uri.starts_with("mongodb://writer2@other.example.test:27017,"));
+    let none = rig.harness.call("update_connection", json!({"host": "fleet.example.test", "kind": "mysql", "user": "x"})).await;
+    assert_eq!(code(&none), "agent.invalid_arguments", "{}", text(&none));
+}
+
+#[tokio::test]
+async fn a_declined_update_changes_nothing() {
+    let rig = rig(true, Ok(accepted(false)), true).await;
+    let record = save_connection(&unique("declined-update"), "mysql://old@declined.example.test/shop", "mysql", "development", "");
+    rig.harness.fixture.keys.write(SecretKind::Database, &record.id, PASSWORD).unwrap();
+    let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&record), "user": "new", "password": ROTATED})).await;
+    assert_eq!(code(&result), "agent.write_refused");
+    assert_eq!(record_of(&record.id), record);
+    assert_eq!(rig.secret(&record.id).as_deref(), Some(PASSWORD));
+    rig.app.expect_changed(0);
+    assert!(!rig.everything(&result).contains("Zq81"));
+}
+
+#[tokio::test]
+async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_the_whole_update() {
+    for what in ["edited", "removed", "added"] {
+        let (asker, mut desk) = Asker::manual(true);
+        let app = FakeApp::listening();
+        let fixture = Fixture::with_notify(Some(app.client()));
+        fixture.set_mcp_writes(true);
+        let harness = Harness::start_with(fixture, asker).await;
+        let host = format!("moving-{what}.example.test");
+        let uri = format!("postgresql://old@{host}/shop");
+        let first = save_connection(&unique("moving-a"), &uri, "postgresql", "development", "");
+        let second = save_connection(&unique("moving-b"), &uri, "postgresql", "development", "");
+        let call = harness.start_call("update_connection", json!({"host": host, "user": "new", "password": ROTATED})).await;
+        let question = within("a question", desk.recv()).await.expect("the question arrives");
+        match what {
+            "edited" => {
+                engine_storage::connection::upsert_connection(&SavedConnectionRecord { uri: format!("{uri}2"), ..second.clone() }).unwrap();
+            }
+            "removed" => engine_storage::connection::delete_connection(&second.id).unwrap(),
+            _ => {
+                save_connection(&unique("moving-c"), &uri, "postgresql", "development", "");
+            }
+        }
+        question.accept(true);
+        let result = unwrap_call(within("the call", call.await_response()).await.unwrap());
+        assert_eq!(code(&result), "agent.not_connected", "{what}: {}", text(&result));
+        assert_eq!(record_of(&first.id), first, "{what}: nothing was changed");
+        assert_eq!(harness.fixture.keys.load(SecretKind::Database, &first.id).unwrap(), None, "{what}");
+        app.expect_changed(0);
+    }
+}
+
+#[tokio::test]
+async fn an_update_that_makes_no_sense_is_refused_before_anything_is_asked() {
+    let rig = approving().await;
+    let file = rig.harness.fixture.connection(Some("read"));
+    let token = save_connection(&unique("token-nats"), "nats://token.example.test?auth=token", "nats", "development", "");
+    for (args, says) in [
+        (json!({"connection_id": file.id, "password": ROTATED}), "database file"),
+        (json!({"connection_id": shown_id(&token), "password": ROTATED}), "token"),
+        (json!({"host": "token.example.test", "password": ROTATED}), "token"),
+        (json!({"host": "nobody.example.test", "password": ROTATED}), "no saved connection"),
+        (json!({"connection_id": "no-such-id", "password": ROTATED}), "not a saved connection"),
+        (json!({"connection_id": shown_id(&token), "user": "a\u{202e}b"}), "no shape"),
+    ] {
+        let result = rig.harness.call("update_connection", args.clone()).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{args}: {}", text(&result));
+        assert!(error_message(&result).contains(says), "{says}: {}", error_message(&result));
+        assert!(!everything(&rig, &result).contains("Zq81"), "{args}");
+    }
+    assert!(rig.seen.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_password_that_cannot_be_saved_leaves_that_connection_as_it_was_and_the_others_change() {
+    let rig = approving().await;
+    let uri = "postgresql://old@partial.example.test/shop";
+    let failing = save_connection(&unique("partial-a"), uri, "postgresql", "development", "");
+    let working = save_connection(&unique("partial-b"), uri, "postgresql", "development", "");
+    rig.harness.fixture.keys.refused_writes.lock().unwrap().push(failing.id.clone());
+    let result = rig.harness.call("update_connection", json!({"host": "partial.example.test", "user": "new", "password": ROTATED})).await;
+    let body = structured(&result);
+    assert_eq!(body["connections"][0]["changed"], json!([]), "{body}");
+    assert!(body["connections"][0]["error"].as_str().unwrap().contains("nothing was changed"), "{body}");
+    assert_eq!(body["connections"][1]["changed"], json!(["user", "password"]), "{body}");
+    // Neither the user name nor the flag of a password that was not saved.
+    assert_eq!(record_of(&failing.id), failing);
+    assert!(record_of(&working.id).save_password);
+    assert!(record_of(&working.id).uri.starts_with("postgresql://new@"));
+    assert!(!rig.everything(&result).contains("Zq81"));
+    // When every one fails, the call does.
+    let alone = rig.harness.call("update_connection", json!({"connection_id": shown_id(&failing), "password": ROTATED})).await;
+    assert_eq!(code(&alone), "connections.store_failed", "{}", text(&alone));
+    assert!(!rig.everything(&alone).contains("Zq81"));
 }

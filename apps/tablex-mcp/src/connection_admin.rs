@@ -1,5 +1,5 @@
-//! `add_connection`, `duplicate_connection` and `remove_connection`: the MCP server's
-//! [`ConnectionAdmin`] over the app's saved connections (`tablex.db`) and credential store.
+//! `add_connection`, `duplicate_connection`, `remove_connection` and `update_connection`: the MCP
+//! server's [`ConnectionAdmin`] over the app's saved connections (`tablex.db`) and credential store.
 //!
 //! **Every change is put to the user** through MCP elicitation, or in the tablex app when the client
 //! cannot ask ([`ElicitingApprover::ask_connection_change`]), with a question that says what will be added,
@@ -15,10 +15,16 @@
 //! this adds no format of its own. A new connection has no access setting of its own: it follows
 //! the user's settings for its type. After a change the running app is told to reload
 //! ([`Request::ConnectionsChanged`]); an app that is not running is not an error.
+//!
+//! `update_connection` changes only the user name in the stored URI (see
+//! [`records::with_uri_user`]) and the password in the credential store, for one connection or for
+//! every one of a server. What is changed is exactly the set the user approved.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use engine_agent::sanitize::{is_right_to_left, is_shapeless, spell_out};
+use engine_agent::tools::{SkippedConnection, UpdateConnectionRequest, UpdatedConnection};
 use engine_agent::{
     AgentError, ApprovalDecision, CancelToken, ConnectionAdmin, ConnectionChange,
     ConnectionChanged, ConnectionInfo,
@@ -48,6 +54,27 @@ struct Inherited {
     level: Option<AgentLevel>,
 }
 
+/// The most connections one `update_connection` changes: each is listed in the question.
+const MAX_UPDATED: usize = 50;
+
+/// One connection an `update_connection` changes.
+struct Target {
+    /// As it is stored now.
+    record: SavedConnectionRecord,
+    /// The URI to store: with the new user name, when one is given.
+    uri: String,
+    type_name: String,
+    production: bool,
+}
+
+/// What an `update_connection` request selects.
+struct Selection {
+    targets: Vec<Target>,
+    /// Of the server, but with another way to sign in.
+    skipped: Vec<SkippedConnection>,
+    user: Option<String>,
+}
+
 /// What a change comes to, found before the user is asked and again when it is made.
 enum Plan {
     Add {
@@ -72,6 +99,10 @@ enum Plan {
         record: SavedConnectionRecord,
         type_name: String,
         production: bool,
+    },
+    Update {
+        selection: Selection,
+        password: Option<String>,
     },
 }
 
@@ -270,6 +301,87 @@ impl ConnectionStore {
         Ok((!inherited.names.is_empty()).then_some(inherited))
     }
 
+    /// The connections an `update_connection` request is about, sorted by name. One named by id
+    /// that cannot be changed is an error; one of a server's is listed as skipped.
+    fn select(&self, request: &UpdateConnectionRequest) -> Result<Selection, AgentError> {
+        let user = match request.user.as_deref().map(str::trim) {
+            Some(user) if user.is_empty() || user.chars().count() > new_connection::FIELD_MAX_CHARS || user.chars().any(is_shapeless) => {
+                return Err(AgentError::invalid(format!(
+                    "`user` is empty, longer than {} characters or has a character with no shape of its own",
+                    new_connection::FIELD_MAX_CHARS
+                )));
+            }
+            user => user.map(str::to_owned),
+        };
+        if let Some(password) = &request.password {
+            new_connection::check_password(password).map_err(AgentError::invalid)?;
+        }
+        let records = connection::list_connections().map_err(|error| store_error("the saved connections could not be read", error))?;
+        let settings = self.settings()?;
+        let types = &settings.connection_types;
+        let host = request.host.as_deref().map(new_connection::normalize_host);
+        let wanted_id = request.connection_id.as_deref().map(records::display_connection_id);
+        let mut targets = Vec::new();
+        let mut skipped = Vec::new();
+        for record in records {
+            let Some(kind) = ConnectionKind::from_persisted(&record.db_type) else {
+                continue;
+            };
+            let id = records::display_connection_id(&record.id);
+            let selected = match (&wanted_id, &host) {
+                (Some(wanted), _) => *wanted == id,
+                (None, Some(host)) => {
+                    request.kind.is_none_or(|wanted| wanted.driver_id() == kind.driver_id())
+                        && new_connection::servers_of(&record.uri)
+                            .iter()
+                            .any(|(name, port)| name == host && request.port.is_none_or(|wanted| wanted == i64::from(*port)))
+                }
+                (None, None) => false,
+            };
+            if !selected {
+                continue;
+            }
+            let uri = match records::sign_in_refusal(kind, &record.uri, user.is_some()) {
+                Some(reason) => Err(reason.to_owned()),
+                None => user.as_deref().map_or_else(|| Ok(record.uri.clone()), |user| records::with_uri_user(&record.uri, user)),
+            };
+            match uri {
+                Ok(uri) => {
+                    let info = ConnectionType::agent_info_in(types, &record.connection_type, settings.globals().agent_access);
+                    targets.push(Target {
+                        type_name: profile::find_type(types, &record.connection_type).map_or(info.name, |ty| ty.name.clone()),
+                        production: info.production,
+                        uri,
+                        record,
+                    });
+                }
+                Err(reason) => skipped.push(SkippedConnection { connection_id: id, name: spell_out(&record.name, false).0, reason }),
+            }
+        }
+        if targets.is_empty() {
+            return Err(AgentError::invalid(match (&wanted_id, skipped.as_slice()) {
+                (Some(_), [one]) => format!("connection `{}` cannot be changed this way: {}", one.name, one.reason),
+                (Some(wanted), _) => format!(
+                    "`{}` is not a saved connection of tablex (a connection from a project folder is changed in the project's file)",
+                    wanted.chars().take(64).collect::<String>()
+                ),
+                (None, []) => "no saved connection goes to that host (with that port and kind); list_connections shows their endpoints".to_owned(),
+                (None, some) => format!(
+                    "none of the connections to that host can be changed this way: {}",
+                    some.iter().map(|one| format!("`{}` ({})", one.name, one.reason)).collect::<Vec<_>>().join("; ")
+                ),
+            }));
+        }
+        if targets.len() > MAX_UPDATED {
+            return Err(AgentError::invalid(format!(
+                "`host` selects {} connections and one call changes at most {MAX_UPDATED}: narrow it with `port` or `kind`",
+                targets.len()
+            )));
+        }
+        targets.sort_by(|a, b| (&a.record.name, &a.record.id).cmp(&(&b.record.name, &b.record.id)));
+        Ok(Selection { targets, skipped, user })
+    }
+
     fn plan(&self, change: &ConnectionChange<'_>) -> Result<Plan, AgentError> {
         match change {
             ConnectionChange::Add(request) => {
@@ -352,6 +464,18 @@ impl ConnectionStore {
                 type_name: connection.connection_type.name.clone(),
                 production: connection.connection_type.production,
             }),
+            ConnectionChange::Update { request, targets } => {
+                let selection = self.select(request)?;
+                let approved: BTreeSet<String> = targets.iter().map(|target| target.id.clone()).collect();
+                let selected: BTreeSet<String> =
+                    selection.targets.iter().map(|target| records::display_connection_id(&target.record.id)).collect();
+                if approved != selected {
+                    return Err(AgentError::NotConnected(
+                        "the saved connections this selects changed while the question was open, so nothing was changed; ask again".into(),
+                    ));
+                }
+                Ok(Plan::Update { selection, password: request.password.clone() })
+            }
         }
     }
 
@@ -383,8 +507,80 @@ impl ConnectionStore {
                 record.uri,
                 if *production { " production" } else { "" }
             ),
+            Plan::Update { selection, password } => {
+                let targets: Vec<String> = selection
+                    .targets
+                    .iter()
+                    .map(|target| {
+                        format!(
+                            "id={} name={:?} kind={} address={} user={:?}{}{}",
+                            records::display_connection_id(&target.record.id),
+                            target.record.name,
+                            target.record.db_type,
+                            Self::shown_address(&target.record.uri),
+                            records::user_of_uri(&target.record.uri).unwrap_or_default(),
+                            selection.user.as_ref().map(|user| format!("->{user:?}")).unwrap_or_default(),
+                            if target.production { " production" } else { "" }
+                        )
+                    })
+                    .collect();
+                format!(
+                    "update_connection password={} connections=[{}] skipped={}",
+                    if password.is_some() { "given" } else { "unchanged" },
+                    targets.join("; "),
+                    selection.skipped.len()
+                )
+            }
         }
     }
+
+    /// The stored address, without a password a hand-edited one could hold.
+    fn shown_address(uri: &str) -> String {
+        records::sanitized_uri(uri).unwrap_or_else(|_| "(not shown)".to_owned())
+    }
+
+    /// The lines of one connection of an `update_connection` question; `label` marks a name.
+    fn target_lines(target: &Target, user: Option<&str>, label: &dyn Fn(&str) -> String) -> Vec<String> {
+        let record = &target.record;
+        let ty = if target.type_name.trim().is_empty() { "No type".to_owned() } else { label(&target.type_name) };
+        let old = records::user_of_uri(&record.uri).map_or_else(|| "(none)".to_owned(), |old| label(&old));
+        let mut lines = vec![
+            format!("Name: {}", label(&record.name)),
+            format!("Kind: {}", label(&record.db_type)),
+            format!("Address (the password is never part of it): {}", label(&Self::shown_address(&record.uri))),
+            format!("Connection type: {ty}"),
+        ];
+        if target.production {
+            lines.push("WARNING: this is a PRODUCTION connection.".to_owned());
+        }
+        if records::SavedConnection::from_record(record).ssh_tunnel {
+            lines.push("It is reached through an SSH tunnel or a proxy: the address is as seen from there.".to_owned());
+        }
+        lines.push(match user {
+            Some(user) => format!("User name: {old} -> {}", label(user)),
+            None => format!("User name: {old} (unchanged)"),
+        });
+        lines
+    }
+
+    fn update_title(selection: &Selection) -> String {
+        let count = selection.targets.len();
+        let what = if count == 1 { "a saved connection".to_owned() } else { format!("{count} saved connections") };
+        format!("An MCP client asks to CHANGE the user name or password of {what} in tablex.")
+    }
+
+    const KEPT: &'static str = "Addresses, connection types, access settings and everything else stay as they are.";
+
+    /// Whether a name the question shows has right-to-left letters.
+    fn update_has_right_to_left(selection: &Selection) -> bool {
+        let targets = selection.targets.iter().flat_map(|target| {
+            [target.record.name.clone(), target.record.uri.clone(), target.type_name.clone(), records::user_of_uri(&target.record.uri).unwrap_or_default()]
+        });
+        let skipped = selection.skipped.iter().map(|one| one.name.clone());
+        targets.chain(skipped).chain(selection.user.clone()).any(|text| text.chars().any(is_right_to_left))
+    }
+
+    const RIGHT_TO_LEFT: &'static str = "\n\nWarning: a name above has right-to-left letters, which can change how the text around it is displayed. Read it with care.";
 
     /// The question. Every name and address is a code span; characters without a shape of their
     /// own are spelled out, and right-to-left letters are announced.
@@ -431,11 +627,28 @@ impl ConnectionStore {
                 message.push_str(&Self::footer(plan, true));
                 (message, vec![&record.name, &record.uri, type_name])
             }
+            Plan::Update { selection, .. } => {
+                let mut message = format!(
+                    "{} Nothing is changed unless you accept. To change it, choose \"{CONNECTION_TITLE}\" and accept.\n\n{}\n\n",
+                    Self::update_title(selection),
+                    Self::password_note(plan),
+                );
+                for target in &selection.targets {
+                    message.push_str(&Self::target_lines(target, selection.user.as_deref(), &label).join("\n\n"));
+                    message.push_str("\n\n");
+                }
+                for one in &selection.skipped {
+                    message.push_str(&format!("Not changed: {} ({}).\n\n", label(&one.name), one.reason));
+                }
+                message.push_str(Self::KEPT);
+                if Self::update_has_right_to_left(selection) {
+                    message.push_str(Self::RIGHT_TO_LEFT);
+                }
+                (message, Vec::new())
+            }
         };
         if shown.iter().any(|text| text.chars().any(is_right_to_left)) {
-            message.push_str(
-                "\n\nWarning: a name above has right-to-left letters, which can change how the text around it is displayed. Read it with care.",
-            );
+            message.push_str(Self::RIGHT_TO_LEFT);
         }
         message
     }
@@ -451,6 +664,9 @@ impl ConnectionStore {
             Plan::Duplicate { source, .. } if source.save_password => "Password: the saved password of the original is copied; it is not shown here.",
             Plan::Duplicate { .. } => "Password: none (the original has none saved).",
             Plan::Remove { .. } => "",
+            Plan::Update { password: Some(_), .. } if !saves => "Password: one is given, but passwords are not being saved (Don't save passwords is on); it is not saved and tablex asks for it when connecting.",
+            Plan::Update { password: Some(_), .. } => "Password: a new one is given; it replaces the saved one in tablex's credential store and is not shown here.",
+            Plan::Update { .. } => "Password: unchanged.",
         }
         .to_owned()
     }
@@ -486,6 +702,7 @@ impl ConnectionStore {
                 format!("Agent access on the copy: {access} (never more than the original has).")
             }
             Plan::Remove { .. } => "Its saved passwords and pinned objects are removed with it.".to_owned(),
+            Plan::Update { .. } => Self::KEPT.to_owned(),
         }
     }
 
@@ -495,6 +712,7 @@ impl ConnectionStore {
             ConnectionChange::Add(_) => "add the connection in the tablex app (New Connection)",
             ConnectionChange::Duplicate { .. } => "copy the connection in the tablex app",
             ConnectionChange::Remove { .. } => "remove the connection in the tablex app",
+            ConnectionChange::Update { .. } => "change the sign-in in the tablex app (Edit Connection)",
         }
     }
 
@@ -503,6 +721,28 @@ impl ConnectionStore {
     /// danger line, and the details in the block the dialog shows in monospace.
     fn app_question(plan: &Plan) -> ApprovalAsk {
         let name = |text: &str| spell_out(text, false).0;
+        if let Plan::Update { selection, .. } = plan {
+            let mut notes = vec![format!("{} Nothing is changed unless you approve.", Self::update_title(selection)), Self::password_note(plan)];
+            notes.extend(selection.skipped.iter().map(|one| format!("Not changed: {} ({}).", one.name, one.reason)));
+            notes.push(Self::KEPT.to_owned());
+            if Self::update_has_right_to_left(selection) {
+                notes.push(Self::RIGHT_TO_LEFT.trim_start().to_owned());
+            }
+            let production = selection.targets.iter().any(|target| target.production);
+            return ApprovalAsk {
+                title: CONNECTION_TITLE.to_owned(),
+                danger: production.then(|| "a PRODUCTION connection is among them".to_owned()),
+                // The saved password is overwritten: approved by a mouse click only.
+                click_only: true,
+                notes,
+                statements: selection
+                    .targets
+                    .iter()
+                    .map(|target| Self::target_lines(target, selection.user.as_deref(), &name).join("\n"))
+                    .collect(),
+                ..ApprovalAsk::default()
+            };
+        }
         let (what, record, type_name, production, first) = match plan {
             Plan::Add { record, type_name, production, .. } => (
                 "An MCP client asks to ADD a connection to tablex. Nothing is added unless you approve.",
@@ -525,6 +765,7 @@ impl ConnectionStore {
                 *production,
                 ("Name", name(&record.name)),
             ),
+            Plan::Update { .. } => unreachable!("asked about above"),
         };
         let mut lines = vec![format!("{}: {}", first.0, first.1)];
         if matches!(plan, Plan::Duplicate { .. }) {
@@ -580,6 +821,90 @@ impl ConnectionStore {
         })
     }
 
+    /// The new user name (already in `target.uri`) and `password` of one connection, and which of
+    /// them were saved. The password goes first, so the record never claims one that was not
+    /// saved; when the record then cannot be saved, the old password is put back.
+    fn save_sign_in(&self, target: Target, password: Option<&str>) -> Result<Vec<String>, AgentError> {
+        let Target { mut record, uri, .. } = target;
+        let mut changed = Vec::new();
+        if record.uri != uri {
+            record.uri = uri;
+            changed.push("user".to_owned());
+        }
+        let credentials = self.connector.credentials();
+        let mut written = None;
+        if let Some(password) = password {
+            // Under the spelling of the id the password is saved with now, else the record's.
+            let mut saved = None;
+            for account in accounts_of(&record.id) {
+                let old = credentials.load(SecretKind::Database, &account).map_err(|error| {
+                    credentials_error(&self.connector, "the saved password could not be read, so nothing was changed", error)
+                })?;
+                if let Some(old) = old {
+                    saved = Some((account, old));
+                    break;
+                }
+            }
+            let (account, old) = saved.map_or_else(|| (record.id.clone(), None), |(account, old)| (account, Some(old)));
+            credentials.write(SecretKind::Database, &account, password).map_err(|error| {
+                credentials_error(&self.connector, "the password could not be saved, so nothing was changed", error)
+            })?;
+            record.save_password = true;
+            written = Some((account, old));
+            changed.push("password".to_owned());
+        }
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        record.updated_at = now();
+        if let Err(error) = connection::upsert_connection(&record) {
+            let restored = written.is_none_or(|(account, old)| match old {
+                Some(old) => credentials.write(SecretKind::Database, &account, &old).is_ok(),
+                None => credentials.delete(SecretKind::Database, &account).is_ok(),
+            });
+            let what = if restored {
+                "the connection could not be saved, so nothing was changed"
+            } else {
+                "the connection could not be saved, but its new password was: set the sign-in again"
+            };
+            return Err(store_error(what, error));
+        }
+        Ok(changed)
+    }
+
+    /// Every target in turn: one that fails is reported and does not stop the others. An error
+    /// only when all of them failed.
+    fn apply_update(&self, selection: Selection, password: Option<String>) -> Result<ConnectionChanged, AgentError> {
+        let saves = engine_connect::key_home::passwords_saved();
+        let dropped = !saves && password.is_some();
+        let password = password.filter(|_| saves);
+        let updated: Vec<UpdatedConnection> = selection
+            .targets
+            .into_iter()
+            .map(|target| {
+                let connection_id = records::display_connection_id(&target.record.id);
+                let name = target.record.name.clone();
+                match self.save_sign_in(target, password.as_deref()) {
+                    Ok(changed) => UpdatedConnection { connection_id, name, changed, error: None },
+                    Err(error) => UpdatedConnection { connection_id, name, changed: Vec::new(), error: Some(error.to_string()) },
+                }
+            })
+            .collect();
+        if updated.iter().all(|one| one.error.is_some()) {
+            let why: Vec<String> = updated
+                .iter()
+                .map(|one| format!("`{}`: {}", spell_out(&one.name, false).0, one.error.as_deref().unwrap_or_default()))
+                .collect();
+            return Err(AgentError::driver("connections.store_failed", why.join("; "), false));
+        }
+        Ok(ConnectionChanged {
+            updated,
+            skipped: selection.skipped,
+            warning: dropped.then(|| NOT_SAVED.to_owned()),
+            ..ConnectionChanged::default()
+        })
+    }
+
     /// Stores `record`, and `password` under its id first (a secret without a record is cleaned up
     /// when the record cannot be saved; a record never claims a password that was not stored).
     fn store(&self, mut record: SavedConnectionRecord, password: Option<&str>) -> Result<SavedConnectionRecord, AgentError> {
@@ -601,6 +926,11 @@ impl ConnectionStore {
 }
 
 impl ConnectionAdmin for ConnectionStore {
+    fn update_targets(&self, request: &UpdateConnectionRequest) -> Result<Vec<String>, AgentError> {
+        let selection = self.select(request)?;
+        Ok(selection.targets.iter().map(|target| records::display_connection_id(&target.record.id)).collect())
+    }
+
     fn check(&self, change: &ConnectionChange<'_>) -> Result<String, AgentError> {
         self.plan(change).map(|plan| Self::describe(&plan))
     }
@@ -644,6 +974,7 @@ impl ConnectionAdmin for ConnectionStore {
                     warning: dropped
                         .then(|| NOT_SAVED.to_owned())
                         .or_else(|| self.driver_missing(&record.db_type)),
+                    ..ConnectionChanged::default()
                 }
             }
             Plan::Duplicate { source, copy, .. } => {
@@ -673,6 +1004,7 @@ impl ConnectionAdmin for ConnectionStore {
                         .then(|| "the original's saved password was not found, so the copy has none".to_owned())
                         .or_else(|| dropped.then(|| NOT_SAVED.to_owned()))
                         .or_else(|| self.driver_missing(&record.db_type)),
+                    ..ConnectionChanged::default()
                 }
             }
             Plan::Remove { record, .. } => {
@@ -690,8 +1022,10 @@ impl ConnectionAdmin for ConnectionStore {
                     password_saved: false,
                     app_notified: false,
                     warning,
+                    ..ConnectionChanged::default()
                 }
             }
+            Plan::Update { selection, password } => self.apply_update(selection, password)?,
         };
         changed.app_notified = self.notify();
         Ok(changed)

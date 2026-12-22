@@ -782,6 +782,15 @@ async fn approve_in_app_only_skips_the_client_and_asks_the_app_for_every_kind_of
         .call("add_connection", json!({"name": name, "kind": "mysql", "host": "localhost", "user": "app"}))
         .await;
     assert_eq!(code(&added), "ok", "{}", text(&added));
+    let updated = rig
+        .harness
+        .call("update_connection", json!({"connection_id": structured(&added)["connection_id"], "user": "app2", "password": "rotated-Zq81"}))
+        .await;
+    assert_eq!(code(&updated), "ok", "{}", text(&updated));
+    let asked = app.asked().pop().unwrap();
+    assert!(asked.click_only && asked.danger.is_none(), "{asked:?}");
+    let shown = format!("{:?}", asked);
+    assert!(shown.contains("User name: app -> app2") && !shown.contains("rotated-Zq81"), "{shown}");
     let copied = rig
         .harness
         .call("duplicate_connection", json!({"connection_id": rig.connection, "name": format!("{name}-copy")}))
@@ -805,8 +814,9 @@ async fn approve_in_app_only_skips_the_client_and_asks_the_app_for_every_kind_of
             "Make this change to your connections",
             "Make this change to your connections",
             "Make this change to your connections",
+            "Make this change to your connections",
         ],
-        "statement, script, the statement of the transaction, its commit, add, copy, remove"
+        "statement, script, the statement of the transaction, its commit, add, update, copy, remove"
     );
 }
 

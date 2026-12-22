@@ -1,5 +1,5 @@
 //! Typed requests and results of the tools (nineteen, three transaction tools, two tools that
-//! show things in the app and three that manage the saved connections, which a front end may
+//! show things in the app and four that manage the saved connections, which a front end may
 //! switch on).
 //!
 //! Requests reject unknown fields. Their JSON Schemas (see [`crate::schema`])
@@ -48,6 +48,7 @@ pub enum ToolName {
     AddConnection,
     DuplicateConnection,
     RemoveConnection,
+    UpdateConnection,
     GetAgentSettings,
     UpdateAgentSettings,
     ListProcesses,
@@ -64,7 +65,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::ListConnections,
         Self::OpenSession,
         Self::CloseSession,
@@ -96,6 +97,7 @@ impl ToolName {
         Self::AddConnection,
         Self::DuplicateConnection,
         Self::RemoveConnection,
+        Self::UpdateConnection,
         Self::GetAgentSettings,
         Self::UpdateAgentSettings,
         Self::ListProcesses,
@@ -190,6 +192,7 @@ impl ToolName {
             Self::AddConnection
                 | Self::DuplicateConnection
                 | Self::RemoveConnection
+                | Self::UpdateConnection
                 | Self::GetAgentSettings
                 | Self::UpdateAgentSettings
         )
@@ -228,6 +231,7 @@ impl ToolName {
             Self::AddConnection => "add_connection",
             Self::DuplicateConnection => "duplicate_connection",
             Self::RemoveConnection => "remove_connection",
+            Self::UpdateConnection => "update_connection",
             Self::ListProcesses => "list_processes",
             Self::KillProcess => "kill_process",
             Self::ServerStats => "server_stats",
@@ -259,13 +263,14 @@ impl ToolName {
     /// The access a connection needs before this tool may touch it.
     pub const fn required_access(self) -> AgentAccess {
         match self {
-            // The three connection tools name no session: they need no access to the connection
+            // The connection tools name no session: they need no access to the connection
             // (a removal or a copy is the user's decision, put to them each time).
             Self::ListConnections
             | Self::CloseSession
             | Self::AddConnection
             | Self::DuplicateConnection
             | Self::RemoveConnection
+            | Self::UpdateConnection
             | Self::GetAgentSettings
             | Self::UpdateAgentSettings
             // The user's snippets and dashboards belong to no connection.
@@ -382,7 +387,8 @@ impl ToolName {
             Self::OpenTable => hints(false, false, true, false),
             Self::ExecuteAndShow => hints(false, false, false, false),
             Self::AddConnection | Self::DuplicateConnection => hints(false, false, false, false),
-            Self::RemoveConnection => hints(false, true, true, false),
+            // Overwrites a saved sign-in; the same values again change nothing more.
+            Self::RemoveConnection | Self::UpdateConnection => hints(false, true, true, false),
             Self::GetAgentSettings => hints(true, false, true, false),
             // Setting the same values again changes nothing more.
             Self::UpdateAgentSettings => hints(false, false, true, false),
@@ -1672,6 +1678,72 @@ pub struct ConnectionOptions {
 pub struct DuplicateConnectionRequest {
     pub connection_id: String,
     pub name: String,
+}
+
+/// `update_connection`: a new user name and/or password for one saved connection
+/// (`connection_id`), or for every saved connection to a server (`host`). Nothing else of a
+/// connection can be changed. `Debug` leaves the password out.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConnectionRequest {
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    /// With `host`: only the connections on this port.
+    #[serde(default)]
+    pub port: Option<i64>,
+    /// With `host`: only the connections of this kind.
+    #[serde(default)]
+    pub kind: Option<ConnectionKind>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateConnectionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateConnectionRequest")
+            .field("connection_id", &self.connection_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("kind", &self.kind)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
+/// What `update_connection` did to one of the connections it was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatedConnection {
+    pub connection_id: String,
+    pub name: String,
+    /// What was saved: `user`, `password`.
+    pub changed: Vec<String>,
+    /// Why this one failed; the others are not affected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A connection to the server that was left alone, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedConnection {
+    pub connection_id: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConnectionResult {
+    pub connections: Vec<UpdatedConnection>,
+    /// Selected by `host` but with a sign-in that is not a user name and password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedConnection>,
+    pub app_notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// What `add_connection`, `duplicate_connection` and `remove_connection` answer.

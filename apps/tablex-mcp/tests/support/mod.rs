@@ -125,6 +125,8 @@ fn built_driver(package: &str) -> PathBuf {
 pub struct Keys {
     items: Mutex<HashMap<(String, String), String>>,
     loads: Mutex<Vec<String>>,
+    /// Accounts whose `write` fails.
+    pub refused_writes: Mutex<Vec<String>>,
 }
 
 impl Keys {
@@ -150,6 +152,9 @@ impl CredentialStore for Keys {
         account: &str,
         password: &str,
     ) -> Result<(), CredentialError> {
+        if self.refused_writes.lock().unwrap().iter().any(|refused| refused == account) {
+            return Err(CredentialError::Platform("the store is full".into()));
+        }
         self.items.lock().unwrap().insert(
             (format!("{kind:?}"), account.to_owned()),
             password.to_owned(),

@@ -1171,6 +1171,94 @@ pub fn runtime_uri(uri: &str, password: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// The user name a saved URI carries, decoded: its userinfo's, else a `user` or `username` option.
+pub fn user_of_uri(uri: &str) -> Option<String> {
+    let in_authority = uri.split_once("://").and_then(|(_, rest)| {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (userinfo, _) = authority.rsplit_once('@')?;
+        let name = userinfo.split(':').next()?;
+        Some(percent_encoding::percent_decode_str(name).decode_utf8_lossy().into_owned())
+    });
+    in_authority.filter(|name| !name.is_empty()).or_else(|| uri_option(uri, "user")).or_else(|| uri_option(uri, "username"))
+}
+
+/// `uri` with `user` as the user name of its userinfo. Every other character is kept as it was
+/// (the hosts of a list, the path, the options and their order). Refused when the URI names no
+/// host, or writes its user as an option, which would win over the userinfo.
+pub fn with_uri_user(uri: &str, user: &str) -> Result<String, String> {
+    if uri_option(uri, "user").or_else(|| uri_option(uri, "username")).is_some() {
+        return Err("its address writes the user name as an option; change it in the tablex app".into());
+    }
+    let (start, end) = mongodb_authority_bounds(uri).map_err(|_| "its address names no host to put a user name before".to_owned())?;
+    // The `url` crate's own user-info encoding, as `runtime_uri` uses it for a password.
+    let mut probe = url::Url::parse("mongodb://host.invalid").map_err(|_| "Invalid connection URI".to_string())?;
+    probe.set_username(&url_userinfo(user)).map_err(|()| "Invalid connection URI".to_string())?;
+    let encoded = probe
+        .as_str()
+        .strip_prefix("mongodb://")
+        .and_then(|rest| rest.split_once('@'))
+        .map(|(encoded, _)| encoded)
+        .ok_or_else(|| "the user name is empty".to_owned())?;
+    let authority = &uri[start..end];
+    let (userinfo, hosts) = authority.rsplit_once('@').map_or((None, authority), |(userinfo, hosts)| (Some(userinfo), hosts));
+    let mut out = String::with_capacity(uri.len() + encoded.len() + 1);
+    out.push_str(&uri[..start]);
+    out.push_str(encoded);
+    // What stood after the name (an empty password, `user:@host`) stays.
+    if let Some(at) = userinfo.and_then(|userinfo| userinfo.find(':')) {
+        out.push_str(&authority[at..userinfo.map_or(at, str::len)]);
+    }
+    out.push('@');
+    out.push_str(hosts);
+    out.push_str(&uri[end..]);
+    Ok(out)
+}
+
+/// Why the user name and password of a saved connection cannot be set, as far as its URI tells
+/// how it signs in. `new_user`: a user name is given too.
+pub fn sign_in_refusal(kind: ConnectionKind, uri: &str, new_user: bool) -> Option<&'static str> {
+    if kind.is_file_database() {
+        return Some("it is a database file, which has no user name or password");
+    }
+    let option = |name: &str| uri_option(uri, name).map(|value| value.to_ascii_lowercase());
+    let has_certificate = ["client_cert", "sslcert", "ssl-cert", "tlscertificatekeyfile"].iter().any(|name| option(name).is_some());
+    let has_user = user_of_uri(uri).is_some();
+    match kind {
+        ConnectionKind::Nats => match option("auth").as_deref() {
+            Some("token" | "nkey" | "creds" | "credentials") => {
+                return Some("it signs in with a token, an NKey or a credentials file, not a user name and password")
+            }
+            Some("none") => return Some("its address says it signs in with nothing (auth=none)"),
+            _ => {}
+        },
+        ConnectionKind::Elasticsearch if uri_uses_api_key(uri) || option("api_key").is_some() => {
+            return Some("it signs in with an API key, not a user name and password")
+        }
+        ConnectionKind::Mongodb => {
+            if matches!(option("authmechanism").as_deref(), Some("mongodb-x509" | "mongodb-aws" | "gssapi" | "mongodb-oidc")) {
+                return Some("its sign-in mechanism (authMechanism) takes no saved user name and password");
+            }
+        }
+        ConnectionKind::Kafka if option("sasl").is_none() => {
+            return Some(if has_certificate {
+                "it signs in with a client certificate only"
+            } else {
+                "its address names no SASL mechanism (`sasl`), so it signs in with no user name"
+            })
+        }
+        _ => {}
+    }
+    // Redis takes a password alone, and ClickHouse has a default user.
+    if !new_user && !has_user && !matches!(kind, ConnectionKind::Redis | ConnectionKind::Clickhouse) {
+        return Some(if has_certificate {
+            "it signs in with a client certificate only"
+        } else {
+            "its address has no user name: give `user` too"
+        });
+    }
+    None
+}
+
 /// Validates that a URI matches the persisted connection kind's scheme.
 pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
     if kind.is_file_database() && file_database_scheme(uri) == Some(kind_file_scheme(kind)) {
@@ -1947,6 +2035,81 @@ pub fn tests_record_for(id: &str) -> SavedConnectionRecord {
         updated_at: 1.0,
         connection_type: String::new(),
         overrides_json: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    #[test]
+    fn a_user_name_is_set_with_everything_else_kept_byte_for_byte() {
+        for (before, after) in [
+            ("postgresql://old@db.example.com:5432/shop?sslmode=require&application_name=a%20b", "postgresql://new@db.example.com:5432/shop?sslmode=require&application_name=a%20b"),
+            ("postgresql://db.example.com/shop", "postgresql://new@db.example.com/shop"),
+            ("mongodb://old@a.example.com:27017,b.example.com:27018/shop?replicaSet=r0&authSource=admin", "mongodb://new@a.example.com:27017,b.example.com:27018/shop?replicaSet=r0&authSource=admin"),
+            ("kafka://old@b1:9092,b2:9092?sasl=scram-sha-256", "kafka://new@b1:9092,b2:9092?sasl=scram-sha-256"),
+            ("cassandra://old@h1,h2/keyspace", "cassandra://new@h1,h2/keyspace"),
+            ("nats://old@n1.example.com?servers=n2.example.com", "nats://new@n1.example.com?servers=n2.example.com"),
+            ("redis://:@cache.example.com/0", "redis://new:@cache.example.com/0"),
+            ("redis://old:@cache.example.com/0", "redis://new:@cache.example.com/0"),
+            ("oracle://old@db.example.com/SVC", "oracle://new@db.example.com/SVC"),
+        ] {
+            assert_eq!(with_uri_user(before, "new").as_deref(), Ok(after), "{before}");
+        }
+    }
+
+    #[test]
+    fn a_user_name_with_special_characters_reads_back_as_it_was_given() {
+        let user = "dom\\a b:c@d/e?f#g%41h,i";
+        for uri in ["postgresql://old@db.example.com/shop", "mongodb://a.example.com,b.example.com/shop", "kafka://old@b1,b2?sasl=plain"] {
+            let out = with_uri_user(uri, user).unwrap();
+            assert_eq!(user_of_uri(&out).as_deref(), Some(user), "{out}");
+            assert_eq!(out.matches('@').count(), 1, "{out}");
+            assert!(!out.contains(' ') && !out.contains('#'), "{out}");
+        }
+        let url = url::Url::parse(&with_uri_user("mysql://old@db.example.com/shop", user).unwrap()).unwrap();
+        assert_eq!(percent_encoding::percent_decode_str(url.username()).decode_utf8_lossy(), user);
+    }
+
+    #[test]
+    fn a_uri_whose_user_cannot_be_set_is_refused() {
+        assert!(with_uri_user("postgresql://db.example.com/shop?user=old", "new").unwrap_err().contains("option"));
+        assert!(with_uri_user("postgresql:///shop?host=/var/run/postgresql", "new").is_err());
+    }
+
+    #[test]
+    fn only_a_user_and_password_sign_in_can_be_set() {
+        use ConnectionKind::*;
+        for (kind, uri) in [
+            (Sqlite, "sqlite:///tmp/a.db"),
+            (Duckdb, "duckdb:///tmp/a.db"),
+            (Nats, "nats://n.example.com?auth=token"),
+            (Nats, "nats://n.example.com?auth=nkey"),
+            (Nats, "nats://n.example.com?auth=creds&creds=%2Ftmp%2Fa.creds"),
+            (Nats, "nats://n.example.com?client_cert=%2Fa&client_key=%2Fb"),
+            (Nats, "nats://n.example.com?auth=none"),
+            (Elasticsearch, "elasticsearch://es.example.com?api_key="),
+            (Mongodb, "mongodb://m.example.com/?authMechanism=MONGODB-X509"),
+            (Kafka, "kafka://b.example.com?tls=true&client_cert=%2Fa&client_key=%2Fb"),
+            (Kafka, "kafka://b.example.com"),
+            (Postgres, "postgresql://db.example.com/shop?sslcert=%2Fa&sslkey=%2Fb"),
+            (Postgres, "postgresql://db.example.com/shop"),
+        ] {
+            assert!(sign_in_refusal(kind, uri, false).is_some(), "{uri}");
+        }
+        for (kind, uri, new_user) in [
+            (Postgres, "postgresql://app@db.example.com/shop?sslcert=%2Fa&sslkey=%2Fb", false),
+            (Postgres, "postgresql://db.example.com/shop?user=app", false),
+            (Postgres, "postgresql://db.example.com/shop", true),
+            (Redis, "redis://cache.example.com", false),
+            (Clickhouse, "clickhouse://ch.example.com", false),
+            (Nats, "nats://app@n.example.com", false),
+            (Kafka, "kafka://app@b.example.com?sasl=plain", false),
+            (Mongodb, "mongodb://app@m.example.com/?authMechanism=SCRAM-SHA-256", false),
+        ] {
+            assert_eq!(sign_in_refusal(kind, uri, new_user), None, "{uri}");
+        }
     }
 }
 

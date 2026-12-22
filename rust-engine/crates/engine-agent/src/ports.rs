@@ -9,7 +9,7 @@ use crate::policy::{ApprovalLevel, ChangeKind};
 use crate::result::QueryResult;
 use crate::secret::SecretText;
 use crate::table::TableDescription;
-use crate::tools::AddConnectionRequest;
+use crate::tools::{AddConnectionRequest, SkippedConnection, UpdateConnectionRequest, UpdatedConnection};
 use engine_driver_api::sql::{SchemaObjectKind, SchemaObjectRef};
 use engine_driver_kit::sql::SqlLexOptions;
 use serde::{Deserialize, Serialize};
@@ -725,12 +725,19 @@ pub enum ConnectionChange<'a> {
     Remove {
         connection: &'a ConnectionInfo,
     },
+    /// A new user name and/or password for `targets`, the connections
+    /// [`ConnectionAdmin::update_targets`] selected. The admin changes exactly these, and refuses
+    /// when the request now selects another set.
+    Update {
+        request: &'a UpdateConnectionRequest,
+        targets: &'a [ConnectionInfo],
+    },
 }
 
 /// What a [`ConnectionAdmin`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionChanged {
-    /// The new connection's id (`Add`, `Duplicate`) or the removed one's.
+    /// The new connection's id (`Add`, `Duplicate`) or the removed one's; empty for `Update`.
     pub connection_id: String,
     /// A password was saved for the new connection.
     pub password_saved: bool,
@@ -739,24 +746,36 @@ pub struct ConnectionChanged {
     pub app_notified: bool,
     /// Something that went wrong after the change was made.
     pub warning: Option<String>,
+    /// `Update`: what happened to each target.
+    pub updated: Vec<UpdatedConnection>,
+    /// `Update`: the selected connections that were left alone.
+    pub skipped: Vec<SkippedConnection>,
 }
 
 /// The saved connections, which an agent may ask to change (`add_connection`,
-/// `duplicate_connection`, `remove_connection`). Only the MCP server has one, so only a layer built
-/// with [`ToolLayer::with_connection_admin`](crate::ToolLayer::with_connection_admin) has the three
-/// tools: the in-app assistant offers the user their own dialogs instead.
+/// `duplicate_connection`, `remove_connection`, `update_connection`). Only the MCP server has one,
+/// so only a layer built with
+/// [`ToolLayer::with_connection_admin`](crate::ToolLayer::with_connection_admin) has these tools:
+/// the in-app assistant offers the user their own dialogs instead.
 ///
 /// **Every change is put to the user.** The layer calls [`check`](Self::check), then
 /// [`approve`](Self::approve), and [`apply`](Self::apply) only after a yes; an implementation must
 /// make `apply` impossible without one (it may refuse when the conditions of the question no
 /// longer hold). All three block, on the caller's worker thread.
 pub trait ConnectionAdmin: Send + Sync {
+    /// The ids of the saved connections an `update_connection` request selects and can change.
+    /// An error when it selects none, or what it asks makes no sense for the one it names.
+    fn update_targets(&self, _request: &UpdateConnectionRequest) -> Result<Vec<String>, AgentError> {
+        Err(AgentError::Unsupported("this front end cannot change saved connections".into()))
+    }
+
     /// Validates the change without making it, and describes it for the audit log in one line: no
     /// password, no URI with credentials. The error is what the model is told (an
     /// `agent.invalid_arguments`, usually).
     fn check(&self, change: &ConnectionChange<'_>) -> Result<String, AgentError>;
 
-    /// Asks the user. The question says what will be added, copied or removed (never a password).
+    /// Asks the user. The question says what will be added, copied, removed or changed (never a
+    /// password).
     fn approve(&self, change: &ConnectionChange<'_>, cancel: &CancelToken) -> ApprovalDecision;
 
     /// Makes the change, and tells the running app. Called only after [`approve`](Self::approve)

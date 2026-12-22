@@ -1,4 +1,4 @@
-//! `add_connection` and `duplicate_connection` while "Don't save passwords" is on: the connection
+//! `add_connection`, `duplicate_connection` and `update_connection` while "Don't save passwords" is on: the connection
 //! is made without a saved password and the result says so (the switch is process-wide, so this
 //! has its own test binary).
 
@@ -55,4 +55,15 @@ async fn without_saved_passwords_an_add_or_copy_is_made_without_one_and_says_so(
     assert_eq!(secret(&original).as_deref(), Some(PASSWORD), "the original keeps its secret");
     assert!(seen.asked().last().unwrap().0.contains("the copy has none"));
     assert!(!text(&result).contains(PASSWORD));
+
+    // Update: the user name is changed, the new password is not saved, and the old secret stays as it was.
+    let result = harness
+        .call("update_connection", json!({"connection_id": original, "user": "app2", "password": "Rot8-Zq81"}))
+        .await;
+    let body = structured(&result);
+    assert_eq!(body["connections"][0]["changed"], json!(["user"]), "{body}");
+    assert!(body["warning"].as_str().unwrap().contains("Don't save passwords"), "{body}");
+    assert_eq!(secret(&original).as_deref(), Some(PASSWORD));
+    assert!(seen.asked().last().unwrap().0.contains("it is not saved"), "{}", seen.asked().last().unwrap().0);
+    assert!(!text(&result).contains("Rot8"));
 }
