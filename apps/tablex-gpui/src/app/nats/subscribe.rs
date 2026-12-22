@@ -372,7 +372,8 @@ impl SubscribeView {
                 self.error = None;
                 if !polled.rows.is_empty() || polled.dropped > 0 {
                     self.log.push_all(polled.rows, i64::try_from(polled.dropped).unwrap_or(i64::MAX));
-                    if self.selected.is_none() && !self.log.is_paused() {
+                    // Follows the newest only while the list is at its end: a list scrolled up stays where it was put.
+                    if self.selected.is_none() && !self.log.is_paused() && self.scroll.is_scrolled_to_end() != Some(false) {
                         self.follow = true;
                     }
                     cx.notify();

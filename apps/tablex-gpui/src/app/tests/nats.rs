@@ -1286,6 +1286,33 @@ fn the_palette_finds_streams_buckets_and_stores_and_opens_their_tabs(cx: &mut Te
 }
 
 #[gpui::test]
+fn a_subscription_list_scrolled_up_stays_there_and_one_at_the_end_follows(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
+    settle(rig.visual);
+    rig.type_into("nats-sub-subject-input", "orders.*");
+    rig.click("nats-sub-subscribe");
+    let view = rig.subscribe_view();
+    let deliver = |rig: &mut NatsRig<'_>, range: std::ops::Range<u64>| {
+        let held = view.read_with(rig.visual, |view, _| view.snapshot().held);
+        let count = (range.end - range.start) as usize;
+        rig.server.lock().unwrap().inbox.extend(range.map(|n| sub_row(n, "orders.new", "x")));
+        wait_until(rig.visual, "the messages", |visual| view.read_with(visual, |view, _| view.snapshot().held == held + count));
+        settle(rig.visual);
+    };
+    deliver(&mut rig, 1..101);
+    // At the end: the newest is in view.
+    deliver(&mut rig, 101..102);
+    assert!(rig.visual.debug_bounds("nats-sub-row-100").is_some(), "it follows");
+    let list = rig.visual.debug_bounds("nats-sub-list").expect("the list");
+    rig.visual.simulate_event(gpui::ScrollEvent { position: list.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(100_000.0))), ..Default::default() });
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("nats-sub-row-0").is_some(), "scrolled to the top");
+    deliver(&mut rig, 102..103);
+    assert!(rig.visual.debug_bounds("nats-sub-row-0").is_some() && rig.visual.debug_bounds("nats-sub-row-101").is_none(), "it stays where it was put");
+}
+
+#[gpui::test]
 fn an_agents_show_query_opens_no_editor_on_a_nats_connection_and_a_nats_url_names_its_kind(cx: &mut TestAppContext) {
     let rig = nats_rig(cx);
     allow_agents(&rig.app, rig.visual, engine_connect::profile::AgentLevel::Read);
