@@ -637,6 +637,10 @@ impl ChatSession {
             self.transcript.mark_last_user_sent();
         }
         self.start(kind, setup, cx);
+        // The rewind took the line that said so with the failed turn.
+        if self.leave_out.is_some() {
+            self.say_left_out();
+        }
         true
     }
 
@@ -659,11 +663,7 @@ impl ChatSession {
             return false;
         }
         self.leave_out = Some(self.images_end);
-        if !self.retry(setup, cx) {
-            return false;
-        }
-        self.say_left_out();
-        true
+        self.retry(setup, cx)
     }
 
     fn say_left_out(&mut self) {

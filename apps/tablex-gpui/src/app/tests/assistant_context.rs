@@ -1447,3 +1447,38 @@ fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext
     send_and_wait(&app, visual, &armed, 3);
     assert!(!leaves_out(&armed, 2));
 }
+
+/// The retry's rewind takes the line with the failed turn: it is said again, once.
+#[gpui::test]
+fn a_retry_without_the_earlier_images_says_so_again(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, _dir) = with_an_earlier_image(
+        cx,
+        vec![
+            refusal("images are not supported"),
+            Step::Fail(engine_ai::ProviderError::RateLimited(
+                super::assistant::scripted::failure("slow down"),
+            )),
+            say("ok"),
+        ],
+    );
+    let said = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| {
+        let line = ChatItem::Notice(ChatNotice::Other(t!("assistant.images_left_out").into_owned()));
+        items_of(app, visual)
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, ChatItem::User(_)))
+            .filter(|item| **item == line)
+            .count()
+    };
+    typed(visual, "and?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    assert_eq!(said(&app, visual), 1);
+    click(visual, "assistant-retry".into());
+    send_and_wait(&app, visual, &armed, 4);
+    assert!(leaves_out(&armed, 3));
+    assert_eq!(said(&app, visual), 1);
+}
