@@ -95,6 +95,8 @@ fn moving(error: &BackendError) -> bool {
         Some(
             "kafka.not_leader_or_follower"
                 | "kafka.leader_not_available"
+                // A leader just elected whose high watermark has not caught up: what ListOffsets answers meanwhile.
+                | "kafka.offset_not_available"
                 | "kafka.coordinator_not_available"
                 | "kafka.coordinator_load_in_progress"
                 | "kafka.not_coordinator"
@@ -1135,8 +1137,8 @@ mod tests {
     }
 
     /// A broker whose topic `t` answers a produce with `code`. No broker leads it in the first `leaderless` metadata replies, and
-    /// the leader is not ready for the first `unready` requests for its offsets.
-    fn producing(code: i16, leaderless: usize, unready: usize) -> crate::fake::Fake {
+    /// the leader is not ready for its first requests for offsets: it answers them with the codes of `unready`.
+    fn producing(code: i16, leaderless: usize, unready: &'static [i16]) -> crate::fake::Fake {
         use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
         use kafka_protocol::messages::metadata_response::{MetadataResponsePartition, MetadataResponseTopic};
         use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
@@ -1144,7 +1146,7 @@ mod tests {
         let (asked, offsets) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
         serve(move |seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
-            ApiKey::ListOffsets => end_offset(if offsets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < unready { 6 } else { 0 }, seen.version),
+            ApiKey::ListOffsets => end_offset(unready.get(offsets.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).copied().unwrap_or(0), seen.version),
             ApiKey::Metadata if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < leaderless => {
                 let partition = MetadataResponsePartition::default().with_partition_index(0).with_leader_id(BrokerId(-1));
                 let topic = MetadataResponseTopic::default().with_name(Some(TopicName(name("t")))).with_partitions(vec![partition]);
@@ -1164,17 +1166,17 @@ mod tests {
         use kafka_protocol::messages::ApiKey;
         // NOT_LEADER_OR_FOLLOWER can follow the append; LEADER_NOT_AVAILABLE (5) is what a moving cluster says to a read.
         for code in [6, 56, 5] {
-            let fake = producing(code, 0, 0);
+            let fake = producing(code, 0, &[]);
             let error = command(&fake, "PRODUCE t VALUE 'v'").err().unwrap();
             assert_eq!(fake.count(ApiKey::Produce), 1, "{code}: {}", error.message);
             assert_eq!(error.message.contains("may have been applied"), code != 5, "{code}: {}", error.message);
         }
         // What is asked before the record goes out is asked again while the cluster moves.
-        let fake = producing(0, 2, 0);
+        let fake = producing(0, 2, &[]);
         command(&fake, "PRODUCE t VALUE 'v'").unwrap();
         assert_eq!((fake.count(ApiKey::Metadata), fake.count(ApiKey::Produce)), (3, 1));
-        // A leader that is not ready says so before the record is sent.
-        let fake = producing(0, 0, 3);
+        // A leader that is not ready says so before the record is sent: NOT_LEADER_OR_FOLLOWER, OFFSET_NOT_AVAILABLE.
+        let fake = producing(0, 0, &[6, 78, 78]);
         command(&fake, "PRODUCE t VALUE 'v'").unwrap();
         assert_eq!((fake.count(ApiKey::ListOffsets), fake.count(ApiKey::Produce)), (4, 1));
     }
@@ -1266,6 +1268,27 @@ mod tests {
         });
         let outcome = command(&fake, "PRODUCE t VALUE 'v'").unwrap();
         assert_eq!(outcome.table.rows[0][2..4], [Cell::Int(7), Cell::Int(1234)]);
+    }
+
+    #[test]
+    fn lag_of_a_group_that_does_not_exist_says_so() {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::consumer_group_describe_response::DescribedGroup as NewGroup;
+        use kafka_protocol::messages::describe_groups_response::DescribedGroup;
+        use kafka_protocol::messages::{ApiKey, BrokerId, ConsumerGroupDescribeResponse, DescribeGroupsResponse, FindCoordinatorResponse, OffsetFetchResponse};
+        let fake = serve(|seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            ApiKey::FindCoordinator => {
+                reply(&FindCoordinatorResponse::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port)), seen.version)
+            }
+            ApiKey::ConsumerGroupDescribe => reply(&ConsumerGroupDescribeResponse::default().with_groups(vec![NewGroup::default().with_error_code(69)]), seen.version),
+            ApiKey::DescribeGroups => reply(&DescribeGroupsResponse::default().with_groups(vec![DescribedGroup::default().with_group_state(name("Dead"))]), seen.version),
+            _ => reply(&OffsetFetchResponse::default(), seen.version),
+        });
+        let error = command(&fake, "LAG nobody").err().unwrap();
+        assert_eq!(error.code.as_deref(), Some("kafka.group_id_not_found"), "{}", error.message);
+        assert!(error.message.contains("`nobody`"), "{}", error.message);
     }
 
     #[test]
