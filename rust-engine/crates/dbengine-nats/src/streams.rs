@@ -10,7 +10,7 @@
 //!   configuration as the JSON the server takes back (what an edit sends).
 //! * `nats.consumers` (`object` is the stream): one row per consumer.
 
-use crate::navigator::{split, streams_of, KV_PREFIX, OBJ_PREFIX};
+use crate::navigator::{denied, split, streams_of, KV_PREFIX, OBJ_PREFIX};
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, js, output, payload_of, text_of, NatsConn, PageSource};
 use engine_driver_kit::api::QueryRequest;
@@ -114,7 +114,15 @@ pub(crate) async fn server_info(connection: &NatsConn) -> Result<QueryOutput<Pag
             ("connect_urls", info.connect_urls.join(", ")),
         ],
     );
-    match js::account_info(connection).await? {
+    let account = match js::account_info(connection).await {
+        // The server's own information stands without it.
+        Err(error) if denied(&error) => {
+            info_rows(&mut table, "jetstream", vec![("enabled", "unknown".into()), ("note", "no permission to ask for it (`$JS.API.INFO`)".into())]);
+            return output(table, None, false, PageSource::Plain);
+        }
+        account => account?,
+    };
+    match account {
         None => info_rows(&mut table, "jetstream", vec![("enabled", "false".into())]),
         Some(account) => {
             let used = |pointer: &str| size_text(number(&account, pointer).unwrap_or(0));

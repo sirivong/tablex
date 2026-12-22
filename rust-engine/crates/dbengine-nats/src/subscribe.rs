@@ -9,8 +9,8 @@
 //! * `subscribe`: the wanted subscriptions, each a subject (wildcards allowed) or
 //!   `{"subject": "orders.*", "queue": "workers"}`. A subscription already there is left alone, so
 //!   a caller may send its whole wanted set every time;
-//! * `unsubscribe`: subjects (with the queue as `subject` + `\u{0}` + `queue` when they had one: the
-//!   `key` column of the listing names them) to end;
+//! * `unsubscribe`: the subscriptions to end, each named by its subject, or by
+//!   `subject` + `\u{0}` + `queue` when it was made with a queue group;
 //! * `wait_ms` (default 500, at most 1000): how long to wait for a first message when none is
 //!   buffered. The call returns as soon as one is;
 //! * `limit` of the request (default 500, at most 1000): rows of the page; it also stops at 8 MiB.
@@ -22,8 +22,12 @@
 //!
 //! The buffer keeps 10 000 messages and 16 MiB; past that the oldest go and are counted: a slow
 //! reader costs messages, never memory.
+//!
+//! A subscription the server refuses (`query.permission_denied`, on the call that asked for it, or
+//! a later one when the permissions changed since) is ended; the others go on.
 
 use crate::payload::{cut, describe, headers_text};
+use crate::permissions::denied;
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, payload_of, NatsConn, PageSource};
 use engine_driver_kit::api::QueryRequest;
@@ -141,16 +145,22 @@ impl Shared {
 /// The subscriptions of one driver session.
 pub(crate) struct State {
     shared: Arc<Shared>,
-    /// `subject` or `subject\0queue` -> its reader task.
-    tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// `subject` or `subject\0queue` -> its reader.
+    tasks: HashMap<String, Reader>,
 }
 
-impl Drop for State {
-    /// Ends every reader, which drops its subscriber and so the subscription on the server.
+/// One subscription: the task that reads it, and what tells whether the server refused it.
+struct Reader {
+    task: tokio::task::JoinHandle<()>,
+    mark: u64,
+    subject: String,
+    queue: Option<String>,
+}
+
+impl Drop for Reader {
+    /// Ends the task, which drops its subscriber and so the subscription on the server.
     fn drop(&mut self) {
-        for task in self.tasks.values() {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -201,14 +211,16 @@ fn wanted(payload: &serde_json::Value, name: &str) -> Result<Vec<(String, Option
         .collect()
 }
 
-async fn start(connection: &NatsConn, state: &mut State, subject: &str, queue: Option<&str>) -> Result<(), BackendError> {
+/// `true`: a new subscription was made.
+async fn start(connection: &NatsConn, state: &mut State, subject: &str, queue: Option<&str>) -> Result<bool, BackendError> {
     let key = key_of(subject, queue);
     if state.tasks.contains_key(&key) {
-        return Ok(());
+        return Ok(false);
     }
     if state.tasks.len() >= MAX_SUBSCRIPTIONS {
         return Err(bad_request(format!("a session holds at most {MAX_SUBSCRIPTIONS} subscriptions")));
     }
+    let mark = connection.violations.mark();
     let mut subscriber = match queue {
         Some(queue) => connection.client.queue_subscribe(subject.to_owned(), queue.to_owned()).await,
         None => connection.client.subscribe(subject.to_owned()).await,
@@ -224,8 +236,8 @@ async fn start(connection: &NatsConn, state: &mut State, subject: &str, queue: O
             shared.ready.notify_one();
         }
     });
-    state.tasks.insert(key, task);
-    Ok(())
+    state.tasks.insert(key, Reader { task, mark, subject: subject.to_owned(), queue: queue.map(str::to_owned) });
+    Ok(true)
 }
 
 pub(crate) async fn poll(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
@@ -245,12 +257,23 @@ pub(crate) async fn poll(connection: &NatsConn, request: &QueryRequest) -> Resul
         tasks: HashMap::new(),
     });
     for key in &unsubscribe {
-        if let Some(task) = state.tasks.remove(key) {
-            task.abort();
-        }
+        state.tasks.remove(key);
     }
+    let mut added = false;
     for (subject, queue) in &subscribe {
-        start(connection, state, subject, queue.as_deref()).await?;
+        added |= start(connection, state, subject, queue.as_deref()).await?;
+    }
+    if added {
+        connection.violations.round_trip(&connection.client).await;
+    }
+    let refused = state
+        .tasks
+        .iter()
+        .find(|(_, reader)| connection.violations.subscribed(reader.mark, &reader.subject, reader.queue.as_deref()))
+        .map(|(key, reader)| (key.clone(), reader.subject.clone()));
+    if let Some((key, subject)) = refused {
+        state.tasks.remove(&key);
+        return Err(denied("query", "subscribe to", &subject));
     }
     let shared = Arc::clone(&state.shared);
     drop(guard);

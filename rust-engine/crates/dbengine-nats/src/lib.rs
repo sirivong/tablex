@@ -29,12 +29,14 @@ mod mutation;
 mod navigator;
 mod objects;
 mod payload;
+mod permissions;
 mod streams;
 mod subscribe;
 mod table;
 
 use async_nats::{Client, ConnectOptions};
 use config::{Auth, Config};
+use permissions::{names, Violations};
 use engine_driver_kit::api::{
     Capability, DriverCapabilities, MutationRequest, NavigatorPage, NavigatorRequest, OperationId, PageFlags,
     QueryRequest, RowField, RowFields,
@@ -78,6 +80,8 @@ pub(crate) enum PageSource {
 /// One connection.
 pub struct NatsConn {
     pub(crate) client: Client,
+    /// What the server refused to let this account publish or subscribe to.
+    pub(crate) violations: Arc<Violations>,
     /// Serializes the operations of the connection: the kit has one active operation at a time.
     gate: Mutex<()>,
     /// The id of the operation the host cancelled last (`u64::MAX`: none).
@@ -246,7 +250,7 @@ fn unverified_tls(config: &Config) -> Result<rustls::ClientConfig, BackendError>
     }
 }
 
-async fn open(config: &Config) -> Result<Client, BackendError> {
+async fn open(config: &Config, violations: Arc<Violations>) -> Result<Client, BackendError> {
     // The first caller of this library installs the provider; later ones find it there.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let file_error = |what: &str, path: &std::path::Path, error: std::io::Error| {
@@ -264,7 +268,11 @@ async fn open(config: &Config) -> Result<Client, BackendError> {
         .connection_timeout(CONNECT_TIMEOUT)
         .request_timeout(Some(Duration::from_secs(30)))
         // The address's own server is tried first and `servers=` after it, as written.
-        .retain_servers_order();
+        .retain_servers_order()
+        .event_callback(move |event| {
+            violations.note(&event);
+            std::future::ready(())
+        });
     if config.require_tls {
         options = options.require_tls(true);
     }
@@ -343,10 +351,12 @@ impl DriverBackend for NatsBackend {
     fn connect(request: &ConnectRequest) -> Result<NatsConn, BackendError> {
         let config = Config::parse(&request.uri)?;
         RUNTIME.block_on(async {
-            let client = open(&config).await?;
+            let violations = Arc::new(Violations::default());
+            let client = open(&config, Arc::clone(&violations)).await?;
             let (cancel, _) = watch::channel(u64::MAX);
             Ok(NatsConn {
                 client,
+                violations,
                 gate: Mutex::new(()),
                 cancel: Arc::new(cancel),
                 subscriptions: Mutex::new(None),
@@ -387,7 +397,12 @@ impl DriverBackend for NatsBackend {
                 "nats.request" => core::request_timeout(payload_of(request)) + Duration::from_secs(5),
                 _ => OPERATION_TIMEOUT,
             };
-            let outcome = guarded(connection, active.operation_id(), timeout, false, dispatch_query(connection, request)).await;
+            // A request the account may not send ends at once, saying so.
+            let object = request.object.as_deref().map(str::trim).filter(|name| !name.is_empty());
+            let sent = text_of(payload_of(request), "subject");
+            let about = |subject: &str| object.is_some_and(|object| names(subject, object)) || sent == Some(subject);
+            let query = connection.violations.watched("query", about, dispatch_query(connection, request));
+            let outcome = guarded(connection, active.operation_id(), timeout, false, query).await;
             drop(active);
             outcome
         })
@@ -441,7 +456,11 @@ impl DriverBackend for NatsBackend {
             let active = operation.activate(gate)?;
             connection.check_open()?;
             let timeout = if request.kind == "object_put" { TRANSFER_TIMEOUT } else { OPERATION_TIMEOUT };
-            let outcome = guarded(connection, active.operation_id(), timeout, true, mutation::run(connection, request)).await;
+            let object = request.object.as_deref().map(str::trim).filter(|name| !name.is_empty());
+            let sent = text_of(&request.payload, "subject").filter(|_| request.kind == "publish");
+            let about = |subject: &str| object.is_some_and(|object| names(subject, object)) || sent == Some(subject);
+            let change = connection.violations.watched("mutation", about, mutation::run(connection, request));
+            let outcome = guarded(connection, active.operation_id(), timeout, true, change).await;
             drop(active);
             outcome.map(MutationOutcome::new)
         })

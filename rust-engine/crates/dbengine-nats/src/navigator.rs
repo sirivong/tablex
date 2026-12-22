@@ -7,8 +7,9 @@
 //!
 //! A Key-Value bucket and an Object store are streams on the server (`KV_<bucket>` and
 //! `OBJ_<store>`); each is listed under its own group with the prefix taken off, and the
-//! Streams group leaves them out. Without JetStream (or without the permission to ask for it)
-//! the three groups are absent and only the server remains.
+//! Streams group leaves them out. Without JetStream (or without the permission to ask for it,
+//! which the Server node's subtitle then says) the three groups are absent and only the server
+//! remains.
 //!
 //! Node payloads: a group `{"group": "streams" | "kv" | "objects" | "server"}`; a stream
 //! `{"group": "streams", "name", "messages", "bytes", "subjects", "consumers", "storage",
@@ -93,12 +94,16 @@ pub(crate) async fn list(connection: &NatsConn, request: &NavigatorRequest) -> R
             }
             // No JetStream for the account: the server's information is all there is.
             Ok(None) => nodes.push(group_node("server", "Server", None)),
+            Err(error) if denied(&error) => nodes.push(group_node("server", "Server", Some("no permission for JetStream".into()))),
             Err(error) => return Err(error),
         }
         return Ok(NavigatorPage { nodes, next_cursor: None });
     };
-    let Some(all) = streams_of(connection).await? else {
-        return Ok(NavigatorPage { nodes: Vec::new(), next_cursor: None });
+    let all = match streams_of(connection).await {
+        Ok(Some(all)) => all,
+        Ok(None) => return Ok(NavigatorPage { nodes: Vec::new(), next_cursor: None }),
+        Err(error) if denied(&error) => return Ok(NavigatorPage { nodes: Vec::new(), next_cursor: None }),
+        Err(error) => return Err(error),
     };
     let (plain, kv, objects) = split(&all);
     let nodes = match group.as_str() {
@@ -108,6 +113,11 @@ pub(crate) async fn list(connection: &NatsConn, request: &NavigatorRequest) -> R
         _ => Vec::new(),
     };
     Ok(NavigatorPage { nodes, next_cursor: None })
+}
+
+/// Whether the account may not make the call.
+pub(crate) fn denied(error: &BackendError) -> bool {
+    error.code.as_deref() == Some("query.permission_denied")
 }
 
 /// Every stream with its configuration and state; `None` when JetStream is not available.

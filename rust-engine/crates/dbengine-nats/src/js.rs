@@ -28,7 +28,9 @@ pub(crate) async fn api(connection: &NatsConn, tail: &str, body: Option<&Value>)
     let subject = format!("$JS.API.{tail}");
     let payload = body.map_or_else(Default::default, |body| bytes::Bytes::from(body.to_string()));
     let request = async_nats::Request::new().payload(payload).timeout(Some(API_TIMEOUT));
-    let reply = connection.client.send_request(subject, request).await.map_err(|error| request_error(&error, "JetStream"))?;
+    let asked = subject.clone();
+    let send = async { connection.client.send_request(subject, request).await.map_err(|error| request_error(&error, "JetStream")) };
+    let reply = connection.violations.watched("query", |refused| refused == asked, send).await?;
     let value: Value = serde_json::from_slice(&reply.payload).map_err(|error| BackendError::new(format!("JetStream answered something that is not JSON: {error}")))?;
     if let Some(error) = value.get("error") {
         return Err(api_error(error));

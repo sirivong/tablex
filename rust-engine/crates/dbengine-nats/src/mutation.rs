@@ -33,6 +33,7 @@
 
 use crate::core::{publish_subject, reserved_prefix};
 use crate::payload::{bytes_of, header_map};
+use crate::permissions::denied;
 use crate::subscribe::subscription_subject;
 use crate::{js, text_of, NatsConn};
 use async_nats::jetstream::{self, kv, object_store, stream::StorageType};
@@ -430,6 +431,7 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
         return Ok(u64::from(!ack.duplicate));
     }
     let client = &connection.client;
+    let mark = connection.violations.mark();
     let sent = match (headers, reply) {
         (Some(headers), Some(reply)) => client.publish_with_reply_and_headers(subject.to_owned(), reply.to_owned(), headers, data.into()).await,
         (Some(headers), None) => client.publish_with_headers(subject.to_owned(), headers, data.into()).await,
@@ -438,7 +440,12 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
     };
     sent.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
     client.flush().await.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
-    Ok(1)
+    // Core NATS answers a publish with nothing but a refusal: wait for what the server has to say about it.
+    connection.violations.round_trip(client).await;
+    match connection.violations.published(mark, |refused| refused == subject || Some(refused) == reply) {
+        Some(refused) => Err(denied("mutation", "publish to", &refused)),
+        None => Ok(1),
+    }
 }
 
 #[cfg(test)]
