@@ -3174,6 +3174,14 @@ impl ConnectionDialogInputs {
             }
         }
         let mut parsed = parsed?;
+        // The scheme says which of the two search servers this is: a URL spelled from the fields later keeps it.
+        if kind == ConnectionKind::Elasticsearch {
+            match uri.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase()).as_deref() {
+                Some("opensearch") => self.preset.set(engine_connect::preset::by_id("opensearch")),
+                Some("elasticsearch") => self.preset.set(None),
+                _ => {}
+            }
+        }
         let url_password = match &parsed {
             Some(form) => form.password.clone(),
             None => ConnectionFormState { kind, uri: uri.to_owned(), ..Default::default() }
@@ -3595,7 +3603,7 @@ fn parse_url(kind: ConnectionKind, uri: &str) -> Result<Option<ConnectionFormSta
 }
 
 /// The database type a URL's scheme names (`http(s)` is ClickHouse's too, but names no database).
-fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
+pub(crate) fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
     let (scheme, rest) = uri.split_once("://")?;
     if rest.is_empty() {
         return None;
@@ -6415,6 +6423,54 @@ mod tests {
             ..Default::default()
         })
         .0
+    }
+
+    /// A saved connection of a preset is still the same server while only its name changes: what the URL box spells and what the
+    /// save is compared by keep the preset's own scheme (OpenSearch's) and address.
+    #[gpui::test]
+    fn a_preset_connection_keeps_its_url_and_its_saved_password_until_its_address_changes(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        for (preset, scheme) in [("opensearch", "opensearch://"), ("scylladb", "cassandra://"), ("polardbmysql", "mysql://"), ("polardbpostgres", "postgresql://")] {
+            let preset = engine_connect::preset::by_id(preset).expect("a preset");
+            let (form, record) = saved_form(ConnectionFormState {
+                kind: preset.kind,
+                preset: Some(preset),
+                host: "db.example.com".into(),
+                port: preset.port.to_string(),
+                username: "alice".into(),
+                password: "s3cret".into(),
+                use_uri: false,
+                // A search server takes a password over HTTPS only.
+                secure: preset.kind == ConnectionKind::Elasticsearch,
+                ..Default::default()
+            });
+            assert!(record.uri.starts_with(scheme), "{}: {}", preset.id, record.uri);
+            let (cx, inputs) = open_form(cx, form.clone());
+            cx.update(|window, app| {
+                inputs.begin_saved_password_load(window, app);
+                inputs.finish_saved_password_load(Ok(Some("s3cret".into())), window, app);
+            });
+            settle_dialog(cx);
+            assert!(text_of(cx, &inputs.uri).starts_with(scheme), "{}: {}", preset.id, text_of(cx, &inputs.uri));
+            assert_eq!(cx.read(|app| inputs.read_form(app, form.clone())).password, "", "{}: the same server", preset.id);
+            type_in(cx, &inputs.port, "19999");
+            settle_dialog(cx);
+            assert!(text_of(cx, &inputs.uri).starts_with(scheme) && text_of(cx, &inputs.uri).contains(":19999"), "{}: {}", preset.id, text_of(cx, &inputs.uri));
+            assert_eq!(cx.read(|app| inputs.read_form(app, form.clone())).password, "s3cret", "{}: another server", preset.id);
+        }
+    }
+
+    #[gpui::test]
+    fn a_search_url_typed_without_a_tile_keeps_its_scheme_when_a_field_changes(cx: &mut TestAppContext) {
+        let (cx, inputs) = open_form(cx, ConnectionFormState::new(ConnectionKind::Elasticsearch));
+        for (scheme, preset) in [("opensearch://", Some("opensearch")), ("elasticsearch://", None)] {
+            type_in(cx, &inputs.uri, &format!("{scheme}search.example.com:9200"));
+            settle_dialog(cx);
+            type_in(cx, &inputs.port, "9201");
+            settle_dialog(cx);
+            assert_eq!(text_of(cx, &inputs.uri), format!("{scheme}search.example.com:9201"));
+            assert_eq!(inputs.preset.get().map(|preset| preset.id), preset);
+        }
     }
 
     #[gpui::test]

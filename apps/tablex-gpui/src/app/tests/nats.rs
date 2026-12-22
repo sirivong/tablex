@@ -1428,6 +1428,9 @@ fn an_agents_show_query_opens_no_editor_on_a_nats_connection_and_a_nats_url_name
     let reply = channel_request(&rig.app, rig.visual, show(NC, None, "SELECT 1", false));
     assert!(channel_error(&reply).contains("NATS"), "{reply:?}");
     assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().len()), before);
+    for uri in ["nats://nats.example.com", "NATS://token@nats.example.com:4222?auth=token"] {
+        assert_eq!(crate::connection_dialog::kind_named_by(uri), Some(ConnectionKind::Nats), "{uri}");
+    }
 }
 
 #[gpui::test]
