@@ -895,7 +895,14 @@ fn rewrite_kafka(parts: &Parts<'_>, targets: &[Endpoint], local: &[SocketAddr]) 
     }
     let mut rebuilt = parts.editable().without(&["route"]);
     rebuilt.hosts = Some(local.iter().map(address_text).collect::<Vec<_>>().join(","));
-    for (target, address) in targets.iter().zip(local) {
+    // The one server may be forwarded under another name or port (`remote`): it still advertises itself as the URI names it, so
+    // that address is routed to the forward too, and first: it is the name a bootstrap connection checks the certificate against.
+    let own = kafka_targets(parts)?;
+    let aliased = match (own.as_slice(), targets, local) {
+        ([own], [target], [address]) if own != target => Some((own, address)),
+        _ => None,
+    };
+    for (target, address) in aliased.into_iter().chain(targets.iter().zip(local)) {
         let route = format!("{}>{}", format_host_port(&target.host, Some(target.port)), address_text(address));
         rebuilt = rebuilt.with(&format!("route={}", utf8_percent_encode(&route, QUERY_VALUE)));
     }
@@ -1614,6 +1621,15 @@ mod tests {
         let remote = Endpoint::new("kafka.internal", 19092);
         let one = TunnelPlan::new(ConnectionKind::Kafka, "kafka://b1.example.com", Some(&remote)).unwrap();
         assert_eq!(one.targets(), [remote]);
+        // The broker advertises the URI's own name, which is routed first; the remote name is routed to the same forward.
+        assert_eq!(
+            one.rewrite(&[local(40001)]).unwrap(),
+            "kafka://127.0.0.1:40001?route=b1.example.com%3A9092%3E127.0.0.1%3A40001&route=kafka.internal%3A19092%3E127.0.0.1%3A40001"
+        );
+        // A remote that is the URI's own address is one route.
+        let same = Endpoint::new("b1.example.com", 9092);
+        let one = TunnelPlan::new(ConnectionKind::Kafka, "kafka://b1.example.com", Some(&same)).unwrap();
+        assert_eq!(one.rewrite(&[local(40001)]).unwrap().matches("route=").count(), 1);
         assert!(matches!(refusal(ConnectionKind::Kafka, "redis://h"), PlanError::InvalidUri(_)));
         assert!(matches!(refusal(ConnectionKind::Kafka, "kafka://h?route=a%3A1%3Eb%3A2"), PlanError::UnsafeUri(_)));
         assert_eq!(refusal(ConnectionKind::Kafka, "kafka://"), PlanError::NoHost);
