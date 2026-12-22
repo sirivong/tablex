@@ -172,6 +172,10 @@ pub(crate) async fn open_client(config: &Config) -> Result<Client, BackendError>
     }
     tds.readonly(config.read_only_intent);
     tds.handshake_timeout(Some(config.connect_timeout));
+    // The client's own default gives up on a statement whose next bytes take over 30 s, and the
+    // connection with it. How long a statement may run is the caller's to say (it cancels), and
+    // keepalive finds a server that is gone.
+    tds.command_timeout(None);
     let connect = async {
         let tcp = TcpStream::connect(tds.get_addr()).await?;
         tcp.set_nodelay(true)?;

@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "dbengine-mssql"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",

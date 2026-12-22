@@ -232,6 +232,19 @@ fn the_session_keeps_its_transaction_and_database_between_requests() {
     assert_eq!(ok(conn.scalar("SELECT DB_NAME()")), "tempdb");
 }
 
+/// The TDS client gives up on a reply after 30 s unless it is told not to.
+#[test]
+#[ignore = "needs TABLEX_TEST_MSSQL_URI"]
+fn a_statement_silent_for_over_half_a_minute_finishes() {
+    let ctx = load(&uri());
+    let mut conn = ok(ctx.connect());
+    ok(conn.exec("CREATE TABLE #kept (a INT)"));
+    let started = Instant::now();
+    assert_eq!(ok(conn.scalar("WAITFOR DELAY '00:00:33'; SELECT 5")), "5");
+    assert!(started.elapsed() >= Duration::from_secs(33), "{:?}", started.elapsed());
+    assert_eq!(ok(conn.scalar("SELECT COUNT(*) FROM #kept")), "0", "the same session");
+}
+
 #[test]
 #[ignore = "needs TABLEX_TEST_MSSQL_URI"]
 fn cancel_stops_a_running_statement_and_the_session_survives() {
@@ -320,8 +333,9 @@ fn connecting_to_a_dead_port_or_with_a_wrong_password_fails_in_bounded_time() {
     assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     // A port nobody listens on: refused at once, never a hang.
     let (head, tail) = uri.split_once('@').unwrap();
-    let tail = tail.replacen("21433", "1", 1);
+    let (server, path) = tail.split_once('/').expect("uri names a database");
+    let host = server.rsplit_once(':').map_or(server, |(host, _)| host);
     let started = Instant::now();
-    assert!(ctx.connect_to(&format!("{head}@{tail}")).is_err());
+    assert!(ctx.connect_to(&format!("{head}@{host}:1/{path}")).is_err());
     assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
