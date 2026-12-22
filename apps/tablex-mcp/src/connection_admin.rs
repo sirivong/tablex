@@ -701,7 +701,15 @@ impl ConnectionStore {
     /// Whether a name the question shows has right-to-left letters.
     fn update_has_right_to_left(selection: &Selection) -> bool {
         let targets = selection.targets.iter().flat_map(|target| {
-            [target.record.name.clone(), target.record.uri.clone(), target.type_name.clone(), records::user_of_uri(&target.record.uri).unwrap_or_default()]
+            let mut shown = vec![target.record.name.clone(), target.record.uri.clone(), target.type_name.clone()];
+            shown.extend(records::user_of_uri(&target.record.uri));
+            // The server line or the route: a host can be written encoded in the address, or in the tunnel's settings.
+            shown.extend(new_connection::servers_of(&target.record.uri).into_iter().map(|(host, _)| host));
+            if let Some(route) = &target.route {
+                shown.extend(route.gateways.iter().map(|(_, at)| at.clone()));
+                shown.extend(route.servers.iter().map(|(host, _)| host.clone()));
+            }
+            shown
         });
         let skipped = selection.skipped.iter().map(|skipped| skipped.one.name.clone());
         targets.chain(skipped).chain(selection.user.clone()).any(|text| text.chars().any(is_right_to_left))

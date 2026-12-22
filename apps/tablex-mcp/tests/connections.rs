@@ -1231,3 +1231,14 @@ async fn changes_turned_off_while_the_question_is_open_change_nothing() {
     assert!(error_message(&result).contains("turned off in tablex"), "{}", error_message(&result));
     assert_eq!(record_of(&record.id), record);
 }
+
+#[tokio::test]
+async fn right_to_left_letters_of_a_gateway_or_a_remote_host_are_announced() {
+    let rig = approving().await;
+    for (gateway, remote) in [("\u{05d0}\u{05d1}.example.test", ""), ("bastion.example.test", "\u{05d2}\u{05d3}.internal")] {
+        let record = tunnelled(&unique("rtl-route"), "postgresql://app@rtl.example.test/shop", gateway, remote, VISIBLE);
+        structured(&rig.harness.call("update_connection", json!({"connection_id": shown_id(&record), "password": ROTATED})).await);
+        let question = rig.seen.asked().last().unwrap().0.clone();
+        assert!(question.contains("right-to-left letters"), "{gateway} {remote}: {question}");
+    }
+}
