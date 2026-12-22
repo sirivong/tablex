@@ -1033,11 +1033,6 @@ impl AssistantPanel {
         if let Some((scope, label)) = self.held.as_ref().and_then(|held| held.target.clone()) {
             let (root, panel) = (self.root.clone(), cx.entity());
             let files = self.draft.files.clone();
-            // The chat that starts there has no earlier images to leave out.
-            let message = Outgoing {
-                without_earlier_images: false,
-                ..message
-            };
             window.defer(cx, move |window, cx| {
                 let outcome = root
                     .update(cx, |root, cx| {
