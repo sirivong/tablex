@@ -304,7 +304,6 @@ impl NatsView {
         self.before = None;
         self.after = None;
         self.keys_after = None;
-        self.cancel_export();
         let source = self.source(cx);
         self.disconnected &= source.is_err();
         self.read_with(source, cx);
@@ -351,6 +350,8 @@ impl NatsView {
     }
 
     fn read_with(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+        // Another page or pane: an export still reading the cut values of the one before stops.
+        self.cancel_export();
         // The Reply pane shows the reply there is; only a request asked for just now (or Send again) goes to the server.
         if self.pane == Pane::Reply {
             return if std::mem::take(&mut self.send_request) { self.send(source, cx) } else { self.show_reply(cx) };
@@ -984,7 +985,9 @@ impl Render for NatsView {
             .collect();
         let controls = self.render_controls(cx);
         let actions = self.render_actions(cx);
-        let banner = self.error.clone().map(|error| (error, "nats-error", true)).or_else(|| self.notice.clone().map(|(text, failed)| (text, if failed { "nats-error" } else { "nats-notice" }, failed)));
+        // Both, when there are both: what the last change said is not to be hidden by a read that failed after it.
+        let notice = self.notice.clone().map(|(text, failed)| (text, if failed && self.error.is_none() { "nats-error" } else { "nats-notice" }, failed));
+        let banners = self.error.clone().map(|error| (error, "nats-error", true)).into_iter().chain(notice);
         let detail = self.render_detail(cx);
         div()
             .id(("nats-view", tab_id))
@@ -1020,7 +1023,7 @@ impl Render for NatsView {
                     .children(panes),
             )
             .child(div().flex_shrink_0().px(px(12.0)).py(px(6.0)).flex().items_center().gap(px(6.0)).flex_wrap().border_b_1().border_color(theme::border()).children(controls).children(actions))
-            .children(banner.map(|(text, selector, failed)| {
+            .children(banners.map(|(text, selector, failed)| {
                 div()
                     .debug_selector(move || selector.into())
                     .flex_shrink_0()
