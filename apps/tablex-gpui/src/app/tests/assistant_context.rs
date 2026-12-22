@@ -31,6 +31,29 @@ fn tokens(
     })
 }
 
+/// Opens a query tab on `connection` and lets the assistant hear of it.
+fn open_tab(
+    app: &gpui::Entity<AppRoot>,
+    visual: &mut gpui::VisualTestContext,
+    connection: &str,
+    database: &str,
+) {
+    app.update(visual, |this, cx| {
+        this.workspace.open_query_tab_with_metadata(
+            "Query",
+            TabMetadata {
+                connection_id: connection.into(),
+                database: database.into(),
+                schema: Some("public".into()),
+                ..Default::default()
+            },
+        );
+        this.assistant_sync(cx);
+        cx.notify();
+    });
+    settle(visual);
+}
+
 fn keys(visual: &mut gpui::VisualTestContext, keys: &str) {
     visual.simulate_keystrokes(keys);
     settle(visual);
@@ -720,20 +743,7 @@ fn a_new_chat_clears_what_was_not_sent_and_a_change_of_tab_does_not(cx: &mut Tes
     wait_read(&app, visual);
     // An empty chat that follows the active tab is the same draft.
     let chat = chat_of(&app, visual);
-    app.update(visual, |this, cx| {
-        this.workspace.open_query_tab_with_metadata(
-            "Query",
-            TabMetadata {
-                connection_id: WAREHOUSE.into(),
-                database: "reporting".into(),
-                schema: Some("public".into()),
-                ..Default::default()
-            },
-        );
-        this.assistant_sync(cx);
-        cx.notify();
-    });
-    settle(visual);
+    open_tab(&app, visual, WAREHOUSE, "reporting");
     assert_eq!(
         chat.read_with(visual, |chat, _| chat
             .scope()
@@ -808,4 +818,35 @@ fn an_input_method_can_compose_the_query(cx: &mut TestAppContext) {
     settle(visual);
     assert_eq!(composer_value(&app, visual), "@daily");
     assert_eq!(mention_rows(&app, visual).unwrap().0, ["daily_summary"]);
+}
+
+#[gpui::test]
+fn a_new_chat_does_not_wait_for_a_slow_read_and_drops_its_result(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed) = mention_app(cx, vec![say("ok")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(&dir, "slow.sql", b"SELECT 1;");
+    // A new chat is about the active tab's connection.
+    open_tab(&app, visual, WAREHOUSE, "warehouse");
+    let hold = panel_of(&app, visual)
+        .update(visual, |panel, _| panel.hold_reads_for_test());
+    drop_on_panel(visual, std::slice::from_ref(&file));
+    assert!(shown(visual, "assistant-reading"));
+
+    click(visual, "assistant-new-chat".into());
+    assert!(!shown(visual, "assistant-reading"), "nothing is waited for");
+    panel_of(&app, visual).update_in_window(visual);
+    typed(visual, "hello");
+    keys(visual, "enter");
+    wait_chat(visual, "the answer", |visual| !is_running(&app, visual));
+    assert_eq!(armed.provider.calls(), 1);
+
+    drop(hold);
+    // The read ends now; nothing of it shows.
+    for _ in 0..50 {
+        settle(visual);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(chips(&app, visual).is_empty());
+    assert!(!shown(visual, "assistant-reading"));
 }

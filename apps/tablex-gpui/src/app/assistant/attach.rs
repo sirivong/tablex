@@ -344,8 +344,11 @@ pub(super) struct DraftUi {
     pub files: Vec<Arc<Attachment>>,
     /// Why the last attach took less than it was given.
     refused: Vec<SharedString>,
-    /// Reads under way: nothing is sent meanwhile.
+    /// Reads under way for what is drafted now: nothing is sent meanwhile.
     pub reading: usize,
+    /// Holds the next reads back (tests: a slow file).
+    #[cfg(test)]
+    pub(super) gate: Option<smol::channel::Receiver<()>>,
     /// Counts clears, so a read that ends after one is dropped.
     cleared: u64,
     /// The chat's `draft_generation` the files were attached in.
@@ -361,7 +364,10 @@ impl AssistantPanel {
             release(&file, cx);
         }
         self.draft.refused.clear();
+        // A read still under way was for what goes now: it is not waited for, and its result is
+        // dropped.
         self.draft.cleared += 1;
+        self.draft.reading = 0;
         cx.notify();
     }
 
@@ -445,7 +451,13 @@ impl AssistantPanel {
         paths.truncate(MAX_BATCH);
         self.draft.reading += 1;
         let cleared = self.draft.cleared;
+        #[cfg(test)]
+        let gate = self.draft.gate.clone();
         let work = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
             smol::unblock(move || {
                 paths
                     .iter()
@@ -463,16 +475,17 @@ impl AssistantPanel {
         cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.draft.cleared != cleared {
+                    return;
+                }
                 this.draft.reading -= 1;
-                if this.draft.cleared == cleared {
-                    for (name, read) in read {
-                        this.add(&name, read);
-                    }
-                    if more > 0 {
-                        this.draft
-                            .refused
-                            .push(t!("assistant.attach_too_many", count = more).into_owned().into());
-                    }
+                for (name, read) in read {
+                    this.add(&name, read);
+                }
+                if more > 0 {
+                    this.draft
+                        .refused
+                        .push(t!("assistant.attach_too_many", count = more).into_owned().into());
                 }
                 cx.notify();
             });
@@ -496,11 +509,12 @@ impl AssistantPanel {
         cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.draft.cleared != cleared {
+                    return;
+                }
                 this.draft.reading -= 1;
-                if this.draft.cleared == cleared {
-                    for (name, read) in read {
-                        this.add(&name, read);
-                    }
+                for (name, read) in read {
+                    this.add(&name, read);
                 }
                 cx.notify();
             });
@@ -708,6 +722,13 @@ fn release(file: &Attachment, cx: &mut gpui::App) {
 
 #[cfg(test)]
 impl AssistantPanel {
+    /// Reads started from now wait until the sender is dropped.
+    pub fn hold_reads_for_test(&mut self) -> smol::channel::Sender<()> {
+        let (hold, gate) = smol::channel::bounded(1);
+        self.draft.gate = Some(gate);
+        hold
+    }
+
     pub fn chips_for_test(&self) -> Vec<String> {
         self.draft
             .files
