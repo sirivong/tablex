@@ -41,8 +41,7 @@ pub(crate) fn operation_of(message: &Msg) -> &'static str {
     }
 }
 
-fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
-    let prefix = format!("$KV.{bucket}.");
+fn entry_table(prefix: &str, entries: &[Msg]) -> Table {
     let mut table = Table::new(&[
         ("key", Kind::Text),
         ("value", Kind::Text),
@@ -54,7 +53,7 @@ fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
         ("format", Kind::Text),
     ]);
     for entry in entries {
-        let key = entry.subject.strip_prefix(&prefix).unwrap_or(&entry.subject).to_owned();
+        let key = entry.subject.strip_prefix(prefix).unwrap_or(&entry.subject).to_owned();
         let operation = operation_of(entry);
         let (value, format) = if operation == "PUT" { describe(&entry.data) } else { (String::new(), "text") };
         table.push(vec![
@@ -74,7 +73,6 @@ fn entry_table(bucket: &str, entries: &[Msg]) -> Table {
 pub(crate) async fn keys(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
     let bucket = bucket_of(request)?;
     let payload = payload_of(request);
-    let filter = format!("$KV.{bucket}.{}", text_of(payload, "filter").unwrap_or(">"));
     let include_deleted = payload.get("include_deleted").and_then(serde_json::Value::as_bool) == Some(true);
     let full = payload.get("full").and_then(serde_json::Value::as_bool) == Some(true);
     let after = payload.get("after_seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -82,22 +80,21 @@ pub(crate) async fn keys(connection: &NatsConn, request: &QueryRequest) -> Resul
     // The page is `take` keys that count: a deleted one is left out before the count, and the next page starts after the last revision.
     let page = read(
         connection,
-        &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, after, live_only: !include_deleted, full, scan_cap: payload.get("max_scan").and_then(serde_json::Value::as_u64), take: page_rows(request.limit) as usize },
+        &Read { stream: &stream, filter: text_of(payload, "filter"), bucket: Some(bucket), start: Start::LastPerSubject, before: None, after, live_only: !include_deleted, full, scan_cap: payload.get("max_scan").and_then(serde_json::Value::as_u64), take: page_rows(request.limit) as usize },
     )
     .await?;
     // A page with no key that says there is more (the scan cap was reached over deleted keys): its `total` is the sequence the read got to,
     // the `after_seq` of the next ask.
     let cursor = (page.messages.is_empty() && page.more).then_some(page.reached);
-    output(entry_table(bucket, &page.messages), cursor, page.more, PageSource::Kv(bucket.to_owned()))
+    output(entry_table(&page.prefix, &page.messages), cursor, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
 pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
     let bucket = bucket_of(request)?;
     let key = text_of(payload_of(request), "key").ok_or_else(|| bad_request("`key` names the key"))?;
     let stream = stream_of(bucket);
-    let filter = format!("$KV.{bucket}.{key}");
-    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, after: 0, live_only: false, full: false, scan_cap: None, take: page_rows(request.limit) as usize }).await?;
-    output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
+    let page = read(connection, &Read { stream: &stream, filter: Some(key), bucket: Some(bucket), start: Start::First, before: None, after: 0, live_only: false, full: false, scan_cap: None, take: page_rows(request.limit) as usize }).await?;
+    output(entry_table(&page.prefix, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
 #[cfg(test)]
@@ -116,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_row_has_the_key_without_the_subject_prefix_and_the_operation() {
-        let batch = entry_table("cfg", &[entry(3, "$KV.cfg.app.name", None, b"x"), entry(4, "$KV.cfg.app.old", Some("DEL"), b""), entry(5, "$KV.cfg.gone", Some("PURGE"), b"")])
+        let batch = entry_table("$KV.cfg.", &[entry(3, "$KV.cfg.app.name", None, b"x"), entry(4, "$KV.cfg.app.old", Some("DEL"), b""), entry(5, "$KV.cfg.gone", Some("PURGE"), b"")])
             .finish()
             .unwrap();
         assert_eq!(batch.column(0).as_string::<i32>().value(0), "app.name");

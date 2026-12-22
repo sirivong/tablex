@@ -7,10 +7,14 @@
 //! that is cancelled (its future dropped) deletes its consumer from the drop; the server's inactive
 //! threshold is the net under that.
 //!
+//! A stream with work-queue or interest retention removes what its consumers acknowledge, so it is
+//! read without one: message by message by sequence (`STREAM.MSG.GET`), which consumes nothing.
+//! Browsing never acknowledges, consumes or removes a message, whatever the retention.
+//!
 //! `payload` of `nats.messages` (`object` is the stream):
 //!
 //! * `start`: `last` (the default: the newest messages, shown oldest first), `first`, `seq`
-//!   (`seq` names it) or `time` (`time`: RFC 3339, or unix milliseconds);
+//!   (`seq` names it) or `time` (`time`: RFC 3339, or unix milliseconds as a number or digits);
 //! * `subject`: a filter, wildcards allowed (`orders.*`, `orders.>`);
 //! * `before_seq`: with `start: last`, the newest messages with a sequence below it (the page
 //!   before the one shown);
@@ -24,12 +28,16 @@
 //! A read looks at no more than a window it can name: going back it reads the span `[start, end]`
 //! below the page it was asked for (widening it by four while the filter finds too few), going
 //! forward it stops at the page, so a deep page of a huge stream costs the page, not the stream.
+//! A page also stops at [`PAGE_BYTES`] of payload and headers (the flag then says there is more),
+//! and with `full` it is one message.
 
+use crate::navigator::KV_PREFIX;
 use crate::payload::{cut, describe, headers_text, micros};
 use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
-use async_nats::jetstream::stream::Stream;
+use async_nats::jetstream::message::StreamMessage;
+use async_nats::jetstream::stream::{LastRawMessageErrorKind, RetentionPolicy, Stream};
 use engine_driver_kit::api::QueryRequest;
 use engine_driver_kit::{BackendError, QueryOutput};
 use futures_util::StreamExt;
@@ -40,16 +48,24 @@ use time::OffsetDateTime;
 
 /// The bytes of a message's data the grid holds; the rest is read when the row is opened (`full`).
 pub(crate) const MAX_DATA: usize = 64 << 10;
+/// The bytes of subjects, headers and data a page holds; past them it ends early and says there is more.
+pub(crate) const PAGE_BYTES: usize = 16 << 20;
 /// Messages one fetch asks for, and the bytes it may carry.
 const FETCH_BATCH: u64 = 1_000;
 const FETCH_BYTES: usize = 32 << 20;
+/// Room in a fetch for the subject and the headers next to the largest payload the server takes.
+const MESSAGE_ROOM: usize = 64 << 10;
 const FETCH_WAIT: Duration = Duration::from_secs(5);
-/// The most messages one read looks at; past it the read stops and says there is more.
+/// Fetches in a row that bring nothing while the consumer still has messages before the read is given up.
+const EMPTY_FETCHES: u32 = 3;
+/// The most messages one forward read looks at; past it the read stops and says there is more.
 const MAX_SCAN: u64 = 200_000;
 /// The same for a read that carries no payloads (a key listing reads the headers of every key; the values are fetched for the page).
 const MAX_KEY_SCAN: u64 = 5_000_000;
 /// Values fetched at once for a page of keys.
 const VALUE_FETCHES: usize = 16;
+/// Messages the last page of a listing looks at among those written since it began (see [`written_since`]).
+const CATCH_UP: usize = 64;
 
 /// A message read from a stream.
 #[derive(Debug, Clone)]
@@ -68,6 +84,25 @@ impl Msg {
     pub(crate) fn truncated(&self) -> bool {
         self.data.len() < self.size
     }
+
+    /// What the message counts toward [`PAGE_BYTES`].
+    fn cost(&self) -> usize {
+        let headers: usize = self.headers.iter().flat_map(|headers| headers.iter()).map(|(name, values)| values.iter().map(|value| AsRef::<str>::as_ref(name).len() + value.as_str().len()).sum::<usize>()).sum();
+        self.subject.len() + self.data.len() + headers
+    }
+
+    /// Sets the payload, cut unless the read asked for it whole.
+    fn fill(&mut self, payload: &[u8], whole: bool) {
+        self.size = payload.len();
+        self.data = if whole { payload.to_vec() } else { cut(payload, MAX_DATA).to_vec() };
+    }
+
+    fn stored(raw: StreamMessage, whole: bool) -> Self {
+        let headers = Some(raw.headers).filter(|headers| !headers.is_empty());
+        let mut message = Self { seq: raw.sequence, subject: raw.subject.to_string(), time_us: micros(raw.time), headers, data: Vec::new(), size: 0 };
+        message.fill(&raw.payload, whole);
+        message
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +116,10 @@ pub(crate) enum Start {
 
 pub(crate) struct Read<'a> {
     pub stream: &'a str,
+    /// A subject filter; with [`Read::bucket`], a key pattern.
     pub filter: Option<&'a str>,
+    /// The stream is this Key-Value bucket: the filter is put under the bucket's subjects (those of its origin when it is a mirror).
+    pub bucket: Option<&'a str>,
     pub start: Start,
     /// With [`Start::Last`]: only messages below this sequence.
     pub before: Option<u64>,
@@ -89,7 +127,7 @@ pub(crate) struct Read<'a> {
     pub after: u64,
     /// With [`Start::LastPerSubject`]: leave out a key's delete and purge markers (they do not count toward the page).
     pub live_only: bool,
-    /// Keep `data` whole.
+    /// Keep `data` whole; the page is then one message.
     pub full: bool,
     /// Look at no more messages than this (the default is the driver's own cap; a test lowers it).
     pub scan_cap: Option<u64>,
@@ -102,8 +140,11 @@ pub(crate) struct Page {
     pub more: bool,
     /// The messages of the stream, when the page says (no filter, the whole stream).
     pub stream_messages: u64,
-    /// The sequence the read got to: with an empty page that says there is more, where the next read starts.
+    /// The sequence of the last entry listed (of the last one looked at when none was): with an empty page that says there is more,
+    /// where the next read starts.
     pub reached: u64,
+    /// With [`Read::bucket`]: what the subject of an entry starts with before its key.
+    pub prefix: String,
 }
 
 fn consumer_name() -> String {
@@ -123,8 +164,8 @@ struct Browse {
 impl Browse {
     async fn finish(mut self) {
         self.live = false;
-        // Best effort: one that is not deleted goes by itself after its inactive threshold.
-        let _ = self.stream.delete_consumer(&self.name).await;
+        // Best effort, and not for long (an account may not delete consumers): one left goes by itself after its inactive threshold.
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.stream.delete_consumer(&self.name)).await;
     }
 }
 
@@ -154,12 +195,17 @@ async fn open_consumer(stream: &Stream, filter: Option<&str>, policy: DeliverPol
         headers_only,
         ..Default::default()
     };
-    let consumer = stream.create_consumer(config).await.map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
+    // Armed before the consumer is asked for: a cancel while the server makes it still deletes it (the delete goes after the create).
+    let mut guard = Browse { stream: stream.clone(), name, live: true };
+    let consumer = stream.create_consumer(config).await.map_err(|error| {
+        guard.live = false;
+        BackendError::new(format!("cannot read the stream: {error}"))
+    })?;
     let pending = consumer.cached_info().num_pending;
-    Ok((consumer, pending, Browse { stream: stream.clone(), name, live: true }))
+    Ok((consumer, pending, guard))
 }
 
-/// What a pull keeps and where it stops.
+/// What a read keeps and where it stops.
 struct Pull<'a> {
     /// At most this many kept messages (see `tail`).
     limit: usize,
@@ -183,18 +229,70 @@ struct Pulled {
     kept: Vec<Msg>,
     /// The read got to the end of what there was to read.
     reached_end: bool,
+    /// The limit or the byte budget left out something that was read.
+    left_out: bool,
     /// The last sequence looked at, kept or not.
     last_seq: u64,
 }
 
+/// The messages a page keeps of a read that goes up the stream.
+struct Keeper {
+    kept: VecDeque<Msg>,
+    bytes: usize,
+    limit: usize,
+    tail: bool,
+    left_out: bool,
+}
+
+impl Keeper {
+    fn new(plan: &Pull<'_>) -> Self {
+        Self { kept: VecDeque::new(), bytes: 0, limit: plan.limit, tail: plan.tail, left_out: false }
+    }
+
+    /// `false`: the page is full, the read stops.
+    fn push(&mut self, message: Msg) -> bool {
+        let cost = message.cost();
+        if !self.tail && !self.kept.is_empty() && self.bytes + cost > PAGE_BYTES {
+            self.left_out = true;
+            return false;
+        }
+        self.bytes += cost;
+        self.kept.push_back(message);
+        while self.tail && self.kept.len() > 1 && (self.kept.len() > self.limit || self.bytes > PAGE_BYTES) {
+            self.bytes -= self.kept.pop_front().map_or(0, |message| message.cost());
+            self.left_out = true;
+        }
+        if !self.tail && self.kept.len() > self.limit {
+            self.left_out = true;
+            return false;
+        }
+        true
+    }
+
+    fn end(self, reached_end: bool, last_seq: u64) -> Pulled {
+        Pulled { reached_end: reached_end && (self.tail || !self.left_out), left_out: self.left_out, last_seq, kept: self.kept.into() }
+    }
+}
+
+/// The server ends a pull with this status when the next message does not fit the bytes the pull may still carry. The client has no
+/// typed form of it, and every other 409 (consumer deleted, leadership change, a limit exceeded, shutdown) is a failure.
+fn fetch_is_full(error: &(dyn std::error::Error + Send + Sync)) -> bool {
+    let text = error.to_string();
+    text.contains("409") && text.contains("Message Size Exceeds MaxBytes")
+}
+
+fn lost() -> BackendError {
+    BackendError::new("reading the stream failed: messages the server sent did not arrive (a slow or interrupted link): read again").retryable()
+}
+
 /// Reads the consumer in fetches of at most [`FETCH_BATCH`] messages; the messages kept, and whether the read reached the end of what
-/// there was to read (`false`: it stopped at its limit or its scan cap).
+/// there was to read (`false`: it stopped at its limit, its byte budget or its scan cap).
 async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, BackendError> {
-    let mut kept: VecDeque<Msg> = VecDeque::new();
+    let mut keeper = Keeper::new(plan);
     let mut scanned = 0u64;
-    let mut stopped_early = false;
     let mut drained = false;
     let mut last_seq = 0u64;
+    let mut empties = 0u32;
     // Messages up to `after` are passed over without counting toward the cap, so a read that goes on from a cursor makes progress.
     let mut looked = 0u64;
     'fetches: while scanned < plan.pending && looked < plan.scan {
@@ -209,9 +307,18 @@ async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, B
             .map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
         let mut got = 0u64;
         while let Some(next) = batch.next().await {
-            let message = next.map_err(|error| BackendError::new(format!("reading the stream failed: {error}")))?;
+            let message = match next {
+                Ok(message) => message,
+                // The next fetch starts with the message this one had no room for.
+                Err(error) if got > 0 && fetch_is_full(&*error) => break,
+                Err(error) => return Err(BackendError::new(format!("reading the stream failed: {error}"))),
+            };
             let info = message.info().map_err(|error| BackendError::new(format!("a message without its stream position: {error}")))?;
             let (seq, published) = (info.stream_sequence, info.published);
+            // The consumer numbers what it delivers: a hole is a message that was sent and never arrived.
+            if info.consumer_sequence != scanned + 1 {
+                return Err(lost());
+            }
             got += 1;
             scanned += 1;
             last_seq = seq;
@@ -223,35 +330,83 @@ async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, B
             }
             looked += 1;
             let inner = message.message;
-            let size = if inner.payload.is_empty() { announced_size(inner.headers.as_ref()) } else { inner.payload.len() };
-            let data = if plan.full { inner.payload.to_vec() } else { cut(&inner.payload, MAX_DATA).to_vec() };
-            let item = Msg { seq, subject: inner.subject.to_string(), time_us: micros(published), headers: inner.headers, data, size };
-            if !(plan.keep)(&item) {
-                if looked >= plan.scan {
-                    break 'fetches;
-                }
-                continue;
+            let mut item = Msg { seq, subject: inner.subject.to_string(), time_us: micros(published), headers: inner.headers, data: Vec::new(), size: 0 };
+            item.fill(&inner.payload, plan.full);
+            if inner.payload.is_empty() {
+                item.size = announced_size(item.headers.as_ref());
             }
-            kept.push_back(item);
-            if kept.len() > plan.limit {
-                if plan.tail {
-                    kept.pop_front();
-                } else {
-                    stopped_early = true;
-                    break 'fetches;
-                }
+            if (plan.keep)(&item) && !keeper.push(item) {
+                break 'fetches;
             }
             if looked >= plan.scan {
                 break 'fetches;
             }
         }
-        // A fetch that brought nothing is a server with nothing more to say (or one that did not answer in time).
-        if got == 0 {
-            drained = true;
-            break;
+        // Fewer than asked for: the server has no more (removed since), or did not answer in time, or the link lost them. Only the
+        // consumer can say which.
+        if got < want {
+            let info = consumer.get_info().await.map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
+            if info.delivered.consumer_sequence > scanned {
+                return Err(lost());
+            }
+            if info.num_pending == 0 {
+                drained = true;
+                break;
+            }
+            empties = if got == 0 { empties + 1 } else { 0 };
+            if empties >= EMPTY_FETCHES {
+                return Err(BackendError::new(format!("reading the stream failed: it has {} more messages but delivers none", info.num_pending)).retryable());
+            }
         }
     }
-    Ok(Pulled { kept: kept.into(), reached_end: !stopped_early && (scanned >= plan.pending || drained), last_seq })
+    Ok(keeper.end(scanned >= plan.pending || drained, last_seq))
+}
+
+/// The first message at or after `from` whose subject matches, by `STREAM.MSG.GET`: nothing is delivered, acknowledged or removed.
+async fn next_stored(stream: &Stream, subject: &str, from: u64) -> Result<Option<StreamMessage>, BackendError> {
+    match stream.get_first_raw_message_by_subject(subject, from).await {
+        Ok(message) => Ok(Some(message)),
+        Err(error) if matches!(error.kind(), LastRawMessageErrorKind::NoMessageFound) => Ok(None),
+        Err(error) => Err(BackendError::new(format!("cannot read the stream: {error}"))),
+    }
+}
+
+/// [`pull_messages`] without a consumer, one message a request, for a stream whose retention removes what consumers acknowledge: a
+/// work queue takes no consumer that does not acknowledge, and on an interest stream reading through one would count as interest met.
+async fn walk_messages(stream: &Stream, subject: Option<&str>, from: u64, plan: &Pull<'_>) -> Result<Pulled, BackendError> {
+    let subject = subject.unwrap_or(">");
+    let mut keeper = Keeper::new(plan);
+    let (mut from, mut last_seq, mut looked) = (from, 0u64, 0u64);
+    let reached_end = loop {
+        if looked >= plan.scan {
+            break false;
+        }
+        let Some(raw) = next_stored(stream, subject, from).await? else { break true };
+        if plan.until.is_some_and(|until| raw.sequence > until) {
+            break true;
+        }
+        from = raw.sequence + 1;
+        last_seq = raw.sequence;
+        looked += 1;
+        let item = Msg::stored(raw, plan.full);
+        if (plan.keep)(&item) && !keeper.push(item) {
+            break false;
+        }
+    };
+    Ok(keeper.end(reached_end, last_seq))
+}
+
+/// The sequence a read from `time` starts at, found by halving (messages are stored in the order of their times).
+async fn sequence_at(stream: &Stream, time: OffsetDateTime, first: u64, last: u64) -> Result<u64, BackendError> {
+    let (mut low, mut high) = (first, last.saturating_add(1));
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match next_stored(stream, ">", middle).await? {
+            Some(message) if message.time < time => low = message.sequence + 1,
+            _ => high = middle,
+        }
+    }
+    Ok(low)
 }
 
 /// The size a headers-only message says its payload had.
@@ -260,26 +415,57 @@ fn announced_size(headers: Option<&async_nats::HeaderMap>) -> usize {
 }
 
 /// The values of `entries` (read with their headers only), fetched by sequence a few at a time: the page pays for its own values and
-/// not for the ones it skipped. An entry that went since (a key written again) is left out.
-async fn with_values(stream: &Stream, entries: Vec<Msg>, full: bool) -> Result<Vec<Msg>, BackendError> {
-    let fetched: Vec<_> = futures_util::stream::iter(entries)
+/// not for the ones it skipped. An entry written again since the listing is gone at its sequence and left out: its new revision is
+/// after every one listed, so a later page has it, or [`written_since`]. `true`: the byte budget ended the page.
+async fn with_values(stream: &Stream, entries: Vec<Msg>, full: bool) -> Result<(Vec<Msg>, bool), BackendError> {
+    let count = entries.len();
+    let mut fetched = futures_util::stream::iter(entries)
         .map(|entry| async move { (stream.get_raw_message(entry.seq).await, entry) })
-        .buffered(VALUE_FETCHES)
-        .collect()
-        .await;
-    let mut out = Vec::with_capacity(fetched.len());
-    for (result, mut entry) in fetched {
+        .buffered(VALUE_FETCHES);
+    let (mut out, mut bytes) = (Vec::with_capacity(count), 0usize);
+    while let Some((result, mut entry)) = fetched.next().await {
         match result {
             Ok(raw) => {
-                entry.size = raw.payload.len();
-                entry.data = if full { raw.payload.to_vec() } else { cut(&raw.payload, MAX_DATA).to_vec() };
+                entry.fill(&raw.payload, full);
+                bytes += entry.cost();
+                if !out.is_empty() && bytes > PAGE_BYTES {
+                    return Ok((out, true));
+                }
                 out.push(entry);
             }
-            Err(error) if matches!(error.kind(), async_nats::jetstream::stream::LastRawMessageErrorKind::NoMessageFound) => {}
+            Err(error) if matches!(error.kind(), LastRawMessageErrorKind::NoMessageFound) => {}
             Err(error) => return Err(BackendError::new(format!("cannot read a value: {error}"))),
         }
     }
-    Ok(out)
+    Ok((out, false))
+}
+
+/// The last page of a listing also takes the keys written since it began (after `from`): a key written again while the server lists
+/// can be missing both at its old sequence and from the listing, and with history 1 it would vanish. `true`: there is no room for
+/// them all, so there is more.
+async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool, listed: &mut Vec<Msg>) -> Result<bool, BackendError> {
+    let mut from = from.saturating_add(1);
+    let mut added = false;
+    let mut more = false;
+    // Bounded: a key that is written all the time has a newer message at every ask.
+    for _ in 0..CATCH_UP {
+        let Some(raw) = next_stored(stream, subject, from).await? else { break };
+        from = raw.sequence + 1;
+        let entry = Msg::stored(raw, full);
+        if !keep(&entry) || listed.iter().any(|known| known.subject == entry.subject) {
+            continue;
+        }
+        if listed.len() >= take {
+            more = true;
+            break;
+        }
+        listed.push(entry);
+        added = true;
+    }
+    if added {
+        listed.sort_by_key(|entry| entry.seq);
+    }
+    Ok(more)
 }
 
 fn policy_of(start: &Start) -> DeliverPolicy {
@@ -301,48 +487,64 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             BackendError::new(format!("cannot open the stream `{}`: {text}", read.stream))
         }
     })?;
-    let state = stream.cached_info().state.clone();
+    let info = stream.cached_info();
+    let state = info.state.clone();
     let (first, last) = (state.first_sequence, state.last_sequence);
-    let empty = |messages: u64| Page { messages: Vec::new(), more: false, stream_messages: messages, reached: 0 };
-    let max_bytes = FETCH_BYTES.max(connection.client.max_payload());
+    // A mirror keeps the subjects of its origin.
+    let prefix = read.bucket.map(|bucket| {
+        let origin = info.config.mirror.as_ref().and_then(|mirror| mirror.name.strip_prefix(KV_PREFIX));
+        format!("$KV.{}.", origin.unwrap_or(bucket))
+    });
+    let filter = match &prefix {
+        Some(prefix) => Some(format!("{prefix}{}", read.filter.unwrap_or(">"))),
+        None => read.filter.map(str::to_owned),
+    };
+    let filter = filter.as_deref();
+    // Only a stream that keeps its messages by its limits is safe to read through a consumer.
+    let walk = info.config.retention != RetentionPolicy::Limits && read.start != Start::LastPerSubject;
+    let prefix = prefix.unwrap_or_default();
+    let page = |messages: Vec<Msg>, more: bool, reached: u64| Page { messages, more, stream_messages: state.messages, reached, prefix: prefix.clone() };
+    let max_bytes = FETCH_BYTES.max(connection.client.max_payload() + MESSAGE_ROOM);
     if state.messages == 0 {
-        return Ok(empty(0));
+        return Ok(page(Vec::new(), false, 0));
     }
-    let take = read.take.max(1);
+    let take = if read.full { 1 } else { read.take.max(1) };
     // A start after the newest message has nothing to read (the server would not say so itself).
     if matches!(&read.start, Start::Time(start) if *start > state.last_timestamp) {
-        return Ok(empty(state.messages));
+        return Ok(page(Vec::new(), false, 0));
     }
     let all = |_: &Msg| true;
     match read.start {
         Start::Last => {
             let end = read.before.map_or(last, |before| before.saturating_sub(1).min(last));
             if end < first {
-                return Ok(empty(state.messages));
+                return Ok(page(Vec::new(), false, 0));
             }
-            let mut window = (take as u64).saturating_mul(4).max(256);
-            let mut scanned_total = 0u64;
+            // Without a consumer every message looked at is a request, so the first window is the page itself.
+            let mut window = if walk { take as u64 + 1 } else { (take as u64).saturating_mul(4).max(256) };
             loop {
                 let start = end.saturating_sub(window - 1).max(first).max(1);
-                let (consumer, pending, guard) = open_consumer(&stream, read.filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await?;
-                // The consumer counts to the end of the stream; the window is `[start, end]`.
-                let span = end - start + 1;
-                let plan = Pull { limit: take + 1, tail: true, until: Some(end), after: 0, pending, scan: span.min(pending), keep: &all, full: read.full, max_bytes };
-                let found = pull_messages(&consumer, &plan).await;
-                guard.finish().await;
-                let mut found = found?.kept;
-                scanned_total += span.min(pending);
-                if found.len() > take {
-                    let skip = found.len() - take;
-                    found.drain(..skip);
-                    return Ok(Page { messages: found, more: true, stream_messages: state.messages, reached: 0 });
+                // The window is `[start, end]`; a filter that finds too few in it widens it until it starts at the stream's first
+                // message, so a page with no row never says there is more.
+                let mut plan = Pull { limit: take + 1, tail: true, until: Some(end), after: 0, pending: 0, scan: end - start + 1, keep: &all, full: read.full, max_bytes };
+                let found = if walk {
+                    walk_messages(&stream, filter, start, &plan).await?
+                } else {
+                    let (consumer, pending, guard) = open_consumer(&stream, filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await?;
+                    // The consumer counts to the end of the stream.
+                    plan.pending = pending;
+                    let found = pull_messages(&consumer, &plan).await;
+                    guard.finish().await;
+                    found?
+                };
+                let mut kept = found.kept;
+                if kept.len() > take {
+                    let skip = kept.len() - take;
+                    kept.drain(..skip);
+                    return Ok(page(kept, true, 0));
                 }
-                if start <= first {
-                    return Ok(Page { messages: found, more: false, stream_messages: state.messages, reached: 0 });
-                }
-                if scanned_total >= MAX_SCAN {
-                    // The filter is sparse here: what was found, and the older part left unread.
-                    return Ok(Page { messages: found, more: true, stream_messages: state.messages, reached: 0 });
+                if found.left_out || start <= first {
+                    return Ok(page(kept, found.left_out, 0));
                 }
                 window = window.saturating_mul(4);
             }
@@ -351,21 +553,38 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             // A listing of the last message of every subject (a bucket's keys) reads their headers only, which say what each one is
             // and how big; the values are then fetched for the page. Reading every value to skip it would cost the bucket per page.
             let keys = matches!(start, Start::LastPerSubject);
-            let (consumer, pending, guard) = open_consumer(&stream, read.filter, policy_of(start), keys).await?;
             let live_only = read.live_only;
             let keep = move |message: &Msg| !live_only || crate::kv::operation_of(message) == "PUT";
             let scan = read.scan_cap.unwrap_or(if keys { MAX_KEY_SCAN } else { MAX_SCAN });
-            let plan = Pull { limit: take, tail: false, until: None, after: read.after, pending, scan, keep: &keep, full: read.full, max_bytes };
-            let found = pull_messages(&consumer, &plan).await;
-            guard.finish().await;
-            let Pulled { kept: mut found, reached_end, last_seq } = found?;
+            let mut plan = Pull { limit: take, tail: false, until: None, after: read.after, pending: 0, scan, keep: &keep, full: read.full, max_bytes };
+            let found = if walk {
+                let from = match start {
+                    Start::Seq(seq) => (*seq).max(first),
+                    Start::Time(time) => sequence_at(&stream, *time, first, last).await?,
+                    _ => first,
+                };
+                walk_messages(&stream, filter, from.max(1), &plan).await?
+            } else {
+                let (consumer, pending, guard) = open_consumer(&stream, filter, policy_of(start), keys).await?;
+                plan.pending = pending;
+                let found = pull_messages(&consumer, &plan).await;
+                guard.finish().await;
+                found?
+            };
+            let mut listed = found.kept;
             // One more than the page is asked for: its presence is what says there is a next page.
-            let more = found.len() > take || !reached_end;
-            found.truncate(take);
+            let mut more = listed.len() > take || !found.reached_end;
+            listed.truncate(take);
+            let reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
             if keys {
-                found = with_values(&stream, found, read.full).await?;
+                let (values, over_budget) = with_values(&stream, listed, read.full).await?;
+                listed = values;
+                more |= over_budget;
+                if !more {
+                    more = written_since(&stream, filter.unwrap_or(">"), last.max(read.after), take, read.full, &keep, &mut listed).await?;
+                }
             }
-            Ok(Page { messages: found, more, stream_messages: state.messages, reached: last_seq })
+            Ok(page(listed, more, reached))
         }
     }
 }
@@ -377,8 +596,12 @@ pub(crate) fn parse_time(value: &Value) -> Result<OffsetDateTime, BackendError> 
             let millis = number.as_i64().ok_or_else(|| bad_request("`time` is not a whole number of milliseconds"))?;
             OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).map_err(|_| bad_request("`time` is out of range"))
         }
-        Value::String(text) => OffsetDateTime::parse(text.trim(), &time::format_description::well_known::Rfc3339)
-            .map_err(|_| bad_request(format!("`time` must be RFC 3339 (2024-05-01T12:00:00Z), got `{text}`"))),
+        // Digits alone are the milliseconds as text.
+        Value::String(text) => match text.trim().parse::<i64>() {
+            Ok(millis) => parse_time(&Value::from(millis)),
+            Err(_) => OffsetDateTime::parse(text.trim(), &time::format_description::well_known::Rfc3339)
+                .map_err(|_| bad_request(format!("`time` must be RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds, got `{text}`"))),
+        },
         _ => Err(bad_request("`time` must be RFC 3339 text or unix milliseconds")),
     }
 }
@@ -424,7 +647,7 @@ pub(crate) async fn messages(connection: &NatsConn, request: &QueryRequest) -> R
     let before = payload.get("before_seq").and_then(Value::as_u64).filter(|seq| *seq > 0);
     let filter = text_of(payload, "subject");
     let full = payload.get("full").and_then(Value::as_bool) == Some(true);
-    let page = read(connection, &Read { stream, filter, start: start.clone(), before, after: 0, live_only: false, full, scan_cap: None, take: page_rows(request.limit) as usize }).await?;
+    let page = read(connection, &Read { stream, filter, bucket: None, start: start.clone(), before, after: 0, live_only: false, full, scan_cap: None, take: page_rows(request.limit) as usize }).await?;
     let whole = filter.is_none() && before.is_none() && matches!(start, Start::First | Start::Last);
     let total = whole.then_some(page.stream_messages);
     output(message_table(&page.messages), total, page.more, PageSource::Messages(stream.to_owned()))
@@ -439,6 +662,7 @@ mod tests {
         let a = parse_time(&serde_json::json!("2024-05-01T12:00:00Z")).unwrap();
         let b = parse_time(&serde_json::json!(1_714_564_800_000i64)).unwrap();
         assert_eq!(a, b);
+        assert_eq!(parse_time(&serde_json::json!(" 1714564800000 ")).unwrap(), a);
         assert!(parse_time(&serde_json::json!("yesterday")).is_err());
         assert!(parse_time(&serde_json::json!(true)).is_err());
         assert!(parse_time(&serde_json::json!(1.5)).is_err());
