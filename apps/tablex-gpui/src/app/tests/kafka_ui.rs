@@ -105,37 +105,37 @@ fn the_results_of_a_kafka_tab_have_no_row_or_apply_controls_and_a_sql_tab_keeps_
     for selector in ["page-previous", "page-next", "result-export", "record-view-toggle"] {
         assert!(visual.debug_bounds(selector).is_some(), "{selector} stays");
     }
-    // The keyboard gets the same answer as the buttons that are not there: nothing opens, the status says why.
-    let expected = t!("app_text.kafka_messages_are_not_edited").into_owned();
-    app.update(visual, |this, cx| {
-        this.select_grid_cell(tab, CellPosition { row: 0, column: 0 });
-        assert!(this.refuse_read_only_edit(tab, cx));
-    });
-    assert_eq!(app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()), Some(expected.clone()));
-    app.update(visual, |this, _| this.view_mut(tab).detail_ui.error = None);
-    visual.update(|window, cx| {
-        app.update(cx, |this, cx| {
-            this.confirm_delete_selected_row(tab, window, cx);
-        });
-    });
-    assert_eq!(app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()), Some(expected.clone()), "Delete");
-    app.update(visual, |this, _| this.view_mut(tab).detail_ui.error = None);
-    visual.update(|window, cx| {
-        app.update(cx, |this, cx| {
-            this.open_insert_row_editor(tab, window, cx);
-        });
-    });
-    assert_eq!(app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()), Some(expected), "Insert");
-    assert!(!visual.debug_bounds("insert-row-dialog").is_some());
+    // The keyboard gets the same answer as the buttons that are not there: Enter on a cell opens nothing, the status says why.
+    let cell = visual.debug_bounds("grid-body-cell-0-0").expect("the first cell");
+    visual.simulate_click(cell.center(), Default::default());
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()), Some(t!("app_text.kafka_messages_are_not_edited").into_owned()));
+    assert!(app.read_with(visual, |this, _| this.view(tab).grid_ui.inline_edit.is_none()));
+    assert!(visual.debug_bounds("insert-row-dialog").is_none());
+}
+
+#[gpui::test]
+fn delete_row_of_a_topics_cell_menu_removes_nothing_and_says_why(cx: &mut TestAppContext) {
+    let (app, visual, tab) = sql_table_app(cx);
+    make_fixture_kafka(&app, visual);
+    let cell = visual.debug_bounds("grid-body-cell-0-0").expect("the first cell");
+    visual.simulate_mouse_down(cell.center(), MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(cell.center(), MouseButton::Right, Default::default());
+    settle(visual);
+    click_debug_button(visual, "grid-menu-delete-row");
+    settle(visual);
+    assert_eq!(app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()), Some(t!("app_text.kafka_messages_are_not_edited").into_owned()));
+    assert!(!visual.update(|window, cx| window.has_active_dialog(cx)), "nothing is asked to be confirmed");
 }
 
 #[gpui::test]
 fn a_double_click_on_a_message_cell_opens_no_editor_and_says_why(cx: &mut TestAppContext) {
     let (app, visual, tab) = sql_header_app(cx);
     make_fixture_kafka(&app, visual);
-    visual.update(|window, cx| {
-        app.update(cx, |this, cx| this.begin_inline_edit(tab, 0, 0, window, cx));
-    });
+    let cell = visual.debug_bounds("grid-body-cell-0-0").expect("the first cell").center();
+    visual.simulate_event(gpui::MouseDownEvent { position: cell, modifiers: Default::default(), button: MouseButton::Left, click_count: 2, first_mouse: false });
+    visual.simulate_event(gpui::MouseUpEvent { position: cell, modifiers: Default::default(), button: MouseButton::Left, click_count: 2 });
     settle(visual);
     assert_eq!(
         app.read_with(visual, |this, _| this.view(tab).detail_ui.error.clone()),

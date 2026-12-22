@@ -1328,7 +1328,7 @@ impl AppRoot {
                         // stays the destructive gate.
                         .item(
                             PopupMenuItem::element(|_, _| {
-                                div().text_color(theme::danger()).child(t!("grid.delete_row"))
+                                div().debug_selector(|| "grid-menu-delete-row".into()).text_color(theme::danger()).child(t!("grid.delete_row"))
                             })
                             .icon(cell_menu_icon("icons/trash.svg"))
                             .action(Box::new(DeleteGridRow)),
