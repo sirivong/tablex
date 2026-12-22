@@ -734,7 +734,7 @@ impl AppRoot {
             });
             return;
         }
-        let outcome = self.assistant_deliver(scope, label, message.clone(), cx);
+        let outcome = self.assistant_deliver(scope, label, message.clone().into(), cx);
         let asking = self
             .assistant
             .chat()
@@ -753,7 +753,7 @@ impl AppRoot {
         &mut self,
         scope: engine_ai::Scope,
         label: String,
-        message: String,
+        message: super::Outgoing,
         cx: &mut Context<Self>,
     ) -> SendOutcome {
         let chat = self.assistant_chat(cx);

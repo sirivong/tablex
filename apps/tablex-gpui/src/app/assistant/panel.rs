@@ -25,8 +25,9 @@
 use super::approval::{Answer, Question};
 use super::history::{when, HistoryRow};
 use super::markup::{self, Destination};
+use super::mention::{self, Mention, MentionUi};
 use super::model::{ChatError, ChatItem, ChatNotice, ErrorAction, StepState, ToolStep};
-use super::session::{ChatSession, Readiness, SendOutcome};
+use super::session::{ChatSession, Outgoing, Readiness, SendOutcome};
 use super::*;
 use crate::theme;
 use engine_ai::RetryCause;
@@ -36,7 +37,10 @@ use gpui::{
 use gpui_component::alert::Alert;
 use gpui_component::bubble::{Bubble, BubbleVariant};
 use gpui_component::collapsible::Collapsible;
-use gpui_component::input::{Enter as InputEnter, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::input::{
+    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::message::{Message, MessageAlignment, MessageContent};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -81,9 +85,9 @@ pub struct PanelContext {
 }
 
 pub struct AssistantPanel {
-    root: WeakEntity<AppRoot>,
+    pub(super) root: WeakEntity<AppRoot>,
     chat: Entity<ChatSession>,
-    composer: Entity<TextareaState>,
+    pub(super) composer: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     context: PanelContext,
     /// Rows (by index) whose reasoning / tool detail is open.
@@ -119,7 +123,9 @@ pub struct AssistantPanel {
     approval_focus: FocusHandle,
     /// Where the transcript is on screen (recorded by a canvas in it): what of the card is
     /// visible is what is inside this.
-    transcript_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(super) transcript_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The composer's `@` list.
+    pub(super) mention: MentionUi,
     /// The scroll of the access card's text (a short dock cuts it).
     disclosure_scroll: gpui::ScrollHandle,
     /// The question the transcript was last scrolled to the top of.
@@ -132,6 +138,7 @@ pub struct AssistantPanel {
     _activation: gpui::Subscription,
     observing: Option<gpui::Subscription>,
     _composer_events: gpui::Subscription,
+    _composer_moves: gpui::Subscription,
 }
 
 /// A message of an action that waits in the composer.
@@ -556,10 +563,18 @@ impl AssistantPanel {
             |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                 // Enter sends; Shift+Enter inserts the newline and reports `shift`.
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => this.composer_changed(cx),
+                InputEvent::Change => {
+                    this.composer_changed(cx);
+                    this.mention_sync(true, window, cx);
+                }
+                InputEvent::Blur => this.close_mention(cx),
                 _ => {}
             },
         );
+        // The caret may leave the `@` query without a change of the text.
+        let moves = cx.observe_in(&composer, window, |this, _, window, cx| {
+            this.mention_sync(false, window, cx)
+        });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let approval_focus = cx.focus_handle();
         let card_entered = cx.on_focus_in(&approval_focus, window, |this, window, cx| {
@@ -590,6 +605,7 @@ impl AssistantPanel {
             held: None,
             chooser_open: false,
             chooser_waiting: false,
+            mention: MentionUi::default(),
             approval: None,
             approval_focus,
             transcript_bounds: Default::default(),
@@ -602,6 +618,7 @@ impl AssistantPanel {
             _activation: activation,
             observing: None,
             _composer_events: events,
+            _composer_moves: moves,
         }
     }
 
@@ -822,6 +839,10 @@ impl AssistantPanel {
         if !self.chat.read(cx).is_asking() {
             self.approval = None;
         }
+        // The `@` list was for the chat that went.
+        if self.chat.read(cx).epoch() != self.epoch_seen {
+            self.close_mention(cx);
+        }
         // The scroller is told the new row count outright when the rows were thrown away.
         let mut replaced = false;
         let (items_len, first_changing, new_rows) = {
@@ -953,6 +974,11 @@ impl AssistantPanel {
         if text.trim().is_empty() {
             return;
         }
+        self.close_mention(cx);
+        let message = Outgoing {
+            mentions: self.mentions_of(&text, cx),
+            text,
+        };
         // A message the chat could not take when it was composed goes where its action meant it
         // to, not into whatever the chat is about now. That replaces the chat, which updates this
         // panel (its context): so it is done once this update is over.
@@ -961,7 +987,7 @@ impl AssistantPanel {
             window.defer(cx, move |window, cx| {
                 let outcome = root
                     .update(cx, |root, cx| {
-                        root.assistant_deliver(scope, label, text, cx)
+                        root.assistant_deliver(scope, label, message, cx)
                     })
                     .unwrap_or(SendOutcome::Busy);
                 panel.update(cx, |panel, cx| {
@@ -972,9 +998,45 @@ impl AssistantPanel {
         }
         let outcome = self
             .root
-            .update(cx, |root, cx| root.assistant_send(text, cx))
+            .update(cx, |root, cx| root.assistant_send(message, cx))
             .unwrap_or(SendOutcome::Busy);
         self.sent_from_composer(outcome, window, cx);
+    }
+
+    /// The tables `text` (the composer's) mentions: the picked names, and each typed `@name`
+    /// that names exactly one cached table.
+    fn mentions_of(&self, text: &str, cx: &Context<Self>) -> Arc<[Mention]> {
+        let composer = self.composer.read(cx);
+        let mut ranges = Vec::new();
+        let mut found: Vec<Mention> = Vec::new();
+        for span in composer.tokens() {
+            ranges.push(span.range());
+            if let Ok(mention) = serde_json::from_str::<Mention>(span.token().id()) {
+                if !found.contains(&mention) {
+                    found.push(mention);
+                }
+            }
+        }
+        let typed = text
+            .match_indices('@')
+            .any(|(at, _)| !ranges.iter().any(|range| range.contains(&at)));
+        if typed {
+            // A held message goes to the scope its action meant.
+            let scope = self
+                .held
+                .as_ref()
+                .and_then(|held| held.target.as_ref().map(|(scope, _)| scope.clone()))
+                .or_else(|| self.chat.read(cx).scope().cloned());
+            if let (Some(scope), Some(root)) = (scope, self.root.upgrade()) {
+                let candidates = root.read(cx).assistant_mention_candidates(&scope);
+                for mention in mention::typed_mentions(text, &ranges, &candidates) {
+                    if !found.contains(&mention) {
+                        found.push(mention);
+                    }
+                }
+            }
+        }
+        found.into()
     }
 
     /// What the composer does once its text was handed to the chat.
@@ -1205,6 +1267,8 @@ impl AssistantPanel {
         enum Row {
             /// A user's message: as typed, or one an action composed (instruction and boxes).
             User(Result<SharedString, Arc<super::ask::Composed>>),
+            /// The tables that went with a message, and those that did not.
+            Tables(Vec<String>, Vec<String>),
             /// An answer's text, and whether nothing of the turn follows it (a text the model
             /// wrote before a tool call is not "the answer").
             Answer(SharedString, bool),
@@ -1223,6 +1287,9 @@ impl AssistantPanel {
                     Some(composed) => Err(composed),
                     None => Ok(self.shared_text(ix, 0, text, true)),
                 }),
+                Some(ChatItem::Tables { names, left_out }) => {
+                    Row::Tables(names.clone(), left_out.clone())
+                }
                 Some(ChatItem::Assistant(text)) => {
                     let range = self
                         .blocks
@@ -1296,6 +1363,28 @@ impl AssistantPanel {
                     })
                     .into_any_element()
             }
+            Row::Tables(names, left_out) => div()
+                .debug_selector(move || format!("assistant-tables-{ix}"))
+                .flex()
+                .flex_col()
+                .items_end()
+                .text_size(px(11.0))
+                .when(!names.is_empty(), |this| {
+                    this.child(div().max_w_full().text_color(theme::text_faint()).child(
+                        SharedString::from(
+                            t!("assistant.tables_included", names = names.join(", ")).into_owned(),
+                        ),
+                    ))
+                })
+                .when(!left_out.is_empty(), |this| {
+                    this.child(div().max_w_full().text_color(theme::warning()).child(
+                        SharedString::from(
+                            t!("assistant.tables_left_out", names = left_out.join(", "))
+                                .into_owned(),
+                        ),
+                    ))
+                })
+                .into_any_element(),
             Row::Answer(text, finished) => {
                 // The whole answer can be copied from the last block of it, once it is written.
                 let last_block = self
@@ -2868,9 +2957,43 @@ impl AssistantPanel {
             .when_some(reason, |this, reason| this.child(reason))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_end()
                     .gap(px(8.0))
+                    // While the `@` list is open its keys are taken before the composer's.
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        if this.mention_is_open() {
+                            this.mention_move(-1, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        if this.mention_is_open() {
+                            this.mention_move(1, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
+                        // Shift+Enter stays a new line; no Enter sends while the list is open.
+                        if this.mention_is_open() && !action.shift {
+                            this.mention_pick(None, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if this.mention_is_open() {
+                            this.mention_pick(None, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                        if this.mention_is_open() {
+                            this.dismiss_mention(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(self.mention_popup(cx))
                     .child(
                         div()
                             .debug_selector(|| "assistant-composer".into())

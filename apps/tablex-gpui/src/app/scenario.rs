@@ -1507,6 +1507,7 @@ impl AppRoot {
                 self.after_provider_collections_loaded(&request, cx);
                 self.continue_sidebar_locate(cx);
                 self.completion_node_loaded(&request.parent_id(), cx);
+                self.assistant_mention_loaded(true, cx);
                 self.pump_remote_search(cx);
                 self.refresh_goto_object(cx);
                 self.continue_tree_restore(&request.connection_id(), cx);

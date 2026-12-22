@@ -423,6 +423,11 @@ impl ObjectNeed {
     /// answered it is called again for the level below. Both tree shapes: the typed SQL tree and
     /// provider nodes of kind `database` (tables below them).
     fn frontier(&self, nav: &NavigatorState) -> Vec<NavigatorNodeId> {
+        self.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views])
+    }
+
+    /// [`Self::frontier`] for the object lists `groups`.
+    fn frontier_of(&self, nav: &NavigatorState, groups: &[ObjectGroup]) -> Vec<NavigatorNodeId> {
         let root = NavigatorNodeId::Connection { connection: self.connection.clone() };
         let Some(databases) = nav.loaded_children(&root) else {
             return vec![root];
@@ -445,7 +450,7 @@ impl ObjectNeed {
                         }
                         // Only the groups the kind's schemas have (Kafka's have no views).
                         let kind = nav.connection(connection).map(|saved| saved.kind);
-                        for group in [ObjectGroup::Tables, ObjectGroup::Views].into_iter().filter(|group| ObjectGroup::for_kind(kind).contains(group)) {
+                        for group in groups.iter().copied().filter(|group| ObjectGroup::for_kind(kind).contains(group)) {
                             let group = NavigatorNodeId::ObjectGroup {
                                 connection: connection.clone(),
                                 database: name.clone(),
@@ -474,6 +479,43 @@ impl ObjectNeed {
         }
         next
     }
+}
+
+/// The nodes to load next for the tables of `database` / `schema` of `connection` (the
+/// assistant's `@` list): the first level of the path that is not loaded yet.
+pub(super) fn table_frontier(
+    nav: &NavigatorState,
+    connection: &str,
+    database: Option<&str>,
+    schema: Option<&str>,
+) -> Vec<NavigatorNodeId> {
+    let kind = nav.connection(connection).map(|saved| saved.kind);
+    let database = database.unwrap_or("");
+    let namespace = match kind {
+        Some(ConnectionKind::Kafka) => Some("topics"),
+        // MongoDB has no default: the database is the namespace.
+        _ => default_namespace(kind, schema, database).or(Some(database).filter(|database| !database.is_empty())),
+    };
+    let need = ObjectNeed {
+        connection: connection.to_owned(),
+        database: if kind == Some(ConnectionKind::Kafka) { String::new() } else { database.to_owned() },
+        default_namespace: None,
+        namespaces: namespace.map(|namespace| Some(namespace.to_owned())).into_iter().collect(),
+    };
+    let mut next = need.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views, ObjectGroup::MaterializedViews]);
+    // NATS lists streams, buckets and stores under a folder each.
+    if kind == Some(ConnectionKind::Nats) {
+        let root = NavigatorNodeId::Connection { connection: connection.to_owned() };
+        next.extend(
+            nav.loaded_children(&root)
+                .unwrap_or_default()
+                .iter()
+                .filter(|id| nav.provider_node(id).is_some_and(|node| node.kind == "nats_group"))
+                .filter(|id| nav.loaded_children(id).is_none())
+                .cloned(),
+        );
+    }
+    next
 }
 
 /// Most nodes the loads that one request starts may total, the chain of levels included.
@@ -821,7 +863,7 @@ fn suggest(
     let objects = (!namespaces.is_empty()).then(|| ObjectNeed {
         connection: tab.connection_id.clone(),
         database: tab.database.clone(),
-        default_namespace: default_namespace(kind, tab).map(str::to_owned),
+        default_namespace: default_namespace(kind, tab.schema.as_deref(), &tab.database).map(str::to_owned),
         namespaces,
     });
     let warm = Warm {
@@ -915,7 +957,7 @@ pub(super) fn navigator_catalog<'a>(
         uncached_keys: RefCell::new(Vec::new()),
         connection: &tab.connection_id,
         database: &tab.database,
-        default_namespace: default_namespace(kind, tab),
+        default_namespace: default_namespace(kind, tab.schema.as_deref(), &tab.database),
         structure: table_fragment
             .then(|| runtime.map(|runtime| (tab.collection.as_str(), runtime.structure_columns.as_slice())))
             .flatten(),
@@ -926,9 +968,9 @@ pub(super) fn navigator_catalog<'a>(
     }
 }
 
-fn default_namespace(kind: Option<ConnectionKind>, tab: &Tab) -> Option<&str> {
-    let schema = tab.schema.as_deref().filter(|schema| !schema.is_empty());
-    let database = Some(tab.database.as_str()).filter(|database| !database.is_empty());
+fn default_namespace<'a>(kind: Option<ConnectionKind>, schema: Option<&'a str>, database: &'a str) -> Option<&'a str> {
+    let schema = schema.filter(|schema| !schema.is_empty());
+    let database = Some(database).filter(|database| !database.is_empty());
     match kind {
         Some(ConnectionKind::Sqlite) => schema.or(Some("main")),
         // A keyspace is the namespace of a name (`"shop"."orders"`), as a database is in MySQL.

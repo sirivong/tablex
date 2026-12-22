@@ -1,3 +1,4 @@
+mod added;
 mod errors;
 mod hardening;
 mod loop_;

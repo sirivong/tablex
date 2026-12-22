@@ -672,6 +672,26 @@ fn a_note_that_does_not_follow_a_user_message_is_dropped() {
 }
 
 #[test]
+fn definitions_are_joined_before_the_typed_text() {
+    let rig = openai(vec![reply("ok").into()]);
+    let messages = vec![Message::User {
+        content: vec![UserBlock::Input {
+            text: "about @users".into(),
+            attached: vec![crate::Attached::Tables {
+                names: vec!["users".into()],
+                left_out: Vec::new(),
+                text: "DEFINITIONS".into(),
+            }],
+        }],
+    }];
+    ask(&rig.provider, &messages).ok();
+    assert_eq!(
+        json_body(&rig.transport, 0)["messages"][1],
+        json!({"role": "user", "content": "DEFINITIONS\n\nabout @users"})
+    );
+}
+
+#[test]
 fn assistant_text_is_joined_and_an_empty_assistant_message_is_left_out() {
     let rig = openai(vec![reply("x").into()]);
     let messages = vec![

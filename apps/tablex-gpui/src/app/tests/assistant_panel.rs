@@ -411,6 +411,7 @@ mod assistant_panel_tests {
             .iter()
             .map(|item| match item {
                 ChatItem::User(_) => "user",
+                ChatItem::Tables { .. } => "tables",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",
                 ChatItem::Assistant(_) => "assistant",
@@ -7782,4 +7783,6 @@ mod assistant_panel_tests {
         settle(visual);
         assert_eq!(t!("assistant.send"), "Send");
     }
+
+    include!("assistant_context.rs");
 }

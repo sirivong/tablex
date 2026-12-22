@@ -27,7 +27,7 @@ fn results(harness: &Harness, message: usize) -> Vec<(String, String, bool)> {
                 content,
                 is_error,
             } => (tool_use_id.clone(), content.clone(), *is_error),
-            UserBlock::Text { .. } => panic!("not a tool result"),
+            UserBlock::Text { .. } | UserBlock::Input { .. } => panic!("not a tool result"),
         })
         .collect()
 }

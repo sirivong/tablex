@@ -233,6 +233,10 @@ pub enum ScenarioKind {
     AssistantReadonly,
     /// The panel after "Explain" on a selection of the SQL editor: the composed message and an answer.
     AssistantEditorAction,
+    /// The composer's `@` list open over the fixture's tables.
+    AssistantMention,
+    /// The composer holding two picked tables.
+    AssistantMentionTokens,
     /// Settings on the AI Assistant page.
     SettingsAi,
     /// Settings on the AI Assistant page with Ollama selected, a model chosen and an optional key.
@@ -255,7 +259,7 @@ impl ScenarioKind {
         Self::ImportSelection, Self::Redis, Self::Assistant, Self::AssistantStreaming, Self::AssistantNoKey,
         Self::AssistantAccessOff, Self::AssistantError, Self::AssistantApproval, Self::AssistantApprovalDangerous,
         Self::AssistantApprovalLong, Self::AssistantAccessWrite, Self::AssistantHistory, Self::AssistantReadonly,
-        Self::AssistantEditorAction, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
+        Self::AssistantEditorAction, Self::AssistantMention, Self::AssistantMentionTokens, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
     ];
 
     pub fn name(self) -> &'static str {
@@ -297,6 +301,8 @@ impl ScenarioKind {
             Self::AssistantHistory => "assistant-history",
             Self::AssistantReadonly => "assistant-readonly",
             Self::AssistantEditorAction => "assistant-editor-action",
+            Self::AssistantMention => "assistant-mention",
+            Self::AssistantMentionTokens => "assistant-mention-tokens",
             Self::SettingsAi => "settings-ai",
             Self::SettingsAiOllama => "settings-ai-ollama",
             Self::Updates => "updates",
@@ -353,6 +359,8 @@ impl ScenarioKind {
             "assistant-history" => Self::AssistantHistory,
             "assistant-readonly" => Self::AssistantReadonly,
             "assistant-editor-action" => Self::AssistantEditorAction,
+            "assistant-mention" => Self::AssistantMention,
+            "assistant-mention-tokens" => Self::AssistantMentionTokens,
             "settings-ai" => Self::SettingsAi,
             "settings-ai-ollama" => Self::SettingsAiOllama,
             "updates" => Self::Updates,
@@ -449,7 +457,7 @@ impl UiScenario {
                     }
                     let Some(kind) = ScenarioKind::parse(value) else {
                         return Err(format!(
-                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, settings-ai, settings-ai-ollama, updates, or updates-changelog"
+                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, assistant-mention, assistant-mention-tokens, settings-ai, settings-ai-ollama, updates, or updates-changelog"
                         ));
                     };
                     scenario = Some(kind);
@@ -859,6 +867,11 @@ mod tests {
             (
                 "assistant-editor-action",
                 ScenarioKind::AssistantEditorAction,
+            ),
+            ("assistant-mention", ScenarioKind::AssistantMention),
+            (
+                "assistant-mention-tokens",
+                ScenarioKind::AssistantMentionTokens,
             ),
             ("settings-ai", ScenarioKind::SettingsAi),
             ("settings-ai-ollama", ScenarioKind::SettingsAiOllama),

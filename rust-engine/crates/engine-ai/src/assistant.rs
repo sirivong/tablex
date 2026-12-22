@@ -13,7 +13,8 @@
 //!   run's: the statement timeout of one call expires only that call.
 
 use crate::conversation::{
-    Checkpoint, Content, Conversation, HistoryForm, Message, SystemContext, ToolUse, UserBlock,
+    Attached, Checkpoint, Content, Conversation, HistoryForm, Message, SystemContext, ToolUse,
+    UserBlock,
 };
 use crate::prompt::CORE_PROMPT;
 use crate::provider::{
@@ -54,17 +55,22 @@ impl Default for AssistantConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserInput {
     pub text: String,
+    /// What the app adds to the typed text: see [`Attached`].
+    pub attached: Vec<Attached>,
 }
 
 impl From<&str> for UserInput {
     fn from(text: &str) -> Self {
-        Self { text: text.into() }
+        Self::from(text.to_owned())
     }
 }
 
 impl From<String> for UserInput {
     fn from(text: String) -> Self {
-        Self { text }
+        Self {
+            text,
+            attached: Vec::new(),
+        }
     }
 }
 
@@ -263,7 +269,7 @@ impl<'a> Assistant<'a> {
         on_event: &mut dyn FnMut(AssistantEvent<'_>),
         cancel: &CancelToken,
     ) -> Result<RunSummary, AssistantError> {
-        if input.text.trim().is_empty() {
+        if input.text.trim().is_empty() && input.attached.is_empty() {
             return Err(AssistantError::EmptyInput);
         }
         if cancel.is_cancelled() {
@@ -274,7 +280,7 @@ impl<'a> Assistant<'a> {
             return Ok(Self::cancelled(on_event));
         }
         conversation.freeze_effort(self.config.effort);
-        let checkpoint = conversation.begin_user(input.text);
+        let checkpoint = conversation.begin_user(input.text, input.attached);
         self.drive(conversation, &session, Some(checkpoint), on_event, cancel)
     }
 

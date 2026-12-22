@@ -7,7 +7,7 @@
 //! two breakpoints, the API allows four.
 
 use super::{AnthropicConfig, Wire};
-use crate::conversation::{Content, EchoForm, Message, UserBlock};
+use crate::conversation::{Content, EchoForm, Message, Part, UserBlock};
 use crate::provider::TurnRequest;
 use crate::wire::Reminder;
 use engine_agent::ToolSpec;
@@ -351,11 +351,12 @@ struct UserBlocks<'a> {
 
 impl Serialize for UserBlocks<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let total = self.blocks.len() + usize::from(self.reminder.is_some());
+        let count = self.blocks.iter().flat_map(UserBlock::parts).count();
+        let total = count + usize::from(self.reminder.is_some());
         let mut seq = serializer.serialize_seq(Some(total))?;
-        for (index, block) in self.blocks.iter().enumerate() {
-            seq.serialize_element(&UserBlockView {
-                block,
+        for (index, part) in self.blocks.iter().flat_map(UserBlock::parts).enumerate() {
+            seq.serialize_element(&PartView {
+                part,
                 cache: self.cache_last && index + 1 == total,
             })?;
         }
@@ -388,20 +389,20 @@ impl Serialize for ReminderBlock<'_> {
     }
 }
 
-struct UserBlockView<'a> {
-    block: &'a UserBlock,
+struct PartView<'a> {
+    part: Part<'a>,
     cache: bool,
 }
 
-impl Serialize for UserBlockView<'_> {
+impl Serialize for PartView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        match self.block {
-            UserBlock::Text { text } => {
+        match self.part {
+            Part::Text(text) => {
                 map.serialize_entry("type", "text")?;
                 map.serialize_entry("text", text)?;
             }
-            UserBlock::ToolResult {
+            Part::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
@@ -409,7 +410,7 @@ impl Serialize for UserBlockView<'_> {
                 map.serialize_entry("type", "tool_result")?;
                 map.serialize_entry("tool_use_id", tool_use_id)?;
                 map.serialize_entry("content", content)?;
-                if *is_error {
+                if is_error {
                     map.serialize_entry("is_error", &true)?;
                 }
             }

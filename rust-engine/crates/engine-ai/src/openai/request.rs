@@ -7,7 +7,7 @@
 
 use super::effort::{thinking, uses_completion_tokens, Thinking};
 use super::OpenAiConfig;
-use crate::conversation::{Block, Content, EchoForm, Message, UserBlock};
+use crate::conversation::{Block, Content, EchoForm, Message, Part, UserBlock};
 use crate::provider::TurnRequest;
 use crate::wire::Reminder;
 use engine_agent::ToolSpec;
@@ -178,9 +178,9 @@ fn write_user<S: SerializeSeq>(
     note: Option<&str>,
 ) -> Result<(), S::Error> {
     let mut parts: Vec<Cow<'_, str>> = Vec::new();
-    for block in content {
-        match block {
-            UserBlock::ToolResult {
+    for part in content.iter().flat_map(UserBlock::parts) {
+        match part {
+            Part::ToolResult {
                 tool_use_id,
                 content,
                 ..
@@ -189,8 +189,8 @@ fn write_user<S: SerializeSeq>(
                 tool_call_id: tool_use_id,
                 content,
             })?,
-            UserBlock::Text { text } if !text.is_empty() => parts.push(Cow::Borrowed(text)),
-            UserBlock::Text { .. } => {}
+            Part::Text(text) if !text.is_empty() => parts.push(Cow::Borrowed(text)),
+            Part::Text(_) => {}
         }
     }
     if let Some(note) = note {

@@ -952,3 +952,59 @@ assistant:
     en: "Assistant: the conversation could not be kept (%{why})"
     vi: "Trợ lý: không lưu được cuộc trò chuyện (%{why})"
     zh-CN: 助手：无法保存对话（%{why}）
+  mention_loading:
+    en: "Loading tables…"
+    vi: "Đang tải danh sách bảng…"
+    zh-CN: "正在加载表…"
+  mention_empty:
+    en: "No matching table."
+    vi: "Không có bảng nào khớp."
+    zh-CN: "没有匹配的表。"
+  mention_error:
+    en: "Could not list the tables: %{why}"
+    vi: "Không liệt kê được bảng: %{why}"
+    zh-CN: "无法列出表：%{why}"
+  mention_not_loaded:
+    en: "the list was not loaded"
+    vi: "danh sách chưa được tải"
+    zh-CN: "列表未加载"
+  kind_table:
+    en: "table"
+    vi: "bảng"
+    zh-CN: "表"
+  kind_view:
+    en: "view"
+    vi: "view"
+    zh-CN: "视图"
+  kind_materialized_view:
+    en: "materialized view"
+    vi: "materialized view"
+    zh-CN: "物化视图"
+  kind_collection:
+    en: "collection"
+    vi: "collection"
+    zh-CN: "集合"
+  kind_stream:
+    en: "stream"
+    vi: "stream"
+    zh-CN: "流"
+  kind_key_value:
+    en: "key-value bucket"
+    vi: "bucket key-value"
+    zh-CN: "键值桶"
+  kind_object_store:
+    en: "object store"
+    vi: "object store"
+    zh-CN: "对象存储"
+  kind_topic:
+    en: "topic"
+    vi: "topic"
+    zh-CN: "主题"
+  tables_included:
+    en: "Included tables: %{names}"
+    vi: "Đã kèm bảng: %{names}"
+    zh-CN: "已附上的表：%{names}"
+  tables_left_out:
+    en: "Not included: %{names}"
+    vi: "Không kèm được: %{names}"
+    zh-CN: "未能附上：%{names}"

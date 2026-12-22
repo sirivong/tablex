@@ -997,7 +997,9 @@ impl AppRoot {
                 | crate::ui_scenario::ScenarioKind::AssistantAccessWrite
                 | crate::ui_scenario::ScenarioKind::AssistantHistory
                 | crate::ui_scenario::ScenarioKind::AssistantReadonly
-                | crate::ui_scenario::ScenarioKind::AssistantEditorAction),
+                | crate::ui_scenario::ScenarioKind::AssistantEditorAction
+                | crate::ui_scenario::ScenarioKind::AssistantMention
+                | crate::ui_scenario::ScenarioKind::AssistantMentionTokens),
             ) => app.seed_assistant_scenario(kind, cx),
             Some(crate::ui_scenario::ScenarioKind::SettingsShortcuts) => {
                 app.seed_settings_shortcuts_scenario();

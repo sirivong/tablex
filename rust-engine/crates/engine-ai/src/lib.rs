@@ -34,7 +34,8 @@ pub use assistant::{
     UserInput,
 };
 pub use conversation::{
-    Conversation, ConversationError, HistoryForm, Message, Scope, SystemContext, ToolUse, UserBlock,
+    Attached, Conversation, ConversationError, HistoryForm, Message, Scope, SystemContext, ToolUse,
+    UserBlock,
 };
 pub use key::ApiKey;
 pub use openai::{Flavor, OpenAiConfig, OpenAiProvider, OLLAMA_BASE_URL, OPENAI_BASE_URL};

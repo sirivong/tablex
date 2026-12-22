@@ -19,6 +19,7 @@ mod dock;
 mod history;
 mod layers;
 pub(in crate::app) mod markup;
+mod mention;
 mod model;
 pub mod panel;
 mod records;
@@ -55,7 +56,7 @@ pub use records::{AgentRecords, RecordsError, StorageRecords};
 pub use run::RunSetup;
 #[cfg(test)]
 pub use session::Opened;
-pub use session::{ChatEvent, ChatSession, ChatStatus, Readiness, SendOutcome};
+pub use session::{ChatEvent, ChatSession, ChatStatus, Outgoing, Readiness, SendOutcome};
 pub(in crate::app) use store::ConversationStore;
 
 use super::*;
@@ -210,6 +211,9 @@ pub(super) struct AssistantUi {
     /// A scenario wants the access chooser open on the first paint.
     #[cfg(any(test, feature = "ui-scenarios"))]
     pub(super) scenario_open_chooser: bool,
+    /// A scenario wants something typed into the composer on the first paint.
+    #[cfg(any(test, feature = "ui-scenarios"))]
+    pub(super) scenario_compose: Option<crate::ui_scenario::ScenarioKind>,
     /// A scripted provider instead of the real one (tests, scenarios).
     #[cfg(any(test, feature = "ui-scenarios"))]
     pub(in crate::app) provider_override: Option<Arc<dyn ChatProvider>>,
@@ -218,6 +222,8 @@ pub(super) struct AssistantUi {
     /// A write waits for the user's answer (the toolbar shows it; kept here so the root's render
     /// does not have to read the chat).
     pub(in crate::app) asking: bool,
+    /// The composer's `@` list is open: a navigator load that ends makes it again.
+    pub(in crate::app) mention_open: bool,
     _chat_events: Option<Subscription>,
     _quit: Option<Subscription>,
     _release: Option<Subscription>,
@@ -264,9 +270,12 @@ impl AssistantUi {
             #[cfg(any(test, feature = "ui-scenarios"))]
             scenario_open_chooser: false,
             #[cfg(any(test, feature = "ui-scenarios"))]
+            scenario_compose: None,
+            #[cfg(any(test, feature = "ui-scenarios"))]
             provider_override: None,
             dock: DockState::default(),
             asking: false,
+            mention_open: false,
             _chat_events: None,
             _quit: None,
             _release: None,
@@ -823,8 +832,12 @@ impl AppRoot {
         })
     }
 
-    /// Sends `text` in the chat.
-    pub(super) fn assistant_send(&mut self, text: String, cx: &mut Context<Self>) -> SendOutcome {
+    /// Sends a message in the chat.
+    pub(super) fn assistant_send(
+        &mut self,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) -> SendOutcome {
         let chat = self.assistant_chat(cx);
         // The access may have changed since the chat was last synced (a type's level edited, a
         // connection's override): decided from the app's state now, not from the last sync.
@@ -839,7 +852,7 @@ impl AppRoot {
             return SendOutcome::NotReady(readiness);
         }
         match self.assistant_setup() {
-            Ok(setup) => chat.update(cx, |chat, cx| chat.send(text, setup, cx)),
+            Ok(setup) => chat.update(cx, |chat, cx| chat.send(message, setup, cx)),
             Err(error) => {
                 chat.update(cx, |chat, cx| {
                     chat.fail(ChatError::config(error.to_string()), cx)

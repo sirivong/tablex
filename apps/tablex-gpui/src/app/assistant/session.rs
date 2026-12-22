@@ -12,6 +12,7 @@
 //! from the tool results the conversation ends with.
 
 use super::approval::{Question, APPROVAL_DELAY};
+use super::mention::Mention;
 use super::model::{ChatError, ChatItem, ChatNotice, Transcript, Update};
 use super::run::{self, Finished, Item, KeepPlan, RunKind, RunSetup, Saved, Shared, MIN_INTERVAL};
 use super::store::{self, ConversationStore, Header, Loaded};
@@ -65,11 +66,34 @@ impl Default for ChatStatus {
     }
 }
 
+/// A message the user sends: the typed text and what goes with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outgoing {
+    pub text: String,
+    /// The tables mentioned with `@`: their definitions go with the message.
+    pub mentions: Arc<[Mention]>,
+}
+
+impl From<String> for Outgoing {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for Outgoing {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
 /// What Retry does after a run that did not finish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RetryPlan {
     /// The engine took the message back: send it again.
-    Resend(String),
+    Resend(Outgoing),
     /// The message is in the conversation (with the tool results behind it): continue.
     Resume,
 }
@@ -107,7 +131,7 @@ struct ActiveRun {
     cancel: CancelToken,
     stopping: bool,
     /// The message this run sends (`None`: a resume).
-    sends: Option<String>,
+    sends: Option<Outgoing>,
     /// Where the conversation goes when the run ends (`None`: not kept).
     store: Option<Arc<ConversationStore>>,
     _task: gpui::Task<()>,
@@ -416,9 +440,15 @@ impl ChatSession {
 
     // ---- what a view calls ----------------------------------------------------------------
 
-    /// Sends `text` and starts the answer. One run at a time: while one is going this does
+    /// Sends a message and starts the answer. One run at a time: while one is going this does
     /// nothing and says `Busy`.
-    pub fn send(&mut self, text: String, setup: RunSetup, cx: &mut Context<Self>) -> SendOutcome {
+    pub fn send(
+        &mut self,
+        message: Outgoing,
+        setup: RunSetup,
+        cx: &mut Context<Self>,
+    ) -> SendOutcome {
+        let text = &message.text;
         if self.run.is_some() {
             return SendOutcome::Busy;
         }
@@ -438,7 +468,7 @@ impl ChatSession {
                     ChatItem::User(first) => Some(first.as_str()),
                     _ => None,
                 })
-                .unwrap_or(&text);
+                .unwrap_or(text);
             self.record = Some(Record {
                 id: uuid::Uuid::new_v4().to_string().into(),
                 created: store::now_ms(),
@@ -447,7 +477,7 @@ impl ChatSession {
             });
         }
         self.transcript.push(ChatItem::User(text.clone()));
-        self.start(RunKind::Send(text), setup, cx);
+        self.start(RunKind::Send(message), setup, cx);
         SendOutcome::Started
     }
 
@@ -531,7 +561,7 @@ impl ChatSession {
             return false;
         }
         let kind = match self.retry_plan.clone() {
-            Some(RetryPlan::Resend(text)) => RunKind::Send(text),
+            Some(RetryPlan::Resend(message)) => RunKind::Send(message),
             Some(RetryPlan::Resume) => RunKind::Resume,
             None => return false,
         };
@@ -709,13 +739,13 @@ impl ChatSession {
 
     fn start(&mut self, kind: RunKind, setup: RunSetup, cx: &mut Context<Self>) {
         let sends = match &kind {
-            RunKind::Send(text) => Some(text.clone()),
+            RunKind::Send(message) => Some(message.clone()),
             RunKind::Resume => None,
         };
         // Until the run says what became of its message, a retry sends it again (a resume keeps
         // resuming).
-        if let Some(text) = &sends {
-            self.retry_plan = Some(RetryPlan::Resend(text.clone()));
+        if let Some(message) = &sends {
+            self.retry_plan = Some(RetryPlan::Resend(message.clone()));
         }
         let conversation = self
             .conversation
@@ -844,11 +874,11 @@ impl ChatSession {
         self.conversation = Some(done.conversation);
         // The run says whether its message is in the conversation; Retry follows that.
         let sent = self.run.as_ref().and_then(|run| run.sends.clone());
-        if let Some(text) = sent {
+        if let Some(message) = sent {
             if done.input_kept {
                 self.retry_plan = Some(RetryPlan::Resume);
             } else {
-                self.retry_plan = Some(RetryPlan::Resend(text));
+                self.retry_plan = Some(RetryPlan::Resend(message));
                 self.transcript.mark_last_user_unsent();
             }
         }

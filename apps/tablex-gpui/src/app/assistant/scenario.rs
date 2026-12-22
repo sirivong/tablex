@@ -316,6 +316,11 @@ impl AppRoot {
         #[cfg(any(test, feature = "ui-scenarios"))]
         {
             self.assistant.scenario_open_chooser = kind == ScenarioKind::AssistantAccessWrite;
+            self.assistant.scenario_compose = matches!(
+                kind,
+                ScenarioKind::AssistantMention | ScenarioKind::AssistantMentionTokens
+            )
+            .then_some(kind);
         }
         if stored {
             // Three conversations on disk; the newest is the open one. The read-only scenario
@@ -357,7 +362,7 @@ impl AppRoot {
                 tab.sql = sql.to_owned();
             }
             self.assistant_send(
-                super::ask::compose(super::ask::EditorAsk::Explain, sql, None),
+                super::ask::compose(super::ask::EditorAsk::Explain, sql, None).into(),
                 cx,
             );
             return;
@@ -368,7 +373,7 @@ impl AppRoot {
                 | ScenarioKind::AssistantStreaming
                 | ScenarioKind::AssistantError
         ) {
-            self.assistant_send("Who are my top five customers by revenue?".to_owned(), cx);
+            self.assistant_send("Who are my top five customers by revenue?".into(), cx);
         } else if writes {
             self.assistant_send(
                 if production {
@@ -378,7 +383,7 @@ impl AppRoot {
                 } else {
                     "Cancel order 1042."
                 }
-                .to_owned(),
+                .into(),
                 cx,
             );
         }

@@ -12,7 +12,9 @@
 
 use super::approval::{Question, RunScope};
 use super::layers::LayerSource;
+use super::mention;
 use super::model::{summarize_args, ChatError, Update};
+use super::session::Outgoing;
 use super::store::{self, ConversationStore};
 use engine_agent::CancelToken;
 use engine_ai::{
@@ -44,7 +46,7 @@ pub struct RunSetup {
 /// What the run is asked to do.
 pub(super) enum RunKind {
     /// A new user message.
-    Send(String),
+    Send(Outgoing),
     /// Continue from the tool results the conversation ends with.
     Resume,
 }
@@ -261,7 +263,7 @@ pub(super) fn work(
         saved: Saved::Skipped,
     };
     // The approver is called on this thread: it finds the queue of this run through the scope.
-    let _scope = RunScope::enter(Arc::clone(&shared), scope);
+    let _scope = RunScope::enter(Arc::clone(&shared), scope.clone());
     // The tool layer is built here, by the first run: it opens the audit log.
     let layer = match setup.layer.resolve() {
         Ok(layer) => layer,
@@ -285,8 +287,26 @@ pub(super) fn work(
         );
         let mut on_event = |event: AssistantEvent<'_>| shared.event(event);
         match kind {
-            RunKind::Send(text) => {
-                assistant.run(conversation, UserInput::from(text), &mut on_event, &cancel)
+            RunKind::Send(message) => {
+                let mut input = UserInput::from(message.text);
+                // The definitions of the mentioned tables, read here through the tool layer. A
+                // cancel meanwhile is seen by the run, which then sends and keeps nothing.
+                if let Some(connection) = scope.as_deref().filter(|_| !message.mentions.is_empty()) {
+                    if let Some(tables) =
+                        mention::definitions(&layer, connection, &message.mentions, &cancel)
+                    {
+                        match &tables {
+                            engine_ai::Attached::Tables {
+                                names, left_out, ..
+                            } => shared.update(Update::Tables {
+                                names: names.clone(),
+                                left_out: left_out.clone(),
+                            }),
+                        }
+                        input.attached.push(tables);
+                    }
+                }
+                assistant.run(conversation, input, &mut on_event, &cancel)
             }
             RunKind::Resume => assistant.resume(conversation, &mut on_event, &cancel),
         }

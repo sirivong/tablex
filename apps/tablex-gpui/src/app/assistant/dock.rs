@@ -135,6 +135,7 @@ impl AppRoot {
         let had_focus = self.assistant.dock.panel.as_ref().is_some_and(|panel| {
             panel.update(cx, |panel, cx| {
                 let focused = panel.has_focus(window, cx);
+                panel.close_mention(cx);
                 panel.detach();
                 focused
             })
@@ -198,6 +199,14 @@ impl AppRoot {
         #[cfg(any(test, feature = "ui-scenarios"))]
         if std::mem::take(&mut self.assistant.scenario_open_chooser) {
             panel.update(cx, |panel, cx| panel.open_chooser_for_scenario(cx));
+        }
+        #[cfg(any(test, feature = "ui-scenarios"))]
+        if let Some(kind) = self.assistant.scenario_compose.take() {
+            // After the app's update: the panel reads the app.
+            let panel = panel.clone();
+            window.defer(cx, move |window, cx| {
+                panel.update(cx, |panel, cx| panel.compose_for_scenario(kind, window, cx));
+            });
         }
         Some(panel)
     }

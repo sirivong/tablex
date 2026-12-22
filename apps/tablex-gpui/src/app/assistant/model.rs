@@ -3,7 +3,8 @@
 
 use super::approval::{Answer, Question};
 use engine_ai::{
-    Conversation, DoneReason, Message, Notice, ProviderError, RetryCause, Usage, UserBlock,
+    Attached, Conversation, DoneReason, Message, Notice, ProviderError, RetryCause, Usage,
+    UserBlock,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -17,6 +18,12 @@ const ARGS_CHARS: usize = 100;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatItem {
     User(String),
+    /// The tables whose definitions went with the message before it, and the mentioned ones
+    /// that did not.
+    Tables {
+        names: Vec<String>,
+        left_out: Vec<String>,
+    },
     /// The model's answer as Markdown source; it grows while the answer streams.
     Assistant(String),
     /// The reasoning summary; grows while it streams.
@@ -291,6 +298,11 @@ impl ChatError {
 pub(super) enum Update {
     Text(String),
     Reasoning(String),
+    /// The definitions that go with the run's message.
+    Tables {
+        names: Vec<String>,
+        left_out: Vec<String>,
+    },
     ToolStarted {
         id: String,
         name: String,
@@ -398,7 +410,7 @@ impl Transcript {
                     content,
                     is_error,
                 } => Some((tool_use_id.as_str(), (content.as_str(), *is_error))),
-                UserBlock::Text { .. } => None,
+                UserBlock::Text { .. } | UserBlock::Input { .. } => None,
             })
             .collect();
         let mut transcript = Self::default();
@@ -406,8 +418,24 @@ impl Transcript {
             match message {
                 Message::User { content } => {
                     for block in content {
-                        if let UserBlock::Text { text } = block {
-                            transcript.items.push(ChatItem::User(text.clone()));
+                        match block {
+                            UserBlock::Text { text } => {
+                                transcript.items.push(ChatItem::User(text.clone()));
+                            }
+                            UserBlock::Input { text, attached } => {
+                                transcript.items.push(ChatItem::User(text.clone()));
+                                for added in attached {
+                                    match added {
+                                        Attached::Tables {
+                                            names, left_out, ..
+                                        } => transcript.items.push(ChatItem::Tables {
+                                            names: names.clone(),
+                                            left_out: left_out.clone(),
+                                        }),
+                                    }
+                                }
+                            }
+                            UserBlock::ToolResult { .. } => {}
                         }
                     }
                 }
@@ -704,6 +732,9 @@ impl Transcript {
                 Some(ChatItem::Reasoning(text)) => text.push_str(&delta),
                 _ => self.items.push(ChatItem::Reasoning(delta)),
             },
+            Update::Tables { names, left_out } => {
+                self.items.push(ChatItem::Tables { names, left_out })
+            }
             Update::ToolStarted { id, name } => self.items.push(ChatItem::Tool(ToolStep {
                 id,
                 name,
@@ -1008,6 +1039,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 ChatItem::User(_) => "user",
+                ChatItem::Tables { .. } => "tables",
                 ChatItem::Assistant(_) => "answer",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",

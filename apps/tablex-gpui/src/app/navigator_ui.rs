@@ -3776,6 +3776,7 @@ impl AppRoot {
         self.continue_tree_restore(&request.connection_id(), cx);
         self.continue_schema_diagrams(cx);
         self.completion_node_loaded(&request.parent_id(), cx);
+        self.assistant_mention_loaded(true, cx);
     }
 
     /// Starts the timer of the load of `request`: past [`LOAD_TIMEOUT`] its node fails with a message, and a Retry on its row.
@@ -3806,6 +3807,7 @@ impl AppRoot {
             self.navigator.apply_provider_page(request, generation, Err(message));
             self.navigator_ui.generation = self.navigator.generation();
             self.pump_remote_search(cx);
+            self.assistant_mention_loaded(false, cx);
             cx.notify();
         } else {
             self.apply_navigator_load(request, generation, Err(message), cx);
@@ -3881,6 +3883,7 @@ impl AppRoot {
                 }
                 this.continue_sidebar_locate(cx);
                 this.completion_node_loaded(&request.parent_id(), cx);
+                this.assistant_mention_loaded(loaded, cx);
                 // A remote search waits on these loads too.
                 this.pump_remote_search(cx);
                 this.refresh_goto_object(cx);

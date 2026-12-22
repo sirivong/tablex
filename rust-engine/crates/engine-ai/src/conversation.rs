@@ -47,11 +47,74 @@ pub enum UserBlock {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+    /// What the user typed (`text`, empty when nothing was) and what the app added to it. A
+    /// message with nothing added is a [`UserBlock::Text`].
+    Input {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        attached: Vec<Attached>,
+    },
+}
+
+/// Something the app added to a user message beside the words the user typed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Attached {
+    /// The definitions of the tables the message mentions, marked in `text` as data. `names` are
+    /// the tables in it, `left_out` the mentioned ones that are not.
+    Tables {
+        names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left_out: Vec<String>,
+        text: String,
+    },
+}
+
+/// One piece of a user message as a request carries it.
+pub(crate) enum Part<'a> {
+    Text(&'a str),
+    ToolResult {
+        tool_use_id: &'a str,
+        content: &'a str,
+        is_error: bool,
+    },
+}
+
+impl Attached {
+    fn part(&self) -> Part<'_> {
+        match self {
+            Self::Tables { text, .. } => Part::Text(text),
+        }
+    }
 }
 
 impl UserBlock {
     fn is_tool_result(&self) -> bool {
         matches!(self, Self::ToolResult { .. })
+    }
+
+    /// The pieces the block is sent as, in order: what was added goes before what was typed.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        let (added, own): (&[Attached], _) = match self {
+            Self::Text { text } => (&[], Some(Part::Text(text))),
+            Self::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => (
+                &[],
+                Some(Part::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: *is_error,
+                }),
+            ),
+            Self::Input { text, attached } => (
+                attached,
+                (!text.is_empty()).then_some(Part::Text(text)),
+            ),
+        };
+        added.iter().map(Attached::part).chain(own)
     }
 }
 
@@ -345,7 +408,12 @@ impl Transcript<'_> {
                 UserBlock::Text { text } if text.trim().is_empty() => {
                     return Err(E::EmptyText(index))
                 }
-                UserBlock::Text { .. } => seen_text = true,
+                UserBlock::Input { text, attached }
+                    if attached.is_empty() && text.trim().is_empty() =>
+                {
+                    return Err(E::EmptyText(index))
+                }
+                UserBlock::Text { .. } | UserBlock::Input { .. } => seen_text = true,
                 UserBlock::ToolResult { tool_use_id, .. } => {
                     if seen_text {
                         return Err(E::TextBeforeToolResult(index));
@@ -584,15 +652,22 @@ impl Conversation {
     /// Stages the user's text (and the queued notes behind it). It goes into the user message at
     /// the tail when there is one, behind its tool results; two user messages in a row are
     /// refused by the API.
-    pub(crate) fn begin_user(&mut self, text: String) -> Checkpoint {
+    pub(crate) fn begin_user(&mut self, text: String, attached: Vec<Attached>) -> Checkpoint {
         let checkpoint = self.checkpoint();
+        let block = if attached.is_empty() {
+            UserBlock::Text { text }
+        } else {
+            UserBlock::Input { text, attached }
+        };
         match self.tail_user() {
             Some(index) => {
                 if let Message::User { content } = &mut self.messages[index] {
-                    content.push(UserBlock::Text { text });
+                    content.push(block);
                 }
             }
-            None => self.messages.push(Message::user_text(text)),
+            None => self.messages.push(Message::User {
+                content: vec![block],
+            }),
         }
         self.flush_notes();
         checkpoint

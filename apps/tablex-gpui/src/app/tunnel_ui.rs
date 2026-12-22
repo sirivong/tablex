@@ -1331,6 +1331,7 @@ impl AppRoot {
         self.navigator_ui.create_database_after_connect.remove(key);
         self.navigator.reset_node(&NavigatorNodeId::Connection { connection: key.to_owned() });
         self.navigator_ui.generation = self.navigator.generation();
+        self.assistant_mention_loaded(false, cx);
         self.sync_sidebar_connections(cx);
         cx.notify();
     }
@@ -1582,6 +1583,7 @@ impl AppRoot {
             }
         }
         self.navigator_ui.generation = self.navigator.generation();
+        self.assistant_mention_loaded(false, cx);
         cx.notify();
     }
 

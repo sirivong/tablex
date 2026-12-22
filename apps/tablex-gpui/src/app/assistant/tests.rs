@@ -134,7 +134,7 @@ fn send(
     text: &str,
 ) -> SendOutcome {
     let setup = rig.setup(provider);
-    chat.update(cx, |chat, cx| chat.send(text.to_owned(), setup, cx))
+    chat.update(cx, |chat, cx| chat.send(text.into(), setup, cx))
 }
 
 fn items(chat: &Entity<ChatSession>, cx: &TestAppContext) -> Vec<ChatItem> {
@@ -1404,7 +1404,7 @@ fn a_stop_after_the_last_turn_completed_offers_no_retry(cx: &mut TestAppContext)
         persist: None,
     };
     chat.update(cx, |chat, cx| {
-        chat.send("question".to_owned(), setup.clone(), cx)
+        chat.send("question".into(), setup.clone(), cx)
     });
     wait(cx, "the run", idle(&chat));
     let all = without_context_notice(items(&chat, cx));
@@ -2280,7 +2280,7 @@ mod kept {
         text: &str,
     ) -> SendOutcome {
         let setup = rig.keeping(provider, store);
-        chat.update(cx, |chat, cx| chat.send(text.to_owned(), setup, cx))
+        chat.update(cx, |chat, cx| chat.send(text.into(), setup, cx))
     }
 
     /// Runs the scheduler until `connection` has `count` stored conversations (the write runs on a
@@ -2427,7 +2427,7 @@ mod kept {
             chat.set_status(ready(AgentAccess::Read), cx);
         });
         let setup = rig.setup(&reopened_provider);
-        reopened.update(cx, |chat, cx| chat.send("and then?".to_owned(), setup, cx));
+        reopened.update(cx, |chat, cx| chat.send("and then?".into(), setup, cx));
         wait(cx, "the reopened answer", idle(&reopened));
 
         let live_requests = live_provider.request_text.lock().unwrap().clone();
@@ -3553,4 +3553,127 @@ mod providers {
                 .contains("Add your Anthropic API key")
         );
     }
+}
+
+// ---- `@` mentions --------------------------------------------------------------------------------
+
+fn described(name: &str) -> engine_agent::table::TableDescription {
+    use engine_agent::table::{ColumnDescription, TableDescription};
+    TableDescription {
+        name: name.into(),
+        database: Some("shop".into()),
+        schema: Some("public".into()),
+        columns: vec![ColumnDescription {
+            name: format!("{name}_id"),
+            data_type: "bigint".into(),
+            nullable: false,
+            primary_key: true,
+            default: None,
+            comment: None,
+        }],
+        primary_key: vec![format!("{name}_id")],
+        unique_columns: vec![],
+        indexes: vec![],
+        foreign_keys: vec![],
+        ddl: None,
+        ddl_truncated: false,
+    }
+}
+
+fn mentioned(name: &str) -> super::mention::Mention {
+    super::mention::Mention {
+        database: Some("shop".into()),
+        schema: Some("public".into()),
+        name: name.into(),
+    }
+}
+
+/// The definitions are read through the tool layer: the audit log sees each, a table that is gone
+/// and one over the limit are named, and the message goes all the same.
+#[gpui::test]
+fn mentioned_tables_are_read_by_the_tool_layer_and_the_ones_left_out_are_named(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig_with(AgentAccess::Read, false, true);
+    let chat = chat(cx);
+    for ix in 0..9 {
+        rig.session
+            .tables
+            .lock()
+            .unwrap()
+            .push(described(&format!("t{ix}")));
+    }
+    let mentions: Vec<_> = std::iter::once("gone")
+        .chain(["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"])
+        .map(mentioned)
+        .collect();
+    let provider = Scripted::new(vec![say("ok")]);
+    let setup = rig.setup(&provider);
+    let message = Outgoing {
+        text: "compare them".into(),
+        mentions: mentions.into(),
+    };
+    chat.update(cx, |chat, cx| chat.send(message, setup, cx));
+    wait(cx, "the answer", idle(&chat));
+
+    let requests = provider.requests.lock().unwrap();
+    let Message::User { content } = &requests[0][0] else {
+        panic!("{:?}", requests[0])
+    };
+    let [engine_ai::UserBlock::Input { attached, .. }] = content.as_slice() else {
+        panic!("{content:?}")
+    };
+    let [engine_ai::Attached::Tables {
+        names,
+        left_out,
+        text,
+    }] = attached.as_slice()
+    else {
+        panic!("{attached:?}")
+    };
+    assert_eq!(names.len(), 7, "eight tables are read, one of them is gone: {names:?}");
+    assert_eq!(left_out, &["public.gone", "public.t7", "public.t8"]);
+    assert!(text.contains("TABLE t6") && !text.contains("TABLE t7"), "{text}");
+    assert!(
+        text.contains("Not included: \"public.gone\" (not found, cannot be read, or too large)"),
+        "{text}"
+    );
+    assert!(text.contains("\"public.t7\" (only 8 tables per message)"), "{text}");
+
+    let (log, path) = rig.audit.as_ref().expect("an audited rig");
+    log.flush();
+    let reads = engine_agent::read_entries(path, 50)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter(|entry| entry.tool == "get_schema_context" && entry.front_end == FRONT_END)
+        .count();
+    // One for the chat's schema summary, one for each of the eight tables.
+    assert_eq!(reads, 9);
+}
+
+/// A stored conversation opens with the message as typed and the line of its tables.
+#[test]
+fn a_restored_conversation_shows_what_was_typed_and_which_tables_went() {
+    let conversation: engine_ai::Conversation = serde_json::from_value(json!({
+        "scope": null, "context": null,
+        "messages": [
+            {"role": "user", "content": [{"type": "input", "text": "about @orders", "attached": [
+                {"kind": "tables", "names": ["public.orders"], "text": "DEFINITIONS"}
+            ]}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Fine."}]}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        Transcript::restore(&conversation).items(),
+        [
+            ChatItem::User("about @orders".into()),
+            ChatItem::Tables {
+                names: vec!["public.orders".into()],
+                left_out: vec![]
+            },
+            ChatItem::Assistant("Fine.".into()),
+        ]
+    );
 }
