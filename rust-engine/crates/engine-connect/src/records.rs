@@ -529,10 +529,10 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
     if let Some(scheme) = file_database_scheme(&uri) {
         return Ok(format!("{scheme}{}", &uri[scheme.len()..]));
     }
+    if let Some(error) = unencoded_password_error(&uri) {
+        return Err(error.to_string());
+    }
     if is_mongodb_uri(&uri) || is_cassandra_uri(&uri) || is_kafka_uri(&uri) {
-        if let Some(error) = unencoded_password_error(&uri) {
-            return Err(error.to_string());
-        }
         let (authority_start, authority_end) = mongodb_authority_bounds(&uri)?;
         let authority = &uri[authority_start..authority_end];
         let Some(at) = authority.rfind('@') else {
@@ -1139,6 +1139,9 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         }
         return mongodb_authority_bounds(uri).map(|_| ());
     }
+    if kind == ConnectionKind::Nats && has_unencoded_nats_password(uri) {
+        return Err(NATS_PASSWORD_ENCODING.to_string());
+    }
     if kind == ConnectionKind::Mongodb && is_mongodb_uri(uri) {
         if has_unencoded_mongodb_password(uri) {
             return Err(MONGODB_PASSWORD_ENCODING.to_string());
@@ -1238,6 +1241,10 @@ pub const CASSANDRA_PASSWORD_ENCODING: &str =
 pub const KAFKA_PASSWORD_ENCODING: &str =
     "The password has a / ? or # that must be percent-encoded (%2F, %3F, %23) in a Kafka URI";
 
+/// What a NATS URI with an unencoded `/` or `#` in its password is refused with.
+pub const NATS_PASSWORD_ENCODING: &str =
+    "The password has a / or # that must be percent-encoded (%2F, %23) in a NATS URI";
+
 /// A MongoDB URI whose password holds a `/` or `#` that ended the authority early: the authority
 /// has no `@`, and one follows before the query (`mongodb://admin:pa/ss@db/app`), so the rest of
 /// the password would be saved, shown and exported as part of the path. What came first has to
@@ -1247,15 +1254,32 @@ pub fn has_unencoded_mongodb_password(uri: &str) -> bool {
     is_mongodb_uri(uri) && password_ended_the_authority(uri, false)
 }
 
-/// The same for a `cassandra://` URI, where a `?` ends the authority too (`cassandra://app:pa?ss@h1/shop`): a numeric
-/// `host:port` before it is a URI of its own, so an `@` in an option value stays one.
+/// The same for a `cassandra://` URI, where a `?` ends the authority too (`cassandra://app:pa?ss@h1/shop`), and where any `@`
+/// in the path is refused: a keyspace cannot hold one. An `@` in an option value stays one.
 pub fn has_unencoded_cassandra_password(uri: &str) -> bool {
-    is_cassandra_uri(uri) && password_ended_the_authority(uri, true)
+    is_cassandra_uri(uri) && (password_ended_the_authority(uri, true) || at_in_the_path(uri))
 }
 
-/// The same for a `kafka://` URI.
+/// The same for a `kafka://` URI, whose path names nothing.
 pub fn has_unencoded_kafka_password(uri: &str) -> bool {
-    is_kafka_uri(uri) && password_ended_the_authority(uri, true)
+    is_kafka_uri(uri) && (password_ended_the_authority(uri, true) || at_in_the_path(uri))
+}
+
+/// The same for a `nats://` URI, whose path names nothing either.
+pub fn has_unencoded_nats_password(uri: &str) -> bool {
+    uri.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("nats://")) && at_in_the_path(uri)
+}
+
+/// Whether an `@` follows the authority and comes before the query. Where the path cannot hold one it is the rest of a password that
+/// a raw `/` or `#` cut off, whatever came before it looks like (`app:12/secret@b1`, `app:p,w/x@b1`).
+fn at_in_the_path(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    rest.find(['/', '?', '#']).is_some_and(|end| {
+        let after = &rest[end..];
+        !after.starts_with('?') && after.split('?').next().is_some_and(|path| path.contains('@'))
+    })
 }
 
 /// The refusal for a URI whose password ended its authority early, `None` for any other URI.
@@ -1266,6 +1290,8 @@ pub fn unencoded_password_error(uri: &str) -> Option<&'static str> {
         Some(CASSANDRA_PASSWORD_ENCODING)
     } else if has_unencoded_kafka_password(uri) {
         Some(KAFKA_PASSWORD_ENCODING)
+    } else if has_unencoded_nats_password(uri) {
+        Some(NATS_PASSWORD_ENCODING)
     } else {
         None
     }
@@ -1280,13 +1306,10 @@ fn password_ended_the_authority(uri: &str, query_counts: bool) -> bool {
     };
     let authority = &uri[authority_start..authority_start + end];
     let rest = &uri[authority_start + end..];
-    let userinfo = authority
-        .split_once(':')
-        .is_some_and(|(user, password)| {
-            !user.starts_with('[')
-                && !authority.contains(',')
-                && !password.bytes().all(|byte| byte.is_ascii_digit())
-        });
+    // Not a list of hosts: one of its entries has a "port" that is no number (`app:p,w`, `app:secret`).
+    let userinfo = authority.split(',').any(|entry| {
+        !entry.starts_with('[') && entry.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit()))
+    });
     let after = if query_counts {
         rest.starts_with(['/', '?', '#']) && rest.contains('@')
     } else {
@@ -3054,6 +3077,8 @@ mod tests {
             "mongodb://u:p#ss@h/db",
             "mongodb+srv://u:p/ss@cluster.example.com/db",
             "mongodb://u:p/ss@h1:27017/db?replicaSet=rs",
+            // A comma does not make a list of hosts of a user and a password.
+            "mongodb://u:p,w/x@h/db",
         ] {
             assert!(has_unencoded_mongodb_password(refused), "{refused}");
             assert_eq!(validate_uri(ConnectionKind::Mongodb, refused), Err(MONGODB_PASSWORD_ENCODING.to_string()), "{refused}");
@@ -3093,8 +3118,28 @@ mod tests {
         assert!(runtime.starts_with("kafka://app:") && runtime.ends_with("@b1:9092,b2:9092?sasl=plain"), "{runtime}");
         assert!(!runtime.contains("p/w?"), "{runtime}");
         assert!(!redact_secrets("failed kafka://u:hunter2@b1:9092,b2/x now").contains("hunter2"));
-        for refused in ["kafka://app:pa/ss@b1:9092", "kafka://app:pa?ss@b1:9092,b2:9092", "kafka://app:pa#ss@b1"] {
+        assert!(validate_uri(ConnectionKind::Kafka, "kafka://b1:9092/?client_id=a@b").is_ok());
+        for refused in [
+            "kafka://app:pa/ss@b1:9092",
+            "kafka://app:pa?ss@b1:9092,b2:9092",
+            "kafka://app:pa#ss@b1",
+            "kafka://app:12/secret@b1:9092",
+            "kafka://app:p,w/x@b1:9092",
+            "kafka://app:12#secret@b1:9092",
+        ] {
+            assert_eq!(sanitized_uri(refused), Err(KAFKA_PASSWORD_ENCODING.to_string()), "{refused}");
             assert_eq!(validate_uri(ConnectionKind::Kafka, refused), Err(KAFKA_PASSWORD_ENCODING.to_string()), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_nats_password_that_ended_up_in_the_path_is_refused() {
+        for refused in ["nats://app:12/secret@n1:4222", "nats://app:p,w/x@n1:4222", "nats://app:12#secret@n1"] {
+            assert_eq!(validate_uri(ConnectionKind::Nats, refused), Err(NATS_PASSWORD_ENCODING.to_string()), "{refused}");
+            assert_eq!(sanitized_uri(refused), Err(NATS_PASSWORD_ENCODING.to_string()), "{refused}");
+        }
+        for fine in ["nats://app:pw@n1:4222", "nats://n1:4222?note=a@b", "nats://n1"] {
+            assert!(validate_uri(ConnectionKind::Nats, fine).is_ok() && sanitized_uri(fine).is_ok(), "{fine}");
         }
     }
 
@@ -3106,6 +3151,11 @@ mod tests {
             "cassandra://app:pa#ss@h1:9042/shop",
             "cassandra://app:pa/ss@h1:9042,h2:9042/shop?datacenter=dc1",
             "cassandra://app:pa?ss@h1",
+            // A keyspace holds no `@`: these read as host and port, or as a list, and are the start of a password.
+            "cassandra://app:12/secret@h1:9042/shop",
+            "cassandra://app:p,w/x@h1:9042/shop",
+            "cassandra://h1:9042,h2:9042/my@ks",
+            "cassandra://h1/my@ks",
         ] {
             assert!(has_unencoded_cassandra_password(refused), "{refused}");
             assert_eq!(sanitized_uri(refused), Err(CASSANDRA_PASSWORD_ENCODING.to_string()), "{refused}");
@@ -3116,10 +3166,9 @@ mod tests {
             "cassandra://app:pa%2Fss%3F%23@h1:9042/shop",
             "cassandra://app@h1:9042/shop",
             "cassandra://h1:9042/shop",
-            "cassandra://h1:9042,h2:9042/my@ks",
             "cassandra://h1:9042?note=a@b",
-            "cassandra://h1/my@ks",
-            "cassandra://[::1]:9042/my@ks",
+            "cassandra://h1:9042/shop?note=a@b",
+            "cassandra://[::1]:9042/shop",
             "cassandra://app:pw@h1:9042/shop?datacenter=dc1&x=a@b",
         ] {
             assert!(!has_unencoded_cassandra_password(fine), "{fine}");
