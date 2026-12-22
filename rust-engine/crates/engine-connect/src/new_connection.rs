@@ -259,17 +259,18 @@ fn server_keys(uri: &str) -> BTreeSet<String> {
             keys.insert(format!("{}:{port}", normalize_host(host)));
         }
     }
-    let defaults: &[u16] = match scheme.as_str() {
-        "clickhouse" | "http" | "https" => &[8123, 8443, 80, 443],
-        "trino" => &[8080, 443],
-        "redis" | "rediss" => &[6379, 26379],
-        _ => &[],
+    // One key for the default ports of one engine: it says which engine, so that the defaults of two do not meet.
+    let (engine, defaults): (&str, &[u16]) = match scheme.as_str() {
+        "clickhouse" | "http" | "https" => ("clickhouse", &[8123, 8443, 80, 443]),
+        "trino" => ("trino", &[8080, 443]),
+        "redis" | "rediss" => ("redis", &[6379, 26379]),
+        _ => ("", &[]),
     };
     let on_a_default: Vec<String> = keys
         .iter()
         .filter_map(|key| key.rsplit_once(':'))
         .filter(|(_, port)| port.parse().is_ok_and(|port| defaults.contains(&port)))
-        .map(|(host, _)| format!("{host}:default"))
+        .map(|(host, _)| format!("{host}:default {engine}"))
         .collect();
     keys.extend(on_a_default);
     keys
@@ -1109,6 +1110,13 @@ mod server_tests {
             ("postgresql://db.example.com", "postgresql://db.example.com:6432"),
             ("postgresql:///shop?host=db.example.com&port=6432", "postgresql://db.example.com/x"),
             ("mysql://db.example.com", "postgresql://db.example.com"),
+            // A default port of one engine is not the default port of another.
+            ("redis://localhost:6379", "clickhouse://localhost:8123"),
+            ("redis://s.example.com", "clickhouse://s.example.com"),
+            ("redis://s.example.com", "trino://s.example.com"),
+            ("redis://s.example.com:26379", "clickhouse://s.example.com:8443"),
+            ("clickhouse://s.example.com", "trino://s.example.com"),
+            ("trino://s.example.com", "http://s.example.com"),
         ] {
             assert!(!same_server(one, other) && !same_server(other, one), "{one} and {other}");
         }
