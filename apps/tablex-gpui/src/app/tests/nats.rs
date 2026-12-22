@@ -1186,3 +1186,36 @@ fn a_reply_that_arrives_after_the_pane_changed_is_kept(cx: &mut TestAppContext) 
     assert_eq!(rig.snapshot().rows.first().map(|row| row[4].clone()).as_deref(), Some(r#"{"pong":true}"#));
     assert_eq!(server_reads(&server, "nats.request"), 1);
 }
+
+#[gpui::test]
+fn older_says_it_reads_from_the_newest_and_an_empty_page_keeps_the_way_back(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-start");
+    rig.visual.simulate_keystrokes("down enter");
+    settle(rig.visual);
+    rig.click("nats-refresh");
+    rig.wait_rows(3);
+    rig.click("nats-older");
+    rig.wait_rows(3);
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "last", "before_seq": 7}));
+    // The dropdown follows: Refresh reads the newest, not the first messages it was on.
+    rig.click("nats-start");
+    rig.visual.simulate_keystrokes("enter");
+    settle(rig.visual);
+    rig.click("nats-refresh");
+    rig.wait_rows(3);
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "last"}));
+    // Nothing older (a filter, a purge): Newer leads back.
+    rig.server.lock().unwrap().pages.insert("nats.messages".into(), Vec::new());
+    rig.click("nats-older");
+    rig.wait_rows(0);
+    rig.click("nats-newer");
+    rig.wait_rows(0);
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "seq", "seq": 7}));
+    // And from an empty page after the newest, Older leads back.
+    rig.click("nats-older");
+    rig.wait_rows(0);
+    assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "last", "before_seq": 7}));
+}

@@ -430,18 +430,12 @@ impl NatsView {
                 if self.pane == Pane::Info {
                     self.config = stream_config(&grid);
                 }
-                if self.pane == Pane::Reply {
-                    self.reply = Some(Ok(grid.clone()));
-                }
                 // A page of keys with no key that has more says, as its total, the sequence the listing got to.
                 self.keys_cursor = if self.pane == Pane::Keys && grid.rows.is_empty() && reply.truncated { reply.total } else { None };
-                self.apply(grid, reply.truncated, reply.total, cx);
+                self.apply(grid, reply.truncated, reply.total.filter(|_| self.keys_cursor.is_none()), cx);
             }
             Err(error) => {
                 self.error = Some(error.to_string());
-                if self.pane == Pane::Reply {
-                    self.reply = Some(Err(error.to_string()));
-                }
                 self.apply(Grid::default(), false, None, cx);
             }
         }
@@ -449,8 +443,9 @@ impl NatsView {
 
     fn apply(&mut self, grid: Grid, truncated: bool, total: Option<u64>, cx: &mut Context<Self>) {
         let seqs: Vec<u64> = (0..grid.rows.len()).filter_map(|row| grid.number(row, "seq")).collect();
-        self.first_seq = seqs.first().copied();
-        self.last_seq = seqs.last().copied();
+        // An empty page (a filter with nothing before or after) keeps the way back: the page it was asked from.
+        self.first_seq = seqs.first().copied().or(self.after);
+        self.last_seq = seqs.last().copied().or(self.before.map(|before| before.saturating_sub(1)));
         self.truncated = truncated;
         self.total = total;
         self.grid = Arc::new(grid);
@@ -599,11 +594,13 @@ impl NatsView {
         }
     }
 
-    fn older(&mut self, cx: &mut Context<Self>) {
+    fn older(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(first) = self.first_seq {
             self.before = Some(first);
             self.after = None;
+            // Older reads back from the newest: the dropdown says so.
             self.start = Start::Newest;
+            self.start_select.update(cx, |select, cx| select.set_selected_index(Some(IndexPath::default().row(0)), window, cx));
             let source = self.source(cx);
             self.read_with(source, cx);
         }
@@ -1070,7 +1067,7 @@ impl NatsView {
                         .label(t!("nats.older"))
                         .compact()
                         .disabled(self.first_seq.is_none_or(|first| first <= 1))
-                        .on_click(cx.listener(|this, _, _, cx| this.older(cx)))
+                        .on_click(cx.listener(|this, _, window, cx| this.older(window, cx)))
                         .into_any_element(),
                 );
                 controls.push(
