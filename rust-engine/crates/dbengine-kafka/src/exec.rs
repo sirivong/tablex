@@ -263,7 +263,7 @@ fn join(ids: &[i32]) -> String {
 }
 
 fn describe_topic(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
-    let topic = led_topic(cluster, name, control)?;
+    let topic = led_topic(cluster, name, |_| true, control)?;
     // A partition without a leader has no offsets to ask for: its cells are empty.
     let indexes: Vec<i32> = leaders(&topic).into_iter().collect();
     let low = cluster.list_offsets(&topic, &indexes, -2, control)?;
@@ -364,7 +364,7 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
     // Some partition has no leader, so its end (and with it the total) cannot be told.
     let mut leaderless = false;
     for topic in topics {
-        let meta = match led_topic(cluster, topic, control) {
+        let meta = match led_topic(cluster, topic, |partition| partitions.contains(&(topic.clone(), partition)), control) {
             Ok(found) => found,
             // A topic that was deleted while the group still holds offsets for it.
             Err(error) if error.code.as_deref() == Some("kafka.unknown_topic_or_partition") => continue,
@@ -414,12 +414,12 @@ fn offset_of(offsets: &BTreeMap<i32, i64>, partition: i32, what: &str) -> Result
 /// How often a topic with a partition that has no leader is asked about again before it is read without it.
 const LEADER_TRIES: usize = 4;
 
-/// The topic, after waiting a moment for every partition to have a leader (an election just after a broker stopped).
-fn led_topic(cluster: &mut Cluster, name: &str, control: &Control<'_>) -> Result<TopicMeta, BackendError> {
+/// The topic, after waiting a moment for every partition `asked` about to have a leader (an election just after a broker stopped).
+fn led_topic(cluster: &mut Cluster, name: &str, asked: impl Fn(i32) -> bool, control: &Control<'_>) -> Result<TopicMeta, BackendError> {
     let mut tries = 0;
     loop {
         let (_, topic) = cluster.topic_meta(name, control)?;
-        if tries == LEADER_TRIES || topic.partitions.iter().all(|partition| partition.leader >= 0) {
+        if tries == LEADER_TRIES || topic.partitions.iter().all(|partition| partition.leader >= 0 || !asked(partition.index)) {
             return Ok(topic);
         }
         tries += 1;
@@ -446,8 +446,8 @@ impl Log for ClusterLog<'_> {
 }
 
 /// The page a message browser shows of what the merge read. A read that stopped early, or a partition that could not be read
-/// (`leaderless`), makes it say that more follows: the host shows a page that is short and says so as cut off. With nothing at all
-/// to show it is an error that says why.
+/// (`leaderless`), makes it say that more follows, so the list never ends as if it were whole: the host shows the short page at its
+/// end as cut off, and a page asked for past the end is the error. With nothing at all to show it is an error that says why.
 fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page, BackendError> {
     let why = match (page.stopped, leaderless) {
         (Some(Stop::PageBytes), _) if page.messages.is_empty() => {
@@ -478,7 +478,7 @@ fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page
 }
 
 fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
-    let topic = led_topic(cluster, &consume.topic, control)?;
+    let topic = led_topic(cluster, &consume.topic, |partition| consume.partition.is_none_or(|one| one == partition), control)?;
     let mut partitions: Vec<i32> = match consume.partition {
         Some(partition) if topic.partitions.iter().any(|candidate| candidate.index == partition) => vec![partition],
         Some(partition) => return Err(bad(format!("topic `{}` has no partition {partition} (it has {})", topic.name, topic.partitions.len()))),
@@ -498,8 +498,9 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
     let led = leaders(&topic);
     let leaderless = partitions.iter().copied().find(|partition| !led.contains(partition));
     partitions.retain(|partition| led.contains(partition));
+    // Its own code, not Kafka's `leader_not_available`: it was waited for already, the command is not to be run again for it.
     if let (Some(partition), true) = (leaderless, partitions.is_empty()) {
-        return Err(BackendError::with_code("kafka.leader_not_available", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
+        return Err(BackendError::with_code("kafka.partition_offline", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
     }
     let low = cluster.list_offsets(&topic, &partitions, -2, control)?;
     let high = cluster.list_offsets(&topic, &partitions, -1, control)?;
@@ -533,8 +534,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         newest: consume.start == Start::Newest,
         filter: filter.as_deref(),
         skip: options.offset,
-        // A page that misses a partition is one short, which is how the host learns that it is cut off.
-        take: if leaderless.is_some() { options.limit.saturating_sub(1) } else { options.limit },
+        take: options.limit,
         budget: SCAN_BUDGET,
         page_bytes: KEEP_BYTES,
     };
@@ -810,13 +810,20 @@ mod tests {
         assert!(finish(page(0, false, None), None, 400).unwrap().messages.is_empty());
     }
 
-    /// A broker whose topic `t` has partition 0 led and partition 1 without a leader, each holding 3 messages.
+    /// A broker whose topic `t` has partition 0 led, holding 3 messages, and partition 1 without a leader. Group `g` has committed
+    /// offset 1 of partition 0 and offset 2 of partition 1.
     fn half_led() -> crate::fake::Fake {
         use crate::fake::{api_versions, name, reply, serve, Answer};
+        use kafka_protocol::messages::consumer_group_describe_response::DescribedGroup as NewGroup;
+        use kafka_protocol::messages::describe_groups_response::DescribedGroup;
+        use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
         use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
         use kafka_protocol::messages::metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic};
-        use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
-        use kafka_protocol::messages::{ApiKey, BrokerId, FetchResponse, ListOffsetsResponse, MetadataResponse, TopicName};
+        use kafka_protocol::messages::offset_fetch_response::{OffsetFetchResponsePartition, OffsetFetchResponseTopic};
+        use kafka_protocol::messages::{
+            ApiKey, BrokerId, ConsumerGroupDescribeResponse, DescribeGroupsResponse, FetchResponse, FindCoordinatorResponse, ListOffsetsRequest,
+            ListOffsetsResponse, MetadataResponse, OffsetFetchResponse, TopicName,
+        };
         // Three records in three batches, at offsets 0 to 2.
         let mut log = bytes::BytesMut::new();
         for offset in 0..3i64 {
@@ -825,8 +832,6 @@ mod tests {
             log.extend_from_slice(&batch);
         }
         let log = log.freeze();
-        // The first ListOffsets of a command asks for the earliest offsets, the next for the latest.
-        let listed = std::sync::atomic::AtomicUsize::new(0);
         serve(move |seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
             ApiKey::Metadata => {
@@ -842,12 +847,29 @@ mod tests {
                 let topic = FetchableTopicResponse::default().with_topic(TopicName(name("t"))).with_partitions(vec![partition]);
                 reply(&FetchResponse::default().with_responses(vec![topic]), seen.version)
             }
-            _ => {
-                let offset = if listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2) { 0 } else { 3 };
+            ApiKey::ListOffsets => {
+                let asked: ListOffsetsRequest = seen.request();
+                let offset = if asked.topics[0].partitions[0].timestamp == -2 { 0 } else { 3 };
                 let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_offset(offset);
                 let topic = ListOffsetsTopicResponse::default().with_name(TopicName(name("t"))).with_partitions(vec![partition]);
                 reply(&ListOffsetsResponse::default().with_topics(vec![topic]), seen.version)
             }
+            ApiKey::FindCoordinator => {
+                reply(&FindCoordinatorResponse::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port)), seen.version)
+            }
+            // Not a group of the new protocol.
+            ApiKey::ConsumerGroupDescribe => reply(&ConsumerGroupDescribeResponse::default().with_groups(vec![NewGroup::default().with_error_code(69)]), seen.version),
+            ApiKey::DescribeGroups => {
+                reply(&DescribeGroupsResponse::default().with_groups(vec![DescribedGroup::default().with_group_state(name("Empty"))]), seen.version)
+            }
+            ApiKey::OffsetFetch => {
+                let partitions = [(0, 1), (1, 2)]
+                    .map(|(index, offset)| OffsetFetchResponsePartition::default().with_partition_index(index).with_committed_offset(offset))
+                    .to_vec();
+                let topic = OffsetFetchResponseTopic::default().with_name(TopicName(name("t"))).with_partitions(partitions);
+                reply(&OffsetFetchResponse::default().with_topics(vec![topic]), seen.version)
+            }
+            other => panic!("not asked here: {other:?}"),
         })
     }
 
@@ -863,22 +885,59 @@ mod tests {
     }
 
     #[test]
-    fn consume_reads_the_partitions_that_have_a_leader_and_says_one_is_missing() {
+    fn consume_reads_the_partitions_that_have_a_leader_and_never_ends_as_if_that_were_all() {
         let fake = half_led();
+        let text = "CONSUME t FROM OLDEST";
+        // As many rows as asked, and exactly as many as there are: all of them, and more is said to follow.
+        for limit in [1, 3, 10] {
+            let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+            let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+            let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+            let options = Options { offset: 0, limit, show_internal: false };
+            let outcome = run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &options, &control).unwrap();
+            let offsets: Vec<&Cell> = outcome.table.rows.iter().map(|row| &row[1]).collect();
+            assert_eq!(offsets, [&Cell::Int(0), &Cell::Int(1), &Cell::Int(2)][..limit.min(3)].to_vec(), "limit {limit}");
+            // No count of a topic that was not all read.
+            assert_eq!((outcome.truncated, outcome.total), (true, None), "limit {limit}");
+        }
+        // Past the end of what can be read it is the error.
         let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
         let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
         let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
-        let consume = Consume { topic: "t".into(), partition: None, start: Start::Oldest, filter: None };
-        let options = Options { offset: 0, limit: 10, show_internal: false };
-        let outcome = consume_messages(&mut cluster, &consume, &options, &control).unwrap();
-        let offsets: Vec<&Cell> = outcome.table.rows.iter().map(|row| &row[1]).collect();
-        assert_eq!(offsets, [&Cell::Int(0), &Cell::Int(1), &Cell::Int(2)]);
-        // A short page that says more follows, and no count of a topic that was not all read.
-        assert_eq!((outcome.truncated, outcome.total), (true, None));
-        // Asked for that partition alone, it is the error.
-        let one = Consume { partition: Some(1), ..consume };
-        let error = consume_messages(&mut cluster, &one, &options, &control).err().unwrap();
-        assert_eq!(error.code.as_deref(), Some("kafka.leader_not_available"));
+        let past = Options { offset: 3, limit: 3, show_internal: false };
+        let error = run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &past, &control).err().unwrap();
+        assert_eq!(error.code.as_deref(), Some(codes::QUERY_NOT_PAGEABLE));
+        assert!(error.message.contains("partition 1 has no leader"), "{}", error.message);
+    }
+
+    #[test]
+    fn only_the_partitions_asked_for_are_waited_for_and_one_without_a_leader_fails_at_once() {
+        use kafka_protocol::messages::ApiKey;
+        let fake = half_led();
+        command(&fake, "CONSUME t PARTITION 0").unwrap();
+        assert_eq!(fake.count(ApiKey::Metadata), 1, "partition 1 was not asked for");
+        let fake = half_led();
+        let started = std::time::Instant::now();
+        let error = command(&fake, "CONSUME t PARTITION 1").err().unwrap();
+        assert_eq!(error.code.as_deref(), Some("kafka.partition_offline"), "{}", error.message);
+        // One wait for a leader, not one for each retry of a moving cluster.
+        assert_eq!(fake.count(ApiKey::Metadata), LEADER_TRIES + 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn lag_leaves_a_partition_without_a_leader_and_the_total_empty() {
+        let fake = half_led();
+        let outcome = command(&fake, "LAG g").unwrap();
+        let rows: Vec<Vec<Cell>> = outcome.table.rows.iter().map(|row| row[1..5].to_vec()).collect();
+        assert_eq!(
+            rows,
+            [
+                vec![Cell::Int(0), Cell::Int(1), Cell::Int(3), Cell::Int(2)],
+                vec![Cell::Int(1), Cell::Int(2), Cell::Null, Cell::Null],
+                vec![Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+            ]
+        );
     }
 
     /// Runs `text` against `fake` as the driver does, the retries of a moving cluster included.

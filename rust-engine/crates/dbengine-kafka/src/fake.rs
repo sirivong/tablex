@@ -4,8 +4,8 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::api_versions_response::ApiVersion;
 use kafka_protocol::messages::metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic};
-use kafka_protocol::messages::{ApiKey, ApiVersionsResponse, BrokerId, MetadataResponse, TopicName};
-use kafka_protocol::protocol::{Encodable, StrBytes};
+use kafka_protocol::messages::{ApiKey, ApiVersionsResponse, BrokerId, MetadataResponse, RequestHeader, TopicName};
+use kafka_protocol::protocol::{Decodable, Encodable, Request, StrBytes};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,16 @@ pub(crate) struct Seen {
     pub api: ApiKey,
     pub version: i16,
     pub correlation: i32,
+    /// The request after its size, header included.
+    frame: Bytes,
+}
+
+impl Seen {
+    pub(crate) fn request<R: Request + Decodable>(&self) -> R {
+        let mut frame = self.frame.clone();
+        RequestHeader::decode(&mut frame, R::header_version(self.version)).expect("a request header");
+        R::decode(&mut frame, self.version).expect("a request")
+    }
 }
 
 pub(crate) enum Answer {
@@ -112,9 +122,10 @@ pub(crate) fn serve(handler: impl Fn(&Seen, u16) -> Answer + Send + Sync + 'stat
             let Ok(mut stream) = stream else { break };
             let (log, handler) = (Arc::clone(&log), Arc::clone(&handler));
             std::thread::spawn(move || {
-                while let Some(mut request) = read_request(&mut stream) {
-                    let (key, version, correlation) = (request.get_i16(), request.get_i16(), request.get_i32());
-                    let asked = Seen { conn, api: ApiKey::try_from(key).expect("an API key"), version, correlation };
+                while let Some(frame) = read_request(&mut stream) {
+                    let mut head = frame.clone();
+                    let (key, version, correlation) = (head.get_i16(), head.get_i16(), head.get_i32());
+                    let asked = Seen { conn, api: ApiKey::try_from(key).expect("an API key"), version, correlation, frame };
                     log.lock().unwrap().push((conn, asked.api));
                     match handler(&asked, port) {
                         Answer::Reply(body) => {
