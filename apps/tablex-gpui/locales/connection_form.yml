@@ -177,9 +177,9 @@ connection_form:
     vi: "Chọn tệp credentials"
     zh-CN: "请指定凭据文件"
   nats_nkey_seed:
-    en: "An NKey seed starts with S (SU..., SA..., SO...)"
-    vi: "Seed NKey bắt đầu bằng S (SU..., SA..., SO...)"
-    zh-CN: "NKey 种子以 S 开头（SU...、SA...、SO...）"
+    en: "An NKey seed starts with SU, SA, SO or SN"
+    vi: "Seed NKey bắt đầu bằng SU, SA, SO hoặc SN"
+    zh-CN: "NKey 种子以 SU、SA、SO 或 SN 开头"
   nats_client_cert_needs_key:
     en: "A client certificate needs its key, and a key its certificate"
     vi: "Chứng chỉ máy khách cần khoá của nó, và khoá cần chứng chỉ"

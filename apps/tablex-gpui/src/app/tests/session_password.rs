@@ -702,6 +702,8 @@ fn closing_the_edit_dialog_clears_the_loaded_password_and_frees_its_inputs(cx: &
 fn broker_logins() -> Vec<(&'static str, ConnectionFormState, Option<&'static str>)> {
     use crate::connection_form::{KafkaSasl, NatsAuth};
     const SECRET: &str = "S3 cr@t:/?#%41&=+\u{e9}";
+    // An NKey seed starts with its own two letters.
+    const SEED: &str = "SU3 cr@t:/?#%41&=+\u{e9}";
     let form = |kind: ConnectionKind, host: &str| ConnectionFormState {
         id: Some(uuid::Uuid::new_v4()),
         name: format!("Broker {}", uuid::Uuid::new_v4()),
@@ -730,14 +732,15 @@ fn broker_logins() -> Vec<(&'static str, ConnectionFormState, Option<&'static st
                 form.username = "ops".into();
                 form.password = SECRET.into();
             }
-            NatsAuth::Token | NatsAuth::NKey => form.password = SECRET.into(),
+            NatsAuth::Token => form.password = SECRET.into(),
+            NatsAuth::NKey => form.password = SEED.into(),
             NatsAuth::Credentials => form.nats_creds = "/home/me/a b.creds".into(),
             NatsAuth::None => {}
         }
         form
     };
     let with_secret = |form: ConnectionFormState| {
-        let secret = (!form.password.is_empty()).then_some(SECRET);
+        let secret = (!form.password.is_empty()).then_some(if form.nats_auth == NatsAuth::NKey { SEED } else { SECRET });
         (form, secret)
     };
     [

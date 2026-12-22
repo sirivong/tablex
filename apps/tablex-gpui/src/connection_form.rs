@@ -1557,7 +1557,7 @@ impl ConnectionFormState {
             NatsAuth::Credentials if self.nats_creds.trim().is_empty() => return Err(t!("connection_form.nats_creds_missing").into_owned()),
             _ => {}
         }
-        if self.nats_auth == NatsAuth::NKey && !self.password.is_empty() && !self.password.starts_with('S') {
+        if self.nats_auth == NatsAuth::NKey && !self.password.is_empty() && !["SU", "SA", "SO", "SN"].iter().any(|prefix| self.password.starts_with(prefix)) {
             return Err(t!("connection_form.nats_nkey_seed").into_owned());
         }
         if self.nats_client_cert.trim().is_empty() != self.nats_client_key.trim().is_empty() {
@@ -3442,8 +3442,14 @@ mod tests {
         assert!(form.validate().is_ok(), "{:?}", form.validate());
         form.nats_auth = NatsAuth::NKey;
         assert!(form.validate().is_ok(), "{:?}", form.validate());
-        form.password = "notaseed".into();
-        assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_nkey_seed"));
+        for seed in ["notaseed", "Secret", "SXAAAA"] {
+            form.password = seed.into();
+            assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_nkey_seed"), "{seed}");
+        }
+        for seed in ["SUAAAA", "SAAAAA", "SOAAAA", "SNAAAA"] {
+            form.password = seed.into();
+            assert!(form.validate().is_ok(), "{seed}");
+        }
         form.password = "SUAABC".into();
         assert!(form.validate().is_ok());
         assert!(pairs(&form).contains(&("auth".into(), "nkey".into())));
