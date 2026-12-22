@@ -74,7 +74,8 @@ pub(crate) fn header_map(value: Option<&serde_json::Value>) -> Result<Option<asy
     };
     let mut map = async_nats::HeaderMap::new();
     for (name, value) in object {
-        if name.is_empty() || name.contains([':', ' ', '\r', '\n']) {
+        // What the client refuses it refuses by panicking: anything but visible ASCII, and `:`.
+        if name.is_empty() || name.contains(|c: char| !c.is_ascii_graphic() || c == ':') {
             return Err(format!("`{name}` is not a header name"));
         }
         // On a stream's subject this header makes the server drop the messages before the new one: a purge, which has its own change.
@@ -153,7 +154,9 @@ mod tests {
         assert_eq!(headers_text(Some(&map)).unwrap(), r#"{"a":["x","y"],"b":"2"}"#);
         assert!(headers_text(None).is_none());
         assert!(header_map(Some(&serde_json::json!({}))).unwrap().is_none());
-        assert!(header_map(Some(&serde_json::json!({"a b": "x"}))).is_err());
+        for name in ["", "a b", "a:b", "a\tb", "a\u{0}b", "a\u{7f}", "é", "X-\u{212a}"] {
+            assert!(header_map(Some(&serde_json::json!({ name: "x" }))).is_err(), "{name:?}");
+        }
         assert!(header_map(Some(&serde_json::json!({"a": "x\ny"}))).is_err());
     }
 }
