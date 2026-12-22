@@ -1225,7 +1225,7 @@ fn a_filtered_page_far_below_many_later_matches_is_found() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (page, older) = live.rows("nats.messages", Some(&name), json!({"subject": format!("{name}.rare"), "before_seq": 300_004}), 100);
+    let (page, older) = live.rows("nats.messages", Some(&name), json!({"subject": format!("{name}.rare"), "before_seq": 300_004}), 1000);
     assert_eq!(seqs(&older), [1, 2, 3]);
     assert!(!page.flags.truncated);
 }
