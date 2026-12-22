@@ -271,6 +271,11 @@ impl SubscribeView {
         let subscription = Subscription_ { subject, queue };
         if self.error.take().is_some() {
             self.rejoin(window, cx);
+            // A held queue group is among those: it is not asked about a second time.
+            if self.held.contains(&subscription) {
+                self.refused = None;
+                return cx.notify();
+            }
         }
         // A queue group hands each message to one member: joining one takes messages from the workers that serve it, which is a change
         // the connection's rules apply to. The app decides (it may ask), and comes back with `add_subscription`.

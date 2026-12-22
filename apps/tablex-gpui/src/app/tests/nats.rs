@@ -1179,6 +1179,29 @@ fn a_queue_group_is_joined_again_after_a_reconnect_or_a_retry_only_as_the_connec
 }
 
 #[gpui::test]
+fn subscribing_again_to_a_held_queue_group_after_a_failure_asks_once(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    subscriber_with_a_queue_group(&mut rig);
+    give_profile(&rig.app, rig.visual, NC, typed(PRODUCTION));
+    let server = rig.server.clone();
+    server.lock().unwrap().fail = Some("the connection was lost".into());
+    let view = rig.subscribe_view();
+    wait_until(rig.visual, "the failure", |visual| view.read_with(visual, |view, _| view.snapshot().error.is_some()));
+    settle(rig.visual);
+    server.lock().unwrap().fail = None;
+    rig.type_into("nats-sub-subject-input", "jobs.>");
+    rig.type_into("nats-sub-queue-input", "workers");
+    rig.click("nats-sub-subscribe");
+    wait_until(rig.visual, "the question", |visual| {
+        settle(visual);
+        visual.debug_bounds("redis-confirm").is_some()
+    });
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(!rig.dialog_open("redis-confirm"), "one question, not two");
+}
+
+#[gpui::test]
 fn a_queue_group_question_answered_after_a_disconnect_joins_nothing(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
     rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.open_nats_subscribe(NC, window, cx)));
