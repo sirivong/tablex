@@ -887,6 +887,58 @@ fn a_reopened_tab_reads_and_writes_the_new_server_and_drops_what_the_old_one_sti
 }
 
 #[gpui::test]
+fn a_reopened_tab_starts_its_paging_again(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    rig.click("nats-older");
+    settle(rig.visual);
+    assert!(rig.reads("nats.messages").last().unwrap().2.get("before_seq").is_some(), "the tab is on an older page");
+    rig.disconnect();
+    let new = other_server();
+    rig.reconnect(&new);
+    rig.wait_rows(1);
+    let asked = rig.reads("nats.messages").last().unwrap().2.clone();
+    assert!(asked.get("before_seq").is_none() && asked.get("seq").is_none(), "{asked}");
+}
+
+#[gpui::test]
+fn a_form_or_a_file_prompt_left_open_over_a_reconnect_does_nothing_on_the_new_server(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    let old = rig.server.clone();
+    rig.click("nats-publish");
+    rig.type_into("redis-field-0", "orders.new");
+    rig.disconnect();
+    let new = other_server();
+    rig.reconnect(&new);
+    rig.wait_rows(1);
+    rig.click("redis-form-ok");
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-form"), "the form stays, the reason said in a notification");
+    assert!(old.lock().unwrap().changes.is_empty() && new.lock().unwrap().changes.is_empty());
+}
+
+#[gpui::test]
+fn a_file_picked_in_a_prompt_left_open_over_a_reconnect_is_not_uploaded(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Store("files".into()));
+    let view = rig.view();
+    let read = |visual: &mut gpui::VisualTestContext| view.read_with(visual, |view, _| !view.snapshot().loading);
+    wait_until(rig.visual, "the store", read);
+    rig.click("nats-upload");
+    wait_until(rig.visual, "the file picker", |visual| visual.did_prompt_for_paths());
+    rig.disconnect();
+    rig.reconnect(&nats_server());
+    wait_until(rig.visual, "the store, read again", read);
+    rig.visual.cx.simulate_path_prompt_response(|_| Some(vec!["/tmp/report.csv".into()]));
+    settle(rig.visual);
+    assert!(!rig.dialog_open("redis-form"), "no form opens for it");
+    assert!(rig.snapshot().notice.is_some_and(|(text, failed)| failed && text.contains("closed")));
+}
+
+#[gpui::test]
 fn a_question_left_open_over_a_disconnect_changes_nothing_when_it_is_answered(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
     rig.open(crate::app::nats::Target::Stream("orders".into()));

@@ -826,6 +826,8 @@ impl NatsView {
 
     pub(in crate::app) fn connection_reopened(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
         self.disconnected = false;
+        // So is where the paging had got to.
+        (self.before, self.after, self.keys_after) = (None, None, None);
         // The rows are the old session's (another server's, when the connection was edited): none stays to act on.
         if self.pane != Pane::Reply {
             self.error = None;

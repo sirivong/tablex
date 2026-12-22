@@ -288,6 +288,16 @@ impl AppRoot {
 
 }
 
+/// A form or a file prompt left open over a disconnect is answered for a connection that may be another server's: refused.
+/// `asked` is the tab's release count when it opened.
+fn same_connection(view: &Entity<NatsView>, asked: u64, cx: &gpui::App) -> Result<(), String> {
+    if view.read(cx).released() == asked {
+        Ok(())
+    } else {
+        Err(t!("nats.connection_closed").into_owned())
+    }
+}
+
 fn target_tag(target: &Target) -> &'static str {
     match target {
         Target::Stream(_) => "stream",
@@ -305,6 +315,7 @@ impl AppRoot {
             (view.connection().to_owned(), view.target().clone())
         };
         let name = target.name().to_owned();
+        let asked = view.read(cx).released();
         let selected = |column: &str, cx: &gpui::App| view.read(cx).selected_text(column);
         let direct = |this: &mut Self, view: &Entity<NatsView>, what: String, confirm: Option<String>, ok: &'static str, kind: &'static str, object: Option<String>, payload: serde_json::Value, done: String, window: &mut Window, cx: &mut Context<Self>| {
             let view_for_run = view.clone();
@@ -326,6 +337,7 @@ impl AppRoot {
                     cx: &mut Context<Self>| {
             let (view, title_for_what) = (view.clone(), title.clone());
             let on_ok: FormOk = Rc::new(move |this, values, cx| {
+                same_connection(&view, asked, cx)?;
                 let (kind, object, payload, done) = build(&values)?;
                 // The confirmation of the connection's rules needs a window: it follows this dialog's closing.
                 this.nats_gate_later(view.clone(), kind, object, payload, done, title_for_what.clone(), cx);
@@ -378,6 +390,7 @@ impl AppRoot {
                 let on_ok: FormOk = {
                     let view = view.clone();
                     Rc::new(move |this, values, cx| {
+                        same_connection(&view, asked, cx)?;
                         let subject = publish_subject(&values[0])?;
                         let timeout: u64 = values[3].trim().parse().map_err(|_| t!("nats.timeout_invalid").into_owned())?;
                         let mut payload = serde_json::json!({"subject": subject, "data": values[2], "timeout_ms": timeout});
@@ -402,6 +415,7 @@ impl AppRoot {
                 let on_ok: FormOk = {
                     let view = view.clone();
                     Rc::new(move |this, values, cx| {
+                        same_connection(&view, asked, cx)?;
                         let subject = values[0].trim().to_owned();
                         let payload = if subject.is_empty() { serde_json::json!({}) } else { serde_json::json!({"subject": subject}) };
                         let done = if subject.is_empty() { t!("nats.purged_all", stream = stream.as_str()).into_owned() } else { t!("nats.purged_subject", subject = subject.as_str()).into_owned() };
@@ -432,6 +446,7 @@ impl AppRoot {
                 let confirm = t!("nats.confirm_edit_stream", stream = name.as_str()).into_owned();
                 let (view_for_save, title) = (view.clone(), t!("nats.edit_stream").into_owned());
                 let on_ok: FormOk = Rc::new(move |this, values, cx| {
+                    same_connection(&view_for_save, asked, cx)?;
                     let (kind, object, payload, done) = build(&values)?;
                     this.nats_confirm_later(view_for_save.clone(), kind, object, payload, done, confirm.clone(), tstatic!("nats.save"), cx);
                     Ok(())
@@ -553,6 +568,9 @@ impl AppRoot {
                     let Ok(Ok(Some(paths))) = prompt.await else { return };
                     let Some(path) = paths.into_iter().next() else { return };
                     let _ = this.update_in(cx, |this, window, cx| {
+                        if let Err(closed) = same_connection(&upload_view, asked, cx) {
+                            return upload_view.update(cx, |view, cx| view.say(closed, true, cx));
+                        }
                         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                         let fields = vec![FormField::line(tstatic!("nats.field_object_name"), file, ""), FormField::line(tstatic!("nats.field_description"), "", "")];
                         let source = path.to_string_lossy().into_owned();
@@ -565,6 +583,7 @@ impl AppRoot {
                         });
                         let view = upload_view.clone();
                         let on_ok: FormOk = Rc::new(move |this, values, cx| {
+                            same_connection(&view, asked, cx)?;
                             let (kind, object, payload, done) = build(&values)?;
                             this.nats_gate_later(view.clone(), kind, object, payload, done, t!("nats.upload").into_owned(), cx);
                             Ok(())
@@ -581,7 +600,10 @@ impl AppRoot {
                 let view = view.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     let Ok(Ok(Some(path))) = prompt.await else { return };
-                    view.update(cx, |view, cx| view.download(object, path.to_string_lossy().into_owned(), cx));
+                    view.update(cx, |view, cx| match view.released() == asked {
+                        true => view.download(object, path.to_string_lossy().into_owned(), cx),
+                        false => view.say(t!("nats.connection_closed").into_owned(), true, cx),
+                    });
                 })
                 .detach();
             }
