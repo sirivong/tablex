@@ -824,11 +824,29 @@ fn record_of(id: &str) -> SavedConnectionRecord {
     get_connection(id).unwrap().expect("the record stays")
 }
 
+/// Agents may read it, so they are told why it is left alone.
+const VISIBLE: &str = r#"{"agent.access":"read"}"#;
+
+/// [`save_connection`] of a connection that saves its password.
+fn saving(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
+    let record = SavedConnectionRecord { save_password: true, ..save_connection(name, uri, db_type, connection_type, overrides) };
+    engine_storage::connection::upsert_connection(&record).unwrap();
+    record
+}
+
+/// [`saving`] through the SSH gateway `bastion`, which connects on to `remote` (`""`: the URI's own host).
+fn tunnelled(name: &str, uri: &str, bastion: &str, remote: &str, overrides: &str) -> SavedConnectionRecord {
+    let ssh = json!({"ssh": {"isEnabled": true, "host": bastion, "port": "22", "user": "ops", "remoteHost": remote, "remotePort": ""}});
+    let record = SavedConnectionRecord { network_settings_json: ssh.to_string(), ..saving(name, uri, "postgresql", "development", overrides) };
+    engine_storage::connection::upsert_connection(&record).unwrap();
+    record
+}
+
 #[tokio::test]
 async fn an_update_by_id_changes_the_user_and_the_password_and_nothing_else() {
     let rig = approving().await;
     let name = unique("rotate-one");
-    let before = save_connection(&name, "postgresql://old_app@one.example.test:5432/shop?sslmode=require&application_name=a%20b", "postgresql", "test", r#"{"agent.access":"read"}"#);
+    let before = saving(&name, "postgresql://old_app@one.example.test:5432/shop?sslmode=require&application_name=a%20b", "postgresql", "test", VISIBLE);
     let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&before), "user": "new app@dom", "password": ROTATED})).await;
     assert_eq!(
         structured(&result),
@@ -847,7 +865,7 @@ async fn an_update_by_id_changes_the_user_and_the_password_and_nothing_else() {
     let asked = rig.seen.asked();
     assert_eq!(asked.len(), 1);
     let question = &asked[0].0;
-    for part in ["CHANGE", &name, "one.example.test", "User name: `old_app` -> `new app@dom`", "a new one is given", "not shown here", "`Test`"] {
+    for part in ["CHANGE", &name, "one.example.test", "server `one.example.test:5432`", "user `old_app` -> `new app@dom`", "a new one is given", "not shown here", "`Test`"] {
         assert!(question.contains(part), "{part}: {question}");
     }
     assert!(!question.contains("PRODUCTION"));
@@ -870,8 +888,8 @@ async fn an_update_by_host_changes_every_connection_of_the_server_and_says_what_
     pg.save_password = true;
     engine_storage::connection::upsert_connection(&pg).unwrap();
     rig.harness.fixture.keys.write(SecretKind::Database, &pg.id, PASSWORD).unwrap();
-    let mongo = save_connection(&b, "mongodb://writer@other.example.test:27017,FLEET.example.test.:27018/app?replicaSet=r0", "mongodb", "development", "");
-    let nats = save_connection(&c, "nats://fleet.example.test:4222?auth=token", "nats", "development", "");
+    let mongo = saving(&b, "mongodb://writer@other.example.test:27017,FLEET.example.test.:27018/app?replicaSet=r0", "mongodb", "development", "");
+    let nats = saving(&c, "nats://fleet.example.test:4222?auth=token", "nats", "development", VISIBLE);
     let elsewhere = save_connection(&d, "postgresql://reader@fleet2.example.test:5432/main", "postgresql", "development", "");
 
     let result = rig.harness.call("update_connection", json!({"host": "Fleet.Example.Test", "password": ROTATED})).await;
@@ -893,7 +911,7 @@ async fn an_update_by_host_changes_every_connection_of_the_server_and_says_what_
         assert_eq!(rig.secret(&untouched.id), None);
     }
     let question = rig.seen.asked()[0].0.clone();
-    for part in ["2 saved connections", &a, &b, "Not changed", &c, "PRODUCTION", "`reader` (unchanged)", "`writer` (unchanged)"] {
+    for part in ["2 saved connections, 1 of them PRODUCTION,", &a, &b, "Not changed", &c, "`reader` (unchanged)", "`writer` (unchanged)"] {
         assert!(question.contains(part), "{part}: {question}");
     }
     assert!(!question.contains(&d));
@@ -910,7 +928,7 @@ async fn an_update_by_host_changes_every_connection_of_the_server_and_says_what_
 #[tokio::test]
 async fn a_declined_update_changes_nothing() {
     let rig = rig(true, Ok(accepted(false)), true).await;
-    let record = save_connection(&unique("declined-update"), "mysql://old@declined.example.test/shop", "mysql", "development", "");
+    let record = saving(&unique("declined-update"), "mysql://old@declined.example.test/shop", "mysql", "development", "");
     rig.harness.fixture.keys.write(SecretKind::Database, &record.id, PASSWORD).unwrap();
     let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&record), "user": "new", "password": ROTATED})).await;
     assert_eq!(code(&result), "agent.write_refused");
@@ -930,8 +948,8 @@ async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_t
         let harness = Harness::start_with(fixture, asker).await;
         let host = format!("moving-{what}.example.test");
         let uri = format!("postgresql://old@{host}/shop");
-        let first = save_connection(&unique("moving-a"), &uri, "postgresql", "development", "");
-        let second = save_connection(&unique("moving-b"), &uri, "postgresql", "development", "");
+        let first = saving(&unique("moving-a"), &uri, "postgresql", "development", "");
+        let second = saving(&unique("moving-b"), &uri, "postgresql", "development", "");
         let call = harness.start_call("update_connection", json!({"host": host, "user": "new", "password": ROTATED})).await;
         let question = within("a question", desk.recv()).await.expect("the question arrives");
         match what {
@@ -940,7 +958,7 @@ async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_t
             }
             "removed" => engine_storage::connection::delete_connection(&second.id).unwrap(),
             _ => {
-                save_connection(&unique("moving-c"), &uri, "postgresql", "development", "");
+                saving(&unique("moving-c"), &uri, "postgresql", "development", "");
             }
         }
         question.accept(true);
@@ -956,7 +974,7 @@ async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_t
 async fn an_update_that_makes_no_sense_is_refused_before_anything_is_asked() {
     let rig = approving().await;
     let file = rig.harness.fixture.connection(Some("read"));
-    let token = save_connection(&unique("token-nats"), "nats://token.example.test?auth=token", "nats", "development", "");
+    let token = saving(&unique("token-nats"), "nats://token.example.test?auth=token", "nats", "development", VISIBLE);
     for (args, says) in [
         (json!({"connection_id": file.id, "password": ROTATED}), "database file"),
         (json!({"connection_id": shown_id(&token), "password": ROTATED}), "token"),
@@ -977,8 +995,8 @@ async fn an_update_that_makes_no_sense_is_refused_before_anything_is_asked() {
 async fn a_password_that_cannot_be_saved_leaves_that_connection_as_it_was_and_the_others_change() {
     let rig = approving().await;
     let uri = "postgresql://old@partial.example.test/shop";
-    let failing = save_connection(&unique("partial-a"), uri, "postgresql", "development", "");
-    let working = save_connection(&unique("partial-b"), uri, "postgresql", "development", "");
+    let failing = saving(&unique("partial-a"), uri, "postgresql", "development", "");
+    let working = saving(&unique("partial-b"), uri, "postgresql", "development", "");
     rig.harness.fixture.keys.refused_writes.lock().unwrap().push(failing.id.clone());
     let result = rig.harness.call("update_connection", json!({"host": "partial.example.test", "user": "new", "password": ROTATED})).await;
     let body = structured(&result);
@@ -994,4 +1012,149 @@ async fn a_password_that_cannot_be_saved_leaves_that_connection_as_it_was_and_th
     let alone = rig.harness.call("update_connection", json!({"connection_id": shown_id(&failing), "password": ROTATED})).await;
     assert_eq!(code(&alone), "connections.store_failed", "{}", text(&alone));
     assert!(!rig.everything(&alone).contains("Zq81"));
+}
+
+#[tokio::test]
+async fn a_host_never_selects_a_tunnelled_connection_and_its_question_shows_where_it_goes() {
+    let rig = approving().await;
+    let (a, b, direct) = (unique("tunnel-a"), unique("tunnel-b"), unique("tunnel-direct"));
+    // Two `localhost` addresses behind different gateways are different servers.
+    let first = tunnelled(&a, "postgresql://app@localhost:15999/shop", "bastion-a.example.test", "db-a.internal.example.test", VISIBLE);
+    let second = tunnelled(&b, "postgresql://app@localhost:15999/shop", "bastion-b.example.test", "", VISIBLE);
+    // The URI's host, or the tunnel's own remote host: neither selects them.
+    for host in ["localhost", "db-a.internal.example.test"] {
+        let mut args = json!({"host": host, "password": ROTATED});
+        if host == "localhost" {
+            args["port"] = json!(15999);
+        }
+        let result = rig.harness.call("update_connection", args).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{host}: {}", text(&result));
+        assert!(error_message(&result).contains("SSH tunnel or a proxy") && error_message(&result).contains(&a), "{}", error_message(&result));
+    }
+    assert!(rig.seen.asked().is_empty());
+    let third = saving(&direct, "postgresql://app@localhost:15999/shop", "postgresql", "development", VISIBLE);
+    let result = rig.harness.call("update_connection", json!({"host": "localhost", "port": 15999, "password": ROTATED})).await;
+    let body = structured(&result);
+    assert_eq!(body["connections"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["connections"][0]["name"], direct.as_str());
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(rig.secret(&third.id).as_deref(), Some(ROTATED));
+    for record in [&first, &second] {
+        assert_eq!(rig.secret(&record.id), None);
+    }
+    // By id it is changed, and the question says the gateway and the real target.
+    for (record, target) in [(&first, "`db-a.internal.example.test:15999`"), (&second, "`localhost:15999`")] {
+        structured(&rig.harness.call("update_connection", json!({"connection_id": shown_id(record), "password": ROTATED})).await);
+        let question = rig.seen.asked().last().unwrap().0.clone();
+        let gateway = if record.id == first.id { "bastion-a" } else { "bastion-b" };
+        assert!(question.contains(&format!("through SSH gateway `{gateway}.example.test:22` to {target}")), "{question}");
+        assert_eq!(rig.secret(&record.id).as_deref(), Some(ROTATED));
+    }
+}
+
+#[tokio::test]
+async fn no_password_is_saved_for_a_connection_that_does_not_save_its_own() {
+    let rig = approving().await;
+    let uri = "postgresql://old@nosave.example.test/shop";
+    let asks = save_connection(&unique("asks-each-time"), uri, "postgresql", "development", VISIBLE);
+    for args in [json!({"password": ROTATED}), json!({"password": ROTATED, "user": "new"})] {
+        let mut args = args;
+        args["connection_id"] = json!(shown_id(&asks));
+        let result = rig.harness.call("update_connection", args).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{}", text(&result));
+        assert!(error_message(&result).contains("does not save its password"), "{}", error_message(&result));
+    }
+    assert!(rig.seen.asked().is_empty());
+    let saves = saving(&unique("saves-it"), uri, "postgresql", "development", VISIBLE);
+    let result = rig.harness.call("update_connection", json!({"host": "nosave.example.test", "password": ROTATED})).await;
+    let body = structured(&result);
+    assert_eq!(body["connections"][0]["connection_id"], shown_id(&saves).as_str(), "{body}");
+    assert_eq!(body["skipped"][0]["connection_id"], shown_id(&asks).as_str(), "{body}");
+    assert_eq!(record_of(&asks.id), asks);
+    assert_eq!(rig.secret(&asks.id), None);
+    // The user name alone can be changed, and the flag stays off.
+    structured(&rig.harness.call("update_connection", json!({"connection_id": shown_id(&asks), "user": "new"})).await);
+    let after = record_of(&asks.id);
+    assert!(!after.save_password && after.uri.starts_with("postgresql://new@"), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_change_too_large_to_be_reviewed_is_refused_before_it_is_asked() {
+    let rig = approving().await;
+    for at in 0..41 {
+        saving(&unique(&format!("many-{at}")), "postgresql://app@many.example.test/shop", "postgresql", "development", VISIBLE);
+    }
+    let many = rig.harness.call("update_connection", json!({"host": "many.example.test", "password": ROTATED})).await;
+    assert_eq!(code(&many), "agent.invalid_arguments", "{}", text(&many));
+    assert!(error_message(&many).contains("more connections than one call changes (40)"), "{}", error_message(&many));
+    // Fewer, with addresses that fill the question.
+    let long = format!("postgresql://app@wide.example.test/shop?application_name={}", "a".repeat(300));
+    for at in 0..25 {
+        saving(&unique(&format!("wide-{at}")), &long, "postgresql", "development", VISIBLE);
+    }
+    let wide = rig.harness.call("update_connection", json!({"host": "wide.example.test", "password": ROTATED})).await;
+    assert_eq!(code(&wide), "agent.invalid_arguments", "{}", text(&wide));
+    assert!(error_message(&wide).contains("8000 characters") && error_message(&wide).contains("Narrow it with `port` or `kind`"), "{}", error_message(&wide));
+    assert!(rig.seen.asked().is_empty());
+    // Forty ordinary ones fit.
+    for at in 0..40 {
+        saving(&unique(&format!("forty-{at}")), "postgresql://app@forty.example.test/shop", "postgresql", "production", VISIBLE);
+    }
+    let forty = rig.harness.call("update_connection", json!({"host": "forty.example.test", "password": ROTATED})).await;
+    assert_eq!(structured(&forty)["connections"].as_array().unwrap().len(), 40);
+    assert!(rig.seen.asked()[0].0.contains("40 saved connections, 40 of them PRODUCTION,"), "{}", rig.seen.asked()[0].0);
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_saved_gets_its_old_password_back() {
+    let rig = approving().await;
+    let record = saving(&unique("stuck"), "postgresql://old@stuck.example.test/shop", "postgresql", "development", VISIBLE);
+    rig.harness.fixture.keys.write(SecretKind::Database, &record.id, PASSWORD).unwrap();
+    // The store takes the password, then the record cannot be written.
+    let db = rusqlite::Connection::open(engine_storage::app_db::default_path()).unwrap();
+    let trigger = format!("stuck_{}", std::process::id());
+    db.execute_batch(&format!(
+        "CREATE TRIGGER {trigger} BEFORE UPDATE ON saved_connections WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+        record.id
+    ))
+    .unwrap();
+    let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(&record), "user": "new", "password": ROTATED})).await;
+    db.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
+    assert_eq!(code(&result), "connections.store_failed", "{}", text(&result));
+    assert!(error_message(&result).contains("nothing was changed"), "{}", error_message(&result));
+    assert_eq!(record_of(&record.id), record);
+    assert_eq!(rig.secret(&record.id).as_deref(), Some(PASSWORD), "the old password is back");
+    assert!(!rig.everything(&result).contains("Zq81"));
+}
+
+#[tokio::test]
+async fn a_connection_agents_cannot_use_tells_nothing_about_how_it_signs_in() {
+    let rig = approving().await;
+    let name = unique("hidden-nats");
+    let hidden = saving(&name, "nats://hidden.example.test?auth=token", "nats", "development", "");
+    let call = |args: Value| rig.harness.call("update_connection", args);
+    // By host it answers as a host nothing goes to.
+    let there = call(json!({"host": "hidden.example.test", "password": ROTATED})).await;
+    let nowhere = call(json!({"host": "nothing.example.test", "password": ROTATED})).await;
+    assert_eq!(error_message(&there), error_message(&nowhere));
+    assert!(!error_message(&there).contains(&name));
+    let by_id = call(json!({"connection_id": shown_id(&hidden), "password": ROTATED})).await;
+    assert!(error_message(&by_id).contains("does not change it") && !error_message(&by_id).contains("token"), "{}", error_message(&by_id));
+    assert!(rig.seen.asked().is_empty());
+    // Beside one that is changed, the user reads why and the model does not.
+    saving(&unique("hidden-beside"), "nats://app@hidden.example.test", "nats", "development", VISIBLE);
+    let body = structured(&call(json!({"host": "hidden.example.test", "password": ROTATED})).await);
+    let reason = body["skipped"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("does not change it") && !reason.contains("token"), "{body}");
+    assert!(rig.seen.asked()[0].0.contains("token"), "{}", rig.seen.asked()[0].0);
+}
+
+#[tokio::test]
+async fn the_question_shows_the_port_the_tls_options_give() {
+    let rig = approving().await;
+    let record = saving(&unique("tls-port"), "clickhouse://app@tlsport.example.test?secure=true", "clickhouse", "development", VISIBLE);
+    let result = rig.harness.call("update_connection", json!({"host": "tlsport.example.test", "port": 8443, "password": ROTATED})).await;
+    assert_eq!(structured(&result)["connections"][0]["connection_id"], shown_id(&record).as_str());
+    let question = rig.seen.asked()[0].0.clone();
+    assert!(question.contains("server `tlsport.example.test:8443`"), "{question}");
 }

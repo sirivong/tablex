@@ -1261,9 +1261,10 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 rotated credential. Nothing else can be changed, never the address, type, access or options. \
                 The user is asked to approve every call and sees each connection and its old and new user \
                 name (never the password); a refusal or a decline is final: do not retry it, tell the user. \
-                Without `user` the saved user name stays. SQLite and DuckDB files, and connections that sign \
-                in another way (a token, an NKey, a certificate, an API key), are refused, or listed in \
-                `skipped` when selected by `host`. Check `connections` in the answer: one can fail while \
+                Without `user` the saved user name stays. SQLite and DuckDB files, connections that sign in \
+                another way (a token, an NKey, a certificate, an API key) and, for a password, connections that \
+                do not save theirs are refused, or listed in `skipped` when selected by `host`; `host` also \
+                skips connections through an SSH tunnel or proxy (change those by `connection_id`). Check `connections` in the answer: one can fail while \
                 others are changed.", refusal_text!()),
             input_schema: object(
                 vec![

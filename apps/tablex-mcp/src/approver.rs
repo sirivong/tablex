@@ -414,7 +414,7 @@ impl ElicitingApprover {
     /// characters (a spelled character counts as the several it is written with), a line wider than
     /// [`MAX_LINE_CHARS`] columns (a tab is [`TAB_COLUMNS`]), or text pushed out of sight behind a
     /// run of more than [`MAX_BLANK_RUN`] blanks (indentation at the start of a line is fine).
-    fn review_problem(statement: &str) -> Option<&'static str> {
+    pub(crate) fn review_problem(statement: &str) -> Option<&'static str> {
         let (shown, _) = spell_out(statement, true);
         if shown.chars().count() > MAX_CHARS || shown.split('\n').count() > MAX_LINES {
             return Some(REASON_TOO_LONG);

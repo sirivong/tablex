@@ -227,9 +227,12 @@ change or hide what runs, so the tools refuse them like other session statements
 (`host`, narrowed by `port` and `kind`). Nothing else can be changed: not the address, type, access or options. It is offered with
 `add_connection`, `duplicate_connection` and `remove_connection`, and like them it is put to you every time: the question lists each
 connection that would change (with its old and new user name, and whether it is a production one) and never shows the password. The password
-goes to the credential store only, and is not saved while "Don't save passwords" is on. When a connection is added, edited or removed while
-the question is open, nothing is changed. SQLite and DuckDB files and connections that sign in another way (a token, an NKey, a
-certificate, an API key) are refused, or listed as `skipped` when selected by `host`. One call changes at most 50 connections.
+goes to the credential store only, and is not saved while "Don't save passwords" is on. A connection that does not save its password never gets
+one saved (its user name can still be changed). `host` selects direct connections only: one that goes through an SSH tunnel or a proxy is
+listed as `skipped` and is changed by `connection_id`, and the question shows the gateway and where it connects to. When a connection is added,
+edited or removed while the question is open, nothing is changed. SQLite and DuckDB files and connections that sign in another way (a token,
+an NKey, a certificate, an API key) are refused, or listed as `skipped` when selected by `host`; of a connection with agent access `off` the
+agent is told only that it was not changed. One call changes at most 40 connections, and a question too long to be reviewed is refused.
 
 ## Statement timeout: `timeout_secs`
 

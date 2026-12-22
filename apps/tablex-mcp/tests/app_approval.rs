@@ -779,7 +779,7 @@ async fn approve_in_app_only_skips_the_client_and_asks_the_app_for_every_kind_of
     let name = format!("app-only-{}", std::process::id());
     let added = rig
         .harness
-        .call("add_connection", json!({"name": name, "kind": "mysql", "host": "localhost", "user": "app"}))
+        .call("add_connection", json!({"name": name, "kind": "mysql", "host": "localhost", "user": "app", "password": "first-Zq81"}))
         .await;
     assert_eq!(code(&added), "ok", "{}", text(&added));
     let updated = rig
@@ -790,7 +790,7 @@ async fn approve_in_app_only_skips_the_client_and_asks_the_app_for_every_kind_of
     let asked = app.asked().pop().unwrap();
     assert!(asked.click_only && asked.danger.is_none(), "{asked:?}");
     let shown = format!("{:?}", asked);
-    assert!(shown.contains("User name: app -> app2") && !shown.contains("rotated-Zq81"), "{shown}");
+    assert!(shown.contains("user app -> app2") && !shown.contains("rotated-Zq81"), "{shown}");
     let copied = rig
         .harness
         .call("duplicate_connection", json!({"connection_id": rig.connection, "name": format!("{name}-copy")}))

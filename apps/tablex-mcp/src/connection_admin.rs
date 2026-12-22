@@ -18,7 +18,10 @@
 //!
 //! `update_connection` changes only the user name in the stored URI (see
 //! [`records::with_uri_user`]) and the password in the credential store, for one connection or for
-//! every one of a server. What is changed is exactly the set the user approved.
+//! every one of a server. What is changed is exactly the set the user approved. A server is what a
+//! direct address names: a connection through a tunnel or a proxy is changed by its id only. A
+//! password is never saved for a connection that does not save its own. Of a connection agents have
+//! no access to, the model is told no more than that it was not changed.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -26,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use engine_agent::sanitize::{is_right_to_left, is_shapeless, spell_out};
 use engine_agent::tools::{SkippedConnection, UpdateConnectionRequest, UpdatedConnection};
 use engine_agent::{
-    AgentError, ApprovalDecision, CancelToken, ConnectionAdmin, ConnectionChange,
+    AgentAccess, AgentError, ApprovalDecision, CancelToken, ConnectionAdmin, ConnectionChange,
     ConnectionChanged, ConnectionInfo,
 };
 use engine_connect::app_channel::{AppClient, ApprovalAsk, Request};
@@ -38,9 +41,11 @@ use engine_connect::profile::{
     DEVELOPMENT,
 };
 use engine_connect::records::{self, ConnectionKind};
+use engine_connect::tunnel::profile as tunnel_profile;
+use engine_connect::tunnel::ssh::{plan_for, SshSettings};
 use engine_storage::connection::{self, SavedConnectionRecord};
 
-use crate::approver::{code_span, ConnectionQuestion, ElicitingApprover, CONNECTION_TITLE};
+use crate::approver::{code_span, ConnectionQuestion, ElicitingApprover, CONNECTION_TITLE, MAX_LINE_CHARS};
 
 /// What a new connection takes from saved connections of the same address (see
 /// [`ConnectionStore::same_address_limits`]).
@@ -54,8 +59,28 @@ struct Inherited {
     level: Option<AgentLevel>,
 }
 
-/// The most connections one `update_connection` changes: each is listed in the question.
-const MAX_UPDATED: usize = 50;
+/// The most connections one `update_connection` changes: each is listed in the question, which
+/// has to stay within what a person can review ([`ElicitingApprover::review_problem`]).
+const MAX_UPDATED: usize = 40;
+
+/// What the model is told of a connection with agent access `off` that is left alone: not why, which
+/// would say how it signs in or where it goes.
+const HIDDEN_REASON: &str = "update_connection does not change it; the user can change its sign-in in the tablex app";
+
+/// The tunnel or proxy a connection goes through.
+struct Routed {
+    /// What it goes through, each with its `host:port`; empty when the settings cannot be read.
+    gateways: Vec<(&'static str, String)>,
+    /// Where the gateway connects to (a tunnel's own remote host and port, when it has them).
+    servers: Vec<(String, u16)>,
+}
+
+/// A selected connection that is left alone.
+struct Skipped {
+    one: SkippedConnection,
+    /// Agents have no access to it: the model is not told why.
+    hidden: bool,
+}
 
 /// One connection an `update_connection` changes.
 struct Target {
@@ -65,13 +90,14 @@ struct Target {
     uri: String,
     type_name: String,
     production: bool,
+    route: Option<Routed>,
 }
 
 /// What an `update_connection` request selects.
 struct Selection {
     targets: Vec<Target>,
-    /// Of the server, but with another way to sign in.
-    skipped: Vec<SkippedConnection>,
+    /// Of the server, but not to be changed (another way to sign in, a tunnel, no saved password).
+    skipped: Vec<Skipped>,
     user: Option<String>,
 }
 
@@ -301,6 +327,44 @@ impl ConnectionStore {
         Ok((!inherited.names.is_empty()).then_some(inherited))
     }
 
+    /// The tunnel or proxy of `record`, `None` for a direct connection. Settings that cannot be
+    /// read count as a route, as they do when the connection is opened.
+    fn route_of(record: &SavedConnectionRecord, kind: ConnectionKind) -> Option<Routed> {
+        let unreadable = Routed { gateways: Vec::new(), servers: Vec::new() };
+        let Ok(settings) = SshSettings::parse(&record.network_settings_json) else {
+            return Some(unreadable);
+        };
+        if !settings.routed() {
+            return None;
+        }
+        // A connection linked to an SSH profile goes the profile's way.
+        let Ok(settings) = tunnel_profile::resolve_at(&engine_storage::app_db::default_path(), &settings) else {
+            return Some(unreadable);
+        };
+        let at = |host: &str, port: Option<u16>| port.map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let mut gateways = Vec::new();
+        if settings.proxy.enabled {
+            gateways.push(("proxy", at(settings.proxy.host.trim(), settings.proxy.port_number())));
+        }
+        if settings.enabled {
+            gateways.push(("SSH gateway", at(settings.host.trim(), settings.port_number())));
+        }
+        // What the connect itself forwards to; an address it cannot plan is taken as written, with the
+        // tunnel's own remote host and port.
+        let servers = match plan_for(kind, &record.uri, &settings) {
+            Ok(plan) => plan.targets().iter().map(|target| (target.host.clone(), target.port)).collect(),
+            Err(_) => {
+                let remote_host = Some(settings.remote_host.trim()).filter(|host| settings.enabled && !host.is_empty());
+                let remote_port = settings.remote_port.trim().parse::<u16>().ok().filter(|_| settings.enabled);
+                new_connection::servers_of(&record.uri)
+                    .into_iter()
+                    .map(|(host, port)| (remote_host.map_or(host, str::to_owned), remote_port.unwrap_or(port)))
+                    .collect()
+            }
+        };
+        Some(Routed { gateways, servers })
+    }
+
     /// The connections an `update_connection` request is about, sorted by name. One named by id
     /// that cannot be changed is an error; one of a server's is listed as skipped.
     fn select(&self, request: &UpdateConnectionRequest) -> Result<Selection, AgentError> {
@@ -322,27 +386,35 @@ impl ConnectionStore {
         let host = request.host.as_deref().map(new_connection::normalize_host);
         let wanted_id = request.connection_id.as_deref().map(records::display_connection_id);
         let mut targets = Vec::new();
-        let mut skipped = Vec::new();
+        let mut skipped: Vec<Skipped> = Vec::new();
         for record in records {
             let Some(kind) = ConnectionKind::from_persisted(&record.db_type) else {
                 continue;
             };
             let id = records::display_connection_id(&record.id);
-            let selected = match (&wanted_id, &host) {
-                (Some(wanted), _) => *wanted == id,
-                (None, Some(host)) => {
-                    request.kind.is_none_or(|wanted| wanted.driver_id() == kind.driver_id())
-                        && new_connection::servers_of(&record.uri)
-                            .iter()
-                            .any(|(name, port)| name == host && request.port.is_none_or(|wanted| wanted == i64::from(*port)))
-                }
-                (None, None) => false,
-            };
-            if !selected {
+            if wanted_id.as_ref().is_some_and(|wanted| *wanted != id) {
                 continue;
+            }
+            let route = Self::route_of(&record, kind);
+            if let Some(host) = &host {
+                let on_server = |servers: &[(String, u16)]| {
+                    servers.iter().any(|(name, port)| {
+                        new_connection::normalize_host(name) == *host && request.port.is_none_or(|wanted| wanted == i64::from(*port))
+                    })
+                };
+                let named = on_server(&new_connection::servers_of(&record.uri)) || route.as_ref().is_some_and(|route| on_server(&route.servers));
+                if !named || request.kind.is_some_and(|wanted| wanted.driver_id() != kind.driver_id()) {
+                    continue;
+                }
             }
             let uri = match records::sign_in_refusal(kind, &record.uri, user.is_some()) {
                 Some(reason) => Err(reason.to_owned()),
+                None if host.is_some() && route.is_some() => Err(
+                    "it goes through an SSH tunnel or a proxy, so its address does not say which server it reaches: change it by `connection_id`".to_owned(),
+                ),
+                None if request.password.is_some() && !record.save_password => Err(
+                    "it does not save its password (tablex asks for it when connecting), so none is saved for it; the user name alone can be changed".to_owned(),
+                ),
                 None => user.as_deref().map_or_else(|| Ok(record.uri.clone()), |user| records::with_uri_user(&record.uri, user)),
             };
             match uri {
@@ -351,31 +423,40 @@ impl ConnectionStore {
                     targets.push(Target {
                         type_name: profile::find_type(types, &record.connection_type).map_or(info.name, |ty| ty.name.clone()),
                         production: info.production,
+                        route,
                         uri,
                         record,
                     });
                 }
-                Err(reason) => skipped.push(SkippedConnection { connection_id: id, name: spell_out(&record.name, false).0, reason }),
+                Err(reason) => skipped.push(Skipped {
+                    hidden: settings.agent_info(&record).is_none_or(|info| info.effective_access() == AgentAccess::Off),
+                    one: SkippedConnection { connection_id: id, name: spell_out(&record.name, false).0, reason },
+                }),
             }
         }
         if targets.is_empty() {
-            return Err(AgentError::invalid(match (&wanted_id, skipped.as_slice()) {
-                (Some(_), [one]) => format!("connection `{}` cannot be changed this way: {}", one.name, one.reason),
-                (Some(wanted), _) => format!(
+            // Only of the connections the model may see: the others answer as if they were not there.
+            let visible: Vec<String> =
+                skipped.iter().filter(|skipped| !skipped.hidden).map(|skipped| format!("`{}` ({})", skipped.one.name, skipped.one.reason)).collect();
+            return Err(AgentError::invalid(match (&wanted_id, skipped.first()) {
+                (Some(_), Some(skipped)) => format!(
+                    "connection `{}` cannot be changed this way: {}",
+                    skipped.one.name,
+                    if skipped.hidden { HIDDEN_REASON } else { &skipped.one.reason }
+                ),
+                (Some(wanted), None) => format!(
                     "`{}` is not a saved connection of tablex (a connection from a project folder is changed in the project's file)",
                     wanted.chars().take(64).collect::<String>()
                 ),
-                (None, []) => "no saved connection goes to that host (with that port and kind); list_connections shows their endpoints".to_owned(),
-                (None, some) => format!(
-                    "none of the connections to that host can be changed this way: {}",
-                    some.iter().map(|one| format!("`{}` ({})", one.name, one.reason)).collect::<Vec<_>>().join("; ")
-                ),
+                (None, _) if visible.is_empty() => {
+                    "no saved connection to that host (with that port and kind) can be changed by update_connection; list_connections shows the endpoints of the ones you may see".to_owned()
+                }
+                (None, _) => format!("none of the connections to that host can be changed this way: {}", visible.join("; ")),
             }));
         }
         if targets.len() > MAX_UPDATED {
             return Err(AgentError::invalid(format!(
-                "`host` selects {} connections and one call changes at most {MAX_UPDATED}: narrow it with `port` or `kind`",
-                targets.len()
+                "`host` selects more connections than one call changes ({MAX_UPDATED}): narrow it with `port` or `kind`"
             )));
         }
         targets.sort_by(|a, b| (&a.record.name, &a.record.id).cmp(&(&b.record.name, &b.record.id)));
@@ -474,7 +555,9 @@ impl ConnectionStore {
                         "the saved connections this selects changed while the question was open, so nothing was changed; ask again".into(),
                     ));
                 }
-                Ok(Plan::Update { selection, password: request.password.clone() })
+                let plan = Plan::Update { selection, password: request.password.clone() };
+                Self::check_reviewable(&plan)?;
+                Ok(plan)
             }
         }
     }
@@ -539,34 +622,65 @@ impl ConnectionStore {
         records::sanitized_uri(uri).unwrap_or_else(|_| "(not shown)".to_owned())
     }
 
-    /// The lines of one connection of an `update_connection` question; `label` marks a name.
-    fn target_lines(target: &Target, user: Option<&str>, label: &dyn Fn(&str) -> String) -> Vec<String> {
+    /// One connection of an `update_connection` question: one line, or one for each part when
+    /// that would be too wide to review. `label` marks a name; `between` ends a line.
+    fn target_line(target: &Target, user: Option<&str>, label: &dyn Fn(&str) -> String, between: &str) -> String {
         let record = &target.record;
+        let servers = |servers: &[(String, u16)]| {
+            servers.iter().map(|(host, port)| label(&format!("{host}:{port}"))).collect::<Vec<_>>().join(", ")
+        };
         let ty = if target.type_name.trim().is_empty() { "No type".to_owned() } else { label(&target.type_name) };
         let old = records::user_of_uri(&record.uri).map_or_else(|| "(none)".to_owned(), |old| label(&old));
-        let mut lines = vec![
-            format!("Name: {}", label(&record.name)),
-            format!("Kind: {}", label(&record.db_type)),
-            format!("Address (the password is never part of it): {}", label(&Self::shown_address(&record.uri))),
-            format!("Connection type: {ty}"),
+        let mut parts = vec![
+            format!("{}: {}", label(&record.name), label(&record.db_type)),
+            format!("at {}", label(&Self::shown_address(&record.uri))),
+            match &target.route {
+                None => format!("server {}", servers(&new_connection::servers_of(&record.uri))),
+                Some(route) if route.gateways.is_empty() => "through a tunnel or proxy whose settings cannot be read".to_owned(),
+                Some(route) => {
+                    let through: Vec<String> = route.gateways.iter().map(|(what, at)| format!("{what} {}", label(at))).collect();
+                    format!("through {} to {}", through.join(" and "), servers(&route.servers))
+                }
+            },
+            format!("type {ty}"),
         ];
         if target.production {
-            lines.push("WARNING: this is a PRODUCTION connection.".to_owned());
+            parts.push("PRODUCTION".to_owned());
         }
-        if records::SavedConnection::from_record(record).ssh_tunnel {
-            lines.push("It is reached through an SSH tunnel or a proxy: the address is as seen from there.".to_owned());
-        }
-        lines.push(match user {
-            Some(user) => format!("User name: {old} -> {}", label(user)),
-            None => format!("User name: {old} (unchanged)"),
+        parts.push(match user {
+            Some(user) => format!("user {old} -> {}", label(user)),
+            None => format!("user {old} (unchanged)"),
         });
-        lines
+        let line = parts.join(", ");
+        if line.chars().count() <= MAX_LINE_CHARS {
+            line
+        } else {
+            parts.join(between)
+        }
     }
 
     fn update_title(selection: &Selection) -> String {
         let count = selection.targets.len();
-        let what = if count == 1 { "a saved connection".to_owned() } else { format!("{count} saved connections") };
+        let production = selection.targets.iter().filter(|target| target.production).count();
+        let what = match (count, production) {
+            (1, 0) => "a saved connection".to_owned(),
+            (1, _) => "a PRODUCTION connection".to_owned(),
+            (count, 0) => format!("{count} saved connections"),
+            (count, production) => format!("{count} saved connections, {production} of them PRODUCTION,"),
+        };
         format!("An MCP client asks to CHANGE the user name or password of {what} in tablex.")
+    }
+
+    /// The finished question, in both its forms, within the limits of what can be reviewed.
+    fn check_reviewable(plan: &Plan) -> Result<(), AgentError> {
+        let app = Self::app_question(plan);
+        let app = app.notes.iter().chain(&app.statements).map(String::as_str).collect::<Vec<_>>().join("\n");
+        match ElicitingApprover::review_problem(&Self::message(plan)).or_else(|| ElicitingApprover::review_problem(&app)) {
+            None => Ok(()),
+            Some(reason) => Err(AgentError::invalid(format!(
+                "the question for this change is {reason}. Narrow it with `port` or `kind`, change one connection with `connection_id`, or change it in the tablex app"
+            ))),
+        }
     }
 
     const KEPT: &'static str = "Addresses, connection types, access settings and everything else stay as they are.";
@@ -576,7 +690,7 @@ impl ConnectionStore {
         let targets = selection.targets.iter().flat_map(|target| {
             [target.record.name.clone(), target.record.uri.clone(), target.type_name.clone(), records::user_of_uri(&target.record.uri).unwrap_or_default()]
         });
-        let skipped = selection.skipped.iter().map(|one| one.name.clone());
+        let skipped = selection.skipped.iter().map(|skipped| skipped.one.name.clone());
         targets.chain(skipped).chain(selection.user.clone()).any(|text| text.chars().any(is_right_to_left))
     }
 
@@ -634,10 +748,10 @@ impl ConnectionStore {
                     Self::password_note(plan),
                 );
                 for target in &selection.targets {
-                    message.push_str(&Self::target_lines(target, selection.user.as_deref(), &label).join("\n\n"));
+                    message.push_str(&Self::target_line(target, selection.user.as_deref(), &label, "\n\n"));
                     message.push_str("\n\n");
                 }
-                for one in &selection.skipped {
+                for Skipped { one, .. } in &selection.skipped {
                     message.push_str(&format!("Not changed: {} ({}).\n\n", label(&one.name), one.reason));
                 }
                 message.push_str(Self::KEPT);
@@ -723,7 +837,7 @@ impl ConnectionStore {
         let name = |text: &str| spell_out(text, false).0;
         if let Plan::Update { selection, .. } = plan {
             let mut notes = vec![format!("{} Nothing is changed unless you approve.", Self::update_title(selection)), Self::password_note(plan)];
-            notes.extend(selection.skipped.iter().map(|one| format!("Not changed: {} ({}).", one.name, one.reason)));
+            notes.extend(selection.skipped.iter().map(|Skipped { one, .. }| format!("Not changed: {} ({}).", one.name, one.reason)));
             notes.push(Self::KEPT.to_owned());
             if Self::update_has_right_to_left(selection) {
                 notes.push(Self::RIGHT_TO_LEFT.trim_start().to_owned());
@@ -738,7 +852,7 @@ impl ConnectionStore {
                 statements: selection
                     .targets
                     .iter()
-                    .map(|target| Self::target_lines(target, selection.user.as_deref(), &name).join("\n"))
+                    .map(|target| Self::target_line(target, selection.user.as_deref(), &name, "\n"))
                     .collect(),
                 ..ApprovalAsk::default()
             };
@@ -899,7 +1013,11 @@ impl ConnectionStore {
         }
         Ok(ConnectionChanged {
             updated,
-            skipped: selection.skipped,
+            skipped: selection
+                .skipped
+                .into_iter()
+                .map(|Skipped { one, hidden }| if hidden { SkippedConnection { reason: HIDDEN_REASON.to_owned(), ..one } } else { one })
+                .collect(),
             warning: dropped.then(|| NOT_SAVED.to_owned()),
             ..ConnectionChanged::default()
         })
