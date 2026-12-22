@@ -1036,6 +1036,16 @@ impl AssistantPanel {
         cx.notify();
     }
 
+    /// The `(database, name)` of each table a send would take along (tests).
+    #[cfg(test)]
+    pub fn mentions_for_test(&mut self, cx: &mut Context<Self>) -> Vec<(String, String)> {
+        let text = self.composer.read(cx).value();
+        self.mentions_of(&text, cx)
+            .iter()
+            .map(|mention| (mention.database.clone().unwrap_or_default(), mention.name.clone()))
+            .collect()
+    }
+
     /// What the composer's text is about: the scope its held message goes to, else the chat's.
     pub(super) fn mention_scope(&self, cx: &gpui::App) -> Option<engine_ai::Scope> {
         self.held
@@ -1047,13 +1057,19 @@ impl AssistantPanel {
     /// The tables `text` (the composer's) mentions: the picked names, and each typed `@name`
     /// that names exactly one cached table.
     fn mentions_of(&self, text: &str, cx: &Context<Self>) -> Arc<[Mention]> {
+        let scope = self.mention_scope(cx);
         let composer = self.composer.read(cx);
         let mut ranges = Vec::new();
         let mut found: Vec<Mention> = Vec::new();
         for span in composer.tokens() {
+            // A token's text is never read again as a typed name: one of another connection is
+            // left as text, not taken for a table of this one.
             ranges.push(span.range());
             if let Ok(mention) = serde_json::from_str::<Mention>(span.token().id()) {
-                if !found.contains(&mention) {
+                let here = scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.connection_id == mention.connection);
+                if here && !found.contains(&mention) {
                     found.push(mention);
                 }
             }
@@ -1062,7 +1078,7 @@ impl AssistantPanel {
             .match_indices('@')
             .any(|(at, _)| !ranges.iter().any(|range| range.contains(&at)));
         if typed {
-            if let (Some(scope), Some(root)) = (self.mention_scope(cx), self.root.upgrade()) {
+            if let (Some(scope), Some(root)) = (scope, self.root.upgrade()) {
                 let candidates = root.read(cx).assistant_mention_candidates(&scope);
                 for mention in mention::typed_mentions(text, &ranges, &candidates) {
                     if !found.contains(&mention) {
@@ -3016,6 +3032,7 @@ impl AssistantPanel {
         let empty = self.composer.read(cx).value().trim().is_empty();
         let nothing = (empty && self.draft.files.is_empty()) || self.draft.reading > 0;
         let panel = cx.entity().downgrade();
+        let connection = self.mention_scope(cx).map(|scope| scope.connection_id);
         let asking = self.chat.read(cx).is_asking();
         // Nothing can be sent while a statement waits for the user (the run is not over), and the
         // composer says why: its Enter never answers the question.
@@ -3102,6 +3119,9 @@ impl AssistantPanel {
                                 Textarea::new(&self.composer)
                                     .disabled(!ready)
                                     .small()
+                                    .token(move |context, _, _| {
+                                        mention::token_element(context, connection.as_deref())
+                                    })
                                     // Images and copied files are attached; text is pasted.
                                     .on_paste(move |item, _, cx| {
                                         panel

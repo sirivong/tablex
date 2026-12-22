@@ -23,7 +23,7 @@ use engine_agent::sanitize::clean;
 use engine_agent::{ToolLayer, ToolOutcome};
 use engine_ai::Attached;
 use gpui::{Anchor, ScrollStrategy, SharedString};
-use gpui_component::input::{InlineToken, TextareaState};
+use gpui_component::input::{InlineToken, InlineTokenContext, InputToken, TextareaState};
 use gpui_component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_component::IndexPath;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ const VISIBLE_ROWS: usize = 8;
 /// A table as the tool layer addresses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
+    /// The connection it was picked on: it means nothing on another.
+    pub connection: String,
     pub database: Option<String>,
     /// `None`: the connection has no schema level.
     pub schema: Option<String>,
@@ -171,6 +173,7 @@ pub(in crate::app) fn candidates(
             !other_database && (kafka || place.schema.is_none_or(|chat| schema.is_none_or(|own| own == chat)));
         found.push(Candidate {
             mention: Mention {
+                connection: connection.to_owned(),
                 database: database.map(str::to_owned),
                 schema: schema.map(str::to_owned),
                 name: name.to_owned(),
@@ -481,6 +484,26 @@ fn call(
     catch_unwind(AssertUnwindSafe(|| {
         layer.call_cancellable(name, arguments, &own)
     }))
+}
+
+/// How the composer draws a token: a table of `connection` as a token, one picked on another
+/// connection as the plain text it then is.
+pub(super) fn token_element(
+    context: &InlineTokenContext,
+    connection: Option<&str>,
+) -> gpui::AnyElement {
+    let own = serde_json::from_str::<Mention>(context.token().id())
+        .is_ok_and(|mention| Some(mention.connection.as_str()) == connection);
+    if own {
+        return InputToken::new(context).into_any_element();
+    }
+    div()
+        .debug_selector(|| "assistant-token-plain".into())
+        .h(context.line_height())
+        .max_w(context.available_width())
+        .truncate()
+        .child(context.token().label().clone())
+        .into_any_element()
 }
 
 /// The definitions of `mentions` as they go with the message, read through the tool layer on the
@@ -1095,6 +1118,7 @@ impl AssistantPanel {
                 let mut content = gpui_component::input::InputContent::new(text);
                 for name in ["customers", "orders"] {
                     let table = Mention {
+                        connection: crate::ui_fixture::POSTGRES_ID.into(),
                         database: Some("warehouse".into()),
                         schema: Some("public".into()),
                         name: name.into(),
@@ -1218,6 +1242,7 @@ mod tests {
         }
         Candidate {
             mention: Mention {
+                connection: CONN.into(),
                 database: Some(database.into()),
                 schema: Some(schema.into()),
                 name: name.into(),
@@ -1379,6 +1404,7 @@ mod tests {
         assert_eq!(
             found[0].mention,
             Mention {
+                connection: CONN.into(),
                 database: Some("shop".into()),
                 schema: None,
                 name: "user-events".into()

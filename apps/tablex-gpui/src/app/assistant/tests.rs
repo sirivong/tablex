@@ -3582,6 +3582,7 @@ fn described(name: &str) -> engine_agent::table::TableDescription {
 
 fn mentioned(name: &str) -> super::mention::Mention {
     super::mention::Mention {
+        connection: CONN.into(),
         database: Some("shop".into()),
         schema: Some("public".into()),
         name: name.into(),

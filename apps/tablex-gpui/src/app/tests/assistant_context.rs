@@ -894,3 +894,29 @@ fn the_list_under_a_held_message_is_of_the_scope_it_goes_to(cx: &mut TestAppCont
         "{ids:?}"
     );
 }
+
+/// A token picked on one connection is plain text on another, and nothing of it is resolved there.
+#[gpui::test]
+fn a_token_of_another_connection_is_text_and_resolves_nothing(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    typed(visual, "@ord");
+    wait_rows(&app, visual, "orders");
+    keys(visual, "enter");
+    let panel = panel_of(&app, visual);
+    let mentions = |visual: &mut gpui::VisualTestContext| {
+        panel.update(visual, |panel, cx| panel.mentions_for_test(cx))
+    };
+    assert_eq!(mentions(visual), [("warehouse".to_owned(), "orders".to_owned())]);
+    assert!(!shown(visual, "assistant-token-plain"));
+
+    // The empty chat follows the active tab to another connection; the text stays.
+    open_tab(&app, visual, crate::ui_fixture::SQLITE_ID, "main");
+    assert_eq!(composer_value(&app, visual), "@orders ");
+    assert!(shown(visual, "assistant-token-plain"));
+    assert!(mentions(visual).is_empty());
+
+    open_tab(&app, visual, WAREHOUSE, "warehouse");
+    assert!(!shown(visual, "assistant-token-plain"), "back where it was picked");
+    assert_eq!(mentions(visual).len(), 1);
+}
