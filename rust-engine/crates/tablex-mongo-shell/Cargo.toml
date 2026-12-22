@@ -1,6 +1,6 @@
 [package]
 name = "tablex-mongo-shell"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "The optional MongoDB Shell plugin: mongosh-style scripts on embedded QuickJS, run out of process."
@@ -20,7 +20,7 @@ serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
 thiserror = "2.0"
 regex = "1.10"
 base64 = "0.22"
-rquickjs = "=0.14.0"
+rquickjs = "=0.15.0"
 
 [dev-dependencies]
 engine-driver-host = { path = "../engine-driver-host" }

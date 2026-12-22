@@ -30,7 +30,7 @@ hmac = "0.12"
 kafka-protocol = { version = "0.18", default-features = false, features = ["client", "broker"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame", "safe-decode", "checked-decode"] }
 percent-encoding = "2"
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }

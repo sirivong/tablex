@@ -356,7 +356,8 @@ fn evaluate_script<'js>(
         return eval_named::<Value>(ctx, script, "script", false).map_err(|_| fail(ctx));
     }
     let promise: rquickjs::Promise = eval_named(ctx, script, "script", true).map_err(|_| fail(ctx))?;
-    while ctx.execute_pending_job() {}
+    // An error is one job that threw: the ones after it still run.
+    while ctx.drain_jobs().is_err() {}
     match promise.result::<Value>() {
         Some(Ok(value)) => unwrap_async_completion(value).map_err(|_| fail(ctx)),
         Some(Err(_)) => Err(fail(ctx)),

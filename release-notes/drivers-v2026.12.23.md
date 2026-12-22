@@ -10,4 +10,5 @@
     - Databases:
         - SQL Server 0.1.3: Fixed a statement that takes over 30 seconds to answer losing the connection
         - Firebird 0.1.2: Fixed a connect to a slow server, or a cancel, sometimes going on past its time limit on Windows
+        - MongoDB Shell 0.1.2: Updated the JavaScript engine, which fixes memory errors a script could cause
         - Other drivers: Unchanged; install and update them in Driver Manager

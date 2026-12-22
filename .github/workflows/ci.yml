@@ -366,4 +366,6 @@ jobs:
       # Reported even when the app workspace above has findings.
       - name: cargo audit (rust-engine workspace)
         if: ${{ !cancelled() }}
-        run: cargo audit --file rust-engine/Cargo.lock --ignore RUSTSEC-2023-0071
+        # 2026-0620 is only in the AVX-512 backend of curve25519-dalek 4.1.3, which takes a nightly compiler
+        # (these builds are stable); it comes with the NATS client's nkeys.
+        run: cargo audit --file rust-engine/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
