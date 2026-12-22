@@ -1165,3 +1165,24 @@ fn what_the_server_says_of_a_publish_is_what_the_tab_says_and_nothing_is_sent_tw
     let (text, failed) = publish(&mut rig, "may have been applied");
     assert!(failed && !text.to_lowercase().contains("again"), "{text}");
 }
+
+#[gpui::test]
+fn a_reply_that_arrives_after_the_pane_changed_is_kept(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    reply_server(&rig);
+    rig.open(crate::app::nats::Target::Server);
+    let view = rig.view();
+    wait_until(rig.visual, "the server tab", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
+    let server = rig.server.clone();
+    rig.hold(&server, "nats.request", |rig| ask(rig, "svc.ping"));
+    settle(rig.visual);
+    rig.click("nats-pane-nats.info");
+    settle(rig.visual);
+    server.lock().unwrap().held = false;
+    wait_until(rig.visual, "the other pane's read", |visual| view.read_with(visual, |view, _| view.snapshot().pane == crate::app::nats::Pane::Server && !view.snapshot().loading));
+    settle(rig.visual);
+    rig.click("nats-pane-nats.request");
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().rows.first().map(|row| row[4].clone()).as_deref(), Some(r#"{"pong":true}"#));
+    assert_eq!(server_reads(&server, "nats.request"), 1);
+}

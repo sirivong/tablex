@@ -150,6 +150,10 @@ pub(in crate::app) struct NatsView {
     /// The request is sent by the next read of the Reply pane (it was asked for just now), not by any other: a refresh or a reconnect
     /// shows the reply there is and never sends a request again.
     send_request: bool,
+    /// Numbers the requests: the answer of an earlier one is dropped.
+    request_number: u64,
+    /// The last request has not been answered yet.
+    awaiting_reply: bool,
     /// What the last request answered, or why it failed.
     reply: Option<Result<Grid, String>>,
     /// Keys: the revision the page after the one shown starts after.
@@ -254,6 +258,8 @@ impl NatsView {
             config: None,
             request: None,
             send_request: false,
+            request_number: 0,
+            awaiting_reply: false,
             reply: None,
             keys_after: None,
             keys_cursor: None,
@@ -339,31 +345,15 @@ impl NatsView {
             }
             Pane::Objects => ("nats.objects", object, serde_json::json!({}), 1000),
             Pane::Server => ("nats.info", None, serde_json::json!({}), 0),
-            Pane::Reply => ("nats.request", None, self.request.clone().ok_or_else(|| t!("nats.nothing_here").into_owned())?, 0),
+            // Sent by `send`, never read.
+            Pane::Reply => return Err(t!("nats.nothing_here").into_owned()),
         })
     }
 
     fn read_with(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
         // The Reply pane shows the reply there is; only a request asked for just now (or Send again) goes to the server.
-        if self.pane == Pane::Reply && !std::mem::take(&mut self.send_request) {
-            self.generation += 1;
-            self.loading = false;
-            self.loaded = true;
-            match self.reply.clone() {
-                Some(Ok(grid)) => {
-                    self.error = None;
-                    self.apply(grid, false, None, cx);
-                }
-                Some(Err(message)) => {
-                    self.error = Some(message);
-                    self.apply(Grid::default(), false, None, cx);
-                }
-                None => {
-                    self.error = None;
-                    self.apply(Grid::default(), false, None, cx);
-                }
-            }
-            return;
+        if self.pane == Pane::Reply {
+            return if std::mem::take(&mut self.send_request) { self.send(source, cx) } else { self.show_reply(cx) };
         }
         let (kind, object, payload, limit) = match self.query(cx) {
             Ok(query) => query,
@@ -384,6 +374,46 @@ impl NatsView {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.query(kind, object.as_deref(), payload, limit))).await });
             let result = work.await;
             let _ = this.update(cx, |this, cx| this.read_done(generation, result, cx));
+        })
+        .detach();
+    }
+
+    /// The Reply pane as it is now: the reply of the last request, or that one is still awaited.
+    fn show_reply(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.loading = self.awaiting_reply;
+        self.loaded = !self.awaiting_reply;
+        let (grid, error) = match &self.reply {
+            Some(Ok(grid)) => (grid.clone(), None),
+            Some(Err(message)) => (Grid::default(), Some(message.clone())),
+            None => (Grid::default(), None),
+        };
+        self.error = error;
+        self.apply(grid, false, None, cx);
+    }
+
+    /// Sends the request. Its reply is kept whatever the tab shows when it arrives, so that nothing invites sending it again.
+    fn send(&mut self, source: Result<Source, String>, cx: &mut Context<Self>) {
+        let Some(payload) = self.request.clone() else { return self.show_reply(cx) };
+        self.request_number += 1;
+        self.awaiting_reply = true;
+        self.reply = None;
+        self.show_reply(cx);
+        let (number, released) = (self.request_number, self.released);
+        let slot = Arc::clone(&self.session);
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_executor().spawn(async move { smol::unblock(move || with_api(&slot, source, |api| api.query("nats.request", None, payload, 0))).await });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if number != this.request_number || released != this.released {
+                    return;
+                }
+                this.awaiting_reply = false;
+                this.reply = Some(result.map(|reply| Grid::of(&reply.batch)).map_err(|error| error.to_string()));
+                if this.pane == Pane::Reply {
+                    this.show_reply(cx);
+                }
+            });
         })
         .detach();
     }
@@ -777,6 +807,7 @@ impl NatsView {
         self.cancel_export();
         release(&mut self.session);
         self.released += 1;
+        self.awaiting_reply = false;
         self.disconnected = true;
         self.generation += 1;
         self.loading = false;
