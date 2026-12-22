@@ -3080,6 +3080,25 @@ mod tests {
     }
 
     #[test]
+    fn a_kafka_uri_with_bootstrap_servers_loses_its_password_and_keeps_its_routing() {
+        let uri = "kafka://app:s%2Fcr%40t@b1.internal:9092,b2.internal:9093/?sasl=scram-sha-256&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&show_internal=true";
+        let kept = "kafka://app@b1.internal:9092,b2.internal:9093/?sasl=scram-sha-256&tls=true&tls_verify=ca&ca_cert=%2Fetc%2Fca.pem&show_internal=true";
+        assert_eq!(sanitized_uri(uri).unwrap(), kept);
+        assert_eq!(public_connection_uri(uri).unwrap(), kept);
+        assert!(validate_uri(ConnectionKind::Kafka, uri).is_ok());
+        assert!(validate_uri(ConnectionKind::Kafka, "kafka://b1,b2").is_ok());
+        assert!(validate_uri(ConnectionKind::Kafka, "kafka://").is_err());
+        assert!(validate_uri(ConnectionKind::Cassandra, "kafka://b1").is_err());
+        let runtime = runtime_uri("kafka://app@b1:9092,b2:9092?sasl=plain", "p/w?@:#").unwrap();
+        assert!(runtime.starts_with("kafka://app:") && runtime.ends_with("@b1:9092,b2:9092?sasl=plain"), "{runtime}");
+        assert!(!runtime.contains("p/w?"), "{runtime}");
+        assert!(!redact_secrets("failed kafka://u:hunter2@b1:9092,b2/x now").contains("hunter2"));
+        for refused in ["kafka://app:pa/ss@b1:9092", "kafka://app:pa?ss@b1:9092,b2:9092", "kafka://app:pa#ss@b1"] {
+            assert_eq!(validate_uri(ConnectionKind::Kafka, refused), Err(KAFKA_PASSWORD_ENCODING.to_string()), "{refused}");
+        }
+    }
+
+    #[test]
     fn a_cassandra_password_with_an_unencoded_slash_question_mark_or_hash_is_refused() {
         for refused in [
             "cassandra://app:pa/ss@h1:9042/shop",

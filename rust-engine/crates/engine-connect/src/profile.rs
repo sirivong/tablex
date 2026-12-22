@@ -2279,6 +2279,8 @@ mod tests {
             // Elasticsearch and OpenSearch: the path is a prefix of the server, not a database.
             ("elasticsearch://u:pw@es.internal:9200/search?secure=true", Some("es.internal:9200")),
             ("nats://u:pw@n1.internal:4222?auth=password", Some("n1.internal:4222")),
+            // Kafka: the bootstrap servers as written; a path names no database.
+            ("kafka://u:pw@b1.internal:9092,b2.internal:9093/x?sasl=plain", Some("b1.internal:9092,b2.internal:9093")),
             ("sqlite:///var/data/app.db", None),
             ("SQLITE:///x.db", None),
             ("not a uri", None),

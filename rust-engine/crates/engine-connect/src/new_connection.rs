@@ -334,6 +334,10 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
     }
     if let Some(user) = &new.user {
         let user = check_text("user", user, FIELD_MAX_CHARS)?;
+        // The Kafka driver signs in only with a mechanism named, which has no field here.
+        if new.kind == ConnectionKind::Kafka {
+            return Err("a Kafka user signs in with a SASL mechanism, which the separate fields cannot name: give `uri` instead, such as kafka://user@host:9092?sasl=scram-sha-256 (or sasl=plain, sasl=scram-sha-512), with `tls=true` for TLS".into());
+        }
         url.set_username(&crate::records::url_userinfo(&user)).map_err(|()| "`user` cannot be used with this host".to_owned())?;
     }
     if let Some(port) = new.port {
@@ -567,6 +571,20 @@ mod tests {
             let record = build_record(&fields(kind), ID, 0.0).unwrap();
             assert!(record.uri.starts_with(&format!("{scheme}://app@db.local:5432/shop")), "{}", record.uri);
         }
+        let kafka = build_record(&NewConnection { user: None, ..fields(ConnectionKind::Kafka) }, ID, 0.0).unwrap();
+        assert!(kafka.uri.starts_with("kafka://db.local:5432/shop"), "{}", kafka.uri);
+    }
+
+    #[test]
+    fn a_kafka_user_needs_the_uri_that_names_its_mechanism() {
+        let error = build_record(&fields(ConnectionKind::Kafka), ID, 0.0).unwrap_err();
+        assert!(error.contains("sasl=scram-sha-256") && error.contains("`uri`"), "{error}");
+        // Without a user the fields are enough; with one the URI is.
+        let anonymous = NewConnection { user: None, database: None, ..fields(ConnectionKind::Kafka) };
+        assert_eq!(build_record(&anonymous, ID, 0.0).unwrap().uri, "kafka://db.local:5432");
+        let mut input = new(ConnectionKind::Kafka);
+        input.uri = Some("kafka://app@b1.example.com:9092,b2.example.com:9093?sasl=scram-sha-512&tls=true".into());
+        assert_eq!(build_record(&input, ID, 0.0).unwrap().uri, input.uri.clone().unwrap());
     }
 
     #[test]
@@ -596,6 +614,10 @@ mod tests {
         assert!(with(ConnectionKind::Nats, Tls::VerifyFull).unwrap().ends_with("?secure=true"));
         assert!(with(ConnectionKind::Nats, Tls::Require).unwrap().ends_with("?secure=true&tls_verify=false"));
         assert!(!with(ConnectionKind::Nats, Tls::Disable).unwrap().contains("secure"));
+        let kafka = |tls| build_record(&NewConnection { tls: Some(tls), user: None, ..fields(ConnectionKind::Kafka) }, ID, 0.0).map(|r| r.uri);
+        assert!(kafka(Tls::VerifyFull).unwrap().ends_with("?tls=true"));
+        assert!(kafka(Tls::Require).unwrap().ends_with("?tls=true&tls_verify=ca"));
+        assert!(!kafka(Tls::Disable).unwrap().contains("tls"));
         assert!(with(ConnectionKind::Mssql, Tls::Disable).unwrap().ends_with("?encrypt=false"));
         assert!(with(ConnectionKind::Mssql, Tls::Require).unwrap().ends_with("?encrypt=true&trustServerCertificate=true"));
         assert!(with(ConnectionKind::Mssql, Tls::VerifyFull).unwrap().ends_with("?encrypt=true"));
@@ -796,6 +818,10 @@ mod tests {
         assert_eq!(address_key("elasticsearch://u@es.example.com/search"), address_key("elasticsearch://v@ES.example.com:9200?secure=true"));
         assert_ne!(address_key("elasticsearch://u@es.example.com"), address_key("elasticsearch://u@es.example.com:9201"));
         assert_eq!(address_key("opensearch://u@es.example.com"), "es.example.com:9200");
+        // Kafka: 9092; the bootstrap servers as a list.
+        assert_eq!(address_key("kafka://u@b1.example.com"), address_key("kafka://v@B1.example.com:9092?sasl=plain"));
+        assert_eq!(address_key("kafka://u@b1:9092,b2.?tls=true"), "b1:9092,b2:9092");
+        assert_ne!(address_key("kafka://b1,b2"), address_key("kafka://b1,b2:9093"));
         // NATS: 4222.
         assert_eq!(address_key("nats://u@n.example.com"), address_key("nats://v@N.example.com:4222?auth=password"));
         assert_eq!(address_key("postgresql://u@localhost/x"), address_key("postgresql://u@127.0.0.1:5432/y"));
