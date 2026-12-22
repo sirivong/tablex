@@ -123,15 +123,20 @@ impl SessionSource {
 pub(in crate::app) type Slot = Arc<Mutex<Option<Box<dyn RedisSession>>>>;
 
 /// Runs `work` on the tab's session (opened from `source` if there is none), blocking: call it off the UI thread. A failed request
-/// drops the session, so the next one starts from a new connection.
+/// drops the session, so the next one starts from a new connection. So does an `Err` source: a connection that is not open has no
+/// session either, and nothing goes through one that is left from before.
 pub(in crate::app) fn with_session<T>(
     slot: &Slot,
     source: Result<SessionSource, String>,
     work: impl FnOnce(&mut dyn RedisSession) -> Result<T, ReadError>,
 ) -> Result<T, ReadError> {
     let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let source = source.map_err(|why| {
+        *guard = None;
+        ReadError::Failed(why)
+    })?;
     if guard.is_none() {
-        *guard = Some(source.map_err(ReadError::Failed)?.open()?);
+        *guard = Some(source.open()?);
     }
     let session = guard.as_mut().expect("opened above");
     let result = work(&mut **session);
@@ -141,13 +146,11 @@ pub(in crate::app) fn with_session<T>(
     result
 }
 
-/// Lets go of the session without waiting for the server (a disconnect is a network round trip): on a worker thread, unless a request
-/// is using it, in which case that request's thread is the last to hold it and lets go.
-pub(in crate::app) fn release(slot: &Slot) {
-    let taken = slot.try_lock().ok().and_then(|mut guard| guard.take());
-    if taken.is_some() {
-        std::thread::spawn(move || drop(taken));
-    }
+/// Lets go of the session without waiting for the server (a disconnect is a network round trip). The tab gets an empty slot; the
+/// old one is dropped on a worker thread, or by the thread of the request still using it, which is then the last to hold it.
+pub(in crate::app) fn release(slot: &mut Slot) {
+    let old = std::mem::take(slot);
+    std::thread::spawn(move || drop(old));
 }
 
 /// The one cell a command that answers a text (`INFO`, `CLIENT LIST`) gives: bytes of a bulk string, or text of a verbatim one.

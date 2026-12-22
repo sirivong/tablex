@@ -57,6 +57,8 @@ fn grouped(number: usize) -> String {
 /// A publish waiting for the user's answer in the dialog.
 #[derive(Clone)]
 struct PendingPublish {
+    /// The sessions let go of when it was asked: a later count means the connection went meanwhile.
+    released: u64,
     channel: String,
     message: String,
     subject: String,
@@ -85,6 +87,8 @@ pub(in crate::app) struct PubSubView {
     /// The session the poll loop reads through, and the one a publish goes through.
     poll_slot: Slot,
     command_slot: Slot,
+    /// Counts the times the sessions were let go of: the answer of a request made on one is not applied.
+    released: u64,
     polling: bool,
     /// Why the last poll failed: the loop stops until Retry.
     error: Option<String>,
@@ -152,6 +156,7 @@ impl PubSubView {
             scroll: UniformListScrollHandle::new(),
             poll_slot: Slot::default(),
             command_slot: Slot::default(),
+            released: 0,
             polling: false,
             error: None,
             disconnected: false,
@@ -233,21 +238,20 @@ impl PubSubView {
         let source = source.unwrap_or_else(|| self.source(Capability::QueryRedisPubsub, cx));
         let request = PollRequest { subscribe: self.channels.clone(), psubscribe: self.patterns.clone(), unsubscribe: std::mem::take(&mut self.unsubscribe), punsubscribe: std::mem::take(&mut self.punsubscribe) };
         let slot = Arc::clone(&self.poll_slot);
+        let released = self.released;
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_session(&slot, source, |session| session.pubsub_poll(&request))).await });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.polled(result, cx));
+            let _ = this.update(cx, |this, cx| this.polled(released, result, cx));
         })
         .detach();
     }
 
-    fn polled(&mut self, result: Result<PollReply, ReadError>, cx: &mut Context<Self>) {
-        self.polling = false;
-        if self.disconnected {
-            // A poll that was running when the connection closed has just opened or kept a session: it goes too.
-            release(&self.poll_slot);
-            return cx.notify();
+    fn polled(&mut self, released: u64, result: Result<PollReply, ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
+            return;
         }
+        self.polling = false;
         match result {
             Ok(reply) => {
                 self.error = None;
@@ -285,8 +289,11 @@ impl PubSubView {
     /// The connection closed: the tab lets go of its sessions (which ends its subscriptions) and says so. What it shows stays.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
-        release(&self.poll_slot);
-        release(&self.command_slot);
+        release(&mut self.poll_slot);
+        release(&mut self.command_slot);
+        self.released += 1;
+        self.polling = false;
+        self.publishing = false;
         self.error = Some(t!("redis.connection_closed").into_owned());
         cx.notify();
     }
@@ -359,7 +366,7 @@ impl PubSubView {
         if !gate.needs_ack {
             return self.run_publish(channel, message, cx);
         }
-        self.pending = Some(PendingPublish { channel, message, subject: gate.subject, acked: false });
+        self.pending = Some(PendingPublish { released: self.released, channel, message, subject: gate.subject, acked: false });
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             let Some(pending) = view.read(cx).pending.clone() else { return dialog };
@@ -443,7 +450,7 @@ impl PubSubView {
         // The connection may have become read-only while the dialog was open.
         let gate = self.root.read_with(cx, |root, _| root.redis_panel_gate(&self.connection, tstatic!("redis.publishing_is"))).ok();
         let blocked = match gate {
-            _ if self.disconnected => Some(t!("redis.connection_closed").into_owned()),
+            _ if self.disconnected || pending.released != self.released => Some(t!("redis.connection_closed").into_owned()),
             None => Some(t!("redis.window_closing").into_owned()),
             Some(gate) if gate.read_only.is_some() => gate.read_only,
             Some(gate) if gate.needs_ack && !pending.acked => Some(t!("redis.confirm_the_connection_first").into_owned()),
@@ -459,20 +466,20 @@ impl PubSubView {
         self.publishing = true;
         self.publish_notice = None;
         cx.notify();
-        let (slot, source) = (Arc::clone(&self.command_slot), self.source(Capability::QueryRedisCommand, cx));
+        let (slot, source, released) = (Arc::clone(&self.command_slot), self.source(Capability::QueryRedisCommand, cx), self.released);
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_session(&slot, source, |session| session.publish(&channel, &message))).await });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.published(result, cx));
+            let _ = this.update(cx, |this, cx| this.published(released, result, cx));
         })
         .detach();
     }
 
-    fn published(&mut self, result: Result<i64, ReadError>, cx: &mut Context<Self>) {
-        self.publishing = false;
-        if self.disconnected {
-            release(&self.command_slot);
+    fn published(&mut self, released: u64, result: Result<i64, ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
+            return;
         }
+        self.publishing = false;
         match result {
             Ok(receivers) => self.note_publish(t!("redis.published", n = receivers).into_owned(), false, cx),
             Err(error) => self.note_publish(t!("redis.publish_failed", error = error).into_owned(), true, cx),
@@ -588,8 +595,8 @@ pub(in crate::app) struct Snapshot {
 impl Drop for PubSubView {
     /// Closing the tab ends its sessions (off the UI thread), which ends its subscriptions on the server, and its loop with it.
     fn drop(&mut self) {
-        release(&self.poll_slot);
-        release(&self.command_slot);
+        release(&mut self.poll_slot);
+        release(&mut self.command_slot);
     }
 }
 

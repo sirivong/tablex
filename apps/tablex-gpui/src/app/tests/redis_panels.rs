@@ -36,7 +36,7 @@ struct RpServer {
     published: Vec<(String, String)>,
     receivers: i64,
     publish_error: Option<String>,
-    /// A slowlog read waits (a server that does not answer) until the test lets it go.
+    /// A slowlog read or a poll waits (a server that does not answer) until the test lets it go.
     hold: bool,
 }
 
@@ -75,9 +75,12 @@ impl RedisSession for RpSession {
     }
 
     fn pubsub_poll(&mut self, request: &PollRequest) -> Result<PollReply, ReadError> {
+        self.0.lock().unwrap().polls.push(request.clone());
+        while self.0.lock().unwrap().hold {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         {
             let mut state = self.0.lock().unwrap();
-            state.polls.push(request.clone());
             if let Some(message) = &state.poll_error {
                 return Err(ReadError::from_server(message.clone()));
             }
@@ -905,4 +908,75 @@ fn with_an_old_driver_the_tab_says_what_it_needs_and_cannot_subscribe_but_publis
     wait_until(rig.visual, "the result to show", |visual| view.read_with(visual, |view, cx| view.snapshot(cx).publish_notice.is_some_and(|(text, _)| text == "Delivered to 3 subscribers")));
     rig.click("redis-pubsub-open-drivers");
     assert_eq!(rig.active().0, TabKind::DriverManager);
+}
+
+/// The connection is open again on `server` (another one, when it was edited meanwhile): later sessions are its.
+fn rp_reconnect_to(rig: &mut RpRig<'_>, server: &RpState) {
+    let wired = server.clone();
+    rig.app.update(rig.visual, |this, _| {
+        this.redis_session_injected = Some(std::sync::Arc::new(move || -> Box<dyn RedisSession> {
+            wired.lock().unwrap().opened += 1;
+            Box::new(RpSession(wired.clone()))
+        }) as std::sync::Arc<InjectedRedisSession>);
+    });
+    rig.server = server.clone();
+    rp_reconnect(rig);
+}
+
+#[gpui::test]
+fn a_slowlog_reopened_with_a_read_in_flight_reads_and_resets_the_new_server(cx: &mut TestAppContext) {
+    let mut rig = rp_rig(cx);
+    rig.open_slowlog();
+    let old = rig.server.clone();
+    old.lock().unwrap().hold = true;
+    rig.click("redis-slowlog-refresh");
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(RP, cx));
+    settle(rig.visual);
+    let new = rp_server();
+    new.lock().unwrap().entries = vec![rp_entry(7, 1_000, "PING")];
+    rp_reconnect_to(&mut rig, &new);
+    rig.wait_slowlog_idle();
+    assert_eq!(rig.sl().ids, [7], "the new server is read while the old read still waits");
+    old.lock().unwrap().hold = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    settle(rig.visual);
+    assert_eq!(rig.sl().ids, [7]);
+    rig.click("redis-slowlog-reset");
+    rig.click("redis-slowlog-confirm-run");
+    let server = new.clone();
+    wait_until(rig.visual, "the reset", |_| server.lock().unwrap().resets == 1);
+    assert_eq!(old.lock().unwrap().resets, 0, "the old server is not reset");
+}
+
+#[gpui::test]
+fn a_pubsub_tab_reopened_with_a_poll_in_flight_polls_the_new_server_and_publishes_to_it(cx: &mut TestAppContext) {
+    let mut rig = rp_rig(cx);
+    rig.open_pubsub();
+    rig.subscribe("news");
+    let old = rig.server.clone();
+    let polls = old.lock().unwrap().polls.len();
+    old.lock().unwrap().hold = true;
+    let server = old.clone();
+    wait_until(rig.visual, "a poll to be in flight", |_| server.lock().unwrap().polls.len() > polls);
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(RP, cx));
+    settle(rig.visual);
+    let new = rp_server();
+    new.lock().unwrap().receivers = 1;
+    rp_reconnect_to(&mut rig, &new);
+    let server = new.clone();
+    wait_until(rig.visual, "the new server to be polled", |_| server.lock().unwrap().channels.contains("news"));
+    old.lock().unwrap().deliver("news", b"from the old server");
+    old.lock().unwrap().hold = false;
+    let closed = old.clone();
+    wait_until(rig.visual, "the old session to be let go", |_| closed.lock().unwrap().closed == 1);
+    new.lock().unwrap().deliver("news", b"from the new server");
+    rig.wait_rows(1);
+    assert_eq!(rig.ps().rows[0].3, "from the new server");
+    rig.type_into("redis-pubsub-publish-channel", "news");
+    rig.type_into("redis-pubsub-publish-message", "hello");
+    rig.click("redis-pubsub-publish");
+    let server = new.clone();
+    wait_until(rig.visual, "the publish", |_| server.lock().unwrap().published.len() == 1);
+    assert!(old.lock().unwrap().published.is_empty(), "the old server is not published to");
 }

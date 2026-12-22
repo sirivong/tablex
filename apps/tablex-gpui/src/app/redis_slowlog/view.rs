@@ -64,6 +64,8 @@ fn order(entries: &[SlowlogEntry], sort: ColumnSort) -> Vec<usize> {
 /// A Reset Slowlog waiting for the user's answer in the dialog.
 #[derive(Clone)]
 struct Pending {
+    /// The sessions let go of when it was asked: a later count means the connection went meanwhile.
+    released: u64,
     question: String,
     subject: String,
     /// The connection wants its explicit confirmation ticked.
@@ -210,6 +212,8 @@ pub(in crate::app) struct SlowlogView {
     refresh_queued: bool,
     /// A reset is running.
     acting: bool,
+    /// Counts the times the connection closed under the tab: the answer of a reset made before is not applied.
+    released: u64,
     loaded: bool,
     /// Why the last read failed (the rows stay as they were).
     error: Option<String>,
@@ -279,6 +283,7 @@ impl SlowlogView {
             loading: false,
             refresh_queued: false,
             acting: false,
+            released: 0,
             loaded: false,
             error: None,
             notice: None,
@@ -351,7 +356,7 @@ impl SlowlogView {
     /// new one (Redis has no statement to cancel; the thread ends when the server or the driver gives up).
     fn abandon_read(&mut self) {
         self.generation += 1;
-        release(&std::mem::take(&mut self.session));
+        release(&mut self.session);
         self.watchdog = None;
         self.loading = false;
         self.refresh_queued = false;
@@ -383,11 +388,6 @@ impl SlowlogView {
         }
         self.loading = false;
         self.watchdog = None;
-        if self.disconnected {
-            // A read that was running when the connection closed has just opened or kept a session: it goes too.
-            release(&self.session);
-            self.refresh_queued = false;
-        }
         self.loaded = true;
         match result {
             Ok((summary, entries)) => {
@@ -396,9 +396,6 @@ impl SlowlogView {
                 self.entries = Arc::new(entries);
             }
             Err(error) => self.error = Some(error.to_string()),
-        }
-        if self.disconnected {
-            self.error = Some(t!("redis.connection_closed").into_owned());
         }
         self.apply_view(cx);
         if std::mem::take(&mut self.refresh_queued) {
@@ -441,12 +438,12 @@ impl SlowlogView {
     /// The connection closed: the tab lets go of its session, stops its clock and says so. What it shows stays as it was read.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
-        self.watchdog = None;
+        self.abandon_read();
+        self.released += 1;
+        self.acting = false;
         self.timed_out = false;
         self.timer = None;
         self.paused = false;
-        self.refresh_queued = false;
-        release(&self.session);
         self.error = Some(t!("redis.connection_closed").into_owned());
         cx.notify();
     }
@@ -549,7 +546,7 @@ impl SlowlogView {
             return cx.notify();
         }
         let shown = self.summary.map_or(self.entries.len() as i64, |summary| summary.len);
-        self.pending = Some(Pending { question: t!("redis.slowlog_reset_q", n = shown).into_owned(), subject: gate.subject, needs_ack: gate.needs_ack, acked: false });
+        self.pending = Some(Pending { released: self.released, question: t!("redis.slowlog_reset_q", n = shown).into_owned(), subject: gate.subject, needs_ack: gate.needs_ack, acked: false });
         self.notice = None;
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -634,7 +631,7 @@ impl SlowlogView {
         // The connection may have become read-only, or Production, while the dialog was open.
         let gate = self.root.read_with(cx, |root, _| root.redis_panel_gate(&self.connection, tstatic!("redis.resetting_is"))).ok();
         let blocked = match gate {
-            _ if self.disconnected => Some(t!("redis.connection_closed").into_owned()),
+            _ if self.disconnected || pending.released != self.released => Some(t!("redis.connection_closed").into_owned()),
             None => Some(t!("redis.window_closing").into_owned()),
             Some(gate) if gate.read_only.is_some() => gate.read_only,
             Some(gate) if gate.needs_ack && !pending.acked => Some(t!("redis.confirm_the_connection_first").into_owned()),
@@ -647,25 +644,24 @@ impl SlowlogView {
         self.acting = true;
         self.notice = None;
         cx.notify();
-        let (slot, source) = (Arc::clone(&self.session), self.source(cx));
+        let (slot, source, released) = (Arc::clone(&self.session), self.source(cx), self.released);
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move { smol::unblock(move || with_session(&slot, source, |session| session.slowlog_reset())).await });
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.reset_done(result, cx));
+            let _ = this.update(cx, |this, cx| this.reset_done(released, result, cx));
         })
         .detach();
     }
 
-    fn reset_done(&mut self, result: Result<u64, ReadError>, cx: &mut Context<Self>) {
+    fn reset_done(&mut self, released: u64, result: Result<u64, ReadError>, cx: &mut Context<Self>) {
+        if released != self.released {
+            return;
+        }
         self.acting = false;
         self.notice = Some(match result {
             Ok(removed) => (t!("redis.slowlog_was_reset", n = removed).into_owned(), false),
             Err(error) => (t!("redis.slowlog_reset_failed", error = error).into_owned(), true),
         });
-        if self.disconnected {
-            release(&self.session);
-            return cx.notify();
-        }
         self.refresh(cx);
     }
 
@@ -741,7 +737,7 @@ pub(in crate::app) struct Snapshot {
 impl Drop for SlowlogView {
     /// Closing the tab ends its session (off the UI thread) and, with the task, its clock.
     fn drop(&mut self) {
-        release(&self.session);
+        release(&mut self.session);
     }
 }
 
