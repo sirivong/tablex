@@ -260,8 +260,9 @@ fn join(ids: &[i32]) -> String {
 }
 
 fn describe_topic(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
-    let (_, topic) = cluster.topic_meta(name, control)?;
-    let indexes: Vec<i32> = topic.partitions.iter().map(|partition| partition.index).collect();
+    let topic = led_topic(cluster, name, control)?;
+    // A partition without a leader has no offsets to ask for: its cells are empty.
+    let indexes: Vec<i32> = leaders(&topic).into_iter().collect();
     let low = cluster.list_offsets(&topic, &indexes, -2, control)?;
     let high = cluster.list_offsets(&topic, &indexes, -1, control)?;
     let mut table = Table::new(&[
@@ -353,15 +354,19 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
     ]);
     let topics: BTreeSet<&String> = partitions.iter().map(|(topic, _)| topic).collect();
     let mut ends = std::collections::HashMap::new();
+    // Some partition has no leader, so its end (and with it the total) cannot be told.
+    let mut leaderless = false;
     for topic in topics {
-        let (_, meta) = match cluster.topic_meta(topic, control) {
+        let meta = match led_topic(cluster, topic, control) {
             Ok(found) => found,
             // A topic that was deleted while the group still holds offsets for it.
             Err(error) if error.code.as_deref() == Some("kafka.unknown_topic_or_partition") => continue,
             Err(error) => return Err(error),
         };
         let wanted: Vec<i32> = partitions.iter().filter(|(candidate, _)| candidate == topic).map(|(_, partition)| *partition).collect();
-        let known: Vec<i32> = wanted.into_iter().filter(|partition| meta.partitions.iter().any(|candidate| candidate.index == *partition)).collect();
+        let led = leaders(&meta);
+        leaderless |= wanted.iter().any(|partition| !led.contains(partition) && meta.partitions.iter().any(|candidate| candidate.index == *partition));
+        let known: Vec<i32> = wanted.into_iter().filter(|partition| led.contains(partition)).collect();
         for (partition, offset) in cluster.list_offsets(&meta, &known, -1, control)? {
             ends.insert((topic.clone(), partition), offset);
         }
@@ -386,7 +391,8 @@ fn lag(cluster: &mut Cluster, name: &str, options: &Options, control: &Control<'
             Cell::opt_text(consumer),
         ]);
     }
-    table.rows.push(vec![Cell::text("(total)"), Cell::Null, Cell::Null, Cell::Null, Cell::Int(total), Cell::Null]);
+    let total = if leaderless { Cell::Null } else { Cell::Int(total) };
+    table.rows.push(vec![Cell::text("(total)"), Cell::Null, Cell::Null, Cell::Null, total, Cell::Null]);
     Ok(Outcome::paged(table, options))
 }
 
@@ -793,6 +799,41 @@ mod tests {
         assert!(finish(page(1, false, Some(Stop::PageBytes)), None, 0).unwrap().more);
         // The end of the list: nothing to show, and no error.
         assert!(finish(page(0, false, None), None, 400).unwrap().messages.is_empty());
+    }
+
+    /// A broker whose topic `t` has partition 0 led and partition 1 without a leader, each holding 3 messages.
+    fn half_led() -> crate::fake::Fake {
+        use crate::fake::{api_versions, name, reply, serve, Answer};
+        use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
+        use kafka_protocol::messages::metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic};
+        use kafka_protocol::messages::{ApiKey, BrokerId, ListOffsetsResponse, MetadataResponse, TopicName};
+        serve(|seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => {
+                let broker = MetadataResponseBroker::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port));
+                let partitions = [(0, 1), (1, -1)]
+                    .map(|(index, leader)| MetadataResponsePartition::default().with_partition_index(index).with_leader_id(BrokerId(leader)))
+                    .to_vec();
+                let topic = MetadataResponseTopic::default().with_name(Some(TopicName(name("t")))).with_partitions(partitions);
+                reply(&MetadataResponse::default().with_brokers(vec![broker]).with_topics(vec![topic]), seen.version)
+            }
+            _ => {
+                let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_offset(3);
+                let topic = ListOffsetsTopicResponse::default().with_name(TopicName(name("t"))).with_partitions(vec![partition]);
+                reply(&ListOffsetsResponse::default().with_topics(vec![topic]), seen.version)
+            }
+        })
+    }
+
+    #[test]
+    fn describe_shows_a_partition_without_a_leader_with_empty_offsets() {
+        let fake = half_led();
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        let outcome = describe_topic(&mut cluster, "t", &Options { offset: 0, limit: 10, show_internal: false }, &control).unwrap();
+        let offsets: Vec<&[Cell]> = outcome.table.rows.iter().map(|row| &row[4..]).collect();
+        assert_eq!(offsets, [&[Cell::Int(3), Cell::Int(3), Cell::Int(0)][..], &[Cell::Null, Cell::Null, Cell::Null][..]]);
     }
 
     #[test]
