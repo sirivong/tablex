@@ -868,7 +868,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     ("key", string("`key` and `key_history`: the key.")),
                     ("start", string_enum(&["last", "first", "seq", "time"], "`messages`: where to start (default `last`).")),
                     ("seq", integer("`messages` with `start` seq: the stream sequence to start at.")),
-                    ("time", json!({"type": ["string", "integer"], "description": "`messages` with `start` time: RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds."})),
+                    ("time", string("`messages` with `start` time: RFC 3339 (2024-05-01T12:00:00Z) or unix milliseconds, as text.")),
                     ("before_seq", integer("`messages` with `start` last: only the messages before this sequence (the page before the newest one).")),
                     ("include_deleted", boolean("`keys`: also list the keys whose last operation is a delete or a purge.")),
                     ("after_seq", integer("`keys`: only the keys after this revision; the `revision` of the last row asks for the next page when `truncated`.")),
