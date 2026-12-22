@@ -29,7 +29,8 @@
 //! APIs (`deliver_subject`, `republish.dest`, whose first token is a fixed one).
 //!
 //! The result is the rows affected: messages purged, one for anything else, none for a JetStream
-//! publish the stream already had (`Nats-Msg-Id`). A change that got no answer is `operation.timeout`,
+//! publish the stream already had (`Nats-Msg-Id`). An upload that was stored but could not purge the
+//! chunks of the version it replaces is `mutation.partial`, and says so. A change that got no answer is `operation.timeout`,
 //! never retryable: it may have been applied.
 
 use crate::core::publish_subject;
@@ -337,7 +338,8 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
             Ok(1)
         }
         "object_put" => {
-            let store = crate::objects::open_store(connection, bucket_name(object(request, "store")?, "store")?).await.map_err(as_mutation)?;
+            let bucket = bucket_name(object(request, "store")?, "store")?;
+            let store = crate::objects::open_store(connection, bucket).await.map_err(as_mutation)?;
             let name = exact("name").ok_or_else(|| bad("`name` names the object"))?;
             let source = exact("source").ok_or_else(|| bad("`source` names the file to upload"))?;
             let mut file = tokio::fs::File::open(source).await.map_err(|error| bad(format!("cannot read {source}: {error}")))?;
@@ -346,8 +348,23 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
                 description: text_of(payload, "description").map(str::to_owned),
                 ..Default::default()
             };
-            store.put(metadata, &mut file).await.map_err(|error| failed(format!("cannot upload `{name}`"), &error))?;
-            Ok(1)
+            // The chunks of the version this replaces are purged once the new one is stored: a purge that is refused or unanswered
+            // leaves the upload done, which has to be said.
+            let purge = format!("$JS.API.STREAM.PURGE.OBJ_{bucket}");
+            let mark = connection.violations.mark();
+            let leftover = tokio::select! {
+                biased;
+                outcome = store.put(metadata, &mut file) => match outcome {
+                    Ok(_) => None,
+                    Err(error) if error.kind() == object_store::PutErrorKind::PurgeOldChunks => Some(error.to_string()),
+                    Err(error) => return Err(failed(format!("cannot upload `{name}`"), &error)),
+                },
+                () = connection.violations.refused(mark, &purge) => Some(format!("the server does not allow this account to publish to `{purge}`")),
+            };
+            match leftover {
+                None => Ok(1),
+                Some(why) => Err(BackendError::with_code("mutation.partial", format!("`{name}` was uploaded, but the chunks of the version it replaces remain in the store: {why}"))),
+            }
         }
         "object_delete" => {
             let store = crate::objects::open_store(connection, bucket_name(object(request, "store")?, "store")?).await.map_err(as_mutation)?;
