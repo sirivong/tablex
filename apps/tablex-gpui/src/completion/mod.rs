@@ -11,6 +11,7 @@
 #![cfg_attr(not(feature = "ui"), allow(dead_code))]
 
 mod catalog;
+pub mod kafka;
 mod mongo;
 mod mongo_data;
 mod rank;

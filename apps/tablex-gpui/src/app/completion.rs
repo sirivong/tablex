@@ -22,6 +22,7 @@ use super::AppRoot;
 use crate::catalog::TableProperties;
 use crate::completion::{
     self, Catalog, Column, Completions, Editor, ForeignKey, Fragment, Kind, MongoEditor, MongoRole,
+    kafka::KafkaBox,
     Relation, SqlEditor, SqlFlavor,
 };
 use crate::connections::ConnectionKind;
@@ -442,7 +443,9 @@ impl ObjectNeed {
                         if !self.wants(schema) {
                             continue;
                         }
-                        for group in [ObjectGroup::Tables, ObjectGroup::Views] {
+                        // Only the groups the kind's schemas have (Kafka's have no views).
+                        let kind = nav.connection(connection).map(|saved| saved.kind);
+                        for group in [ObjectGroup::Tables, ObjectGroup::Views].into_iter().filter(|group| ObjectGroup::for_kind(kind).contains(group)) {
                             let group = NavigatorNodeId::ObjectGroup {
                                 connection: connection.clone(),
                                 database: name.clone(),
@@ -692,6 +695,32 @@ struct Snapshot<'a> {
     manual: bool,
 }
 
+/// A Kafka editor's completions: the words of its command language, and the topic and group names the tree lists (loaded for this
+/// when they are not yet).
+fn suggest_kafka(root: &AppRoot, tab: &Tab, role: Role, at: Snapshot<'_>) -> (Vec<CompletionItem>, Warm) {
+    let Snapshot { text, cursor, base, rope, manual } = at;
+    let holds = match role {
+        Role::Query => KafkaBox::Console,
+        Role::TableFragment { order_by: true } => KafkaBox::Position,
+        _ => KafkaBox::Filter,
+    };
+    let catalog = navigator_catalog(root, tab, Some(ConnectionKind::Kafka), false);
+    let (mut topics, mut groups) = (Vec::new(), Vec::new());
+    catalog.entries(|entry| match entry.namespace {
+        crate::sql_table::KAFKA_GROUPS => groups.push(entry.name),
+        crate::sql_table::KAFKA_BROKERS => {}
+        _ => topics.push(entry.name),
+    });
+    let items = to_lsp(completion::kafka::complete(holds, text, cursor, manual, &topics, &groups), base, rope, &root.settings.editor);
+    let objects = (holds == KafkaBox::Console).then(|| ObjectNeed {
+        connection: tab.connection_id.clone(),
+        database: tab.database.clone(),
+        default_namespace: None,
+        namespaces: vec![Some("topics".to_owned()), Some(crate::sql_table::KAFKA_GROUPS.to_owned())],
+    });
+    (items, Warm { connection: tab.connection_id.clone(), objects, ..Warm::default() })
+}
+
 fn suggest(
     root: &AppRoot,
     tab_id: u64,
@@ -737,6 +766,9 @@ fn suggest(
             })
             .collect();
         return Some((items, Warm::default()));
+    }
+    if kind == Some(ConnectionKind::Kafka) {
+        return Some(suggest_kafka(root, tab, role, Snapshot { text, cursor, base, rope, manual }));
     }
     let collection = Some(tab.collection.as_str()).filter(|name| !name.is_empty());
     let sql = |fragment_of| Editor::Sql(sql_editor_for(root, tab, kind, manual, fragment_of));

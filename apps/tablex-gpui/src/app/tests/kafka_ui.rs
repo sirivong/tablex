@@ -230,3 +230,25 @@ fn locate_in_sidebar_from_the_editor_finds_a_kafka_topic(cx: &mut TestAppContext
     visual.update(|window, cx| window.dispatch_action(Box::new(LocateInSidebar), cx));
     assert_orders_revealed(&app, visual, "Locate in Sidebar of the editor");
 }
+
+#[gpui::test]
+fn the_kafka_console_completes_its_command_words_and_topic_names_and_nothing_of_sql(cx: &mut TestAppContext) {
+    let (app, visual, editor) = new_query_in_fixture_schema(cx);
+    make_fixture_kafka(&app, visual);
+    type_in_editor(visual, "CONSUME ord");
+    let (open, labels, details) = menu_state(&editor, visual);
+    assert!(open, "the menu opens on a topic name");
+    assert_eq!((labels.first().map(String::as_str), details[0].as_deref()), (Some("orders"), Some("topic")), "{labels:?}");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(editor_value(&editor, visual), "CONSUME orders");
+    type_in_editor(visual, "s");
+    assert_eq!(menu_state(&editor, visual).1, ["SHOW"]);
+    visual.simulate_keystrokes("escape");
+    // No SQL keyword, function or snippet.
+    for typed in ["sel", "whe", "cou"] {
+        type_in_editor(visual, typed);
+        let (open, labels, _) = menu_state(&editor, visual);
+        assert!(!open, "{typed}: {labels:?}");
+    }
+}
