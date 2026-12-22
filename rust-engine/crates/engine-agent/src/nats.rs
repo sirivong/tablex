@@ -306,8 +306,8 @@ pub(crate) fn write_plan(request: &NatsWriteRequest) -> Result<WritePlan, AgentE
             let mut payload = json!({"subject": subject, "data": request.data.clone().unwrap_or_default()});
             if let Some(headers) = &request.headers {
                 // On a stream's subject this header deletes messages: that is `stream_purge`, with its own `dangerous` and approval.
-                if headers.keys().any(|name| name.eq_ignore_ascii_case("Nats-Rollup")) {
-                    return Err(invalid("the `Nats-Rollup` header deletes the messages of a stream: use kind `stream_purge`".to_owned()));
+                if headers.keys().any(|name| name.eq_ignore_ascii_case("Nats-Rollup") || name.eq_ignore_ascii_case("Nats-Schedule-Rollup")) {
+                    return Err(invalid("the `Nats-Rollup` and `Nats-Schedule-Rollup` headers delete the messages of a stream: use kind `stream_purge`".to_owned()));
                 }
                 payload["headers"] = Value::Object(headers.clone());
             }
@@ -465,6 +465,7 @@ mod tests {
             NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), revision: Some(0), ..write("kv_put") },
             NatsWriteRequest { name: Some("orders".into()), subject: Some("orders.x".into()), ..write("publish") },
             NatsWriteRequest { name: Some("cfg".into()), key: Some("a".into()), ..write("kv_put") },
+            NatsWriteRequest { subject: Some("a.b".into()), headers: serde_json::from_value(json!({"nats-schedule-rollup": "sub"})).ok(), ..write("publish") },
         ] {
             assert!(write_plan(&request).is_err(), "{request:?}");
         }

@@ -82,6 +82,10 @@ pub(crate) fn header_map(value: Option<&serde_json::Value>) -> Result<Option<asy
         if name.eq_ignore_ascii_case("Nats-Rollup") {
             return Err("the `Nats-Rollup` header deletes the messages of a stream: use the purge change, which is approved as what it is".into());
         }
+        // And the scheduled message does the same when it is produced (server 2.12+).
+        if name.eq_ignore_ascii_case("Nats-Schedule-Rollup") {
+            return Err("the `Nats-Schedule-Rollup` header deletes the messages of the schedule's target: use the purge change, which is approved as what it is".into());
+        }
         let mut add = |value: &serde_json::Value| -> Result<(), String> {
             let text = match value {
                 serde_json::Value::String(text) => text.clone(),
@@ -123,7 +127,7 @@ mod tests {
 
     #[test]
     fn a_rollup_header_is_refused_whatever_its_case() {
-        for name in ["Nats-Rollup", "nats-rollup", "NATS-ROLLUP"] {
+        for name in ["Nats-Rollup", "nats-rollup", "NATS-ROLLUP", "Nats-Schedule-Rollup", "nats-schedule-rollup"] {
             let error = header_map(Some(&serde_json::json!({ name: "all" }))).unwrap_err();
             assert!(error.contains("purge"), "{name}: {error}");
         }
