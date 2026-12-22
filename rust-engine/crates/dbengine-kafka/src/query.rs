@@ -30,6 +30,17 @@ fn refused(code: &'static str, message: impl Into<String>) -> BackendError {
     BackendError::with_code(code, message)
 }
 
+/// What a command ends with when a cancel was asked for while it ran. A change that may have been applied says so, cancelled or not,
+/// and one that went through is reported as done. A read that "succeeded" anyway (the cancel raced the last fetch) did not produce the
+/// rows the caller asked for.
+fn settled<T>(result: Result<T, BackendError>, class: Class, cancel_requested: bool) -> Result<T, BackendError> {
+    match result {
+        Err(error) if cancel_requested && !is_outcome_unknown(&error) => Err(cancelled()),
+        Ok(_) if cancel_requested && class == Class::Read => Err(cancelled()),
+        other => other,
+    }
+}
+
 pub(crate) fn open_query(
     connection: &KafkaConnection,
     request: &QueryRequest,
@@ -79,15 +90,8 @@ pub(crate) fn open_query(
         show_internal: connection.show_internal,
     };
     let mut cluster = connection.cluster("query.not_connected")?;
-    let outcome = exec::run(&mut cluster, command, &options, &control).map_err(|error| {
-        // A change that may have been applied says so, cancelled or not.
-        if active.cancel_requested() && !is_outcome_unknown(&error) { cancelled() } else { error }
-    })?;
-    // A read that "succeeded" while a cancel was requested (the cancel raced the last fetch) did
-    // not produce the rows the caller asked for. A change that went through is reported as done.
-    if class == Class::Read && active.cancel_requested() {
-        return Err(cancelled());
-    }
+    let outcome = exec::run(&mut cluster, command, &options, &control);
+    let outcome = settled(outcome, class, active.cancel_requested())?;
     let batch = outcome.table.batch()?;
     Ok(QueryOutput {
         columns: outcome.table.page_columns(),
@@ -97,4 +101,25 @@ pub(crate) fn open_query(
         flags: PageFlags { truncated: outcome.truncated, cancelled: false, read_only: true },
         context: outcome.shapes.map(Arc::new),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{outcome_unknown, CHANGE_UNCONFIRMED};
+
+    #[test]
+    fn a_change_that_went_through_is_done_despite_a_cancel_and_a_read_is_not() {
+        let code = |result: Result<u8, BackendError>| result.map_err(|error| error.code.unwrap_or_default().into_owned());
+        let failed = || Err(BackendError::with_code("connect.io", "gone"));
+        for class in [Class::Write, Class::Dangerous("why")] {
+            assert_eq!(code(settled(Ok(1), class, true)), Ok(1));
+            assert_eq!(code(settled(Err(outcome_unknown(cancelled())), class, true)), Err(CHANGE_UNCONFIRMED.to_owned()));
+            // Not sent: the cancel is all there is to say.
+            assert_eq!(code(settled(failed(), class, true)), Err(codes::QUERY_CANCELLED.to_owned()));
+        }
+        assert_eq!(code(settled(Ok(1), Class::Read, true)), Err(codes::QUERY_CANCELLED.to_owned()));
+        assert_eq!(code(settled(failed(), Class::Read, false)), Err("connect.io".to_owned()));
+        assert_eq!(code(settled(Ok(1), Class::Read, false)), Ok(1));
+    }
 }

@@ -156,9 +156,16 @@ fn snake(name: &str) -> String {
 
 const MAYBE_APPLIED: &str = "; the change may have been applied: check before sending it again";
 
+/// A change that was cancelled after it went out. Not `query.cancelled`: a host shows nothing of a cancel, and this one has to be
+/// read.
+pub(crate) const CHANGE_UNCONFIRMED: &str = "kafka.change_unconfirmed";
+
 /// The error of a change whose outcome nobody can tell (it went out and no answer came back, or the answer says it may have been
 /// done): not one to try again blindly.
 pub(crate) fn outcome_unknown(mut error: BackendError) -> BackendError {
+    if error.code == cancelled().code {
+        error.code = Some(CHANGE_UNCONFIRMED.into());
+    }
     error.retryable = false;
     error.message.push_str(MAYBE_APPLIED);
     error

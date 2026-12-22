@@ -1043,12 +1043,12 @@ mod tests {
             assert!(!error.retryable && error.message.contains("may have been applied"), "{}", error.message);
             assert_eq!(fake.count(ApiKey::Produce), 1);
         }
-        // A cancel after the send: cancelled, and the same warning.
+        // A cancel after the send: its own code, so the warning is shown.
         let fake = producing(|_| Answer::Silence);
         let later = std::time::Instant::now() + Duration::from_millis(500);
         let cancel = move || std::time::Instant::now() >= later;
         let error = produce_error(&fake, &Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
-        assert_eq!(error.code, cancelled().code);
+        assert_eq!(error.code.as_deref(), Some(crate::wire::CHANGE_UNCONFIRMED));
         assert!(error.message.contains("may have been applied"), "{}", error.message);
         // Answers that can come after the leader appended: NOT_LEADER_OR_FOLLOWER (6), NOT_ENOUGH_REPLICAS_AFTER_APPEND (20),
         // KAFKA_STORAGE_ERROR (56). NOT_ENOUGH_REPLICAS (19) is refused before it.
