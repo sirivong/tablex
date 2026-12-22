@@ -27,7 +27,8 @@ pub(crate) fn request_error(error: &async_nats::RequestError, what: &str) -> Bac
 /// Whether a failure says nothing of what the server did: a timeout or a lost connection, anywhere down the chain.
 pub(crate) fn unanswered(error: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(error), |link| link.source()).any(|link| {
-        let text = link.to_string();
+        // The system's messages start with a capital (`Connection reset by peer`).
+        let text = link.to_string().to_ascii_lowercase();
         ["timed out", "broken pipe", "channel closed", "connection closed", "connection reset", "failed to send"].iter().any(|sign| text.contains(sign))
     })
 }
@@ -126,7 +127,7 @@ mod tests {
     #[test]
     fn a_timeout_or_a_lost_connection_is_no_answer() {
         for text in ["request timed out: no responses", "broken pipe", "failed to send message", "channel closed", "Connection reset by peer"] {
-            assert!(unanswered(&std::io::Error::other(text.to_lowercase())), "{text}");
+            assert!(unanswered(&std::io::Error::other(text)), "{text}");
         }
         assert!(!unanswered(&std::io::Error::other("wrong last sequence: 4")));
     }
