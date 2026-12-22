@@ -42,7 +42,7 @@ use crate::table::{Cell, Kind, Table};
 use crate::{bad_request, output, page_rows, payload_of, text_of, NatsConn, PageSource};
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
 use async_nats::jetstream::message::StreamMessage;
-use async_nats::jetstream::stream::{LastRawMessageErrorKind, RetentionPolicy, Stream};
+use async_nats::jetstream::stream::{LastRawMessageErrorKind, RetentionPolicy, Source, Stream};
 use engine_driver_kit::api::QueryRequest;
 use engine_driver_kit::{BackendError, QueryOutput};
 use futures_util::StreamExt;
@@ -203,12 +203,9 @@ async fn open_consumer(stream: &Stream, filter: Option<&str>, policy: DeliverPol
         ..Default::default()
     };
     // Armed before the consumer is asked for: a cancel while the server makes it still deletes it (the delete goes after the create).
-    // Armed before the consumer is asked for: a cancel while the server makes it still deletes it (the delete goes after the create).
-    let mut guard = Browse { stream: stream.clone(), name, live: true };
-    let consumer = stream.create_consumer(config).await.map_err(|error| {
-        guard.live = false;
-        BackendError::new(format!("cannot read the stream: {error}"))
-    })?;
+    // It stays armed when the create fails: one that timed out may still be made.
+    let guard = Browse { stream: stream.clone(), name, live: true };
+    let consumer = stream.create_consumer(config).await.map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
     let pending = consumer.cached_info().num_pending;
     Ok((consumer, pending, guard))
 }
@@ -647,6 +644,49 @@ async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, f
     Ok(walker.next().await?.map(|_| seen))
 }
 
+/// The keys of a bucket whose retention removes messages, read without a consumer: the whole of it is walked for the last message
+/// of each key. Such a bucket is not one the Key-Value API makes, so it is small or it is paged at this cost.
+async fn walk_keys(stream: &Stream, subject: Option<&str>, first: u64, after: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool) -> Result<(Vec<Msg>, bool), BackendError> {
+    let mut walker = Walker::new(stream, subject, first.max(1));
+    let mut latest = std::collections::HashMap::new();
+    let mut looked = 0u64;
+    while let Some(raw) = walker.next().await? {
+        looked += 1;
+        if looked > MAX_SCAN {
+            return Err(BackendError::new(format!("this bucket removes messages by retention and holds more than {MAX_SCAN}: list it with a filter")));
+        }
+        let entry = Msg::stored(raw, full);
+        latest.insert(entry.subject.clone(), entry);
+    }
+    let mut entries: Vec<Msg> = latest.into_values().filter(|entry| entry.seq > after && keep(entry)).collect();
+    entries.sort_by_key(|entry| entry.seq);
+    let mut keeper = Keeper { kept: VecDeque::new(), bytes: 0, limit: take, tail: false, left_out: false };
+    for entry in entries {
+        if !keeper.push(entry) {
+            break;
+        }
+    }
+    let more = keeper.left_out;
+    let mut listed: Vec<Msg> = keeper.kept.into();
+    listed.truncate(take);
+    Ok((listed, more))
+}
+
+/// The bucket whose subjects a bucket holds: a mirror keeps its origin's, and a mirror of a mirror the first one's.
+async fn origin_of(js: &async_nats::jetstream::Context, bucket: &str, mut mirror: Option<Source>) -> String {
+    let mut origin = bucket.to_owned();
+    for _ in 0..8 {
+        let Some(source) = mirror.take() else { break };
+        let Some(name) = source.name.strip_prefix(KV_PREFIX) else { break };
+        origin = name.to_owned();
+        // One in another domain is not asked about from here.
+        if source.external.is_none() {
+            mirror = js.get_stream(&source.name).await.ok().and_then(|stream| stream.cached_info().config.mirror.clone());
+        }
+    }
+    origin
+}
+
 fn policy_of(start: &Start) -> DeliverPolicy {
     match start {
         Start::First | Start::Last => DeliverPolicy::All,
@@ -669,18 +709,17 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
     let info = stream.cached_info();
     let state = info.state.clone();
     let (first, last) = (state.first_sequence, state.last_sequence);
-    // A mirror keeps the subjects of its origin.
-    let prefix = read.bucket.map(|bucket| {
-        let origin = info.config.mirror.as_ref().and_then(|mirror| mirror.name.strip_prefix(KV_PREFIX));
-        format!("$KV.{}.", origin.unwrap_or(bucket))
-    });
+    let prefix = match read.bucket {
+        Some(bucket) => Some(format!("$KV.{}.", origin_of(&js, bucket, info.config.mirror.clone()).await)),
+        None => None,
+    };
     let filter = match &prefix {
         Some(prefix) => Some(format!("{prefix}{}", read.filter.unwrap_or(">"))),
         None => read.filter.map(str::to_owned),
     };
     let filter = filter.as_deref();
     // Only a stream that keeps its messages by its limits is safe to read through a consumer.
-    let walk = info.config.retention != RetentionPolicy::Limits && read.start != Start::LastPerSubject;
+    let walk = info.config.retention != RetentionPolicy::Limits;
     let prefix = prefix.unwrap_or_default();
     let page = |messages: Vec<Msg>, more: bool, reached: u64| Page { messages, more, stream_messages: state.messages, reached, prefix: prefix.clone() };
     let max_bytes = FETCH_BYTES.max(connection.client.max_payload() + MESSAGE_ROOM);
@@ -742,6 +781,11 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             let keys = matches!(start, Start::LastPerSubject);
             let live_only = read.live_only;
             let keep = move |message: &Msg| !live_only || crate::kv::operation_of(message) == "PUT";
+            if keys && walk {
+                let (listed, more) = walk_keys(&stream, filter, first, read.after, take, read.full, &keep).await?;
+                let reached = listed.last().map_or(0, |entry| entry.seq);
+                return Ok(page(listed, more, reached));
+            }
             let scan = read.scan_cap.unwrap_or(if keys { MAX_KEY_SCAN } else { MAX_SCAN });
             let mut plan = Pull { limit: take, tail: false, until: None, after: read.after, pending: 0, batch: FETCH_BATCH, scan, keep: &keep, full: read.full, max_bytes };
             let found = if walk {
