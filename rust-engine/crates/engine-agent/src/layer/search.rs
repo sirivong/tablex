@@ -257,19 +257,54 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
     })
 }
 
-/// Whether the server refused the catalog statement or does not know something in it. Any other
-/// failure is one that listing the tables would meet too, or a passing one.
-fn catalog_refused(error: &AgentError) -> bool {
-    const REFUSALS: [&str; 17] = [
-        "permission", "denied", "privilege", "not authorized", "prohibited", "does not exist", "doesn't exist", "no such",
-        "unknown table", "unknown column", "unknown function", "unknown_", "invalid object name", "invalid column name",
-        "invalid identifier", "syntax", "not supported",
-    ];
+/// Error numbers of failures that pass, per server: too many connections, out of memory, a lock or a
+/// deadlock, a statement stopped or out of time, a connection lost, a server shutting down.
+const PASSING_MYSQL: &[u32] = &[1037, 1038, 1040, 1041, 1053, 1203, 1205, 1213, 1317, 1969, 2006, 2013, 3024, 4031];
+const PASSING_MSSQL: &[u32] = &[701, 802, 1205, 1222, 8645, 8651, 10928, 10929, 17809, 40501];
+const PASSING_ORACLE: &[u32] = &[18, 20, 28, 54, 60, 1012, 1013, 1033, 1034, 1089, 2049, 2396, 3113, 3114, 3135, 4030, 4031, 12170, 12516, 12518, 12519, 12520, 12537, 12541, 30006];
+const PASSING_CLICKHOUSE: &[u32] = &[159, 160, 202, 203, 209, 210, 241, 279, 394, 473];
+/// The same in words, for a message with no number (PostgreSQL, SQLite).
+const PASSING_WORDS: [&str; 22] = [
+    "statement timeout", "lock timeout", "timed out", "canceling statement", "cancelled", "canceled", "interrupted", "connection reset",
+    "connection refused", "broken pipe", "terminating connection", "shutting down", "too many connections", "too many clients",
+    "remaining connection slots", "out of memory", "out of shared memory", "lock not available", "could not obtain lock", "deadlock",
+    "database is locked", "table is locked",
+];
+
+/// The server's own error number in a driver's message, with the list it is looked up in.
+fn server_code(message: &str) -> Option<(u32, &'static [u32])> {
+    let number = |text: &str| text.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok();
+    // MySQL, MariaDB and what speaks their protocol: `... (error 1205, SQLSTATE HY000)`.
+    if let Some((_, rest)) = message.rsplit_once("(error ").filter(|(_, rest)| rest.contains(", SQLSTATE ")) {
+        return Some((number(rest)?, PASSING_MYSQL));
+    }
+    // SQL Server, ClickHouse and Oracle.
+    if let Some(rest) = message.strip_prefix("Msg ") {
+        return Some((number(rest)?, PASSING_MSSQL));
+    }
+    if let Some(rest) = message.strip_prefix("Code: ") {
+        return Some((number(rest)?, PASSING_CLICKHOUSE));
+    }
+    let (_, rest) = message.split_once("ORA-")?;
+    Some((number(rest)?, PASSING_ORACLE))
+}
+
+/// Whether the catalog statement failed for a reason that passes: listing the tables would meet it
+/// too, or hide it. Anything else is taken for a server that cannot run the statement (refused,
+/// unknown, a dialect of its own, a message in any language), and the tables are listed and described.
+fn passing_failure(error: &AgentError) -> bool {
     match error {
-        AgentError::Unsupported(_) | AgentError::WriteRefused(_) => true,
-        AgentError::Driver { message, .. } => {
-            let message = message.to_lowercase();
-            REFUSALS.iter().any(|refusal| message.contains(refusal))
+        AgentError::Cancelled | AgentError::Limit(_) | AgentError::NotConnected(_) => true,
+        AgentError::Driver { code, message, retryable } => {
+            *retryable
+                || [".interrupted", ".busy", ".timeout"].iter().any(|kind| code.ends_with(kind))
+                || match server_code(message) {
+                    Some((number, passing)) => passing.contains(&number),
+                    None => {
+                        let message = message.to_lowercase();
+                        PASSING_WORDS.iter().any(|words| message.contains(words))
+                    }
+                }
         }
         _ => false,
     }
@@ -388,14 +423,14 @@ impl ToolLayer {
         };
         let result = match self.run_own_statement_within(info, slot, &sql, run_in, CATALOG_ROWS, &limits, false, cancel) {
             Ok(result) => result,
-            Err(error) if catalog_refused(&error) => {
+            Err(error) if passing_failure(&error) => return Err(error),
+            Err(error) => {
                 search.notes.push(format!(
-                    "the database refused the one catalog read, so the tables were listed and described one by one, which is slower: {}",
+                    "the one catalog read failed, so the tables were listed and described one by one, which is slower: {}",
                     clean(&slot.masks.redact(&error.to_string()), 200)
                 ));
                 return Ok(false);
             }
-            Err(error) => return Err(error),
         };
         let mut current: Option<(&str, &str)> = None;
         let mut seen: Vec<&str> = Vec::new();
@@ -779,22 +814,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_of_the_catalog_takes_the_slow_path() {
-        let driver = |message: &str| AgentError::driver("query.failed", message, false);
-        for refused in [
+    fn only_a_failure_that_passes_is_an_error_of_the_search() {
+        let driver = |code: &str, message: &str| AgentError::driver(code, message, false);
+        for fallback in [
             "ERROR: permission denied for table pg_class",
-            "SELECT command denied to user 'a'@'%' for table `columns` (error 1142, SQLSTATE 42000)",
+            "FEHLER: Berechtigung für Tabelle pg_class verweigert",
+            "ERROR: unrecognized configuration parameter \"lock_timeout\"",
+            "Unknown system variable 'max_statement_time' (error 1193, SQLSTATE HY000)",
+            "Column 'COLUMN_TYPE' cannot be resolved (error 1064, SQLSTATE HY000)",
+            "line 1:8: mismatched input 'CAST' (error 1064, SQLSTATE HY000)",
+            "Access denied for user 'a'@'%' to database 'x' (error 1044, SQLSTATE 42000)",
             "ORA-00942: table or view does not exist",
-            "Msg 229, Level 14, State 5: The SELECT permission was denied",
+            "Msg 208, Level 16, State 1: Invalid object name 'sys.extended_properties'.",
             "Code: 497. DB::Exception: u: Not enough privileges. (ACCESS_DENIED)",
-            "Code: 60. DB::Exception: Unknown table expression identifier. (UNKNOWN_TABLE)",
             "no such table-valued function: pragma_table_xinfo",
         ] {
-            assert!(catalog_refused(&driver(refused)), "{refused}");
+            assert!(!passing_failure(&driver("query.failed", fallback)), "{fallback}");
         }
-        for passing in ["ERROR: canceling statement due to lock timeout", "Lock wait timeout exceeded", "too many connections", "Code: 241. Memory limit exceeded"] {
-            assert!(!catalog_refused(&driver(passing)), "{passing}");
+        assert!(!passing_failure(&driver("query.read_only_unavailable", "the server cannot run a read-only statement")));
+        assert!(!passing_failure(&AgentError::Unsupported("this driver runs no statements".into())));
+        for passing in [
+            "ERROR: canceling statement due to lock timeout",
+            "ERROR: deadlock detected",
+            "FATAL: sorry, too many clients already",
+            "ERROR: out of memory",
+            "database is locked",
+            "Lock wait timeout exceeded; try restarting transaction (error 1205, SQLSTATE HY000)",
+            "Too many connections (error 1040, SQLSTATE 08004)",
+            "Msg 1222, Level 16, State 51: Lock request time out period exceeded.",
+            "ORA-04031: unable to allocate shared memory",
+            "Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)",
+        ] {
+            assert!(passing_failure(&driver("query.failed", passing)), "{passing}");
         }
+        for code in ["query.interrupted", "query.busy", "query.timeout"] {
+            assert!(passing_failure(&driver(code, "")), "{code}");
+        }
+        assert!(passing_failure(&AgentError::driver("query.failed", "try again", true)));
+        assert!(passing_failure(&AgentError::Cancelled) && passing_failure(&AgentError::NotConnected(String::new())));
     }
 
     #[test]
