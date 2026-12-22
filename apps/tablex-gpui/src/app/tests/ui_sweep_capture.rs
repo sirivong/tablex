@@ -6307,8 +6307,8 @@ impl crate::app::nats::session::NatsApi for SweepNats {
         Ok(Reply { batch, truncated, total: None })
     }
 
-    fn mutate(&mut self, _kind: &str, _object: Option<&str>, _payload: serde_json::Value) -> Result<u64, crate::sql_account::catalog::ReadError> {
-        Ok(1)
+    fn mutate(&mut self, _kind: &str, _object: Option<&str>, _payload: serde_json::Value) -> Result<crate::app::nats::session::Changed, crate::sql_account::catalog::ReadError> {
+        Ok(crate::app::nats::session::Changed { affected: 1, partial: None })
     }
 }
 

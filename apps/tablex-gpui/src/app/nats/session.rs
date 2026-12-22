@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
-use engine_driver_api::{MutationRequest, QueryRequest};
+use engine_driver_api::{MutationRequest, MutationResult, QueryRequest};
 use engine_driver_host::LoaderError;
 use serde_json::Value;
 
@@ -24,12 +24,20 @@ pub(in crate::app) struct Reply {
     pub(in crate::app) total: Option<u64>,
 }
 
+/// What a change did.
+#[derive(Debug)]
+pub(in crate::app) struct Changed {
+    pub(in crate::app) affected: u64,
+    /// It was made, and there is something left to say of it (an upload whose old chunks remain).
+    pub(in crate::app) partial: Option<String>,
+}
+
 /// What a tab asks of its session.
 pub(in crate::app) trait NatsApi: Send {
     /// One read: `kind` is the driver's query kind (`nats.messages`), `object` the stream, bucket or store it is about.
     fn query(&mut self, kind: &str, object: Option<&str>, payload: Value, limit: u64) -> Result<Reply, ReadError>;
-    /// One change: the driver's mutation kind (`publish`, `kv_put`); the rows affected.
-    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: Value) -> Result<u64, ReadError>;
+    /// One change: the driver's mutation kind (`publish`, `kv_put`).
+    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: Value) -> Result<Changed, ReadError>;
 }
 
 /// A session of the driver.
@@ -60,11 +68,20 @@ impl NatsApi for DriverNats {
         read
     }
 
-    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: Value) -> Result<u64, ReadError> {
+    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: Value) -> Result<Changed, ReadError> {
         let session = self.0.driver_session();
         let operation = session.begin_operation().map_err(failure)?;
         let request = MutationRequest { operation_id: operation.id(), kind: kind.into(), database: None, object: object.map(str::to_owned), identity: serde_json::json!({}), payload };
-        session.mutate(&request).map(|result| result.affected_rows).map_err(failure)
+        changed(session.mutate(&request))
+    }
+}
+
+/// `mutation.partial` is a change that was made (the new object is there): its message is to be shown, not as a failure.
+fn changed(result: Result<MutationResult, LoaderError>) -> Result<Changed, ReadError> {
+    match result {
+        Ok(result) => Ok(Changed { affected: result.affected_rows, partial: None }),
+        Err(LoaderError::DriverRejected { code, message, .. }) if code == "mutation.partial" => Ok(Changed { affected: 1, partial: Some(crate::sessions::redact_secrets(&message)) }),
+        Err(error) => Err(failure(error)),
     }
 }
 
@@ -163,3 +180,17 @@ pub(in crate::app) fn test_batch(columns: &[(&'static str, char)], rows: &[Vec<S
     arrow_array::RecordBatch::try_new_with_options(std::sync::Arc::new(arrow_schema::Schema::new(fields)), arrays, &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()))).unwrap()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_upload_is_a_change_made_with_its_message_and_other_refusals_are_failures() {
+        let rejected = |code: &str| Err(LoaderError::DriverRejected { code: code.into(), message: "`a` was uploaded, but old chunks remain".into(), retryable: false });
+        let partial = changed(rejected("mutation.partial")).unwrap();
+        assert_eq!((partial.affected, partial.partial.as_deref()), (1, Some("`a` was uploaded, but old chunks remain")));
+        assert!(matches!(changed(rejected("mutation.permission_denied")), Err(ReadError::Denied(_))));
+        assert!(matches!(changed(rejected("mutation.failed")), Err(ReadError::Failed(_))));
+    }
+}

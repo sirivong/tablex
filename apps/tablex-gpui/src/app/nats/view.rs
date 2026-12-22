@@ -635,9 +635,11 @@ impl NatsView {
                 }
                 cx.notify();
                 match result {
-                    Ok(affected) => {
-                        // Nothing stored by a publish: the stream already had a message with its `Nats-Msg-Id`.
-                        this.notice = Some((if kind == "publish" && affected == 0 { t!("nats.publish_duplicate").into_owned() } else { done }, false));
+                    Ok(changed) => {
+                        // Nothing stored by a publish: the stream already had a message with its `Nats-Msg-Id`. A change made
+                        // with something left over says that instead.
+                        let said = if kind == "publish" && changed.affected == 0 { t!("nats.publish_duplicate").into_owned() } else { done };
+                        this.notice = Some((changed.partial.unwrap_or(said), false));
                         this.config = None;
                         Some((this.root.clone(), this.connection.clone(), this.tab_id))
                     }

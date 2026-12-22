@@ -2,7 +2,7 @@
 // fake session that answers by query kind and logs every request it is given). The Redis scenario's window stands in for the app; its
 // connection is made a NATS one. The live checks of the driver itself are in `dbengine-nats`'s `live.rs`.
 
-use crate::app::nats::session::{test_batch, Injected, NatsApi, Reply};
+use crate::app::nats::session::{test_batch, Changed, Injected, NatsApi, Reply};
 use crate::app::nats::NatsTab;
 use crate::settings::connection::PRODUCTION;
 use crate::sql_account::catalog::ReadError;
@@ -28,6 +28,8 @@ struct NatsServer {
     affected: Option<u64>,
     /// What a change fails with.
     change_error: Option<ReadError>,
+    /// What a change that was made has left to say.
+    partial: Option<String>,
     opened: usize,
     closed: usize,
     /// Messages the next `nats.subscribe` poll delivers, as rows of the subscribe columns.
@@ -86,13 +88,13 @@ impl NatsApi for Session {
         Ok(Reply { batch: test_batch(&columns, &rows), truncated: state.truncated, total: state.total })
     }
 
-    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: serde_json::Value) -> Result<u64, ReadError> {
+    fn mutate(&mut self, kind: &str, object: Option<&str>, payload: serde_json::Value) -> Result<Changed, ReadError> {
         let mut state = self.0.lock().unwrap();
         state.changes.push((kind.to_owned(), object.map(str::to_owned), payload));
         match (&state.change_error, &state.fail) {
             (Some(error), _) => Err(error.clone()),
             (None, Some(message)) => Err(ReadError::from_server(message.clone())),
-            (None, None) => Ok(state.affected.unwrap_or(1)),
+            (None, None) => Ok(Changed { affected: state.affected.unwrap_or(1), partial: state.partial.clone() }),
         }
     }
 }
@@ -1328,4 +1330,34 @@ fn an_agents_show_query_opens_no_editor_on_a_nats_connection_and_a_nats_url_name
     let reply = channel_request(&rig.app, rig.visual, show(NC, None, "SELECT 1", false));
     assert!(channel_error(&reply).contains("NATS"), "{reply:?}");
     assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.tabs().len()), before);
+}
+
+#[gpui::test]
+fn an_upload_that_left_old_chunks_behind_is_said_as_a_notice_and_the_objects_are_listed_again(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    let why = "`report.pdf` was uploaded, but the chunks of the version it replaces remain in the store: purge refused";
+    rig.server.lock().unwrap().columns.insert("nats.objects".into(), vec![("name", 's'), ("size", 'i')]);
+    rig.server.lock().unwrap().partial = Some(why.into());
+    rig.open(crate::app::nats::Target::Store("files".into()));
+    let view = rig.view();
+    wait_until(rig.visual, "the store", |visual| view.read_with(visual, |view, _| !view.snapshot().loading));
+    let listed = server_reads(&rig.server, "nats.objects");
+    let directory = std::env::temp_dir().join(format!("tablex-nats-upload-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("report.pdf");
+    std::fs::write(&file, b"report").unwrap();
+    // The button, the file chosen in the system's prompt, the form's OK.
+    rig.click("nats-upload");
+    let chosen = file.clone();
+    rig.visual.cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-form"));
+    rig.click("redis-form-ok");
+    let server = rig.server.clone();
+    wait_until(rig.visual, "the upload", |visual| view.read_with(visual, |view, _| view.snapshot().notice.is_some()) && server_reads(&server, "nats.objects") > listed);
+    settle(rig.visual);
+    assert_eq!(rig.snapshot().notice, Some((why.to_owned(), false)), "a notice, not a failure");
+    assert!(rig.visual.debug_bounds("nats-notice").is_some() && rig.visual.debug_bounds("nats-error").is_none());
+    assert_eq!(rig.server.lock().unwrap().changes.len(), 1);
+    std::fs::remove_dir_all(&directory).unwrap();
 }
