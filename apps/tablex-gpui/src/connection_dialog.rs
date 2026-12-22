@@ -2873,10 +2873,15 @@ impl ConnectionDialogInputs {
     }
 
     /// The URL box lost focus: a URL that is not one gets its error line.
-    fn on_url_blur(&self, _: &mut Window, cx: &mut App) {
+    fn on_url_blur(&self, window: &mut Window, cx: &mut App) {
         let text = self.uri.read(cx).value();
         let uri = text.trim();
         let kind = self.kind.get();
+        // A NATS token typed as `nats://TOKEN@host` has gone to the secret field: the box stops showing it. (Not while it is
+        // typed: the box is not rewritten under the caret.)
+        if kind == ConnectionKind::Nats && self.nats_auth.get() == NatsAuth::Token && password_range(uri).is_none() && uri.contains('@') {
+            self.sync_url_from_fields(window, cx);
+        }
         *self.url_error.borrow_mut() = if uri.is_empty() || kind.is_file_database() {
             None
         } else {
@@ -6906,6 +6911,25 @@ mod tests {
         assert_eq!(inputs.kafka_sasl.get(), KafkaSasl::Plain);
         assert!(inputs.kafka_show_internal.get() && !inputs.secure.get());
         assert_eq!((text_of(cx, &inputs.host).as_str(), text_of(cx, &inputs.port).as_str(), text_of(cx, &inputs.username).as_str()), ("k1", "9094", "alice"));
+    }
+
+    /// `nats://TOKEN@host` typed in the URL box is a token: it goes to the secret field, is not saved as a user name, and the box
+    /// shows it masked once it is left.
+    #[gpui::test]
+    fn a_nats_url_with_a_user_alone_is_a_token_and_is_masked_in_the_box(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        let (cx, inputs) = open_form(cx, ConnectionFormState::new(ConnectionKind::Nats));
+        type_in(cx, &inputs.uri, "nats://s3cr3t-token@nats.example.test:4223");
+        assert_eq!(inputs.nats_auth.get(), NatsAuth::Token);
+        assert_eq!((text_of(cx, &inputs.password).as_str(), text_of(cx, &inputs.username).as_str()), ("s3cr3t-token", ""));
+        assert_eq!((text_of(cx, &inputs.host).as_str(), text_of(cx, &inputs.port).as_str()), ("nats.example.test", "4223"));
+        cx.update(|window, app| inputs.name.update(app, |state, cx| state.focus(window, cx)));
+        settle_dialog(cx);
+        let shown = text_of(cx, &inputs.uri);
+        assert!(!shown.contains("s3cr3t") && shown.contains(URL_PASSWORD_MASK) && shown.contains("auth=token"), "{shown}");
+        let form = cx.read(|app| inputs.read_form(app, ConnectionFormState::new(ConnectionKind::Nats)));
+        assert_eq!(form.persisted_uri().unwrap(), "nats://nats.example.test:4223?auth=token");
+        assert_eq!(form.password, "s3cr3t-token");
     }
 
     #[gpui::test]

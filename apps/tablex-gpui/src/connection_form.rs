@@ -1483,8 +1483,8 @@ impl ConnectionFormState {
         }
         let encode = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
         let mut pairs = Vec::new();
-        // None and Password say themselves (no user, a user); the others are named.
-        if matches!(self.nats_auth, NatsAuth::Token | NatsAuth::NKey | NatsAuth::Credentials) {
+        // Only no login says itself. A user alone is not a password login: it is how a token is written (`nats://TOKEN@host`).
+        if self.nats_auth != NatsAuth::None {
             pairs.push(("auth", self.nats_auth.as_str().to_owned()));
         }
         if self.nats_auth == NatsAuth::Credentials && !self.nats_creds.trim().is_empty() {
@@ -1509,7 +1509,7 @@ impl ConnectionFormState {
         if self.kind != ConnectionKind::Nats {
             return;
         }
-        self.nats_auth = if self.username.is_empty() && self.password.is_empty() { NatsAuth::None } else { NatsAuth::Password };
+        let mut named = None;
         self.nats_creds.clear();
         self.nats_servers.clear();
         self.nats_skip_verify = false;
@@ -1521,11 +1521,7 @@ impl ConnectionFormState {
                 .next()
                 .map_or((String::new(), String::new()), |(key, value)| (key.into_owned(), value.into_owned()));
             match key.as_str() {
-                "auth" => {
-                    if let Some(mode) = NatsAuth::parse(&value) {
-                        self.nats_auth = mode;
-                    }
-                }
+                "auth" => named = NatsAuth::parse(&value).or(named),
                 "creds" | "credentials" => self.nats_creds = value,
                 "servers" => self.nats_servers = redis_node_list(&value).join(", "),
                 "tls_verify" => self.nats_skip_verify = matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
@@ -1537,6 +1533,16 @@ impl ConnectionFormState {
             }
         }
         self.uri_options = kept.join("&");
+        // With no `auth=`, a user alone is a token, as the driver reads it.
+        self.nats_auth = named.unwrap_or(match (self.username.is_empty(), self.password.is_empty()) {
+            (true, true) => NatsAuth::None,
+            (false, true) => NatsAuth::Token,
+            _ => NatsAuth::Password,
+        });
+        // A token or a seed written where the user goes is the secret: it is kept as one, never as a user name in the saved URI.
+        if matches!(self.nats_auth, NatsAuth::Token | NatsAuth::NKey) && self.password.is_empty() {
+            self.password = std::mem::take(&mut self.username);
+        }
     }
 
     /// What the driver refuses, said before the connection is saved: a login that lacks what it needs, a credentials file that is not named,
@@ -3388,7 +3394,20 @@ mod tests {
         form.nats_auth = NatsAuth::Password;
         let url = url::Url::parse(&form.runtime_uri().unwrap()).unwrap();
         assert_eq!((url.username(), url.password()), ("app", Some("pw")));
-        assert!(pairs(&form).is_empty(), "a user says it: no auth option");
+        assert_eq!(pairs(&form), [("auth".to_owned(), "password".to_owned())], "a user alone would be read as a token");
+        // Saved without its password, it still reads back as a password login.
+        let mut saved = ConnectionFormState::new(ConnectionKind::Nats);
+        saved.uri = form.persisted_uri().unwrap();
+        saved.parse_uri_fields();
+        assert_eq!((saved.nats_auth, saved.username.as_str(), saved.password.as_str()), (NatsAuth::Password, "app", ""));
+        // A user alone, with no `auth=`, is a token (and so is one named `auth=token`): it moves to the secret field.
+        for uri in ["nats://s3cr3t-t%40ken@nats.example.com", "nats://s3cr3t-t%40ken@nats.example.com?auth=token"] {
+            let mut typed = ConnectionFormState::new(ConnectionKind::Nats);
+            typed.uri = uri.into();
+            typed.parse_uri_fields();
+            assert_eq!((typed.nats_auth, typed.username.as_str(), typed.password.as_str()), (NatsAuth::Token, "", "s3cr3t-t@ken"), "{uri}");
+            assert!(!typed.persisted_uri().unwrap().contains("s3cr3t"), "{}", typed.persisted_uri().unwrap());
+        }
         form.username.clear();
         assert_eq!(form.validate().unwrap_err(), t!("connection_form.nats_password_needs_user"));
         // A token and a seed are the password, with no user; the option names them.
