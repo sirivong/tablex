@@ -587,8 +587,9 @@ impl NatsView {
 
     /// Keys: the page after this one (the listing goes on after the last revision shown).
     fn next_keys(&mut self, cx: &mut Context<Self>) {
-        let last = (0..self.grid.rows.len()).rev().find_map(|row| self.grid.number(row, "revision")).or(self.keys_cursor);
-        if let Some(last) = last {
+        let last = (0..self.grid.rows.len()).filter_map(|row| self.grid.number(row, "revision")).max().or(self.keys_cursor);
+        // Only ever forward: a busy bucket stays `truncated`, and a page that gets no further is not asked for again.
+        if let Some(last) = last.filter(|last| self.keys_after.is_none_or(|after| *last > after)) {
             self.keys_after = Some(last);
             let source = self.source(cx);
             self.read_with(source, cx);

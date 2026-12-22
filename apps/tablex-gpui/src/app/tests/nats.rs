@@ -771,6 +771,11 @@ fn the_keys_of_a_big_bucket_are_paged_after_the_last_revision_shown(cx: &mut Tes
     rig.click("nats-next-keys");
     rig.wait_rows(0);
     assert_eq!(rig.reads("nats.kv_keys").last().unwrap().2["after_seq"], serde_json::json!(4321));
+    // A page that says there is more and gets no further is not asked for again and again.
+    let asked = rig.reads("nats.kv_keys").len();
+    rig.click("nats-next-keys");
+    settle(rig.visual);
+    assert_eq!(rig.reads("nats.kv_keys").len(), asked);
 }
 
 /// A message row whose data was cut: `shown` is what the grid holds, `size` what the message really is.
