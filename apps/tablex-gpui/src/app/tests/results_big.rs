@@ -287,3 +287,30 @@ fn export_of_a_page_over_the_copy_limit_goes_to_the_file(cx: &mut TestAppContext
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[gpui::test]
+fn the_horizontal_scrollbar_sits_under_the_rows_and_leaves_the_last_one_its_click(cx: &mut TestAppContext) {
+    let (app, visual) = wide_grid_app(cx, 100, 30);
+    visual.update(|window, _| window.activate_window());
+    app.update(visual, |this, cx| {
+        this.av().grid_scroll.scroll_to_item(99, gpui::ScrollStrategy::Bottom);
+        cx.notify();
+    });
+    settle(visual);
+    let cell = visual.debug_bounds("grid-body-cell-99-0").expect("the last row");
+    let strip = visual.debug_bounds("grid-horizontal-scrollbar").expect("the horizontal scrollbar's strip");
+    assert!(cell.bottom() <= strip.top() + px(0.5), "the last row ends above the strip: {cell:?} {strip:?}");
+    visual.simulate_mouse_move(cell.center(), None, Default::default());
+    visual.simulate_click(cell.center(), Default::default());
+    settle(visual);
+    let selected = app.read_with(visual, |this, _| this.av().grid_ui.selection.borrow().range.map(|range| range.end));
+    assert_eq!(selected, Some(CellPosition { row: 99, column: 0 }));
+    // The thumb is in the strip and drags the columns.
+    let grab = gpui::point(strip.left() + px(10.0), strip.bottom() - px(6.0));
+    visual.simulate_mouse_move(grab, None, Default::default());
+    visual.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(grab + gpui::point(px(200.0), px(0.0)), MouseButton::Left, Default::default());
+    visual.simulate_mouse_up(grab + gpui::point(px(200.0), px(0.0)), MouseButton::Left, Default::default());
+    settle(visual);
+    assert!(app.read_with(visual, |this, _| this.av().grid_horizontal_scroll.offset().x) < px(-100.0), "the columns scrolled");
+}

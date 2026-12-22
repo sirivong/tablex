@@ -1983,10 +1983,19 @@ impl AppRoot {
             cx,
         );
         let horizontal_scrollbar = div()
+            .debug_selector(|| "grid-horizontal-scrollbar".into())
             .h(px(10.0))
             .flex_shrink_0()
             .bg(theme::background())
-            .child(Scrollbar::horizontal(&view.grid_horizontal_scroll).mode(ScrollbarMode::Always));
+            .relative()
+            // The bar is laid out on the strip (on the scroll handle's bounds it would lie over the last row and take
+            // its clicks), with a track as thin as the strip: its thumb fits, 4 pt off the bottom.
+            .child(
+                Scrollbar::horizontal(&view.grid_horizontal_scroll)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout()
+                    .styles(|style| style.track(|track| track.width(px(10.0)))),
+            );
         div()
             .flex()
             .flex_col()
