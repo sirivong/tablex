@@ -709,8 +709,9 @@ fn images_make_the_user_content_a_list_of_parts() {
     ask(&rig.provider, &[message("what is it?", vec![image(Some("QUJD"))])]).ok();
     assert!(
         body_of(&rig.transport, 0).contains(concat!(
-            r#"{"role":"user","content":[{"type":"text","text":"what is it?"},"#,
-            r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]}"#
+            r#"{"role":"user","content":[{"type":"text","text":"Image file \"a.png\":"},"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},"#,
+            r#"{"type":"text","text":"what is it?"}]}"#
         )),
         "{}",
         body_of(&rig.transport, 0)

@@ -104,8 +104,15 @@ pub(crate) enum Part<'a> {
 }
 
 impl Attached {
-    fn part(&self) -> Part<'_> {
-        match self {
+    /// The pieces the addition is sent as: an image that is sent is named in a line before it.
+    fn parts(&self) -> [Option<Part<'_>>; 2] {
+        let label = match self {
+            Self::Image {
+                name, data: Some(_), ..
+            } => Some(Part::Text(format!("Image file {}:", Scope::quote(name)).into())),
+            _ => None,
+        };
+        let content = match self {
             Self::Tables { text, .. } | Self::File { text, .. } => Part::Text(text.into()),
             Self::Image {
                 media_type,
@@ -119,7 +126,8 @@ impl Attached {
                 )
                 .into(),
             ),
-        }
+        };
+        [label, Some(content)]
     }
 }
 
@@ -149,7 +157,10 @@ impl UserBlock {
                 (!text.is_empty()).then(|| Part::Text(text.into())),
             ),
         };
-        added.iter().map(Attached::part).chain(own)
+        added
+            .iter()
+            .flat_map(|added| added.parts().into_iter().flatten())
+            .chain(own)
     }
 }
 

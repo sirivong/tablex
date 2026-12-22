@@ -127,6 +127,7 @@ fn an_image_goes_to_anthropic_as_a_base64_block_and_a_file_as_text() {
     let mut harness = Harness::new(vec![text_reply("A cat.").into(), text_reply("Yes.").into()]);
     run(&mut harness, "what is it?", vec![image(), file()]);
     let expected = json!([
+        {"type": "text", "text": "Image file \"a.png\":"},
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
         {"type": "text", "text": "Attached file q.sql"},
         {"type": "text", "text": "what is it?"},
@@ -142,7 +143,8 @@ fn attachments_alone_are_a_message_and_the_last_one_carries_the_cache_mark() {
     run(&mut harness, "", vec![image()]);
     assert_eq!(
         harness.transport.request(0).json()["messages"][0]["content"],
-        json!([{"type": "image",
+        json!([{"type": "text", "text": "Image file \"a.png\":"},
+               {"type": "image",
                 "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"},
                 "cache_control": {"type": "ephemeral"}}])
     );

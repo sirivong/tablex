@@ -210,8 +210,9 @@ fn write_user<S: SerializeSeq>(
     content: &[UserBlock],
     note: Option<&str>,
 ) -> Result<(), S::Error> {
-    let mut parts: Vec<Cow<'_, str>> = Vec::new();
-    let mut images = Vec::new();
+    // The user message's content in order: texts that follow each other are one part.
+    let mut pieces: Vec<ContentPart<'_>> = Vec::new();
+    let mut images = false;
     for part in content.iter().flat_map(UserBlock::parts) {
         match part {
             Part::ToolResult {
@@ -223,34 +224,48 @@ fn write_user<S: SerializeSeq>(
                 tool_call_id: tool_use_id,
                 content,
             })?,
-            Part::Text(text) if !text.is_empty() => parts.push(text),
-            Part::Text(_) => {}
-            Part::Image { media_type, data } => images.push(DataUrl { media_type, data }),
+            Part::Text(text) => push_text(&mut pieces, text),
+            Part::Image { media_type, data } => {
+                images = true;
+                pieces.push(ContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: DataUrl { media_type, data },
+                    },
+                });
+            }
         }
     }
     if let Some(note) = note {
-        parts.push(Cow::Owned(Reminder(note).to_string()));
+        push_text(&mut pieces, Cow::Owned(Reminder(note).to_string()));
     }
-    if images.is_empty() {
-        if parts.is_empty() {
-            return Ok(());
-        }
-        return seq.serialize_element(&Chat {
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    // Without an image the content is one string.
+    match pieces.as_mut_slice() {
+        [ContentPart::Text { text }] if !images => seq.serialize_element(&Chat {
             role: "user",
-            content: Cow::Owned(parts.join("\n\n")),
-        });
+            content: std::mem::take(text),
+        }),
+        _ => seq.serialize_element(&Illustrated {
+            role: "user",
+            content: pieces,
+        }),
     }
-    // With images the content is a list: the text as one part, then each image.
-    let text = (!parts.is_empty()).then(|| ContentPart::Text {
-        text: Cow::Owned(parts.join("\n\n")),
-    });
-    let images = images
-        .into_iter()
-        .map(|url| ContentPart::ImageUrl { image_url: ImageUrl { url } });
-    seq.serialize_element(&Illustrated {
-        role: "user",
-        content: text.into_iter().chain(images).collect(),
-    })
+}
+
+fn push_text<'a>(pieces: &mut Vec<ContentPart<'a>>, text: Cow<'a, str>) {
+    if text.is_empty() {
+        return;
+    }
+    match pieces.last_mut() {
+        Some(ContentPart::Text { text: open }) => {
+            let open = open.to_mut();
+            open.push_str("\n\n");
+            open.push_str(&text);
+        }
+        _ => pieces.push(ContentPart::Text { text }),
+    }
 }
 
 fn write_assistant<S: SerializeSeq>(seq: &mut S, content: &[serde_json::Value]) -> Result<(), S::Error> {
