@@ -316,21 +316,11 @@ impl AppRoot {
             truncated: page.flags.truncated,
         };
         let grid = GridState::new(GridContentSource::Arrow(source.clone()));
-        let search = matches!(self.tab_connection_kind(tab_id), Some(ConnectionKind::Elasticsearch | ConnectionKind::Kafka));
+        let kind = self.tab_connection_kind(tab_id);
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
             runtime.driver_page_id = None;
-            // The driver decides whether another page exists. A search server can cut a reply at a limit of its own (OpenSearch's SQL
-            // size), so there an empty page says the cut; on any other engine an empty page is just a page that lost its rows.
-            if search {
-                runtime.pagination.set_driver_page_of(
-                    page.row_count as usize,
-                    page.total_count,
-                    page.total_is_exact,
-                    page.flags.truncated,
-                );
-            } else {
-                runtime.pagination.set_driver_page(page.total_count, page.total_is_exact, page.flags.truncated);
-            }
+            // The driver decides whether another page exists.
+            runtime.pagination.set_driver_page_for(kind, page.row_count as usize, page.total_count, page.total_is_exact, page.flags.truncated);
             runtime.commit_sql_run();
             runtime.grid = grid;
             // New rows replace a plan on screen; the plan stays behind its rail button.

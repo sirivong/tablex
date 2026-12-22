@@ -205,6 +205,18 @@ impl PaginationState {
         }
     }
 
+    /// [`Self::set_driver_page_of`] for the kinds whose replies can end short of the page (a search server's SQL size limit, a Kafka
+    /// read that stopped early), where an empty page says the cut too; [`Self::set_driver_page`] for the others, where an empty
+    /// page is just one that lost its rows.
+    pub fn set_driver_page_for(&mut self, kind: Option<crate::connections::ConnectionKind>, row_count: usize, total_count: Option<u64>, total_is_exact: bool, truncated: bool) {
+        use crate::connections::ConnectionKind;
+        if matches!(kind, Some(ConnectionKind::Elasticsearch | ConnectionKind::Kafka)) {
+            self.set_driver_page_of(row_count, total_count, total_is_exact, truncated);
+        } else {
+            self.set_driver_page(total_count, total_is_exact, truncated);
+        }
+    }
+
     /// The cut of [`Self::cut_by_server`] is only a guess (an empty page: another session may have removed the rows).
     pub fn cut_is_a_guess(&self) -> bool {
         self.cut_is_a_guess

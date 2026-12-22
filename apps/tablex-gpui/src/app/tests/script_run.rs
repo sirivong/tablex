@@ -969,3 +969,29 @@ fn the_sql_run_menu_runs_the_script_the_selection_or_from_the_cursor_and_the_cho
     rig.wait_script_done();
     assert_eq!(db.sql(names), "s1,s2,s3");
 }
+
+/// A result tab of a script is paged like any other result: a Kafka read that came short and says there is more ends the paging
+/// there, says so, and offers no Next that would skip the rows it did not reach.
+#[gpui::test]
+fn a_short_cut_page_of_a_kafka_script_result_offers_no_next_page(cx: &mut TestAppContext) {
+    let db = SqliteDb::new(SCRIPT_SEED);
+    let mut rig = SqlRig::sqlite(cx, &db);
+    rig.run_script(MIXED_SCRIPT);
+    rig.wait_script_done();
+    rig.wait_rendered("script-tab-1");
+    let tab = rig.tab;
+    // The rows are the script's; what a Kafka driver says of them is set here.
+    rig.app.update(rig.visual, |this, _| {
+        let connection = this.workspace.tab(tab).unwrap().connection_id.clone();
+        this.saved_connections.iter_mut().find(|saved| saved.matches_id(&connection)).unwrap().kind = ConnectionKind::Kafka;
+        this.workspace.runtime_mut(tab).unwrap().script.as_mut().unwrap().results[0].page.truncated = true;
+    });
+    rig.click("script-tab-1");
+    rig.click("script-tab-0");
+    rig.app.read_with(rig.visual, |this, _| {
+        let pagination = &this.workspace.runtime(tab).unwrap().pagination;
+        assert!(pagination.cut_by_server() && !pagination.has_next());
+    });
+    rig.click("page-next");
+    assert_eq!(rig.app.read_with(rig.visual, |this, _| this.workspace.runtime(tab).unwrap().pagination.page()), 0);
+}

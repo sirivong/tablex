@@ -1088,6 +1088,10 @@ grid:
     en: "%{count} rows fetched, and no more came: the server may have cut the result at its limit, or rows were removed meanwhile"
     vi: "Đã tải %{count} dòng và không còn dòng nào: máy chủ có thể đã cắt kết quả ở giới hạn của nó, hoặc các dòng đã bị xóa trong lúc đó"
     zh-CN: 已获取 %{count} 行，没有更多行返回：服务器可能在其限制处截断了结果，或行已在此期间被删除
+  fetched_stopped_early:
+    en: "%{count} rows fetched, incomplete: the read stopped early"
+    vi: "Đã tải %{count} dòng, chưa đầy đủ: lượt đọc dừng sớm"
+    zh-CN: 已获取 %{count} 行，结果不完整：读取提前停止
   fetched_more:
     en: "%{count}+ rows fetched"
     vi: "Đã tải %{count}+ dòng"

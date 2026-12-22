@@ -454,6 +454,7 @@ impl AppRoot {
     /// result); Statistics drops the grid.
     fn present_script_tab(&mut self, tab_id: u64, tab: ScriptTab) {
         let binary = self.binary_display(tab_id);
+        let kind = self.tab_connection_kind(tab_id);
         let Some(runtime) = self.workspace.runtime_mut(tab_id) else {
             return;
         };
@@ -483,7 +484,8 @@ impl AppRoot {
         runtime.context_sql_sort = None;
         runtime.pagination.reset();
         runtime.pagination.begin_page(page.page);
-        runtime.pagination.set_driver_page(page.total, page.total_is_exact, page.truncated);
+        let rows = runtime.grid.loaded_row_count();
+        runtime.pagination.set_driver_page_for(kind, rows, page.total, page.total_is_exact, page.truncated);
         if runtime.columns_panel.presentation == crate::columns_panel::Presentation::Plan {
             runtime.columns_panel.presentation = crate::columns_panel::Presentation::Grid;
         }

@@ -613,7 +613,7 @@ impl AppRoot {
             }));
 
         let summary = if pagination.cut_by_server() {
-            cut_text(self.grid(tab_id).loaded_row_count(), last_query_ms, pagination.cut_is_a_guess())
+            cut_text(self.grid(tab_id).loaded_row_count(), last_query_ms, pagination.cut_is_a_guess(), append_only)
         } else {
             fetched_text(self.grid(tab_id).loaded_row_count(), pagination.has_next(), last_query_ms)
         };
@@ -1383,9 +1383,17 @@ fn fetched_text(rows: usize, more: bool, milliseconds: Option<u64>) -> String {
     }
 }
 
-/// What the status row says of a result the server cut short: the rows that came, and that more exist.
-fn cut_text(rows: usize, milliseconds: Option<u64>, guess: bool) -> String {
-    let count = if guess { t!("grid.fetched_cut_maybe", count = rows) } else { t!("grid.fetched_cut", count = rows) }.into_owned();
+/// What the status row says of a result the server cut short: the rows that came, and that more exist. A Kafka read is not cut at a
+/// limit of the server's: it stopped early (its byte budget, a partition without a leader, a broker that did not answer).
+fn cut_text(rows: usize, milliseconds: Option<u64>, guess: bool, stopped_early: bool) -> String {
+    let count = if stopped_early {
+        t!("grid.fetched_stopped_early", count = rows)
+    } else if guess {
+        t!("grid.fetched_cut_maybe", count = rows)
+    } else {
+        t!("grid.fetched_cut", count = rows)
+    }
+    .into_owned();
     match milliseconds {
         Some(milliseconds) => format!("{count} \u{b7} {milliseconds} ms"),
         None => count,
@@ -1486,8 +1494,9 @@ mod status_text_tests {
 
     #[test]
     fn a_cut_that_is_only_a_guess_does_not_claim_the_server_limit() {
-        assert_eq!(cut_text(3, None, false), "3 rows fetched, cut at the server's limit");
-        let guess = cut_text(3, Some(5), true);
+        assert_eq!(cut_text(3, None, false, false), "3 rows fetched, cut at the server's limit");
+        assert_eq!(cut_text(3, None, false, true), "3 rows fetched, incomplete: the read stopped early");
+        let guess = cut_text(3, Some(5), true, false);
         assert!(guess.starts_with("3 rows fetched, and no more came") && guess.contains("or rows were removed") && guess.ends_with("5 ms"), "{guess}");
     }
 
