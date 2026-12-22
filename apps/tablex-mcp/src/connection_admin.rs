@@ -423,6 +423,11 @@ impl ConnectionStore {
                 None if host.is_some() && route.is_some() => Err(
                     "it goes through an SSH tunnel or a proxy, so its address does not say which server it reaches: change it by `connection_id`".to_owned(),
                 ),
+                // A tunnel rewrites the address before the driver sees it, so only a direct one is judged by the driver.
+                None if host.is_some() && new_connection::driver_refusal(&record.uri).is_some() => Err(format!(
+                    "the database driver refuses its address ({}), so which server it reaches cannot be told: change it by `connection_id`",
+                    new_connection::driver_refusal(&record.uri).unwrap_or_default()
+                )),
                 None if request.password.is_some() && !record.save_password => Err(
                     "it does not save its password (tablex asks for it when connecting), so none is saved for it; the user name alone can be changed".to_owned(),
                 ),
@@ -648,7 +653,10 @@ impl ConnectionStore {
             format!("{}: {}", label(&record.name), label(&record.db_type)),
             format!("at {}", label(&Self::shown_address(&record.uri))),
             match &target.route {
-                None => format!("server {}", servers(&new_connection::servers_of(&record.uri))),
+                None => match new_connection::driver_refusal(&record.uri) {
+                    Some(why) => format!("an address the database driver refuses ({why})"),
+                    None => format!("server {}", servers(&new_connection::servers_of(&record.uri))),
+                },
                 Some(route) if route.gateways.is_empty() => "through a tunnel or proxy whose settings cannot be read".to_owned(),
                 Some(route) => {
                     let through: Vec<String> = route.gateways.iter().map(|(what, at)| format!("{what} {}", label(at))).collect();

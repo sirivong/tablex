@@ -169,10 +169,32 @@ pub fn normalize_host(host: &str) -> String {
     }
 }
 
+/// Why the PostgreSQL driver refuses a saved address, if it does: which server it reaches cannot be told
+/// then. `None` for any other engine.
+pub fn driver_refusal(uri: &str) -> Option<&'static str> {
+    is_postgres(uri).then(|| plan::postgres_reading(uri).err()).flatten()
+}
+
+/// The hosts a PostgreSQL address names but does not dial (`hostaddr=` is where it goes instead): each
+/// with its port and the address dialled.
+pub fn names_behind(uri: &str) -> Vec<(String, u16, String)> {
+    let servers = if is_postgres(uri) { plan::postgres_reading(uri).unwrap_or_default() } else { Vec::new() };
+    servers
+        .into_iter()
+        .filter_map(|server| Some((normalize_host(&server.name?), server.port, normalize_host(&server.address))))
+        .filter(|(name, _, address)| name != address)
+        .collect()
+}
+
+fn is_postgres(uri: &str) -> bool {
+    uri.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("postgresql") || scheme.eq_ignore_ascii_case("postgres"))
+}
+
 /// Every server a saved URI reaches, with its port: the hosts of the authority (a replica set, a
 /// cluster's contact points) and of the options that list more (`servers` of NATS, `nodes` of
-/// Redis). PostgreSQL also takes `host`, `port` and `hostaddr` options, and the address of
-/// `hostaddr` is the one reached. Empty for a database file.
+/// Redis). PostgreSQL is read as its driver reads it (`host`, `port` and `hostaddr` options, the address
+/// of `hostaddr` being the one reached); for an address the driver refuses, everything it writes. Empty for
+/// a database file.
 pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Vec::new();
@@ -181,17 +203,19 @@ pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     if matches!(scheme.as_str(), "sqlite" | "duckdb") {
         return Vec::new();
     }
-    if matches!(scheme.as_str(), "postgresql" | "postgres") {
-        if let Some(found) = plan::postgres_servers(uri) {
-            let mut servers = Vec::new();
-            for (_, dialled) in found {
-                let server = (normalize_host(&dialled.host), dialled.port);
-                if !servers.contains(&server) {
-                    servers.push(server);
-                }
+    if is_postgres(uri) {
+        let written = plan::postgres_reading(uri).map_or_else(
+            |_| plan::postgres_written(uri),
+            |found| found.into_iter().map(|server| (server.address, server.port)).collect(),
+        );
+        let mut servers = Vec::new();
+        for (host, port) in written {
+            let server = (normalize_host(&host), port);
+            if !servers.contains(&server) {
+                servers.push(server);
             }
-            return servers;
         }
+        return servers;
     }
     let port = default_port(uri);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -241,10 +265,8 @@ fn server_keys(uri: &str) -> BTreeSet<String> {
     let mut keys = BTreeSet::from([address_key(uri)]);
     servers.extend(servers_of(uri));
     let scheme = uri.split_once("://").map_or(String::new(), |(scheme, _)| scheme.to_ascii_lowercase());
-    if matches!(scheme.as_str(), "postgresql" | "postgres") {
-        for (name, dialled) in plan::postgres_servers(uri).into_iter().flatten() {
-            servers.extend(name.map(|name| (normalize_host(&name), dialled.port)));
-        }
+    if is_postgres(uri) {
+        servers.extend(names_behind(uri).into_iter().map(|(name, port, _)| (name, port)));
     }
     keys.extend(servers.iter().map(|(host, port)| format!("{host}:{port}")));
     // A port nobody wrote also counts as what it was taken for before the TLS options were read.
@@ -1061,21 +1083,54 @@ mod server_tests {
         for (uri, expected) in [
             ("postgresql:///shop?user=app&host=db.example.com", vec!["db.example.com 5432"]),
             ("postgresql:///shop?user=app&host=db.example.com&port=6432", vec!["db.example.com 6432"]),
-            ("postgresql://app@db.example.com/shop?port=6432", vec!["db.example.com 6432"]),
-            // A port written with the host wins.
-            ("postgresql://app@db.example.com:7000/shop?port=6432", vec!["db.example.com 7000"]),
+            // A port written with the host is its own; a `port=` beside one host would be one too many.
+            ("postgresql://app@db.example.com:7000/shop?host=b.example.com", vec!["db.example.com 7000", "b.example.com 7000"]),
+            ("postgresql://app@db.example.com/shop?host=b.example.com", vec!["db.example.com 5432", "b.example.com 5432"]),
+            ("postgresql:///shop?user=app&host=a.example.com&host=b.example.com&port=1&port=2", vec!["a.example.com 1", "b.example.com 2"]),
+            ("postgresql:///shop?host=a.example.com&host=b.example.com&port=6432", vec!["a.example.com 6432", "b.example.com 6432"]),
+            ("postgresql:///shop?host=a.example.com&host=b.example.com&port=1,", vec!["a.example.com 1", "b.example.com 5432"]),
             ("postgresql:///shop?host=db.example.com&hostaddr=10.0.0.9", vec!["10.0.0.9 5432"]),
-            ("postgresql://app@db.example.com/shop?hostaddr=10.0.0.9&port=6432", vec!["10.0.0.9 6432"]),
-            ("postgresql:///shop?hostaddr=10.0.0.9", vec!["10.0.0.9 5432"]),
-            ("postgresql:///shop?host=a.example.com,b.example.com&port=1,2", vec!["a.example.com 1", "b.example.com 2"]),
-            ("postgresql:///shop?host=a.example.com,b.example.com&port=6432", vec!["a.example.com 6432", "b.example.com 6432"]),
-            ("postgresql:///shop?host=a.example.com,b.example.com&hostaddr=10.0.0.1,10.0.0.2&port=1,", vec!["10.0.0.1 1", "10.0.0.2 5432"]),
+            ("postgresql://app@db.example.com:6432/shop?hostaddr=10.0.0.9", vec!["10.0.0.9 6432"]),
+            // An `@` in an option is the driver's to read, as long as the user's came first.
+            ("postgresql://app@db.example.com/shop?hostaddr=10.0.0.9&application_name=me@laptop", vec!["10.0.0.9 5432"]),
+            ("postgresql:///shop?hostaddr=10.0.0.9&sslmode=disable", vec!["10.0.0.9 5432"]),
             ("postgresql://app@a.example.com:1,b.example.com/shop", vec!["a.example.com 1", "b.example.com 5432"]),
             ("postgresql:///shop?host=%2Fvar%2Frun%2Fpostgresql&port=5433", vec!["localhost 5433"]),
         ] {
+            assert_eq!(driver_refusal(uri), None, "{uri}");
             assert_eq!(servers(uri), expected, "{uri}");
         }
-        assert!(servers("postgresql:///shop").is_empty());
+    }
+
+    #[test]
+    fn a_postgresql_address_the_driver_refuses_is_read_every_way() {
+        for (uri, why, written) in [
+            // The authority's host already has a port of its own, so `port=` is a second one.
+            ("postgresql://app@db.example.com/shop?port=6432", "number of ports", vec!["db.example.com 6432"]),
+            ("postgresql://app@db.example.com:7000/shop?port=6432", "number of ports", vec!["db.example.com 7000", "db.example.com 6432"]),
+            ("postgresql:///shop?host=db.example.com&port=1,2", "number of ports", vec!["db.example.com 1", "db.example.com 2"]),
+            ("postgresql:///shop?hostaddr=10.0.0.9", "needs sslmode=disable", vec!["10.0.0.9 5432"]),
+            ("postgresql://app@db.example.com/shop?host=b.example.com&hostaddr=10.0.0.9", "addresses", vec!["db.example.com 5432", "b.example.com 5432", "10.0.0.9 5432"]),
+            ("postgresql://app@db.example.com/shop?hostaddr=nowhere", "not an IP address", vec!["db.example.com 5432", "nowhere 5432"]),
+            ("postgresql://app@db.example.com/shop?HostAddr=10.0.0.9", "does not know", vec!["db.example.com 5432", "10.0.0.9 5432"]),
+            ("postgresql://db.example.com/shop?application_name=me@laptop", "%40", vec!["db.example.com 5432"]),
+        ] {
+            let reason = driver_refusal(uri).unwrap_or_else(|| panic!("{uri} is taken"));
+            assert!(reason.contains(why), "{uri}: {reason}");
+            assert_eq!(servers(uri), written, "{uri}");
+        }
+        #[cfg(unix)]
+        assert!(driver_refusal("postgresql:///shop?host=a.example.com,b.example.com").is_some_and(|why| why.contains("does not split")));
+        // No host at all: the driver refuses it, and there is nothing to name.
+        assert!(driver_refusal("postgresql:///shop").is_some() && servers("postgresql:///shop").is_empty());
+        assert_eq!(driver_refusal("mysql://db.example.com/shop?port=1"), None);
+    }
+
+    #[test]
+    fn a_hostaddr_leaves_the_name_behind_it() {
+        assert_eq!(names_behind("postgresql://app@db.example.com/shop?hostaddr=10.0.0.9"), [("db.example.com".to_owned(), 5432, "10.0.0.9".to_owned())]);
+        assert!(names_behind("postgresql://app@db.example.com/shop").is_empty());
+        assert!(names_behind("mysql://db.example.com/shop").is_empty());
     }
 
     #[test]

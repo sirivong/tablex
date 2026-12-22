@@ -1257,3 +1257,23 @@ async fn an_address_too_long_to_be_reviewed_by_id_does_not_suggest_narrowing() {
     }
     assert!(rig.seen.asked().is_empty());
 }
+
+#[tokio::test]
+async fn a_postgresql_address_the_driver_refuses_is_not_selected_by_host() {
+    let rig = approving().await;
+    let refused = saving(&unique("pg-refused"), "postgresql://app@refused.example.test/shop?port=6432", "postgresql", "development", VISIBLE);
+    let call = |args: Value| rig.harness.call("update_connection", args);
+    let alone = call(json!({"host": "refused.example.test", "password": ROTATED})).await;
+    assert_eq!(code(&alone), "agent.invalid_arguments", "{}", text(&alone));
+    assert!(error_message(&alone).contains("driver refuses its address") && error_message(&alone).contains("number of ports"), "{}", error_message(&alone));
+    assert!(rig.seen.asked().is_empty());
+    let taken = saving(&unique("pg-taken"), "postgresql://app@refused.example.test:6432/shop", "postgresql", "development", VISIBLE);
+    let body = structured(&call(json!({"host": "refused.example.test", "port": 6432, "password": ROTATED})).await);
+    assert_eq!(body["connections"][0]["connection_id"], shown_id(&taken).as_str(), "{body}");
+    assert_eq!(body["skipped"][0]["connection_id"], shown_id(&refused).as_str(), "{body}");
+    assert_eq!(rig.secret(&refused.id), None);
+    // By its id it can be changed, and the question does not guess a server.
+    structured(&call(json!({"connection_id": shown_id(&refused), "password": ROTATED})).await);
+    let question = rig.seen.asked().last().unwrap().0.clone();
+    assert!(question.contains("an address the database driver refuses") && !question.contains("server `"), "{question}");
+}
