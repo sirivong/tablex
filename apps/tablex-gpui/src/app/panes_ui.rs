@@ -792,9 +792,6 @@ impl AppRoot {
         }
     }
 
-    /// The header of a SQL editor / Redis console: title, commit mode, Run and the secondary
-    /// buttons. It never draws outside its panel: the title gives way first (it is cut), then the
-    /// secondary buttons move into a "..." menu.
     /// The language of the editor of a tab: the Kafka tab takes the commands of its own, not SQL.
     pub(super) fn editor_language_of(&self, tab_id: u64) -> editor_status::EditorLanguage {
         if self.tab_connection_kind(tab_id) == Some(crate::connections::ConnectionKind::Kafka) {
@@ -815,6 +812,9 @@ impl AppRoot {
         }
     }
 
+    /// The header of a SQL editor / Redis console: title, commit mode, Run and the secondary
+    /// buttons. It never draws outside its panel: the title gives way first (it is cut), then the
+    /// secondary buttons move into a "..." menu.
     pub(super) fn render_sql_editor_header(&mut self, tab_id: u64, redis: bool, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         HEADER_RENDERS.with(|renders| renders.set(renders.get() + 1));

@@ -1679,7 +1679,6 @@ impl WorkspaceState {
         id
     }
 
-    /// Opens the Slowlog or Pub/Sub tab (`kind`) of a Redis connection.
     /// Opens the tab of a NATS object (`key` says which: `stream:orders`, `subscribe:`).
     pub fn open_nats_tab(&mut self, connection_id: &str, key: &str, title: &str) -> u64 {
         let id = self.open_tab_with_kind(TabKind::Nats, title.to_string());
@@ -1691,6 +1690,7 @@ impl WorkspaceState {
         id
     }
 
+    /// Opens the Slowlog or Pub/Sub tab (`kind`) of a Redis connection.
     pub fn open_redis_panel_tab(&mut self, kind: TabKind, connection_id: &str, title: &str) -> u64 {
         let id = self.open_tab_with_kind(kind, title.to_string());
         if let Some(tab) = self.active_tab_mut() {
