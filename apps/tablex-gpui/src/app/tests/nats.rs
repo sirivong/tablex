@@ -1219,3 +1219,25 @@ fn older_says_it_reads_from_the_newest_and_an_empty_page_keeps_the_way_back(cx: 
     rig.wait_rows(0);
     assert_eq!(rig.reads("nats.messages").last().unwrap().2, serde_json::json!({"start": "last", "before_seq": 7}));
 }
+
+#[gpui::test]
+fn a_create_from_the_tree_opens_its_dialog_on_its_own_connection_or_not_at_all(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Stream("orders".into()));
+    rig.wait_rows(3);
+    // Another NATS connection, not open: its menu's "New stream" must not open on this one's tab.
+    let other = uuid::Uuid::new_v4().to_string();
+    let id = other.clone();
+    rig.app.update(rig.visual, |this, _| {
+        let mut saved = this.saved_connections.iter().find(|saved| saved.matches_id(NC)).unwrap().clone();
+        saved.id = uuid::Uuid::parse_str(&id).unwrap();
+        this.saved_connections.push(saved);
+    });
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.nats_create_from_tree(&other, crate::app::nats::Action::NewStream, window, cx)));
+    settle(rig.visual);
+    assert!(!rig.dialog_open("redis-form"));
+    // Its own connection's does.
+    rig.visual.update(|window, cx| rig.app.update(cx, |this, cx| this.nats_create_from_tree(NC, crate::app::nats::Action::NewStream, window, cx)));
+    settle(rig.visual);
+    assert!(rig.dialog_open("redis-form"));
+}

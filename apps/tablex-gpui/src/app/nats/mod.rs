@@ -770,9 +770,10 @@ pub(in crate::app) fn build_nats_node_menu(menu: PopupMenu, root: gpui::WeakEnti
 
 impl AppRoot {
     /// A create of the tree's menu: the server tab of the connection opens (it is where the tab's dialogs run) and the dialog follows.
-    fn nats_create_from_tree(&mut self, connection: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn nats_create_from_tree(&mut self, connection: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.open_nats(connection, Target::Server, window, cx);
-        let Some(tab) = self.workspace.active_tab().map(|tab| tab.id) else { return };
+        // This connection's server tab, or none: another connection's tab may be the active one when this one could not open.
+        let Some(tab) = self.workspace.tabs().iter().find(|tab| tab.kind == TabKind::Nats && tab.connection_id == connection && tab.collection == "server:").map(|tab| tab.id) else { return };
         if let Some(NatsTab::Browse(view)) = self.nats_tabs.get(&tab).cloned() {
             self.nats_action(view, action, window, cx);
         }
