@@ -112,6 +112,9 @@ fn a_drag_past_an_edge_scrolls_and_takes_the_cells_that_come_into_view(cx: &mut 
     app.update(visual, |this, _| {
         assert!(this.selection_stats(tab_id).is_none(), "the totals of many cells wait for the release");
     });
+    // The longest number at the trash button's corner keeps off the separator after it.
+    let (count, separator) = (visual.debug_bounds("delete-row-count").unwrap(), visual.debug_bounds("result-separator-3").unwrap());
+    assert!(count.right() < separator.left() && count.size.width > px(8.0), "{count:?} {separator:?}");
     // And back past the header and the row numbers.
     drag_to(visual, gpui::point(area.left() + px(2.0), area.top() - px(40.0)));
     scroll(&app, visual);
@@ -129,12 +132,15 @@ fn a_delete_acts_on_every_row_of_a_dragged_selection_and_says_how_many(cx: &mut 
     settle(visual);
     assert!(visual.debug_bounds("delete-row").is_some());
     assert!(visual.debug_bounds("delete-row-count").is_none(), "no number for no or one row");
+    let others = ["sql-add-row", "edit-cell", "page-previous", "page-next", "result-export"];
+    let before = others.map(|selector| visual.debug_bounds(selector).unwrap());
     let (first, last) = (drag_cell(visual, 0, 0), drag_cell(visual, 2, 1));
     press_cell(visual, first);
     drag_to(visual, last);
     release(visual, last);
     settle(visual);
     assert!(visual.debug_bounds("delete-row-count").is_some(), "the trash button shows the number of rows");
+    assert_eq!(others.map(|selector| visual.debug_bounds(selector).unwrap()), before, "and no other button moves");
     app.update(visual, |this, _| {
         let tab_id = this.active_id();
         assert_eq!(this.rows_to_delete(tab_id), [0, 1, 2]);

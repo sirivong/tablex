@@ -321,23 +321,43 @@ impl FooterMenu {
     }
 }
 
-/// The trash button of the row actions: red while it can delete, with the number of rows when there are several.
+/// The trash button of the row actions: red while it can delete.
 fn delete_rows_button(id: &'static str, tab_id: u64, rows: usize, enabled: bool) -> Button {
     let color = if enabled { theme::danger() } else { theme::text_faint() };
     Button::new((id, tab_id))
         .small()
         .compact()
         .ghost()
+        .w(px(DELETE_ROWS_WIDTH))
         .tooltip(super::mutations::delete_rows_label(rows))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.0))
-                .text_color(color)
-                .child(Icon::new(IconName::Delete).size(px(14.0)).text_color(color))
-                .when(rows > 1, |this| this.child(div().debug_selector(move || format!("{id}-count")).child(rows.to_string()))),
-        )
+        .child(Icon::new(IconName::Delete).size(px(DELETE_ROWS_ICON)).text_color(color))
+}
+
+const DELETE_ROWS_ICON: f32 = 14.0;
+/// The icon in the middle, and room for "99+" at its corner before the separator that follows.
+const DELETE_ROWS_WIDTH: f32 = 36.0;
+
+/// `button` with the number of rows at the corner of its icon when there are several. The number takes no room, so the
+/// buttons beside it stay where they are when the selection changes; the tooltip, the menu and the question say it in full.
+fn with_row_count(id: &'static str, button: Button, rows: usize) -> Div {
+    let count = match rows {
+        0 | 1 => None,
+        2..=99 => Some(rows.to_string()),
+        _ => Some("99+".into()),
+    };
+    div().relative().flex_shrink_0().child(button).children(count.map(|count| {
+        div()
+            .debug_selector(move || format!("{id}-count"))
+            .absolute()
+            .left(px((DELETE_ROWS_WIDTH + DELETE_ROWS_ICON) / 2.0 - 2.0))
+            .top(px(1.0))
+            .text_size(px(9.0))
+            .line_height(px(10.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme::danger())
+            .whitespace_nowrap()
+            .child(count)
+    }))
 }
 
 /// FNV-1a over the display->source map (a few dozen `usize`s at most).
@@ -982,7 +1002,7 @@ impl AppRoot {
                 .flex_shrink_0()
                 .child(add)
                 .child(edit)
-                .child(delete)
+                .child(with_row_count("mongo-delete", delete, delete_rows))
                 .into_any_element()
         } else {
             let edit = ui::icon_button(("edit-cell", tab_id), IconName::Frame, t!("grid.edit"))
@@ -1029,7 +1049,7 @@ impl AppRoot {
                 .flex_shrink_0()
                 .child(add)
                 .child(edit)
-                .child(delete)
+                .child(with_row_count("delete-row", delete, delete_rows))
                 .into_any_element()
         };
         let history_group = if is_mongo {

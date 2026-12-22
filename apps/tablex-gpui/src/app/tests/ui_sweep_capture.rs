@@ -238,8 +238,10 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("diagrams-list", "database-diagram", "populated", |c| sweep_named_diagram(c, "list")),
     ("diagram-name-new", "database-diagram", "populated", |c| sweep_named_diagram(c, "new")),
     ("diagram-name-taken", "database-diagram", "populated", |c| sweep_named_diagram(c, "taken")),
-    ("grid-drag-rows", "result-grid", "populated", sweep_grid_drag),
-    ("grid-drag-rows-mongo", "mongo-grid", "populated", sweep_grid_drag),
+    ("grid-drag-rows", "result-grid", "populated", |c| sweep_grid_drag(c, true)),
+    ("grid-drag-rows-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, true)),
+    ("grid-drag-footer", "result-grid", "populated", |c| sweep_grid_drag(c, false)),
+    ("grid-drag-footer-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, false)),
     ("value-panel-right", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Right)),
     ("value-panel-bottom", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Bottom)),
     ("value-panel-popup", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Popup)),
@@ -264,6 +266,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("command-palette-cai-dat", "showcase", "showcase", sweep_palette_cai_dat),
     ("sidebar-active-only", "connection-tree", "states", sweep_sidebar_active_only),
     ("sidebar-link-editor", "connection-tree", "sample", sweep_sidebar_link_editor),
+    ("sidebar-narrow", "connection-tree", "sample", sweep_sidebar_narrow),
     ("navigator-bulk-menu", "connection-tree", "sample", |c| sweep_navigator_menu(c, NavigatorMenu::Bulk)),
     ("navigator-bulk-menu-mysql", "connection-tree", "sample", |c| sweep_navigator_menu(c, NavigatorMenu::BulkMysql)),
     ("navigator-oracle", "connection-tree", "sample", sweep_oracle_navigator),
@@ -533,9 +536,9 @@ fn sweep_shell_addon(c: &mut SweepCapture) -> Result<(), String> {
     c.shot_all(&name)
 }
 
-/// Several rows selected by a drag over the cells, then the menu of one of them: the trash button and the menu entry say
-/// how many rows they delete.
-fn sweep_grid_drag(c: &mut SweepCapture) -> Result<(), String> {
+/// Several rows selected by a drag over the cells, then (`menu`) the menu of one of them: the trash button and the menu
+/// entry say how many rows they delete.
+fn sweep_grid_drag(c: &mut SweepCapture, menu: bool) -> Result<(), String> {
     c.settle();
     let rows = c.with_app(|this, _, _| this.view(this.active_id()).grid_scroll.0.borrow().base_handle.bounds());
     let at = |row: f32, x: f32| rows.origin + gpui::point(px(x), px((row + 0.5) * theme::ROW_HEIGHT));
@@ -547,7 +550,7 @@ fn sweep_grid_drag(c: &mut SweepCapture) -> Result<(), String> {
         gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: left, position: at(5.0, 300.0), modifiers: Default::default(), click_count: 1 }),
         gpui::PlatformInput::MouseDown(press(gpui::MouseButton::Right, at(3.0, 300.0))),
     ];
-    for event in events {
+    for event in events.into_iter().take(if menu { 4 } else { 3 }) {
         c.cx.update_window(c.handle, |_, window, app| {
             window.dispatch_event(event, app);
         })
@@ -1691,6 +1694,33 @@ fn sweep_sidebar_link_editor(c: &mut SweepCapture) -> Result<(), String> {
     c.with_app(|this, _, cx| this.set_link_with_editor(true, cx));
     c.settle();
     c.shot(&format!("{name}-on"), c.handle)
+}
+
+/// The sidebar at its least width and around the width where the buttons of the search row go to a second line.
+fn sweep_sidebar_narrow(c: &mut SweepCapture) -> Result<(), String> {
+    let name = c.name.clone();
+    for width in [180.0, 220.0, 250.0] {
+        // By the divider: the split keeps the width it was dragged to.
+        let from = gpui::point(px(c.with_app(|this, _, _| this.shell.sidebar_width)), px(400.0));
+        let to = gpui::point(px(width), from.y);
+        let left = gpui::MouseButton::Left;
+        let moved = |position| gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button: Some(left), modifiers: Default::default() });
+        for event in [
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { position: from, modifiers: Default::default(), button: left, click_count: 1, first_mouse: false }),
+            moved(gpui::point((from.x + to.x) / 2.0, from.y)),
+            moved(to),
+            moved(to),
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: left, position: to, modifiers: Default::default(), click_count: 1 }),
+        ] {
+            c.cx.update_window(c.handle, |_, window, app| {
+                window.dispatch_event(event, app);
+            })
+            .map_err(|error| error.to_string())?;
+            c.settle();
+        }
+        c.shot(&format!("{name}-{width}"), c.handle)?;
+    }
+    Ok(())
 }
 
 /// The table scrolled sideways: at rest, a part of the way across a column, in the middle and at the far
