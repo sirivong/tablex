@@ -299,6 +299,19 @@ fn without_a_schema_digest_only_the_last_user_turn_is_a_breakpoint() {
     assert_eq!(cache_marks(&harness.last_request().body), 1);
 }
 
+/// The system prompt, the chart section with it, is the same bytes in every turn: it stays cached.
+#[test]
+fn the_core_prompt_is_the_same_in_every_turn() {
+    let mut harness = Harness::new(vec![text_reply("a").into(), text_reply("b").into()]);
+    harness.run("draw revenue by month").unwrap();
+    harness.run("as a pie").unwrap();
+    let (first, second) = (harness.transport.request(0), harness.transport.request(1));
+    assert_eq!(first.json()["system"][0], json!({"type": "text", "text": CORE_PROMPT}));
+    assert_eq!(first.json()["system"], second.json()["system"]);
+    assert_eq!(prefix(&first.body), prefix(&second.body));
+    assert!(CORE_PROMPT.contains("```chart\n"));
+}
+
 #[test]
 fn an_unscoped_conversation_has_the_core_prompt_alone() {
     let mut harness = Harness::with(
