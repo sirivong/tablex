@@ -133,11 +133,18 @@ pub(crate) fn is_outcome_unknown(error: &BackendError) -> bool {
     error.message.ends_with(MAYBE_APPLIED)
 }
 
-/// [`check`] for the answer to a change: an unknown server error, a timeout, a network error and too few replicas after the append
-/// leave it open whether it was done.
+/// [`check`] for the answer to a change: an unknown server error, a timeout, a network error, a coordinator that is not available (it
+/// says so for a write of its own that did not finish) and too few replicas after the append leave it open whether it was done.
 pub(crate) fn check_change(code: i16, what: &str, detail: Option<&str>) -> Result<(), BackendError> {
-    // UNKNOWN_SERVER_ERROR, REQUEST_TIMED_OUT, NETWORK_EXCEPTION, NOT_ENOUGH_REPLICAS_AFTER_APPEND.
-    check(code, what, detail).map_err(|error| if matches!(code, -1 | 7 | 13 | 20) { outcome_unknown(error) } else { error })
+    // UNKNOWN_SERVER_ERROR, REQUEST_TIMED_OUT, NETWORK_EXCEPTION, COORDINATOR_NOT_AVAILABLE, NOT_ENOUGH_REPLICAS_AFTER_APPEND.
+    check(code, what, detail).map_err(|error| if matches!(code, -1 | 7 | 13 | 15 | 20) { outcome_unknown(error) } else { error })
+}
+
+/// [`check_change`] for a produce: with `acks=all` the leader appends and then waits for the replicas, so one that lost the leadership
+/// or its disk meanwhile answers with that after the record is in its log.
+pub(crate) fn check_produce(code: i16, what: &str, detail: Option<&str>) -> Result<(), BackendError> {
+    // NOT_LEADER_OR_FOLLOWER, KAFKA_STORAGE_ERROR.
+    check_change(code, what, detail).map_err(|error| if matches!(code, 6 | 56) { outcome_unknown(error) } else { error })
 }
 
 /// Whether a request changes something in the cluster: it is never sent twice.

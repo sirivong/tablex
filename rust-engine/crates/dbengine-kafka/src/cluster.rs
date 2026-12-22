@@ -6,7 +6,7 @@
 
 use crate::config::Config;
 use crate::records::{self, Message};
-use crate::wire::{cancelled, check, check_change, mutates, Conn, Control};
+use crate::wire::{cancelled, check, check_change, check_produce, mutates, outcome_unknown, Conn, Control};
 use bytes::Bytes;
 use engine_driver_kit::BackendError;
 use kafka_protocol::messages::{
@@ -82,9 +82,15 @@ pub(crate) struct ConfigEntry {
     pub sensitive: bool,
 }
 
-/// How often a controller that moved is looked up again.
+/// How often a controller or a coordinator that moved is looked up again.
 const CONTROLLER_TRIES: usize = 8;
 const NOT_CONTROLLER: i16 = 41;
+const GROUP_ID_NOT_FOUND: i16 = 69;
+
+/// COORDINATOR_LOAD_IN_PROGRESS and NOT_COORDINATOR.
+fn refused_by_coordinator(code: i16) -> bool {
+    matches!(code, 14 | 16)
+}
 
 pub(crate) const RESOURCE_TOPIC: i8 = 2;
 pub(crate) const RESOURCE_BROKER: i8 = 4;
@@ -108,6 +114,8 @@ pub(crate) struct Cluster {
     bootstrap: Option<Conn>,
     /// The brokers of the last metadata reply.
     brokers: HashMap<i32, (String, u16)>,
+    /// A request that changes something went out since [`Cluster::begin_command`]: the command is not run again.
+    changed: bool,
 }
 
 fn utf8(bytes: &StrBytes) -> String {
@@ -124,7 +132,16 @@ fn str_bytes(text: &str) -> StrBytes {
 
 impl Cluster {
     pub(crate) fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
-        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new() }
+        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new(), changed: false }
+    }
+
+    pub(crate) fn begin_command(&mut self) {
+        self.changed = false;
+    }
+
+    /// Whether a request that changes something was sent for the command being run.
+    pub(crate) fn changed(&self) -> bool {
+        self.changed
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -245,6 +262,8 @@ impl Cluster {
                 _ => {}
             }
         }
+        self.conn(to, control)?;
+        self.changed |= write;
         match self.conn(to, control)?.call(request, cap, control) {
             Err(_) if reused && !write && self.open_conn(to).is_some_and(Conn::closed_before_reply) => {
                 self.conn(to, control)?.call(request, cap, control)
@@ -274,6 +293,29 @@ impl Cluster {
             tries += 1;
             if tries == CONTROLLER_TRIES || !refused(&response) {
                 return Ok(response);
+            }
+            control.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// A change a group's coordinator takes. One that answers that it is not the coordinator, or is still loading (`refused`), did
+    /// not take it: the coordinator is looked up again. The second value says whether that happened.
+    fn call_coordinator<R: kafka_protocol::protocol::Request>(
+        &mut self,
+        group: &str,
+        request: &R,
+        cap: i16,
+        control: &Control<'_>,
+        refused: impl Fn(&R::Response) -> bool,
+    ) -> Result<(R::Response, bool), BackendError> {
+        let mut tries = 0;
+        loop {
+            let coordinator = self.coordinator(group, control)?;
+            let response = self.call_broker(coordinator, request, cap, control)?;
+            tries += 1;
+            if tries == CONTROLLER_TRIES || !refused(&response) {
+                return Ok((response, tries > 1));
             }
             control.check()?;
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -512,7 +554,7 @@ impl Cluster {
             .find(|answer| answer.index == partition)
             .ok_or_else(|| BackendError::with_code("connect.protocol", "the broker's produce reply does not hold the partition"))?;
         let message = answer.error_message.as_ref().map(utf8);
-        check_change(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
+        check_produce(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
         Ok((answer.base_offset, Some(answer.log_append_time_ms).filter(|millis| *millis >= 0)))
     }
 
@@ -791,7 +833,6 @@ impl Cluster {
     /// Commits `offsets` (`(topic, partition, offset)`) for a group that has no member: that is the
     /// only time the coordinator takes a commit that is no member's.
     pub(crate) fn commit(&mut self, group: &str, offsets: &[(String, i32, i64)], control: &Control<'_>) -> Result<(), BackendError> {
-        let coordinator = self.coordinator(group, control)?;
         let mut by_topic: BTreeMap<&str, Vec<(i32, i64)>> = BTreeMap::new();
         for (topic, partition, offset) in offsets {
             by_topic.entry(topic).or_default().push((*partition, *offset));
@@ -821,7 +862,9 @@ impl Cluster {
                 entry
             })
             .collect();
-        let response = self.call_broker(coordinator, &request, 7, control)?;
+        let (response, _) = self.call_coordinator(group, &request, 7, control, |response| {
+            response.topics.iter().flat_map(|topic| &topic.partitions).any(|partition| refused_by_coordinator(partition.error_code))
+        })?;
         for topic in response.topics {
             for partition in topic.partitions {
                 check_change(partition.error_code, &format!("OffsetCommit {group} {}:{}", topic.name.0.as_str(), partition.partition_index), None)?;
@@ -831,12 +874,16 @@ impl Cluster {
     }
 
     pub(crate) fn delete_group(&mut self, group: &str, control: &Control<'_>) -> Result<(), BackendError> {
-        let coordinator = self.coordinator(group, control)?;
         let mut request = DeleteGroupsRequest::default();
         request.groups_names = vec![GroupId(str_bytes(group))];
-        let response = self.call_broker(coordinator, &request, 2, control)?;
+        let (response, redirected) = self.call_coordinator(group, &request, 2, control, |response| {
+            response.results.iter().any(|result| refused_by_coordinator(result.error_code))
+        })?;
         for result in response.results {
-            check_change(result.error_code, &format!("DeleteGroups {group}"), None)?;
+            check_change(result.error_code, &format!("DeleteGroups {group}"), None).map_err(|error| {
+                // A coordinator that lost its place may have written the deletion first: the next one then knows no such group.
+                if redirected && result.error_code == GROUP_ID_NOT_FOUND { outcome_unknown(error) } else { error }
+            })?;
         }
         Ok(())
     }
@@ -1001,11 +1048,14 @@ mod tests {
         let error = produce_error(&fake, &Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
         assert_eq!(error.code, cancelled().code);
         assert!(error.message.contains("may have been applied"), "{}", error.message);
-        // NOT_ENOUGH_REPLICAS_AFTER_APPEND: written, though not as safely as asked. NOT_LEADER_OR_FOLLOWER: not written.
-        let fake = producing(|version| produced(20, version));
-        let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
-        assert!(!error.retryable && error.message.contains("may have been applied"), "{}", error.message);
-        let fake = producing(|version| produced(6, version));
+        // Answers that can come after the leader appended: NOT_LEADER_OR_FOLLOWER (6), NOT_ENOUGH_REPLICAS_AFTER_APPEND (20),
+        // KAFKA_STORAGE_ERROR (56). NOT_ENOUGH_REPLICAS (19) is refused before it.
+        for code in [6, 20, 56] {
+            let fake = producing(move |version| produced(code, version));
+            let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
+            assert!(!error.retryable && error.message.contains("may have been applied"), "{code}: {}", error.message);
+        }
+        let fake = producing(|version| produced(19, version));
         let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
         assert!(error.retryable && !error.message.contains("may have been applied"), "{}", error.message);
     }

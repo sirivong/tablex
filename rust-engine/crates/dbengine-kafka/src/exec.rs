@@ -16,7 +16,7 @@ use crate::cluster::{Cluster, Fetched, Metadata, TopicMeta, RESOURCE_BROKER, RES
 use crate::merge::{self, Log, Page, Query, Range, Stop};
 use crate::records::{self, Shape};
 use crate::table::{Cell, Table, Ty};
-use crate::wire::Control;
+use crate::wire::{is_outcome_unknown, Control};
 use bytes::Bytes;
 use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::kafka::{Command, Consume, Produce, ResetTo, Resource, Start};
@@ -83,8 +83,9 @@ pub(crate) fn valid_topic(name: &str) -> Result<(), BackendError> {
 
 /// What a broker answers while the cluster is still moving (a leader just elected, a coordinator
 /// still loading its log): the request was not carried out, and asking again a moment later does.
+/// The same answer to a change may come after it was done, and says so.
 fn moving(error: &BackendError) -> bool {
-    matches!(
+    !is_outcome_unknown(error) && matches!(
         error.code.as_deref(),
         Some(
             "kafka.not_leader_or_follower"
@@ -108,8 +109,10 @@ pub(crate) fn run(
 ) -> Result<Outcome, BackendError> {
     let mut tries = 0;
     loop {
+        cluster.begin_command();
         match run_once(cluster, command.clone(), options, control) {
-            Err(error) if moving(&error) && tries < MOVING_TRIES => {
+            // Once a change was sent the command is not run again, whatever it answered: only the lookups before it are retried.
+            Err(error) if moving(&error) && !cluster.changed() && tries < MOVING_TRIES => {
                 tries += 1;
                 control.check()?;
                 std::thread::sleep(MOVING_PAUSE);
@@ -876,6 +879,93 @@ mod tests {
         let one = Consume { partition: Some(1), ..consume };
         let error = consume_messages(&mut cluster, &one, &options, &control).err().unwrap();
         assert_eq!(error.code.as_deref(), Some("kafka.leader_not_available"));
+    }
+
+    /// Runs `text` against `fake` as the driver does, the retries of a moving cluster included.
+    fn command(fake: &crate::fake::Fake, text: &str) -> Result<Outcome, BackendError> {
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &Options { offset: 0, limit: 10, show_internal: false }, &control)
+    }
+
+    /// A broker whose topic `t` answers a produce with `code`; `leaderless` metadata replies say that no broker leads it yet.
+    fn producing(code: i16, leaderless: usize) -> crate::fake::Fake {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::metadata_response::{MetadataResponsePartition, MetadataResponseTopic};
+        use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+        use kafka_protocol::messages::{ApiKey, BrokerId, MetadataResponse, ProduceResponse, TopicName};
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        serve(move |seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < leaderless => {
+                let partition = MetadataResponsePartition::default().with_partition_index(0).with_leader_id(BrokerId(-1));
+                let topic = MetadataResponseTopic::default().with_name(Some(TopicName(name("t")))).with_partitions(vec![partition]);
+                reply(&MetadataResponse::default().with_topics(vec![topic]), seen.version)
+            }
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => {
+                let partition = PartitionProduceResponse::default().with_index(0).with_error_code(code).with_log_append_time_ms(-1);
+                let topic = TopicProduceResponse::default().with_name(TopicName(name("t"))).with_partition_responses(vec![partition]);
+                reply(&ProduceResponse::default().with_responses(vec![topic]), seen.version)
+            }
+        })
+    }
+
+    #[test]
+    fn a_produce_is_sent_once_whatever_it_answers() {
+        use kafka_protocol::messages::ApiKey;
+        // NOT_LEADER_OR_FOLLOWER can follow the append; LEADER_NOT_AVAILABLE (5) is what a moving cluster says to a read.
+        for code in [6, 56, 5] {
+            let fake = producing(code, 0);
+            let error = command(&fake, "PRODUCE t VALUE 'v'").err().unwrap();
+            assert_eq!(fake.count(ApiKey::Produce), 1, "{code}: {}", error.message);
+            assert_eq!(error.message.contains("may have been applied"), code != 5, "{code}: {}", error.message);
+        }
+        // What is asked before the record goes out is asked again while the cluster moves.
+        let fake = producing(0, 2);
+        command(&fake, "PRODUCE t VALUE 'v'").unwrap();
+        assert_eq!((fake.count(ApiKey::Metadata), fake.count(ApiKey::Produce)), (3, 1));
+    }
+
+    /// A broker that coordinates every group, answering the changes with `codes` one after the other (the last one repeats).
+    fn coordinating(codes: &'static [i16]) -> crate::fake::Fake {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::delete_groups_response::DeletableGroupResult;
+        use kafka_protocol::messages::{ApiKey, BrokerId, DeleteGroupsResponse, FindCoordinatorResponse, GroupId};
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        serve(move |seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            ApiKey::FindCoordinator => {
+                reply(&FindCoordinatorResponse::default().with_node_id(BrokerId(1)).with_host(name("127.0.0.1")).with_port(i32::from(port)), seen.version)
+            }
+            _ => {
+                let code = codes[sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed).min(codes.len() - 1)];
+                let result = DeletableGroupResult::default().with_group_id(GroupId(name("g"))).with_error_code(code);
+                reply(&DeleteGroupsResponse::default().with_results(vec![result]), seen.version)
+            }
+        })
+    }
+
+    #[test]
+    fn a_group_deletion_is_sent_again_only_when_the_coordinator_did_not_take_it() {
+        use kafka_protocol::messages::ApiKey;
+        // COORDINATOR_NOT_AVAILABLE: the deletion may be written, so asking again could answer that there is no such group.
+        let fake = coordinating(&[15]);
+        let error = command(&fake, "DELETE GROUP g").err().unwrap();
+        assert!(error.message.contains("may have been applied"), "{}", error.message);
+        assert_eq!(fake.count(ApiKey::DeleteGroups), 1);
+        // NOT_COORDINATOR, then taken by the one looked up again.
+        let fake = coordinating(&[16, 0]);
+        command(&fake, "DELETE GROUP g").unwrap();
+        assert_eq!((fake.count(ApiKey::FindCoordinator), fake.count(ApiKey::DeleteGroups)), (2, 2));
+        // Unless the one before wrote it first: GROUP_ID_NOT_FOUND after that is not "there was no group".
+        let fake = coordinating(&[16, 69]);
+        assert!(command(&fake, "DELETE GROUP g").err().unwrap().message.contains("may have been applied"));
+        let fake = coordinating(&[69]);
+        let error = command(&fake, "DELETE GROUP g").err().unwrap();
+        assert!(!error.message.contains("may have been applied"), "{}", error.message);
     }
 
     #[test]
