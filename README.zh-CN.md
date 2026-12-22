@@ -50,7 +50,7 @@
 - 数据表格：支持行内编辑、暂存修改、筛选、单元格和行详情面板、复制与导出。
 - SQL 和 MongoDB 查询编辑器：支持自动补全、查询历史和已保存的脚本。
 - 标签页、可拖拽的分屏、命令面板，以及表和数据库的关系图。
-- 用自己的查询搭建仪表板；支持的数据库还有服务器仪表板和进程列表。
+- 用自己的查询搭建仪表盘；支持的数据库还有服务器仪表盘和进程列表。
 - 结构与数据对比、数据迁移、导入（CSV、JSON）、导出（CSV、JSON、XML、Excel、Parquet）、备份与恢复、定时任务。
 - 界面语言：英语、越南语和简体中文（beta）。欢迎改进任何翻译，详见 [`CONTRIBUTING-translations.md`](CONTRIBUTING-translations.md)。
 - AI 助手（Anthropic、OpenAI、兼容 OpenAI 的服务器、Ollama）：能读取表结构，并按你为每个连接设定的权限执行查询；任何修改数据的语句都会先征求你的同意。
@@ -65,11 +65,27 @@
 
 <table>
   <tr>
+    <td><img src=".github/screenshots/dashboards.png" alt="由已保存查询组成的仪表盘，包含图表和数字" /></td>
+    <td><img src=".github/screenshots/server-dashboard.png" alt="PostgreSQL 连接的服务器仪表盘" /></td>
+  </tr>
+  <tr>
+    <td align="center">用自己的查询搭建仪表盘</td>
+    <td align="center">服务器仪表盘：会话、吞吐量、锁、耗时最长的查询</td>
+  </tr>
+  <tr>
     <td><img src=".github/screenshots/assistant-approval.png" alt="AI 助手在执行危险语句前征求同意" /></td>
-    <td><img src=".github/screenshots/data-files.png" alt="以视图形式打开的 CSV、JSON 和 Parquet 文件" /></td>
+    <td><img src=".github/screenshots/mongodb.png" alt="数据表格中的一个 MongoDB 集合" /></td>
   </tr>
   <tr>
     <td align="center">AI 助手在任何修改之前都会先询问，并指出哪里有风险</td>
+    <td align="center">MongoDB 文档使用同一个数据表格</td>
+  </tr>
+  <tr>
+    <td><img src=".github/screenshots/diagram.png" alt="数据库关系图" /></td>
+    <td><img src=".github/screenshots/data-files.png" alt="以视图形式打开的 CSV、JSON 和 Parquet 文件" /></td>
+  </tr>
+  <tr>
+    <td align="center">数据库关系图</td>
     <td align="center">把 CSV、JSON 和 Parquet 文件当作表来查询</td>
   </tr>
   <tr>
@@ -79,20 +95,6 @@
   <tr>
     <td align="center">跨所有连接的查询历史</td>
     <td align="center">在驱动管理器中安装和更新驱动</td>
-  </tr>
-  <tr>
-    <td><img src=".github/screenshots/mongodb.png" alt="数据表格中的一个 MongoDB 集合" /></td>
-    <td><img src=".github/screenshots/diagram.png" alt="数据库关系图" /></td>
-  </tr>
-  <tr>
-    <td align="center">MongoDB 文档使用同一个数据表格</td>
-    <td align="center">数据库关系图</td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src=".github/screenshots/firebird.png" alt="Firebird 数据库的服务器监控面板" width="50%" /></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">Firebird 数据库的服务器监控面板</td>
   </tr>
 </table>
 
