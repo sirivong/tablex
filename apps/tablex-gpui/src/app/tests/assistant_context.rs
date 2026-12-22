@@ -1221,3 +1221,33 @@ fn two_chips_stand_side_by_side_at_the_docks_default_width(cx: &mut TestAppConte
     assert_eq!(first.top(), second.top(), "{first:?} {second:?}");
     assert!(second.left() > first.right() && second.right() <= panel.right(), "{second:?}");
 }
+
+/// A connect the user calls off (its password prompt, or a project connection's question) leaves an
+/// open list offering to connect, not loading for good.
+#[gpui::test]
+fn a_cancelled_connect_is_told_to_the_open_list(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = assistant_app(cx);
+    let _armed = arm(&app, visual, vec![], Some("read"), true);
+    open_dock(&app, visual);
+    for (round, project) in [true, false].into_iter().enumerate() {
+        // A connect under way, with the first level asked for.
+        let attempt = app.update(visual, |this, _| {
+            this.navigator.begin_background_load(&warehouse_root());
+            this.sessions.begin_connect(WAREHOUSE).expect("not connected")
+        });
+        typed(visual, if round == 0 { "@" } else { " @" });
+        assert!(shown(visual, "assistant-mention-loading"), "{project}");
+        app.update(visual, |this, cx| {
+            if project {
+                this.cancel_project_attempt(WAREHOUSE, attempt, cx);
+            } else {
+                this.cancel_password_attempt(WAREHOUSE, attempt, cx);
+            }
+        });
+        settle(visual);
+        assert!(!shown(visual, "assistant-mention-loading"), "{project}");
+        assert!(shown(visual, "assistant-mention-connect"), "{project}");
+        keys(visual, "escape");
+    }
+}

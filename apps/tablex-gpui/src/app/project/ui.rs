@@ -237,7 +237,7 @@ impl AppRoot {
     }
 
     /// The user declined to trust: the connection stays disconnected and what waited for it is dropped.
-    fn cancel_project_attempt(&mut self, key: &str, attempt: u64, cx: &mut Context<Self>) {
+    pub(in crate::app) fn cancel_project_attempt(&mut self, key: &str, attempt: u64, cx: &mut Context<Self>) {
         if !self.attempt_is_current(key, attempt) {
             return;
         }
@@ -247,6 +247,7 @@ impl AppRoot {
         self.navigator_ui.create_database_after_connect.remove(key);
         self.navigator.reset_node(&NavigatorNodeId::Connection { connection: key.to_owned() });
         self.navigator_ui.generation = self.navigator.generation();
+        self.assistant_mention_loaded(false, cx);
         self.sync_sidebar_connections(cx);
         cx.notify();
     }
