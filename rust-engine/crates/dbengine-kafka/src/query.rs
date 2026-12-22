@@ -10,7 +10,7 @@
 //!   takes offset 0 and keeps `limit` rows.
 
 use crate::exec::{self, Options};
-use crate::wire::{cancelled, Control};
+use crate::wire::{cancelled, is_outcome_unknown, Control};
 use crate::{KafkaConnection, PageShapes};
 use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::api::{PageFlags, QueryRequest};
@@ -80,11 +80,12 @@ pub(crate) fn open_query(
     };
     let mut cluster = connection.cluster("query.not_connected")?;
     let outcome = exec::run(&mut cluster, command, &options, &control).map_err(|error| {
-        if active.cancel_requested() { cancelled() } else { error }
+        // A change that may have been applied says so, cancelled or not.
+        if active.cancel_requested() && !is_outcome_unknown(&error) { cancelled() } else { error }
     })?;
     // A read that "succeeded" while a cancel was requested (the cancel raced the last fetch) did
-    // not produce the rows the caller asked for.
-    if active.cancel_requested() {
+    // not produce the rows the caller asked for. A change that went through is reported as done.
+    if class == Class::Read && active.cancel_requested() {
         return Err(cancelled());
     }
     let batch = outcome.table.batch()?;

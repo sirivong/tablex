@@ -119,6 +119,27 @@ fn snake(name: &str) -> String {
     out
 }
 
+const MAYBE_APPLIED: &str = "; the change may have been applied: check before sending it again";
+
+/// The error of a change whose outcome nobody can tell (it went out and no answer came back, or the answer says it may have been
+/// done): not one to try again blindly.
+pub(crate) fn outcome_unknown(mut error: BackendError) -> BackendError {
+    error.retryable = false;
+    error.message.push_str(MAYBE_APPLIED);
+    error
+}
+
+pub(crate) fn is_outcome_unknown(error: &BackendError) -> bool {
+    error.message.ends_with(MAYBE_APPLIED)
+}
+
+/// [`check`] for the answer to a change: an unknown server error, a timeout, a network error and too few replicas after the append
+/// leave it open whether it was done.
+pub(crate) fn check_change(code: i16, what: &str, detail: Option<&str>) -> Result<(), BackendError> {
+    // UNKNOWN_SERVER_ERROR, REQUEST_TIMED_OUT, NETWORK_EXCEPTION, NOT_ENOUGH_REPLICAS_AFTER_APPEND.
+    check(code, what, detail).map_err(|error| if matches!(code, -1 | 7 | 13 | 20) { outcome_unknown(error) } else { error })
+}
+
 /// Whether a request changes something in the cluster: it is never sent twice.
 pub(crate) fn mutates(api_key: i16) -> bool {
     use kafka_protocol::messages::ApiKey as Key;
@@ -311,7 +332,8 @@ impl Conn {
         Ok(Bytes::from(body))
     }
 
-    fn send<R: Request>(&mut self, request: &R, version: i16) -> Result<i32, BackendError> {
+    /// The frame of `request` and the number its reply will carry.
+    fn encode<R: Request>(&mut self, request: &R, version: i16) -> Result<(i32, BytesMut), BackendError> {
         self.correlation = self.correlation.wrapping_add(1);
         let header = RequestHeader::default()
             .with_request_api_key(R::KEY)
@@ -327,9 +349,12 @@ impl Conn {
         let size = i32::try_from(frame.len() - 4)
             .map_err(|_| BackendError::with_code("kafka.encode", "the request is too large"))?;
         frame[..4].copy_from_slice(&size.to_be_bytes());
+        Ok((self.correlation, frame))
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Result<(), BackendError> {
         self.answered = false;
-        self.write_all(&frame)?;
-        Ok(self.correlation)
+        self.write_all(frame)
     }
 
     /// The reply of the request `correlation` as bytes after the response header.
@@ -369,10 +394,17 @@ impl Conn {
     pub(crate) fn call<R: Request>(&mut self, request: &R, cap: i16, control: &Control<'_>) -> Result<R::Response, BackendError> {
         control.check()?;
         let version = self.version_of::<R>(cap)?;
-        let correlation = self.send(request, version)?;
-        let mut body = self.receive::<R>(correlation, version, control)?;
-        <R::Response as Decodable>::decode(&mut body, version)
-            .map_err(|error| BackendError::with_code("connect.protocol", format!("cannot read a response: {error}")))
+        let (correlation, frame) = self.encode(request, version)?;
+        let answer = self.send(&frame).and_then(|()| self.receive::<R>(correlation, version, control)).and_then(|mut body| {
+            <R::Response as Decodable>::decode(&mut body, version)
+                .map_err(|error| BackendError::with_code("connect.protocol", format!("cannot read a response: {error}")))
+        });
+        // From the first byte sent, a change may have been carried out whatever went wrong after.
+        if mutates(R::KEY) {
+            answer.map_err(outcome_unknown)
+        } else {
+            answer
+        }
     }
 
     /// `ApiVersions`: a broker that does not know v3 answers in the v0 format with error 35, and
@@ -383,7 +415,8 @@ impl Conn {
         request.client_software_version = StrBytes::from_static_str(env!("CARGO_PKG_VERSION"));
         let mut version = 3;
         loop {
-            let correlation = self.send(&request, version)?;
+            let (correlation, frame) = self.encode(&request, version)?;
+            self.send(&frame)?;
             let mut body = self.receive::<ApiVersionsRequest>(correlation, version, control)?;
             let answer = body.clone();
             let response = ApiVersionsResponse::decode(&mut body, version);

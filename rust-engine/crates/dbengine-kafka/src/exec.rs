@@ -593,8 +593,8 @@ fn change(cluster: &mut Cluster, command: Command, control: &Control<'_>) -> Res
             valid_topic(&name)?;
             cluster.create_topic(&name, partitions.unwrap_or(1), replication.unwrap_or(-1), &configs, control)?;
             // The brokers learn of the topic a moment after the controller made it: a listing that
-            // follows shows it, and a produce finds its leaders.
-            settle(cluster, &name, true, control)?;
+            // follows shows it, and a produce finds its leaders. The topic is made: a cancel of the wait does not undo that.
+            let _ = settle(cluster, &name, true, control);
             Ok(Outcome::of(Table::result([format!("created topic `{name}`")])))
         }
         Command::AddPartitions { name, total } => {
@@ -604,9 +604,9 @@ fn change(cluster: &mut Cluster, command: Command, control: &Control<'_>) -> Res
             }
             cluster.add_partitions(&name, total, control)?;
             let wanted = usize::try_from(total).unwrap_or(usize::MAX);
-            wait_until(control, |control| {
+            let _ = wait_until(control, |control| {
                 Ok(cluster.topic_meta(&name, control).is_ok_and(|(_, topic)| topic.partitions.len() >= wanted && topic.partitions.iter().all(|partition| partition.leader >= 0)))
-            })?;
+            });
             Ok(Outcome::of(Table::result([format!("topic `{name}` has {total} partitions")])))
         }
         Command::AlterConfigs { name, changes } => {
@@ -617,7 +617,7 @@ fn change(cluster: &mut Cluster, command: Command, control: &Control<'_>) -> Res
         Command::DeleteTopic(name) => {
             cluster.topic_meta(&name, control)?;
             cluster.delete_topic(&name, control)?;
-            settle(cluster, &name, false, control)?;
+            let _ = settle(cluster, &name, false, control);
             Ok(Outcome::of(Table::result([format!("deleted topic `{name}`")])))
         }
         Command::DeleteGroup(name) => {

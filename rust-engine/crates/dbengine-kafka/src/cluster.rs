@@ -6,7 +6,7 @@
 
 use crate::config::Config;
 use crate::records::{self, Message};
-use crate::wire::{cancelled, check, mutates, Conn, Control};
+use crate::wire::{cancelled, check, check_change, mutates, Conn, Control};
 use bytes::Bytes;
 use engine_driver_kit::BackendError;
 use kafka_protocol::messages::{
@@ -479,7 +479,7 @@ impl Cluster {
             .find(|answer| answer.index == partition)
             .ok_or_else(|| BackendError::with_code("connect.protocol", "the broker's produce reply does not hold the partition"))?;
         let message = answer.error_message.as_ref().map(utf8);
-        check(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
+        check_change(answer.error_code, &format!("Produce {}:{partition}", topic.name), message.as_deref())?;
         Ok(answer.base_offset)
     }
 
@@ -510,7 +510,7 @@ impl Cluster {
         let response = self.call_any(&request, 5, control)?;
         for result in response.topics {
             let message = result.error_message.as_ref().map(utf8);
-            check(result.error_code, &format!("CreateTopics {name}"), message.as_deref())?;
+            check_change(result.error_code, &format!("CreateTopics {name}"), message.as_deref())?;
         }
         Ok(())
     }
@@ -522,7 +522,7 @@ impl Cluster {
         let response = self.call_any(&request, 4, control)?;
         for result in response.responses {
             let message = result.error_message.as_ref().map(utf8);
-            check(result.error_code, &format!("DeleteTopics {name}"), message.as_deref())?;
+            check_change(result.error_code, &format!("DeleteTopics {name}"), message.as_deref())?;
         }
         Ok(())
     }
@@ -538,7 +538,7 @@ impl Cluster {
         let response = self.call_any(&request, 2, control)?;
         for result in response.results {
             let message = result.error_message.as_ref().map(utf8);
-            check(result.error_code, &format!("CreatePartitions {name}"), message.as_deref())?;
+            check_change(result.error_code, &format!("CreatePartitions {name}"), message.as_deref())?;
         }
         Ok(())
     }
@@ -596,7 +596,7 @@ impl Cluster {
         let response = self.call_any(&request, 1, control)?;
         for result in response.responses {
             let message = result.error_message.as_ref().map(utf8);
-            check(result.error_code, &format!("AlterConfigs {topic}"), message.as_deref())?;
+            check_change(result.error_code, &format!("AlterConfigs {topic}"), message.as_deref())?;
         }
         Ok(())
     }
@@ -812,7 +812,7 @@ impl Cluster {
         let response = self.call_broker(coordinator, &request, 7, control)?;
         for topic in response.topics {
             for partition in topic.partitions {
-                check(partition.error_code, &format!("OffsetCommit {group} {}:{}", topic.name.0.as_str(), partition.partition_index), None)?;
+                check_change(partition.error_code, &format!("OffsetCommit {group} {}:{}", topic.name.0.as_str(), partition.partition_index), None)?;
             }
         }
         Ok(())
@@ -824,7 +824,7 @@ impl Cluster {
         request.groups_names = vec![GroupId(str_bytes(group))];
         let response = self.call_broker(coordinator, &request, 2, control)?;
         for result in response.results {
-            check(result.error_code, &format!("DeleteGroups {group}"), None)?;
+            check_change(result.error_code, &format!("DeleteGroups {group}"), None)?;
         }
         Ok(())
     }
@@ -927,6 +927,46 @@ mod tests {
         });
         let asked: Vec<usize> = fake.seen().iter().filter(|(_, api)| *api == ApiKey::Metadata).map(|(conn, _)| *conn).collect();
         assert_eq!(asked, [0, 1], "one on each connection: the second never reached the closed one");
+    }
+
+    /// A broker that answers a produce with `answer`.
+    fn producing(answer: impl Fn(i16) -> Answer + Send + Sync + 'static) -> Fake {
+        serve(move |seen: &Seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            _ => answer(seen.version),
+        })
+    }
+
+    fn produce_error(fake: &Fake, control: &Control<'_>) -> BackendError {
+        let mut cluster = cluster(fake.port);
+        let (_, topic) = quiet(SOON, |quiet| cluster.topic_meta("t", quiet)).unwrap();
+        cluster.produce(&topic, 0, Bytes::new(), control).unwrap_err()
+    }
+
+    #[test]
+    fn a_change_whose_reply_is_lost_is_not_one_to_retry_and_says_it_may_be_done() {
+        let never = || false;
+        for (answer, millis) in [(0, 5000), (1, 300)] {
+            let fake = producing(move |_| if answer == 0 { Answer::Close } else { Answer::Silence });
+            let error = produce_error(&fake, &Control { cancelled: &never, timeout: Duration::from_millis(millis) });
+            assert!(!error.retryable && error.message.contains("may have been applied"), "{}", error.message);
+            assert_eq!(fake.count(ApiKey::Produce), 1);
+        }
+        // A cancel after the send: cancelled, and the same warning.
+        let fake = producing(|_| Answer::Silence);
+        let later = std::time::Instant::now() + Duration::from_millis(500);
+        let cancel = move || std::time::Instant::now() >= later;
+        let error = produce_error(&fake, &Control { cancelled: &cancel, timeout: Duration::from_secs(60) });
+        assert_eq!(error.code, cancelled().code);
+        assert!(error.message.contains("may have been applied"), "{}", error.message);
+        // NOT_ENOUGH_REPLICAS_AFTER_APPEND: written, though not as safely as asked. NOT_LEADER_OR_FOLLOWER: not written.
+        let fake = producing(|version| produced(20, version));
+        let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
+        assert!(!error.retryable && error.message.contains("may have been applied"), "{}", error.message);
+        let fake = producing(|version| produced(6, version));
+        let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
+        assert!(error.retryable && !error.message.contains("may have been applied"), "{}", error.message);
     }
 
     #[test]
