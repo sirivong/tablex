@@ -84,6 +84,10 @@ pub(crate) struct ConfigEntry {
     pub sensitive: bool,
 }
 
+/// How often a controller that moved is looked up again.
+const CONTROLLER_TRIES: usize = 8;
+const NOT_CONTROLLER: i16 = 41;
+
 pub(crate) const RESOURCE_TOPIC: i8 = 2;
 pub(crate) const RESOURCE_BROKER: i8 = 4;
 
@@ -247,6 +251,33 @@ impl Cluster {
                 self.conn(to, control)?.call(request, cap, control)
             }
             other => other,
+        }
+    }
+
+    /// A request only the controller takes: creating and deleting topics and adding partitions. A ZooKeeper cluster's other brokers
+    /// answer it with NOT_CONTROLLER (`refused`), which carried nothing out: the controller is looked up again and asked.
+    fn call_controller<R: kafka_protocol::protocol::Request>(
+        &mut self,
+        request: &R,
+        cap: i16,
+        control: &Control<'_>,
+        refused: impl Fn(&R::Response) -> bool,
+    ) -> Result<R::Response, BackendError> {
+        let mut tries = 0;
+        loop {
+            let controller = self.metadata(Some(&[]), control)?.controller;
+            let to = if self.brokers.contains_key(&controller) { To::Broker(controller) } else { To::Any };
+            let response = match self.call(to, request, cap, control) {
+                // A tunnel forwards the listed brokers only: one of those may still pass the request on (KRaft does).
+                Err(error) if error.code.as_deref() == Some("connect.unrouted_broker") => self.call(To::Any, request, cap, control)?,
+                other => other?,
+            };
+            tries += 1;
+            if tries == CONTROLLER_TRIES || !refused(&response) {
+                return Ok(response);
+            }
+            control.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
     }
 
@@ -507,7 +538,7 @@ impl Cluster {
         let mut request = CreateTopicsRequest::default();
         request.topics = vec![topic];
         request.timeout_ms = 30_000;
-        let response = self.call_any(&request, 5, control)?;
+        let response = self.call_controller(&request, 5, control, |response| response.topics.iter().any(|result| result.error_code == NOT_CONTROLLER))?;
         for result in response.topics {
             let message = result.error_message.as_ref().map(utf8);
             check_change(result.error_code, &format!("CreateTopics {name}"), message.as_deref())?;
@@ -519,7 +550,7 @@ impl Cluster {
         let mut request = DeleteTopicsRequest::default();
         request.topic_names = vec![topic_name(name)];
         request.timeout_ms = 30_000;
-        let response = self.call_any(&request, 4, control)?;
+        let response = self.call_controller(&request, 4, control, |response| response.responses.iter().any(|result| result.error_code == NOT_CONTROLLER))?;
         for result in response.responses {
             let message = result.error_message.as_ref().map(utf8);
             check_change(result.error_code, &format!("DeleteTopics {name}"), message.as_deref())?;
@@ -535,7 +566,7 @@ impl Cluster {
         let mut request = CreatePartitionsRequest::default();
         request.topics = vec![topic];
         request.timeout_ms = 30_000;
-        let response = self.call_any(&request, 2, control)?;
+        let response = self.call_controller(&request, 2, control, |response| response.results.iter().any(|result| result.error_code == NOT_CONTROLLER))?;
         for result in response.results {
             let message = result.error_message.as_ref().map(utf8);
             check_change(result.error_code, &format!("CreatePartitions {name}"), message.as_deref())?;
@@ -967,6 +998,46 @@ mod tests {
         let fake = producing(|version| produced(6, version));
         let error = produce_error(&fake, &Control { cancelled: &never, timeout: SOON });
         assert!(error.retryable && !error.message.contains("may have been applied"), "{}", error.message);
+    }
+
+    #[test]
+    fn topic_changes_go_to_the_controller_and_again_after_it_moved() {
+        use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
+        use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+        use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
+        use kafka_protocol::messages::metadata_response::MetadataResponseBroker;
+        use kafka_protocol::messages::{CreatePartitionsResponse, CreateTopicsResponse, DeleteTopicsResponse, MetadataResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Broker 2 is the controller. It says once, for each kind of change, that it is not.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let controller = serve(move |seen: &Seen, _| {
+            let code = if seen.api != ApiKey::ApiVersions && asked.fetch_add(1, Ordering::Relaxed) % 2 == 0 { NOT_CONTROLLER } else { 0 };
+            match seen.api {
+                ApiKey::CreateTopics => reply(&CreateTopicsResponse::default().with_topics(vec![CreatableTopicResult::default().with_name(TopicName(name("t"))).with_error_code(code)]), seen.version),
+                ApiKey::DeleteTopics => reply(&DeleteTopicsResponse::default().with_responses(vec![DeletableTopicResult::default().with_name(Some(TopicName(name("t")))).with_error_code(code)]), seen.version),
+                ApiKey::CreatePartitions => reply(&CreatePartitionsResponse::default().with_results(vec![CreatePartitionsTopicResult::default().with_name(TopicName(name("t"))).with_error_code(code)]), seen.version),
+                _ => Answer::Reply(api_versions(seen.version)),
+            }
+        });
+        let second = controller.port;
+        let first = serve(move |seen: &Seen, port| match seen.api {
+            ApiKey::Metadata => {
+                let brokers = [(1, port), (2, second)]
+                    .map(|(id, port)| MetadataResponseBroker::default().with_node_id(BrokerId(id)).with_host(name("127.0.0.1")).with_port(i32::from(port)))
+                    .to_vec();
+                reply(&MetadataResponse::default().with_brokers(brokers).with_controller_id(BrokerId(2)), seen.version)
+            }
+            _ => Answer::Reply(api_versions(seen.version)),
+        });
+        let mut cluster = cluster(first.port);
+        quiet(SOON, |control| {
+            cluster.create_topic("t", 1, 1, &[], control).unwrap();
+            cluster.delete_topic("t", control).unwrap();
+            cluster.add_partitions("t", 2, control).unwrap();
+        });
+        for api in [ApiKey::CreateTopics, ApiKey::DeleteTopics, ApiKey::CreatePartitions] {
+            assert_eq!((controller.count(api), first.count(api)), (2, 0), "{api:?}");
+        }
     }
 
     #[test]
