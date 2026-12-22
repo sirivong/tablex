@@ -6,7 +6,7 @@
 //! [`SvgStyle`], which the caller fills from the theme that is on screen (light or dark).
 
 use crate::chart_data::{
-    drawn_values, format_tick, format_time_axis, nice_ticks, runs, Categories, ChartData, ChartKind, ChartModel, Points, Slice, AREA_STROKE, LINE_STROKE,
+    drawn_values, format_tick, format_time_axis, nice_ticks, runs, x_span, Categories, ChartData, ChartKind, ChartModel, Points, Slice, AREA_STROKE, LINE_STROKE,
 };
 use std::fmt::Write as _;
 
@@ -312,9 +312,8 @@ fn scatter(canvas: &mut Canvas<'_>, model: &ChartModel, data: &Points, bottom: f
     let plot = Plot { left: MARGIN_LEFT, right: canvas.width - MARGIN_RIGHT, top: MARGIN_TOP, bottom: bottom - legend_height - 44.0 };
     let all = data.series.iter().flat_map(|s| s.points.iter());
     let (x_lo, x_hi, y_lo, y_hi) = all.fold((f64::MAX, f64::MIN, f64::MAX, f64::MIN), |(a, b, c, d), p| (a.min(p[0]), b.max(p[0]), c.min(p[1]), d.max(p[1])));
-    let widen = |lo: f64, hi: f64| if lo >= hi { (lo - 1.0, hi + 1.0) } else { (lo, hi) };
-    let (x_lo, x_hi) = widen(x_lo, x_hi);
-    let (y_lo, y_hi) = widen(y_lo, y_hi);
+    let (x_lo, x_hi) = x_span(x_lo, x_hi, data.x_temporal);
+    let (y_lo, y_hi) = if y_lo >= y_hi { (y_lo - 1.0, y_hi + 1.0) } else { (y_lo, y_hi) };
     let y_ticks = nice_ticks(y_lo, y_hi, 6);
     let x_ticks = nice_ticks(x_lo, x_hi, 7);
     let (ya, yb) = (y_ticks.first().copied().unwrap_or(y_lo), y_ticks.last().copied().unwrap_or(y_hi));

@@ -223,6 +223,7 @@ impl ScatterPlot {
             (x_lo, x_hi, y_lo, y_hi) = (x_lo.min(p[0]), x_hi.max(p[0]), y_lo.min(p[1]), y_hi.max(p[1]));
         }
         let temporal = points.x_temporal;
+        let (x_lo, x_hi) = chart_data::x_span(x_lo, x_hi, temporal);
         Some(Self {
             colors,
             id: id.into(),
@@ -972,5 +973,20 @@ mod tests {
         assert_eq!(on_numbers.tooltip_text(0, 1), Some(("7".to_owned(), "v".into(), "3".to_owned())));
         assert_eq!(on_numbers.tooltip_text(0, 9), None);
         assert_eq!(on_numbers.tooltip_text(3, 0), None);
+    }
+
+    #[gpui::test]
+    fn a_scatter_of_one_date_has_an_axis_a_day_either_side(cx: &mut gpui::TestAppContext) {
+        const DAY: f64 = 86_400_000_000.0;
+        // 2024-01-04 and 9999-12-31.
+        for micros in [1_704_326_400_000_000_i64, 253_402_214_400_000_000] {
+            let x: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![micros, micros]));
+            let plot = plot(cx, x);
+            let at = micros as f64;
+            assert!(plot.x.lo <= at - DAY && plot.x.hi >= at + DAY, "{} {}", plot.x.lo, plot.x.hi);
+            let labels = plot.x.labels(true);
+            let distinct: std::collections::HashSet<&SharedString> = labels.iter().collect();
+            assert!(labels.len() > 1 && distinct.len() == labels.len(), "{labels:?}");
+        }
     }
 }

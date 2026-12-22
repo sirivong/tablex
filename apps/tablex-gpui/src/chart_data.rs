@@ -825,6 +825,17 @@ pub fn format_time_axis(micros: f64, step: f64) -> String {
     at.format(pattern).to_string()
 }
 
+/// The span of a scatter's X axis. Points that all have one X get room on both sides: a day of a
+/// date (1 microsecond, as for a number, reads as one time of day on every tick, and in a far year
+/// is lost in the `f64`, which leaves the axis no width), 1 of a number.
+pub fn x_span(lo: f64, hi: f64, temporal: bool) -> (f64, f64) {
+    if lo < hi {
+        return (lo, hi);
+    }
+    let room = if temporal { 86_400_000_000.0 } else { 1.0 };
+    (lo - room, hi + room)
+}
+
 /// Round tick values covering `lo..=hi`, about `target` of them.
 pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
     if !(lo.is_finite() && hi.is_finite()) || target < 2 {

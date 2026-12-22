@@ -172,3 +172,21 @@ fn the_export_draws_lines_and_areas_as_the_screen_does() {
     assert_eq!(two.matches("fill-opacity=\"0.18\"").count(), 2);
     assert_eq!(two.matches("stroke-width=\"1\" stroke-linejoin").count(), 2, "the outline of an area is 1px, as on screen");
 }
+
+/// Every point on one date: the axis has a day either side, so nothing is divided by a width of zero.
+#[test]
+fn a_scatter_of_one_date_exports_without_nan() {
+    // 2024-01-04 and 9999-12-31.
+    for (micros, date) in [(1_704_326_400_000_000_i64, "2024-01-04 "), (253_402_214_400_000_000, "9999-12-31 ")] {
+        let x: ArrayRef = Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![micros, micros]));
+        let v: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        let batch = RecordBatch::try_from_iter(vec![("x", x), ("v", v)]).unwrap();
+        let spec = ChartSpec { kind: ChartKind::Scatter, x: 0, values: vec![1], aggregation: Aggregation::None, series_by: None };
+        let model = prepare(&ChartSource::new(&[Arc::new(batch)]), &spec, 100, &AtomicBool::new(false)).expect("a model");
+        let svg = render(&model, &DARK);
+        parsed(&svg);
+        assert!(!svg.contains("NaN"), "{svg}");
+        assert!(svg.contains(date), "a tick falls on the date: {svg}");
+        assert!(!svg.contains("00:00:00<"), "{svg}");
+    }
+}
