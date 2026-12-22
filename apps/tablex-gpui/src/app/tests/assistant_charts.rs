@@ -697,3 +697,67 @@ fn a_big_chart_scrolled_back_to_keeps_its_rows_height(cx: &mut TestAppContext) {
     }
     assert!(seen_again > 20, "{seen_again}");
 }
+
+/// A long answer that finishes gets a view of its own, which parses in the background: the row
+/// does not shrink while it does. Drawn after every task, so no such frame goes unseen.
+#[gpui::test]
+fn a_big_chart_keeps_its_rows_height_when_the_answer_finishes(cx: &mut TestAppContext) {
+    let series: Vec<serde_json::Value> = (0..8)
+        .map(|s| serde_json::json!({"name": format!("series {s}"), "values": vec![100 + s; 200]}))
+        .collect();
+    let block = chart_block(
+        "line",
+        "Big",
+        serde_json::json!((0..200).collect::<Vec<_>>()),
+        serde_json::Value::Array(series),
+    );
+    assert!(block.len() > 4 * 1024, "{}", block.len());
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    cx.dispatcher.allow_parking();
+    let (app, visual) = assistant_app(cx);
+    let _armed = arm(
+        &app,
+        visual,
+        vec![Step::Wait { text: block, gate }],
+        Some("read"),
+        true,
+    );
+    open_dock(&app, visual);
+    visual.simulate_input("draw");
+    visual.simulate_keystrokes("enter");
+    wait_chat(visual, "the chart", |visual| shown(visual, "assistant-chart-line"));
+    settle(visual);
+    let (row, height) = row_heights(visual)
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("rows");
+    assert!(height >= 300.0, "{height}");
+
+    release.send(()).unwrap();
+    let started = std::time::Instant::now();
+    let mut after = 0;
+    let mut seen = Vec::new();
+    // (A timer is always pending, the caret's: the end is counted in steps past the run's.)
+    while after < 100 {
+        assert!(started.elapsed() < Duration::from_secs(20), "the answer finishes");
+        // One task, or a move of the clock that runs none: `advance_clock` would run them all.
+        if !visual.cx.executor().tick() {
+            visual.dispatcher.advance_clock_to_next_timer();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !is_running(&app, visual) {
+            after += 1;
+        }
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        if let Some((_, now)) = row_heights(visual).into_iter().find(|(ix, _)| *ix == row) {
+            seen.push(now);
+        }
+    }
+    assert!(
+        seen.iter().all(|now| *now > height - 0.5),
+        "the row was {height} px and shrank: {seen:?}"
+    );
+}
