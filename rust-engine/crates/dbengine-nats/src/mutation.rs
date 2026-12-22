@@ -31,7 +31,7 @@
 //! publish the stream already had (`Nats-Msg-Id`). A change that got no answer is `operation.timeout`,
 //! never retryable: it may have been applied.
 
-use crate::core::{publish_subject, reserved_prefix};
+use crate::core::publish_subject;
 use crate::payload::{bytes_of, header_map};
 use crate::permissions::denied;
 use crate::subscribe::subscription_subject;
@@ -177,8 +177,9 @@ fn server_config(config: &serde_json::Map<String, Value>) -> Result<(), BackendE
         field_names(republish)?;
         if let Some(to) = republish.get("dest").and_then(Value::as_str) {
             let first = to.split('.').next().unwrap_or_default();
-            if reserved_prefix(to.trim()).is_some() || first == "*" || first == ">" || first.contains("{{") {
-                return Err(bad(format!("`republish.dest` cannot be `{to}`: it starts with a fixed token, and not one of the server's own subjects")));
+            // `$1` is the old form of `{{wildcard(1)}}`, and every subject of the server's own starts with `$`.
+            if first.trim().starts_with('$') || first == "*" || first == ">" || first.contains("{{") {
+                return Err(bad(format!("`republish.dest` cannot be `{to}`: it starts with a fixed token, not a wildcard, a mapping or a `$`")));
             }
         }
     }
@@ -529,7 +530,7 @@ mod tests {
     #[test]
     fn a_configuration_cannot_send_messages_to_the_servers_own_apis() {
         let check = |value: Value| server_config(value.as_object().unwrap());
-        for dest in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS", "*.API.x", ">", "{{wildcard(1)}}.API.x"] {
+        for dest in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS", "*.API.x", ">", "{{wildcard(1)}}.API.x", "$1.API.x", "$1.x", "$custom.x"] {
             assert!(check(json!({"republish": {"src": "a.>", "dest": dest}})).is_err(), "{dest}");
         }
         for dest in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "a.*", "a b"] {

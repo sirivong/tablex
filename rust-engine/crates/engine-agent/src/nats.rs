@@ -110,8 +110,9 @@ fn check_config(config: &Map<String, Value>) -> Result<(), AgentError> {
         lowercase(republish)?;
         if let Some(to) = republish.get("dest").and_then(Value::as_str) {
             let first = to.split('.').next().unwrap_or_default();
-            if server_subject(to.trim()) || first == "*" || first == ">" || first.contains("{{") {
-                return Err(invalid("`config.republish.dest` starts with a fixed token, and not one of the server's own subjects (`$JS.`, `$KV.`, `$O.`, `$SYS.`)"));
+            // `$1` is the old form of `{{wildcard(1)}}`, and every subject of the server's own starts with `$`.
+            if first.trim().starts_with('$') || first == "*" || first == ">" || first.contains("{{") {
+                return Err(invalid("`config.republish.dest` starts with a fixed token, not a wildcard, a mapping or a `$`"));
             }
         }
     }
@@ -484,6 +485,7 @@ mod tests {
             ("stream_create", json!({"republish": {"src": "a.>", "dest": "$JS.API.STREAM.DELETE.orders"}})),
             ("stream_update", json!({"republish": {"src": "a.>", "dest": "$KV.cfg.k"}})),
             ("stream_create", json!({"republish": {"src": "a.*", "dest": "{{wildcard(1)}}.API.x"}})),
+            ("stream_create", json!({"republish": {"src": "a.*", "dest": "$1.API.x"}})),
             ("stream_create", json!({"Republish": {"dest": "$JS.API.x"}})),
             ("consumer_create", json!({"deliver_subject": "$JS.API.STREAM.PURGE.orders"})),
             ("consumer_create", json!({"deliver_subject": "$SYS.x"})),
