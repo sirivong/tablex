@@ -428,6 +428,19 @@ fn led_topic(cluster: &mut Cluster, name: &str, asked: impl Fn(i32) -> bool, con
     }
 }
 
+/// How many commands of a connection keep the ranges their first page read.
+const KEPT_PAGES: usize = 8;
+
+/// What the first page of a CONSUME read, so that the pages after it cut the same list: the offsets listed anew would take in what
+/// arrived since, which can move whole partitions in the order.
+#[derive(Debug, Clone)]
+pub(crate) struct Kept {
+    consume: Consume,
+    ranges: Vec<Range>,
+    /// A partition that was left out for want of a leader.
+    leaderless: Option<i32>,
+}
+
 struct ClusterLog<'a> {
     cluster: &'a mut Cluster,
     topic: &'a TopicMeta,
@@ -461,6 +474,9 @@ fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page
             SCAN_BUDGET / 1024 / 1024
         ),
         (Some(Stop::NoData(partition)), _) => format!("the broker returned nothing of partition {partition} before the end of its log: try again"),
+        (Some(Stop::Removed(partition)), _) => {
+            format!("messages of partition {partition} that the list holds were removed since the first page (retention): run the command again")
+        }
         (_, Some(partition)) => format!("partition {partition} has no leader and the others hold no message to show"),
         (Some(Stop::PageBytes), None) => {
             page.more = true;
@@ -478,16 +494,13 @@ fn finish(mut page: Page, leaderless: Option<i32>, offset: usize) -> Result<Page
 }
 
 fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options, control: &Control<'_>) -> Result<Outcome, BackendError> {
+    let kept = (options.offset > 0).then(|| cluster.kept.iter().find(|kept| kept.consume == *consume).cloned()).flatten();
     let topic = led_topic(cluster, &consume.topic, |partition| consume.partition.is_none_or(|one| one == partition), control)?;
-    let mut partitions: Vec<i32> = match consume.partition {
-        Some(partition) if topic.partitions.iter().any(|candidate| candidate.index == partition) => vec![partition],
-        Some(partition) => return Err(bad(format!("topic `{}` has no partition {partition} (it has {})", topic.name, topic.partitions.len()))),
-        None => {
-            let mut all: Vec<i32> = topic.partitions.iter().map(|partition| partition.index).collect();
-            all.sort_unstable();
-            all
+    if let Some(partition) = consume.partition {
+        if !topic.partitions.iter().any(|candidate| candidate.index == partition) {
+            return Err(bad(format!("topic `{}` has no partition {partition} (it has {})", topic.name, topic.partitions.len())));
         }
-    };
+    }
     let want = options.offset.saturating_add(options.limit).saturating_add(1);
     if want > MAX_WINDOW {
         return Err(not_pageable(format!(
@@ -495,40 +508,27 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
             options.offset / options.limit.max(1) + 1
         )));
     }
-    let led = leaders(&topic);
-    let leaderless = partitions.iter().copied().find(|partition| !led.contains(partition));
-    partitions.retain(|partition| led.contains(partition));
-    // Its own code, not Kafka's `leader_not_available`: it was waited for already, the command is not to be run again for it.
-    if let (Some(partition), true) = (leaderless, partitions.is_empty()) {
-        return Err(BackendError::with_code("kafka.partition_offline", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
-    }
-    let low = cluster.list_offsets(&topic, &partitions, -2, control)?;
-    let high = cluster.list_offsets(&topic, &partitions, -1, control)?;
-    let mut starts = BTreeMap::new();
-    match &consume.start {
-        Start::Newest | Start::Oldest => starts.clone_from(&low),
-        Start::Offset(offset) => {
-            for partition in &partitions {
-                let (earliest, latest) = (offset_of(&low, *partition, "earliest")?, offset_of(&high, *partition, "latest")?);
-                starts.insert(*partition, (*offset).clamp(earliest.min(latest), latest));
+    let fixed = kept.is_some();
+    let Kept { ranges, leaderless, .. } = match kept {
+        Some(kept) => {
+            let led = leaders(&topic);
+            if let Some(range) = kept.ranges.iter().find(|range| !led.contains(&range.partition)) {
+                return Err(not_pageable(format!(
+                    "partition {} of `{}` lost its leader since the first page: run the command again",
+                    range.partition, topic.name
+                )));
             }
+            kept
         }
-        Start::Timestamp(millis) => {
-            let found = cluster.list_offsets(&topic, &partitions, *millis, control)?;
-            for partition in &partitions {
-                let offset = offset_of(&found, *partition, "timestamp")?;
-                // -1: no message at or after the time.
-                starts.insert(*partition, if offset < 0 { offset_of(&high, *partition, "latest")? } else { offset });
-            }
+        None => {
+            let listed = list_ranges(cluster, &topic, consume, control)?;
+            cluster.kept.retain(|kept| kept.consume != *consume);
+            cluster.kept.push_front(listed.clone());
+            cluster.kept.truncate(KEPT_PAGES);
+            listed
         }
-    }
-    let mut ranges = Vec::with_capacity(partitions.len());
-    let mut total = 0u64;
-    for partition in &partitions {
-        let range = Range { partition: *partition, from: offset_of(&starts, *partition, "start")?, to: offset_of(&high, *partition, "latest")? };
-        total = total.saturating_add((range.to - range.from).max(0) as u64);
-        ranges.push(range);
-    }
+    };
+    let total = ranges.iter().fold(0u64, |total, range| total.saturating_add(range.to.saturating_sub(range.from).max(0) as u64));
     let filter = consume.filter.as_deref().map(str::to_lowercase);
     let query = Query {
         newest: consume.start == Start::Newest,
@@ -537,6 +537,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         take: options.limit,
         budget: SCAN_BUDGET,
         page_bytes: KEEP_BYTES,
+        fixed,
     };
     let page = merge::read(&mut ClusterLog { cluster, topic: &topic, control }, &ranges, &query, control)?;
     let page = finish(page, leaderless, options.offset)?;
@@ -565,6 +566,47 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         ]);
     }
     Ok(Outcome { table, truncated: page.more, total, shapes: Some(shapes) })
+}
+
+/// The offsets a CONSUME reads of each partition it asks for that has a leader.
+fn list_ranges(cluster: &mut Cluster, topic: &TopicMeta, consume: &Consume, control: &Control<'_>) -> Result<Kept, BackendError> {
+    let mut partitions: Vec<i32> = match consume.partition {
+        Some(partition) => vec![partition],
+        None => topic.partitions.iter().map(|partition| partition.index).collect(),
+    };
+    partitions.sort_unstable();
+    let led = leaders(topic);
+    let leaderless = partitions.iter().copied().find(|partition| !led.contains(partition));
+    partitions.retain(|partition| led.contains(partition));
+    // Its own code, not Kafka's `leader_not_available`: it was waited for already, the command is not to be run again for it.
+    if let (Some(partition), true) = (leaderless, partitions.is_empty()) {
+        return Err(BackendError::with_code("kafka.partition_offline", format!("partition {partition} of `{}` has no leader", topic.name)).retryable());
+    }
+    let low = cluster.list_offsets(topic, &partitions, -2, control)?;
+    let high = cluster.list_offsets(topic, &partitions, -1, control)?;
+    let mut starts = BTreeMap::new();
+    match &consume.start {
+        Start::Newest | Start::Oldest => starts.clone_from(&low),
+        Start::Offset(offset) => {
+            for partition in &partitions {
+                let (earliest, latest) = (offset_of(&low, *partition, "earliest")?, offset_of(&high, *partition, "latest")?);
+                starts.insert(*partition, (*offset).clamp(earliest.min(latest), latest));
+            }
+        }
+        Start::Timestamp(millis) => {
+            let found = cluster.list_offsets(topic, &partitions, *millis, control)?;
+            for partition in &partitions {
+                let offset = offset_of(&found, *partition, "timestamp")?;
+                // -1: no message at or after the time.
+                starts.insert(*partition, if offset < 0 { offset_of(&high, *partition, "latest")? } else { offset });
+            }
+        }
+    }
+    let ranges = partitions
+        .iter()
+        .map(|&partition| Ok(Range { partition, from: offset_of(&starts, partition, "start")?, to: offset_of(&high, partition, "latest")? }))
+        .collect::<Result<_, BackendError>>()?;
+    Ok(Kept { consume: consume.clone(), ranges, leaderless })
 }
 
 /// The partitions of `topic` that have a leader.
@@ -908,6 +950,78 @@ mod tests {
         let error = run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &past, &control).err().unwrap();
         assert_eq!(error.code.as_deref(), Some(codes::QUERY_NOT_PAGEABLE));
         assert!(error.message.contains("partition 1 has no leader"), "{}", error.message);
+    }
+
+    /// A broker whose one partition moves on between requests: every listing of the latest offset finds one more record, and `start`
+    /// is where the log begins.
+    fn growing(start: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> crate::fake::Fake {
+        use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
+        use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+        use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
+        use kafka_protocol::messages::{ApiKey, FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, TopicName};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let high = AtomicUsize::new(10);
+        serve(move |seen, port| match seen.api {
+            ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            ApiKey::ListOffsets => {
+                let asked: ListOffsetsRequest = seen.request();
+                let offset = match asked.topics[0].partitions[0].timestamp {
+                    -2 => start.load(Ordering::Relaxed),
+                    _ => high.fetch_add(1, Ordering::Relaxed),
+                };
+                let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_offset(offset as i64);
+                let topic = ListOffsetsTopicResponse::default().with_name(TopicName(name("t"))).with_partitions(vec![partition]);
+                reply(&ListOffsetsResponse::default().with_topics(vec![topic]), seen.version)
+            }
+            ApiKey::Fetch => {
+                let asked: FetchRequest = seen.request();
+                let (from, log_start) = (asked.topics[0].partitions[0].fetch_offset, start.load(Ordering::Relaxed) as i64);
+                let mut log = bytes::BytesMut::new();
+                for offset in from..high.load(Ordering::Relaxed) as i64 {
+                    let mut batch = bytes::BytesMut::from(&records::encode(None, Some(bytes::Bytes::from_static(b"v")), &[], offset).unwrap()[..]);
+                    batch[0..8].copy_from_slice(&offset.to_be_bytes());
+                    log.extend_from_slice(&batch);
+                }
+                let partition = if from < log_start {
+                    PartitionData::default().with_partition_index(0).with_error_code(1).with_log_start_offset(log_start)
+                } else {
+                    PartitionData::default().with_partition_index(0).with_log_start_offset(log_start).with_records(Some(log.freeze()))
+                };
+                let topic = FetchableTopicResponse::default().with_topic(TopicName(name("t"))).with_partitions(vec![partition]);
+                reply(&FetchResponse::default().with_responses(vec![topic]), seen.version)
+            }
+            other => panic!("not asked here: {other:?}"),
+        })
+    }
+
+    #[test]
+    fn the_pages_after_the_first_cut_the_list_the_first_one_read() {
+        use kafka_protocol::messages::ApiKey;
+        let start = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = growing(std::sync::Arc::clone(&start));
+        let config = crate::config::Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let mut cluster = Cluster::new(std::sync::Arc::new(config), None);
+        let control = Control { cancelled: &|| false, timeout: std::time::Duration::from_secs(5) };
+        let mut page = |text: &str, offset| {
+            let options = Options { offset, limit: 4, show_internal: false };
+            run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &options, &control)
+        };
+        let offsets = |outcome: Outcome| outcome.table.rows.iter().map(|row| row[1].clone()).collect::<Vec<_>>();
+        let ints = |range: std::ops::Range<i64>| range.rev().map(Cell::Int).collect::<Vec<_>>();
+        // The log holds 0..10 for the first page. It grows with every listing, so a listing for page 2 would shift it by one.
+        assert_eq!(offsets(page("CONSUME t", 0).unwrap()), ints(6..10));
+        assert_eq!(offsets(page("CONSUME t", 4).unwrap()), ints(2..6));
+        assert_eq!(fake.count(ApiKey::ListOffsets), 2);
+        // Another command lists for itself, and the first page of the same one lists again.
+        assert_eq!(offsets(page("CONSUME t PARTITION 0", 4).unwrap()), ints(3..7));
+        assert_eq!(offsets(page("CONSUME t", 0).unwrap()), ints(8..12));
+        // Retention moves past what the pages hold: said, not skipped.
+        start.store(6, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(offsets(page("CONSUME t", 4).unwrap()), ints(6..8), "what is left of the page");
+        let error = page("CONSUME t", 8).err().unwrap();
+        assert_eq!(error.code.as_deref(), Some(codes::QUERY_NOT_PAGEABLE));
+        assert!(error.message.contains("retention"), "{}", error.message);
     }
 
     #[test]

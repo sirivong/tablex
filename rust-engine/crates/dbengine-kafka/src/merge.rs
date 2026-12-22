@@ -3,8 +3,9 @@
 //! **The order.** A partition's messages keep their offset order (descending for newest first). Between partitions a message goes by
 //! its *time*, which is monotone within a partition whatever the producers wrote: the largest timestamp from the start of the range up
 //! to it (newest first: the smallest from the end of the range down to it), equal times by partition. A record with no timestamp
-//! (-1) does not move it. So the order is total and does
-//! not depend on how much was read or on the page size: page `k + 1` goes on where page `k` ended.
+//! (-1) does not move it. So the order is total and does not depend on how much was read or on the page size. It does depend on the
+//! ranges read (a record that arrives with an old time changes the place of its partition), so page `k + 1` goes on where page `k`
+//! ended only over the same ranges: the caller keeps those of the first page ([`Query::fixed`]).
 //!
 //! **The reading** is a k-way merge. A partition is fetched only when what it has not read yet could come next: everything read of it
 //! is given, and its unread messages cannot be before its time, so while another partition's next message is before that time it need
@@ -49,6 +50,9 @@ pub(crate) struct Query<'a> {
     pub budget: usize,
     /// The most bytes of records the page holds.
     pub page_bytes: usize,
+    /// The ranges are those an earlier page read: records that retention removed from them since end the read, as going on without
+    /// them would skip messages.
+    pub fixed: bool,
 }
 
 /// Why a read ended before the page was full.
@@ -60,6 +64,8 @@ pub(crate) enum Stop {
     PageBytes,
     /// The broker returned nothing of this partition before the end of its log.
     NoData(i32),
+    /// Records of this partition that are in the ranges of the earlier pages are gone.
+    Removed(i32),
 }
 
 pub(crate) struct Page {
@@ -136,11 +142,14 @@ struct Cursor {
     moved: bool,
     /// A step was taken.
     started: bool,
+    /// Newest first: what is below `to` was removed, so the list cannot go past this partition's last record.
+    removed: bool,
 }
 
 struct Reader<'a, L> {
     log: &'a mut L,
     newest: bool,
+    fixed: bool,
     filter: Option<&'a str>,
     budget: usize,
     control: &'a Control<'a>,
@@ -161,10 +170,7 @@ impl<L: Log> Reader<'_, L> {
                 Ok(fetched) if fetched.log_start > *position => {
                     // Retention removed what was there.
                     *position = fetched.log_start;
-                    if self.newest {
-                        cursor.from = cursor.from.max(fetched.log_start);
-                    }
-                    return Ok(Ok(Fetched { messages: Vec::new(), log_start: fetched.log_start, next: *position }));
+                    return Ok(self.lost(cursor, fetched.log_start).map(|()| Fetched { messages: Vec::new(), log_start: fetched.log_start, next: fetched.log_start }));
                 }
                 Ok(fetched) if fetched.next > *position => return Ok(Ok(fetched)),
                 Ok(_) => {
@@ -179,14 +185,27 @@ impl<L: Log> Reader<'_, L> {
                     cursor.moved = true;
                     let earliest = self.log.earliest(cursor.partition)?;
                     *position = earliest.max(position.saturating_add(1));
-                    if self.newest {
-                        cursor.from = cursor.from.max(earliest);
-                    }
-                    return Ok(Ok(Fetched { messages: Vec::new(), log_start: earliest, next: *position }));
+                    let next = *position;
+                    return Ok(self.lost(cursor, earliest).map(|()| Fetched { messages: Vec::new(), log_start: earliest, next }));
                 }
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// The log of the partition now starts at `start`. Where that removed records of ranges kept from an earlier page, the list
+    /// cannot go past them: forward that is here, newest first it is once the partition's records above them are given.
+    fn lost(&mut self, cursor: &mut Cursor, start: i64) -> Result<(), Stop> {
+        if self.fixed && start > cursor.from {
+            if !self.newest {
+                return Err(Stop::Removed(cursor.partition));
+            }
+            cursor.removed = true;
+        }
+        if self.newest {
+            cursor.from = cursor.from.max(start);
+        }
+        Ok(())
     }
 
     /// Looks at one record: it is charged to the budget, moves the time of its partition on and is queued when it matches.
@@ -295,6 +314,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
             max_bytes: i32::try_from(share.saturating_mul(512)).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES),
             moved: false,
             started: false,
+            removed: false,
         })
         .collect();
     // The smallest is the partition whose next message, read or not, comes first in the order.
@@ -303,6 +323,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
     let mut reader = Reader {
         log,
         newest,
+        fixed: query.fixed,
         filter: query.filter,
         budget: query.budget,
         control,
@@ -334,6 +355,10 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
                 page.more = true;
                 break;
             }
+        } else if cursor.from >= cursor.to {
+            // Only one whose older records were removed is still here with nothing left.
+            page.stopped = Some(Stop::Removed(cursor.partition));
+            break;
         } else {
             if reader.budget == 0 {
                 page.stopped = Some(Stop::Budget);
@@ -346,7 +371,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
             }
         }
         let cursor = &cursors[at];
-        let next = cursor.queue.front().map(|(time, _)| *time).or_else(|| (cursor.from < cursor.to).then_some(cursor.time));
+        let next = cursor.queue.front().map(|(time, _)| *time).or_else(|| (cursor.from < cursor.to || cursor.removed).then_some(cursor.time));
         if let Some(time) = next {
             heap.push(Reverse((rank(newest, time, cursor.partition), at)));
         }
@@ -466,7 +491,7 @@ mod tests {
     }
 
     fn query(newest: bool, filter: Option<&str>, skip: usize, take: usize) -> Query<'_> {
-        Query { newest, filter, skip, take, budget: 256 * MIB, page_bytes: 256 * MIB }
+        Query { newest, filter, skip, take, budget: 256 * MIB, page_bytes: 256 * MIB, fixed: false }
     }
 
     fn run(logs: &mut Logs, ranges: &[Range], query: &Query<'_>) -> Page {
@@ -709,6 +734,30 @@ mod tests {
         assert!(!matches(Some("bytes"), &long) && !matches(Some("cut at"), &long));
         // Binary is found by the base64 the cell shows.
         assert!(matches(Some("//4a"), &message(vec![0xff, 0xfe, 0])));
+    }
+
+    #[test]
+    fn ranges_of_an_earlier_page_stop_where_retention_removed_from_them() {
+        let records: Vec<Stored> = (0..100).map(|offset| Stored { offset, time: offset, value: Bytes::from_static(b"v") }).collect();
+        for newest in [false, true] {
+            let mut logs = Logs::default().with(0, records.clone(), 1).with(1, records.clone(), 1);
+            let ranges = logs.ranges();
+            let expected = logs.expected(&ranges, newest, None);
+            let log = logs.partitions.get_mut(&0).unwrap();
+            log.batches.drain(..40);
+            log.log_start = 40;
+            let fixed = |skip, take| Query { fixed: true, ..query(newest, None, skip, take) };
+            let page = run(&mut logs, &ranges, &fixed(0, 500));
+            assert_eq!(page.stopped, Some(Stop::Removed(0)), "newest {newest}");
+            // Newest first what is above the removed records is as it was; oldest first the removed ones came first.
+            assert!(expected.starts_with(&places(&page)), "newest {newest}");
+            assert_eq!(places(&page).is_empty(), !newest);
+            // A page that does not reach them is whole.
+            if newest {
+                let page = run(&mut logs, &ranges, &fixed(10, 20));
+                assert_eq!((places(&page), page.stopped), (expected[10..30].to_vec(), None));
+            }
+        }
     }
 
     #[test]

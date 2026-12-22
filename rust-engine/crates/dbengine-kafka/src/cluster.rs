@@ -114,6 +114,8 @@ pub(crate) struct Cluster {
     bootstrap: Option<Conn>,
     /// The brokers of the last metadata reply.
     brokers: HashMap<i32, (String, u16)>,
+    /// The ranges of the latest CONSUME commands, the newest first (`exec`).
+    pub(crate) kept: std::collections::VecDeque<crate::exec::Kept>,
     /// A request that changes something went out since [`Cluster::begin_command`]: the command is not run again.
     changed: bool,
 }
@@ -132,7 +134,7 @@ fn str_bytes(text: &str) -> StrBytes {
 
 impl Cluster {
     pub(crate) fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
-        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new(), changed: false }
+        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new(), kept: Default::default(), changed: false }
     }
 
     pub(crate) fn begin_command(&mut self) {
