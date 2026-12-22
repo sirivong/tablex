@@ -243,6 +243,10 @@ pub enum ScenarioKind {
     AssistantAttachments,
     /// A sent message with an image and a text file, and the answer.
     AssistantAttachmentsSent,
+    /// An answer with a bar chart and a line chart drawn in it.
+    AssistantChart,
+    /// An answer with a pie chart drawn in it.
+    AssistantChartPie,
     /// Settings on the AI Assistant page.
     SettingsAi,
     /// Settings on the AI Assistant page with Ollama selected, a model chosen and an optional key.
@@ -265,7 +269,7 @@ impl ScenarioKind {
         Self::ImportSelection, Self::Redis, Self::Assistant, Self::AssistantStreaming, Self::AssistantNoKey,
         Self::AssistantAccessOff, Self::AssistantError, Self::AssistantApproval, Self::AssistantApprovalDangerous,
         Self::AssistantApprovalLong, Self::AssistantAccessWrite, Self::AssistantHistory, Self::AssistantReadonly,
-        Self::AssistantEditorAction, Self::AssistantMention, Self::AssistantMentionLoading, Self::AssistantMentionTokens, Self::AssistantAttachments, Self::AssistantAttachmentsSent, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
+        Self::AssistantEditorAction, Self::AssistantMention, Self::AssistantMentionLoading, Self::AssistantMentionTokens, Self::AssistantAttachments, Self::AssistantAttachmentsSent, Self::AssistantChart, Self::AssistantChartPie, Self::SettingsAi, Self::SettingsAiOllama, Self::Updates, Self::UpdatesChangelog,
     ];
 
     pub fn name(self) -> &'static str {
@@ -312,6 +316,8 @@ impl ScenarioKind {
             Self::AssistantMentionTokens => "assistant-mention-tokens",
             Self::AssistantAttachments => "assistant-attachments",
             Self::AssistantAttachmentsSent => "assistant-attachments-sent",
+            Self::AssistantChart => "assistant-chart",
+            Self::AssistantChartPie => "assistant-chart-pie",
             Self::SettingsAi => "settings-ai",
             Self::SettingsAiOllama => "settings-ai-ollama",
             Self::Updates => "updates",
@@ -373,6 +379,8 @@ impl ScenarioKind {
             "assistant-mention-tokens" => Self::AssistantMentionTokens,
             "assistant-attachments" => Self::AssistantAttachments,
             "assistant-attachments-sent" => Self::AssistantAttachmentsSent,
+            "assistant-chart" => Self::AssistantChart,
+            "assistant-chart-pie" => Self::AssistantChartPie,
             "settings-ai" => Self::SettingsAi,
             "settings-ai-ollama" => Self::SettingsAiOllama,
             "updates" => Self::Updates,
@@ -469,7 +477,7 @@ impl UiScenario {
                     }
                     let Some(kind) = ScenarioKind::parse(value) else {
                         return Err(format!(
-                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, assistant-mention, assistant-mention-loading, assistant-mention-tokens, assistant-attachments, assistant-attachments-sent, settings-ai, settings-ai-ollama, updates, or updates-changelog"
+                            "unsupported UI scenario '{value}'; expected new-connection, connection-tree, connection-overview, result-grid, result-footer, mongo-grid, table-diagram, database-diagram, showcase, table-properties-edit, driver-manager, driver-manager-tools, driver-manager-readme, query-history, data-files, missing-driver, split-panes, split-panes-drop, grouped-tabs, grouped-tabs-lone, settings, settings-shortcuts, connection-overrides, import-selection, redis, assistant, assistant-streaming, assistant-no-key, assistant-access-off, assistant-error, assistant-approval, assistant-approval-dangerous, assistant-approval-long, assistant-access-write, assistant-history, assistant-readonly, assistant-editor-action, assistant-mention, assistant-mention-loading, assistant-mention-tokens, assistant-attachments, assistant-attachments-sent, assistant-chart, assistant-chart-pie, settings-ai, settings-ai-ollama, updates, or updates-changelog"
                         ));
                     };
                     scenario = Some(kind);
@@ -897,6 +905,8 @@ mod tests {
                 "assistant-attachments-sent",
                 ScenarioKind::AssistantAttachmentsSent,
             ),
+            ("assistant-chart", ScenarioKind::AssistantChart),
+            ("assistant-chart-pie", ScenarioKind::AssistantChartPie),
             ("settings-ai", ScenarioKind::SettingsAi),
             ("settings-ai-ollama", ScenarioKind::SettingsAiOllama),
             ("updates", ScenarioKind::Updates),

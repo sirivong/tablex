@@ -7786,4 +7786,5 @@ mod assistant_panel_tests {
     }
 
     include!("assistant_context.rs");
+    include!("assistant_charts.rs");
 }

@@ -83,7 +83,7 @@ fn slices(scene: &ChartScene) -> &[Slice] {
 }
 
 /// The official chart (or the custom plot) for the scene, filling its parent.
-fn plot_element(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> AnyElement {
+pub(in crate::app) fn plot_element(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> AnyElement {
     let model: &ChartModel = &scene.model;
     match model.kind {
         ChartKind::Pie => {
@@ -384,11 +384,11 @@ fn message(text: &str, warning: bool) -> Div {
         )
 }
 
-/// The plot filling the pane, and the legend under it.
-pub(in crate::app) fn chart_body(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> Div {
+/// The legend under a chart: one entry per series, or per slice of a pie with its share. `None` for one series.
+pub(in crate::app) fn chart_legend(scene: &Rc<ChartScene>, cx: &App) -> Option<Div> {
     let model = &scene.model;
     let names = model.series_names();
-    let legend = (names.len() > 1 || model.kind == ChartKind::Pie).then(|| {
+    (names.len() > 1 || model.kind == ChartKind::Pie).then(|| {
         let colors = if model.kind == ChartKind::Pie {
             let mut colors = series_colors(names.len(), cx);
             for (i, slice) in slices(scene).iter().enumerate() {
@@ -420,7 +420,12 @@ pub(in crate::app) fn chart_body(scene: &Rc<ChartScene>, id: ElementId, cx: &App
                     .child(div().w(px(10.0)).h(px(10.0)).rounded(px(2.0)).bg(colors[i]))
                     .child(div().child(format!("{name}{}", share.unwrap_or_default())))
             }))
-    });
+    })
+}
+
+/// The plot filling the pane, and the legend under it.
+pub(in crate::app) fn chart_body(scene: &Rc<ChartScene>, id: ElementId, cx: &App) -> Div {
+    let legend = chart_legend(scene, cx);
     div()
         .flex_1()
         .min_h_0()

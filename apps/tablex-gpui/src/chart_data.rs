@@ -616,7 +616,7 @@ fn parse_number(text: &str) -> Option<f64> {
 /// in a +07 session is `2024-01-05 00:00:00+07`, and the axis says `2024-01-05`). Within one session
 /// offset the order of wall clocks is the order of instants (except the repeated hour when daylight
 /// saving ends). `None` for anything else, MySQL's `0000-00-00` and PostgreSQL's `infinity` included.
-fn parse_time(text: &str) -> Option<i64> {
+pub fn parse_time(text: &str) -> Option<i64> {
     let text = text.trim();
     if text.len() < 10 {
         return None;

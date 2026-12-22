@@ -1076,3 +1076,51 @@ assistant:
     en: "Sent without the earlier images. If it is answered, they stay out of this chat."
     vi: "Đã gửi không kèm các ảnh trước đó. Nếu được trả lời, cuộc trò chuyện này sẽ không gửi chúng nữa."
     zh-CN: "已不带之前的图片发送。如果得到回答，此对话将不再发送它们。"
+  chart_drawing:
+    en: "Drawing the chart…"
+    vi: "Đang vẽ biểu đồ…"
+    zh-CN: "正在绘制图表…"
+  chart_copy:
+    en: "Copy data"
+    vi: "Chép dữ liệu"
+    zh-CN: "复制数据"
+  chart_untitled:
+    en: "%{kind} chart"
+    vi: "Biểu đồ (%{kind})"
+    zh-CN: "%{kind}"
+  chart_label:
+    en: "%{kind} chart: %{title}"
+    vi: "Biểu đồ (%{kind}): %{title}"
+    zh-CN: "%{kind}：%{title}"
+  chart_unfinished:
+    en: "Chart not drawn: the block is not finished."
+    vi: "Không vẽ biểu đồ: khối chưa hoàn chỉnh."
+    zh-CN: "未绘制图表：代码块不完整。"
+  chart_too_large:
+    en: "Chart not drawn: the block is larger than %{max} KB."
+    vi: "Không vẽ biểu đồ: khối lớn hơn %{max} KB."
+    zh-CN: "未绘制图表：代码块超过 %{max} KB。"
+  chart_invalid:
+    en: "Chart not drawn: %{detail}"
+    vi: "Không vẽ biểu đồ: %{detail}"
+    zh-CN: "未绘制图表：%{detail}"
+  chart_empty:
+    en: "Chart not drawn: it needs x labels and at least one series."
+    vi: "Không vẽ biểu đồ: cần nhãn x và ít nhất một chuỗi."
+    zh-CN: "未绘制图表：需要 x 标签和至少一个系列。"
+  chart_too_many_categories:
+    en: "Chart not drawn: %{count} x labels, at most %{max}."
+    vi: "Không vẽ biểu đồ: %{count} nhãn x, tối đa %{max}."
+    zh-CN: "未绘制图表：x 标签有 %{count} 个，最多 %{max} 个。"
+  chart_too_many_series:
+    en: "Chart not drawn: %{count} series, at most %{max}."
+    vi: "Không vẽ biểu đồ: %{count} chuỗi, tối đa %{max}."
+    zh-CN: "未绘制图表：系列有 %{count} 个，最多 %{max} 个。"
+  chart_lengths:
+    en: "Chart not drawn: series “%{series}” has %{got} values for %{want} x labels."
+    vi: "Không vẽ biểu đồ: chuỗi “%{series}” có %{got} giá trị cho %{want} nhãn x."
+    zh-CN: "未绘制图表：系列“%{series}”有 %{got} 个值，但 x 标签有 %{want} 个。"
+  chart_out_of_range:
+    en: "Chart not drawn: a number is too large or too small."
+    vi: "Không vẽ biểu đồ: có số quá lớn hoặc quá nhỏ."
+    zh-CN: "未绘制图表：有数值过大或过小。"

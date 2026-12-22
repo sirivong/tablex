@@ -16,6 +16,7 @@ mod approval;
 pub(in crate::app) mod ask;
 mod attach;
 mod blocks;
+pub(in crate::app) mod chart;
 mod dock;
 mod history;
 mod layers;

@@ -25,6 +25,16 @@ const EXPLANATION: &str = "This query ranks customers by what they paid:\n\n\
 3. It sorts the sums from largest to smallest and returns the first five.\n\n\
 Nothing in it changes data. An index on `(status, customer_id)` would let the database skip unpaid orders.";
 
+/// A bar chart and a line chart, as an answer writes them.
+pub(super) const CHART_ANSWER: &str = "Paid revenue grew from January to June, with a dip in March.\n\n\
+```chart\n{\"kind\":\"bar\",\"title\":\"Revenue by month\",\"x\":[\"Jan\",\"Feb\",\"Mar\",\"Apr\",\"May\",\"Jun\"],\"series\":[{\"name\":\"revenue\",\"values\":[18200,21400,17900,24800,27100,31950]}]}\n```\n\n\
+New customers bring less than returning ones every month:\n\n\
+```chart\n{\"kind\":\"line\",\"title\":\"Orders by customer type\",\"x\":[\"Jan\",\"Feb\",\"Mar\",\"Apr\",\"May\",\"Jun\"],\"series\":[{\"name\":\"returning\",\"values\":[210,232,198,260,281,315]},{\"name\":\"new\",\"values\":[64,81,59,97,102,128]}]}\n```\n";
+
+pub(super) const PIE_ANSWER: &str = "Most paid revenue comes from three customers:\n\n\
+```chart\n{\"kind\":\"pie\",\"title\":\"Revenue share by customer\",\"x\":[\"Acme Corp\",\"Globex\",\"Initech\",\"Umbrella\",\"Hooli\"],\"series\":[{\"name\":\"revenue\",\"values\":[48200,31950,12400,8300,5100]}]}\n```\n\n\
+Acme Corp alone is 45% of the five.";
+
 fn table() -> engine_agent::table::TableDescription {
     use engine_agent::table::{ColumnDescription, TableDescription};
     let column = |name: &str, data_type: &str, primary_key: bool| ColumnDescription {
@@ -367,6 +377,8 @@ impl AppRoot {
                 "The chart shows revenue falling in March. The query in `revenue.sql` groups by \
                  day; group by month to compare it with the chart.",
             )],
+            ScenarioKind::AssistantChart => vec![say(CHART_ANSWER)],
+            ScenarioKind::AssistantChartPie => vec![say(PIE_ANSWER)],
             _ => vec![
                 reasoning("Aggregate the orders by customer, then rank them."),
                 say(ANSWER),
@@ -444,6 +456,21 @@ impl AppRoot {
             }
             self.assistant_send(
                 super::ask::compose(super::ask::EditorAsk::Explain, sql, None).into(),
+                cx,
+            );
+            return;
+        }
+        if matches!(
+            kind,
+            ScenarioKind::AssistantChart | ScenarioKind::AssistantChartPie
+        ) {
+            self.assistant_send(
+                if kind == ScenarioKind::AssistantChart {
+                    "Draw paid revenue by month."
+                } else {
+                    "Draw the revenue share of my top customers."
+                }
+                .into(),
                 cx,
             );
             return;

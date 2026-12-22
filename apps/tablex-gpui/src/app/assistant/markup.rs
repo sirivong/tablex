@@ -7,9 +7,10 @@
 //!   inline node and every block node to the plugins of [`MarkdownExtensions`] before it builds
 //!   anything, and these plugins claim images (inline and by reference) and raw HTML (inline and
 //!   block) and show their *source* as plain text instead. Code (fences, indented blocks, spans)
-//!   and math are other node kinds the plugins never see, so they stay byte for byte what the
-//!   model wrote, which is what Insert and Copy hand out. Links stay links, and a click asks
-//!   before it opens anything ([`destination`], and the panel).
+//!   and math are not claimed, so they stay byte for byte what the model wrote, which is what
+//!   Insert and Copy hand out; the one exception is an answer's ```chart block, which
+//!   [`super::chart`] draws from the values written in it, loading nothing. Links stay links, and
+//!   a click asks before it opens anything ([`destination`], and the panel).
 //! * [`escape_plain`]: the user's own message is text, not Markdown (`*`, `_`, `#` in a question
 //!   are what they typed). The pinned `TextView` has constructors for Markdown and HTML only, so
 //!   the text is escaped for Markdown instead: ASCII punctuation gets a backslash (CommonMark

@@ -33,7 +33,7 @@ use std::rc::Rc;
 mod plots;
 mod view;
 
-pub(in crate::app) use view::{chart_body, plain_bars};
+pub(in crate::app) use view::{chart_body, chart_legend, plain_bars, plot_element};
 
 /// Rows looked at to decide whether the category repeats (Sum instead of None by default).
 const REPEAT_SAMPLE_ROWS: usize = 2_000;
@@ -689,14 +689,14 @@ pub(in crate::app) enum ChartExportFormat {
 }
 
 impl ChartExportFormat {
-    fn extension(self) -> &'static str {
+    pub(in crate::app) fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Svg => "svg",
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(in crate::app) fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG",
             Self::Svg => "SVG",
@@ -705,7 +705,7 @@ impl ChartExportFormat {
 }
 
 /// A file name stem from the chart title.
-fn file_stem(title: &str) -> String {
+pub(in crate::app) fn file_stem(title: &str) -> String {
     let stem: String = title
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })

@@ -109,6 +109,9 @@ pub struct AssistantPanel {
     /// What every Markdown view of the panel is built with (made once: an unchanged value lets a
     /// view keep its parse).
     extensions: MarkdownExtensions,
+    /// The same with ```chart blocks drawn, for the answers: finished, and still being written.
+    /// The two parse alike, so a view that goes from one to the other keeps its parse.
+    answer_extensions: [MarkdownExtensions; 2],
     /// "Not now" was chosen on the first-use disclosure of this chat.
     disclosure_closed: bool,
     /// A message from an editor or navigator action sits in the composer, unsent, and this says
@@ -591,6 +594,12 @@ impl AssistantPanel {
                 this.chat.update(cx, |chat, cx| chat.restart_arming(cx));
             }
         });
+        let answer_extensions = [false, true].map(|streaming| {
+            markup::extensions().plugin(super::chart::ChartBlocks {
+                root: root.clone(),
+                streaming,
+            })
+        });
         Self {
             root,
             chat,
@@ -605,6 +614,7 @@ impl AssistantPanel {
             rows: Vec::new(),
             blocks: Default::default(),
             extensions: markup::extensions(),
+            answer_extensions,
             disclosure_closed: false,
             held: None,
             chooser_open: false,
@@ -1564,6 +1574,8 @@ impl AssistantPanel {
                     .get(&ix)
                     .is_none_or(|blocks| block as usize + 1 >= blocks.len());
                 let copy = last_block && finished;
+                // Only the end of the last item of a running chat can still grow.
+                let streaming = running && ix == last && last_block;
                 let slot = (ix << 16) | block as usize;
                 div()
                     .child(
@@ -1571,7 +1583,12 @@ impl AssistantPanel {
                             MessageContent::new().bubble(
                                 Bubble::new()
                                     .with_variant(BubbleVariant::Ghost)
-                                    .child(self.markdown(("assistant-answer", slot), slot, text)),
+                                    .child(
+                                        self.markdown(("assistant-answer", slot), slot, text)
+                                            .markdown_extensions(
+                                                self.answer_extensions[usize::from(streaming)].clone(),
+                                            ),
+                                    ),
                             ),
                         ),
                     )
@@ -3365,7 +3382,7 @@ impl Render for AssistantPanel {
 /// overflows, so the box has a `ScrollableMask` beside it (not inside it, which would scroll it
 /// away): that scrolls the box first and hands the wheel back to the transcript at its end.
 /// `key` tells the box from the others of the transcript.
-fn scroll_box(
+pub(super) fn scroll_box(
     key: (&'static str, usize),
     scroller: gpui::Stateful<Div>,
     window: &mut Window,
