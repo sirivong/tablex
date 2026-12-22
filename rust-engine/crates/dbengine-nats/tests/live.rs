@@ -4,6 +4,8 @@
 //!
 //! ```text
 //! docker run -d --name tablex-live-nats-js -p 127.0.0.1:63000:4222 nats:2 -js
+//! # without JetStream
+//! docker run -d --name tablex-live-nats-core -p 127.0.0.1:63001:4222 nats:2
 //! docker run -d --name tablex-live-nats-pass -p 127.0.0.1:63010:4222 nats:2 -js --user alice --pass s3cret
 //! docker run -d --name tablex-live-nats-token -p 127.0.0.1:63011:4222 nats:2 -js --auth tok3n
 //! # NKey: `nk -gen user -pubout` prints the seed and the public key; the server's authorization
@@ -12,6 +14,20 @@
 //! # TLS: $DIR holds ca.pem, server.pem/.key (SAN localhost, 127.0.0.1), client.pem/.key
 //! docker run -d --name tablex-live-nats-tls  -p 127.0.0.1:63020:4222 -v $DIR:/certs:ro nats:2 -c /certs/tls.conf
 //! docker run -d --name tablex-live-nats-mtls -p 127.0.0.1:63021:4222 -v $DIR:/certs:ro nats:2 -c /certs/mtls.conf
+//! # restricted accounts: $DIR/perm.conf is
+//! #   port: 4222
+//! #   jetstream { store_dir: "/tmp/js" }
+//! #   authorization { users: [
+//! #     { user: "admin", password: "admin" }
+//! #     { user: "limited", password: "limited", permissions: {
+//! #         publish: { allow: ["ok.>", "_INBOX.>"] }, subscribe: { allow: ["ok.>", "_INBOX.>"] } } }
+//! #     { user: "quiet", password: "quiet", permissions: {
+//! #         publish: { allow: ["ok.>"] }, subscribe: { allow: ["ok.>", "_INBOX.>"] } } }
+//! #     { user: "reader", password: "reader", permissions: {
+//! #         publish: { allow: ["$JS.API.>", "ok.>", "_INBOX.>"], deny: ["$JS.API.CONSUMER.CREATE.>"] },
+//! #         subscribe: { allow: ["_INBOX.>"] } } }
+//! #   ] }
+//! docker run -d --name tablex-live-nats-perm -p 127.0.0.1:63030:4222 -v $DIR:/certs:ro nats:2 -c /certs/perm.conf
 //!
 //! TABLEX_TEST_NATS_HOST=127.0.0.1 TABLEX_TEST_NATS_DIR=$DIR \
 //!   cargo test -p dbengine-nats --test live -- --ignored --nocapture --test-threads=1
@@ -68,6 +84,7 @@ fn handle() -> Arc<DriverHandle> {
     DriverLoader.load(driver_path()).expect("load the driver")
 }
 
+#[track_caller]
 fn rejected<T: std::fmt::Debug>(result: Result<T, LoaderError>) -> (String, String) {
     match result {
         Err(LoaderError::DriverRejected { code, message, .. }) => (code, message),
@@ -684,11 +701,16 @@ fn a_full_buffer_drops_the_oldest_and_says_so() {
 
 #[test]
 #[ignore = "needs the live NATS containers (see the top of this file)"]
-fn an_account_without_jetstream_still_lists_the_server() {
-    // Core NATS still answers `nats.info`; JetStream's absence is a value, not a failure.
-    let mut live = Live::open(&plain_uri());
+fn a_server_without_jetstream_still_lists_the_server() {
+    let mut live = Live::open(&format!("nats://{}:63001", host()));
     let (_, info) = live.rows("nats.info", None, json!({}), 0);
     assert!(info.num_rows() > 10);
+    let names = column(&info, "name");
+    assert_eq!(column(&info, "value")[names.iter().position(|n| n == "enabled").unwrap()], "false");
+    let root = live.nav(None, Value::Null);
+    assert_eq!(root.nodes.iter().map(|node| node.id.as_str()).collect::<Vec<_>>(), ["group:server"]);
+    assert_eq!(rejected(live.query("nats.streams", None, json!({}), 0)).0, "query.not_found");
+    assert_eq!(live.do_("publish", None, json!({"subject": "a.b", "data": "x"})), 1);
     let unsupported = rejected(live.query("nats.bogus", None, json!({}), 0));
     assert_eq!(unsupported.0, "query.unsupported");
     // A kind the driver does not advertise never reaches it: the host refuses.
@@ -763,32 +785,38 @@ fn a_deep_page_of_a_big_stream_costs_the_page_and_not_the_stream() {
 #[ignore = "needs the live NATS containers (see the top of this file)"]
 fn a_cancel_in_the_middle_of_a_browse_ends_it_and_leaves_no_consumer() {
     let mut live = Live::open(&plain_uri());
+    let mut watcher = Live::open(&plain_uri());
     let stream = big_stream(&mut live, 30_000);
-    let operation = live.session.begin_operation().unwrap();
-    let id = operation.id();
-    let request = json!({"kind": "nats.messages", "operation_id": id.0, "database": null, "object": stream.name, "offset": 0, "limit": 10_000, "payload": {"start": "first"}});
-    let runner = live.session.query_runner().unwrap();
-    let thread = std::thread::spawn(move || runner.open_query(&request.to_string()));
-    std::thread::sleep(Duration::from_millis(3));
-    let started = Instant::now();
-    live.handle.cancel_operation(live.session.connection_id(), &CancelRequest { operation_id: id }).expect("cancel");
-    // Either it was cancelled, or it had finished by then: never a hang.
-    match thread.join().unwrap() {
-        Ok(_) => {}
-        Err(error) => assert_eq!(rejected::<()>(Err(error)).0, "query.cancelled"),
-    }
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-    drop(operation);
-    // The consumer of a browse that was dropped is deleted from the drop.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (_, consumers) = live.rows("nats.consumers", Some(&stream.name), json!({}), 0);
-        if consumers.num_rows() == 0 {
+    // `nats.consumers` leaves the browse consumers out, so the stream's own count is what shows one.
+    let consumers = |watcher: &mut Live| stream_value(watcher, &stream.name, "consumer_count");
+    let mut landed = false;
+    for _ in 0..20 {
+        let operation = live.session.begin_operation().unwrap();
+        let id = operation.id();
+        let request = json!({"kind": "nats.messages", "operation_id": id.0, "database": null, "object": stream.name, "offset": 0, "limit": 10_000, "payload": {"start": "first"}});
+        let runner = live.session.query_runner().unwrap();
+        let thread = std::thread::spawn(move || runner.open_query(&request.to_string()));
+        // The read is under way once its consumer is there.
+        while !thread.is_finished() && consumers(&mut watcher) == "0" {}
+        let started = Instant::now();
+        live.handle.cancel_operation(live.session.connection_id(), &CancelRequest { operation_id: id }).expect("cancel");
+        // Either it was cancelled, or it had finished by then: never a hang.
+        let result = thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        drop(operation);
+        // The consumer of a browse that was dropped is deleted from the drop, long before its inactive threshold (30 s).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while consumers(&mut watcher) != "0" {
+            assert!(Instant::now() < deadline, "a consumer is left behind");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Err(error) = result {
+            assert_eq!(rejected::<()>(Err(error)).0, "query.cancelled");
+            landed = true;
             break;
         }
-        assert!(Instant::now() < deadline, "a consumer is left behind");
-        std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(landed, "no cancel landed while the read was under way");
     // The connection is usable afterwards.
     let (_, info) = live.rows("nats.info", None, json!({}), 0);
     assert!(info.num_rows() > 5);
@@ -954,6 +982,11 @@ fn one_message_bigger_than_a_fetch_default_is_read_whole() {
 fn a_name_alone_leaves_tls_to_the_server_plain_connects_and_tls_is_checked_against_the_name() {
     let host = host();
     let ca = dir().join("ca.pem");
+    let certs = dir();
+    // With a CA or a client certificate TLS is required: a plain server gets no sign-in in clear.
+    assert!(Live::connect(&format!("nats://{host}:63000?tls_server_name=localhost&ca_cert={}", ca.display())).is_err());
+    let client = format!("client_cert={}&client_key={}", certs.join("client.pem").display(), certs.join("client.key").display());
+    assert!(Live::connect(&format!("nats://{host}:63000?tls_server_name=localhost&{client}")).is_err());
     // A plain server with a name given (what a tunnel writes): no TLS is asked, the connection works.
     let mut plain = Live::open(&format!("nats://{host}:63000?tls_server_name=localhost&discover=false"));
     let (_, info) = plain.rows("nats.info", None, json!({}), 0);
@@ -963,4 +996,397 @@ fn a_name_alone_leaves_tls_to_the_server_plain_connects_and_tls_is_checked_again
     let (_, info) = secure.rows("nats.info", None, json!({}), 0);
     assert!(info.num_rows() > 5);
     assert!(Live::connect(&format!("nats://{host}:63020?tls_server_name=wrong.example.com&ca_cert={}", ca.display())).is_err(), "a name the certificate does not carry is refused");
+}
+
+/// A client of its own, for what a test sets up behind the driver's back.
+fn raw(port: u16) -> async_nats::Client {
+    rt().block_on(async_nats::connect(format!("{}:{port}", host()))).unwrap()
+}
+
+/// One value of `nats.stream_info` (`messages`, `consumer_count`, `retention`, ...).
+fn stream_value(live: &mut Live, stream: &str, wanted: &str) -> String {
+    let (_, info) = live.rows("nats.stream_info", Some(stream), json!({}), 0);
+    let at = column(&info, "name").iter().position(|name| name == wanted).unwrap_or_else(|| panic!("no {wanted}"));
+    column(&info, "value")[at].clone()
+}
+
+/// Publishes `count` messages of `size` bytes on `subject` and waits until the stream has them.
+fn publish_many(subject: &str, count: usize, size: usize) {
+    let subject = subject.to_owned();
+    rt().block_on(async {
+        let context = async_nats::jetstream::new(async_nats::connect(format!("{}:63000", host())).await.unwrap());
+        let body = bytes::Bytes::from(vec![b'x'; size]);
+        for _ in 0..count {
+            context.publish(subject.clone(), body.clone()).await.unwrap().await.unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_page_that_does_not_fit_one_fetch_is_read_in_several() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    publish_many(&format!("{}.big", stream.name), 400, 100 << 10);
+    let (page, newest) = live.rows("nats.messages", Some(&stream.name), json!({}), 100);
+    assert_eq!(seqs(&newest), (301..=400).collect::<Vec<_>>());
+    assert!(page.flags.truncated);
+    let (page, first) = live.rows("nats.messages", Some(&stream.name), json!({"start": "first"}), 100);
+    assert_eq!(seqs(&first), (1..=100).collect::<Vec<_>>());
+    assert!(page.flags.truncated);
+    // More rows than a page may carry in bytes: the page stops early, says there is more, and the next one goes on.
+    for payload in [json!({"start": "first"}), json!({"start": "last"})] {
+        let (page, all) = live.rows("nats.messages", Some(&stream.name), payload.clone(), 400);
+        let got = seqs(&all);
+        assert!(got.len() > 100 && got.len() < 400, "{payload}: {}", got.len());
+        assert!(got.windows(2).all(|pair| pair[1] == pair[0] + 1), "{payload}");
+        assert!(page.flags.truncated, "{payload}");
+        let end = if payload["start"] == "first" { got[0] } else { *got.last().unwrap() };
+        assert_eq!(end, if payload["start"] == "first" { 1 } else { 400 }, "{payload}");
+    }
+    // A whole message is a page of its own, however many rows were asked for.
+    let (page, whole) = live.rows("nats.messages", Some(&stream.name), json!({"start": "seq", "seq": 7, "full": true}), 100);
+    assert_eq!((seqs(&whole), page.flags.truncated), (vec![7], true));
+    assert_eq!(text(&whole, "data", 0).unwrap().len(), 100 << 10);
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 64, "storage": "memory"}}));
+    publish_many(&format!("$KV.{bucket}.k"), 64, 1_000_000);
+    let (page, history) = live.rows("nats.kv_history", Some(&bucket), json!({"key": "k"}), 1000);
+    assert_eq!((history.num_rows(), page.flags.truncated), (64, false));
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+/// Browses `stream` in every way and checks that nothing was consumed, acknowledged or removed.
+fn browse_every_way(live: &mut Live, stream: &str, prefix: &str) {
+    let (page, newest) = live.rows("nats.messages", Some(stream), json!({}), 4);
+    assert_eq!(seqs(&newest), [7, 8, 9, 10]);
+    assert!(page.flags.truncated);
+    let (page, older) = live.rows("nats.messages", Some(stream), json!({"before_seq": 7}), 10);
+    assert_eq!(seqs(&older), [1, 2, 3, 4, 5, 6]);
+    assert!(!page.flags.truncated);
+    let (page, first) = live.rows("nats.messages", Some(stream), json!({"start": "first"}), 4);
+    assert_eq!(seqs(&first), [1, 2, 3, 4]);
+    assert!(page.flags.truncated);
+    let (page, from) = live.rows("nats.messages", Some(stream), json!({"start": "seq", "seq": 8}), 10);
+    assert_eq!(seqs(&from), [8, 9, 10]);
+    assert!(!page.flags.truncated);
+    let (_, even) = live.rows("nats.messages", Some(stream), json!({"start": "first", "subject": format!("{prefix}.even")}), 10);
+    assert_eq!(seqs(&even), [2, 4, 6, 8, 10]);
+    let (_, last_even) = live.rows("nats.messages", Some(stream), json!({"subject": format!("{prefix}.even")}), 2);
+    assert_eq!(seqs(&last_even), [8, 10]);
+    let (_, all) = live.rows("nats.messages", Some(stream), json!({"start": "time", "time": 0}), 100);
+    assert_eq!(seqs(&all), (1..=10).collect::<Vec<_>>());
+    let times: Vec<i64> = column(&all, "time").iter().map(|time| time.parse().unwrap()).collect();
+    // The sixth message was written later: a start at its time begins with it.
+    let (_, later) = live.rows("nats.messages", Some(stream), json!({"start": "time", "time": times[5] / 1000}), 100);
+    assert_eq!(seqs(&later), [6, 7, 8, 9, 10]);
+    assert_eq!(text(&all, "data", 2).as_deref(), Some("m3"));
+    assert_eq!(text(&all, "headers", 2).as_deref(), Some(r#"{"X-N":"3"}"#));
+    assert_eq!(stream_value(live, stream, "messages"), "10", "browsing removed nothing");
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn browsing_never_consumes_whatever_the_retention() {
+    let mut live = Live::open(&plain_uri());
+    for retention in ["limits", "interest", "workqueue"] {
+        let name = unique();
+        live.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("{name}.>")], "storage": "memory", "retention": retention}}));
+        // An interest stream keeps what some consumer still has to read.
+        live.do_("consumer_create", Some(&name), json!({"config": {"durable_name": "keeper", "ack_policy": "explicit", "deliver_policy": "all"}}));
+        for n in 1..=10 {
+            if n == 6 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let kind = if n % 2 == 0 { "even" } else { "odd" };
+            live.do_("publish", None, json!({"subject": format!("{name}.{kind}"), "data": format!("m{n}"), "headers": {"X-N": n.to_string()}, "jetstream": true}));
+        }
+        browse_every_way(&mut live, &name, &name);
+        let (_, consumers) = live.rows("nats.consumers", Some(&name), json!({}), 0);
+        assert_eq!(column(&consumers, "pending"), ["10"], "{retention}: the consumer still has every message to read");
+        assert_eq!(column(&consumers, "delivered"), ["0"], "{retention}");
+        assert_eq!(stream_value(&mut live, &name, "consumer_count"), "1", "{retention}: no browse consumer stays");
+        live.do_("stream_delete", Some(&name), json!({}));
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_value_written_as_a_limit_marker_is_not_a_live_key() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    rt().block_on(async {
+        let context = async_nats::jetstream::new(async_nats::connect(format!("{}:63000", host())).await.unwrap());
+        let config = async_nats::jetstream::kv::Config {
+            bucket: bucket.clone(),
+            history: 5,
+            storage: async_nats::jetstream::stream::StorageType::Memory,
+            // The server keeps a message at least as long as the marker that follows it.
+            limit_markers: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let store = context.create_key_value(config).await.unwrap();
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-TTL", "1s");
+        context.publish_with_headers(format!("$KV.{bucket}.short"), headers, "gone soon".into()).await.unwrap().await.unwrap();
+        store.put("stays", "here".into()).await.unwrap();
+    });
+    // Expired after five seconds; its marker stays for five more.
+    std::thread::sleep(Duration::from_millis(6500));
+    let (_, keys) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 0);
+    assert_eq!(column(&keys, "key"), ["stays"], "an expired key is not live");
+    let (_, everything) = live.rows("nats.kv_keys", Some(&bucket), json!({"include_deleted": true, "filter": "short"}), 0);
+    assert_eq!(column(&everything, "operation"), ["PURGE"]);
+    assert_eq!(text(&everything, "value", 0), None);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_key_rewritten_while_it_is_listed_stays_listed() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 1, "storage": "memory"}}));
+    for key in ["a", "b", "c"] {
+        live.do_("kv_put", Some(&bucket), json!({"key": key, "data": "0"}));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, client, subject) = (Arc::clone(&stop), raw(63000), format!("$KV.{bucket}.a"));
+        rt().spawn(async move {
+            let context = async_nats::jetstream::new(client);
+            while !stop.load(Ordering::Relaxed) {
+                context.publish(subject.clone(), "1".into()).await.unwrap().await.unwrap();
+            }
+        })
+    };
+    let mut missing = 0;
+    for _ in 0..200 {
+        let (page, keys) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 0);
+        if !column(&keys, "key").contains(&"a".to_owned()) && !page.flags.truncated {
+            missing += 1;
+        }
+        let (_, one) = live.rows("nats.kv_keys", Some(&bucket), json!({"filter": "a", "full": true}), 1);
+        if one.num_rows() == 0 {
+            missing += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    rt().block_on(writer).unwrap();
+    assert_eq!(missing, 0);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_filtered_page_before_gaps_and_late_matches_is_found() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    let name = stream.name.clone();
+    publish_many(&format!("{name}.rare"), 3, 8);
+    publish_many(&format!("{name}.common"), 3_000, 8);
+    publish_many(&format!("{name}.rare"), 3, 8);
+    // Holes in the sequence: every second common message of a stretch goes.
+    for seq in (100..400).step_by(2) {
+        live.do_("stream_delete_message", Some(&name), json!({"seq": seq}));
+    }
+    let rare = json!({"subject": format!("{name}.rare")});
+    let (page, newest) = live.rows("nats.messages", Some(&name), rare.clone(), 3);
+    assert_eq!(seqs(&newest), [3004, 3005, 3006]);
+    assert!(page.flags.truncated);
+    let (page, older) = live.rows("nats.messages", Some(&name), json!({"subject": rare["subject"], "before_seq": 3004}), 3);
+    assert_eq!(seqs(&older), [1, 2, 3]);
+    assert!(!page.flags.truncated);
+    let (_, holes) = live.rows("nats.messages", Some(&name), json!({"before_seq": 201}), 4);
+    assert_eq!(seqs(&holes), [193, 195, 197, 199]);
+}
+
+/// Many matches after the page and few before it, far down the stream: the older page is found, not an empty one with nowhere to go.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_filtered_page_far_below_many_later_matches_is_found() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    let name = stream.name.clone();
+    let client = raw(63000);
+    let send = |subject: String, count: usize| {
+        rt().block_on(async {
+            for _ in 0..count {
+                client.publish(subject.clone(), "x".into()).await.unwrap();
+            }
+            client.flush().await.unwrap();
+        })
+    };
+    send(format!("{name}.rare"), 3);
+    send(format!("{name}.other"), 300_000);
+    send(format!("{name}.rare"), 220_000);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while stream_value(&mut live, &name, "messages") != "520003" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (page, older) = live.rows("nats.messages", Some(&name), json!({"subject": format!("{name}.rare"), "before_seq": 300_004}), 100);
+    assert_eq!(seqs(&older), [1, 2, 3]);
+    assert!(!page.flags.truncated);
+}
+
+/// A purge while a page is being read ends the read with what was there, never with a hang.
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_purge_during_a_read_ends_it() {
+    let mut live = Live::open(&plain_uri());
+    let mut other = Live::open(&plain_uri());
+    for delay in [1u64, 5, 20] {
+        let stream = big_stream(&mut live, 20_000);
+        let operation = live.session.begin_operation().unwrap();
+        let request = json!({"kind": "nats.messages", "operation_id": operation.id().0, "database": null, "object": stream.name, "offset": 0, "limit": 10_000, "payload": {"start": "first"}});
+        let runner = live.session.query_runner().unwrap();
+        let thread = std::thread::spawn(move || runner.open_query(&request.to_string()));
+        std::thread::sleep(Duration::from_millis(delay));
+        other.do_("stream_purge", Some(&stream.name), json!({}));
+        let started = Instant::now();
+        let page = thread.join().unwrap().unwrap_or_else(|error| panic!("after {delay} ms: {error}"));
+        assert!(started.elapsed() < Duration::from_secs(15), "after {delay} ms: {:?}", started.elapsed());
+        assert!(page.row_count <= 10_000, "{}", page.row_count);
+        eprintln!("purge after {delay} ms: {} rows, more {}, {:?}", page.row_count, page.flags.truncated, started.elapsed());
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn an_address_that_does_not_say_how_it_signs_in_is_refused() {
+    for uri in [format!("nats://tok3n@{}:63011", host()), format!("nats://:tok3n@{}:63011", host()), format!("nats://{}:63000?servers=u:tok3n@h:1", host())] {
+        let (code, message) = rejected(Live::connect(&uri).map(|_| ()));
+        assert_eq!(code, "connect.bad_request", "{uri}");
+        assert!(!message.contains("tok3n"), "{message}");
+    }
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_parameter_that_is_not_valid_changes_nothing() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    let name = stream.name.clone();
+    for n in 0..5 {
+        publish(&mut live, &format!("{name}.a"), &n.to_string());
+    }
+    for payload in [json!({"keep": "2"}), json!({"seq": "3"}), json!({"subject": ""}), json!({"sequence": 3}), json!({"keep": 0})] {
+        let (code, message) = rejected(live.mutate("stream_purge", Some(&name), payload.clone()).map(|_| ()));
+        assert_eq!(code, "mutation.bad_request", "{payload}: {message}");
+    }
+    assert_eq!(stream_value(&mut live, &name, "messages"), "5");
+    assert_eq!(live.do_("stream_purge", Some(&name), json!({"keep": 3})), 2);
+    assert_eq!(live.do_("stream_purge", Some(&name), json!({"seq": 4})), 1);
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"storage": "memory"}}));
+    live.do_("kv_put", Some(&bucket), json!({"key": "a", "data": "first"}));
+    let (code, _) = rejected(live.mutate("kv_put", Some(&bucket), json!({"key": "a", "data": "second", "revision": "1"})).map(|_| ()));
+    assert_eq!(code, "mutation.bad_request");
+    let (_, keys) = live.rows("nats.kv_keys", Some(&bucket), json!({}), 0);
+    assert_eq!(column(&keys, "value"), ["first"]);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+    // A message the stream already has is not stored again, and that is what the change reports.
+    let again = json!({"subject": format!("{name}.id"), "data": "x", "headers": {"Nats-Msg-Id": "one"}, "jetstream": true});
+    assert_eq!(live.do_("publish", None, again.clone()), 1);
+    assert_eq!(live.do_("publish", None, again), 0);
+    // Header names the client would panic on are refused.
+    for header in ["a\tb", "é", "a:b"] {
+        let (code, _) = rejected(live.mutate("publish", None, json!({"subject": "a.b", "headers": {header: "x"}})).map(|_| ()));
+        assert_eq!(code, "mutation.bad_request", "{header:?}");
+    }
+    // Nothing is set up that would have the server send messages to its own API.
+    let target = unique();
+    let republish = json!({"config": {"subjects": [format!("{target}.>")], "republish": {"src": ">", "dest": "$JS.API.STREAM.PURGE.x"}}});
+    assert_eq!(rejected(live.mutate("stream_create", Some(&target), republish).map(|_| ())).0, "mutation.bad_request");
+    let push = json!({"config": {"durable_name": "p", "deliver_subject": "$JS.API.STREAM.PURGE.x"}});
+    assert_eq!(rejected(live.mutate("consumer_create", Some(&name), push).map(|_| ())).0, "mutation.bad_request");
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_mirrored_bucket_lists_the_keys_of_its_origin() {
+    let mut live = Live::open(&plain_uri());
+    let origin = unique();
+    let mirror = unique();
+    live.do_("kv_create_bucket", Some(&origin), json!({"config": {"history": 3, "storage": "memory"}}));
+    live.do_("kv_put", Some(&origin), json!({"key": "app.name", "data": "one"}));
+    rt().block_on(async {
+        let context = async_nats::jetstream::new(async_nats::connect(format!("{}:63000", host())).await.unwrap());
+        let config = async_nats::jetstream::kv::Config {
+            bucket: mirror.clone(),
+            history: 3,
+            storage: async_nats::jetstream::stream::StorageType::Memory,
+            mirror: Some(async_nats::jetstream::stream::Source { name: origin.clone(), ..Default::default() }),
+            ..Default::default()
+        };
+        context.create_key_value(config).await.unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    let (_, keys) = live.rows("nats.kv_keys", Some(&mirror), json!({}), 0);
+    assert_eq!((column(&keys, "key"), column(&keys, "value")), (vec!["app.name".to_owned()], vec!["one".to_owned()]));
+    let (_, history) = live.rows("nats.kv_history", Some(&mirror), json!({"key": "app.name"}), 0);
+    assert_eq!(column(&history, "value"), ["one"]);
+    live.do_("kv_delete_bucket", Some(&mirror), json!({}));
+    live.do_("kv_delete_bucket", Some(&origin), json!({}));
+}
+
+/// Fails as a permissions violation, at once rather than at the end of a timeout.
+#[track_caller]
+fn refused<T: std::fmt::Debug>(area: &str, result: impl FnOnce() -> Result<T, LoaderError>) {
+    let started = Instant::now();
+    let (code, message) = rejected(result());
+    assert_eq!(code, format!("{area}.permission_denied"), "{message}");
+    assert!(message.contains("permissions violation") || message.contains("Permissions Violation"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{message}: {:?}", started.elapsed());
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn what_an_account_may_not_do_is_said_at_once() {
+    // `limited` has no JetStream API and may publish to `_INBOX`; `quiet` may not even do that.
+    for user in ["limited", "quiet"] {
+        let mut live = Live::open(&format!("nats://{user}:{user}@{}:63030", host()));
+        // The tree and the server's information stand without JetStream, and say why.
+        let started = Instant::now();
+        let root = live.nav(None, Value::Null);
+        assert_eq!(root.nodes.iter().map(|node| node.id.as_str()).collect::<Vec<_>>(), ["group:server"], "{user}");
+        assert!(root.nodes[0].subtitle.as_deref().is_some_and(|note| note.contains("permission")), "{:?}", root.nodes[0].subtitle);
+        assert!(live.nav(Some("group:streams"), json!({"group": "streams"})).nodes.is_empty());
+        let (_, info) = live.rows("nats.info", None, json!({}), 0);
+        let names = column(&info, "name");
+        assert_eq!(column(&info, "value")[names.iter().position(|n| n == "enabled").unwrap()], "unknown");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        // A publish the account may make reports success, one it may not does not.
+        for _ in 0..3 {
+            assert_eq!(live.do_("publish", None, json!({"subject": "ok.a", "data": "x"})), 1);
+            refused("mutation", || live.mutate("publish", None, json!({"subject": "secret.a", "data": "x"})));
+        }
+        refused("mutation", || live.mutate("publish", None, json!({"subject": "secret.js", "data": "x", "jetstream": true})));
+        refused("mutation", || live.mutate("stream_delete", Some("orders"), json!({})));
+        refused("mutation", || live.mutate("kv_put", Some("cfg"), json!({"key": "a", "data": "x"})));
+        refused("query", || live.query("nats.request", None, json!({"subject": "secret.svc", "data": ""}), 0));
+        refused("query", || live.query("nats.streams", None, json!({}), 0));
+        refused("query", || live.query("nats.messages", Some("orders"), json!({}), 0));
+
+        // A subscription it may not make is refused and ended; the others go on.
+        live.rows("nats.subscribe", None, json!({"subscribe": ["ok.sub"], "wait_ms": 50}), 0);
+        refused("query", || live.query("nats.subscribe", None, json!({"subscribe": ["ok.sub", "secret.>"], "wait_ms": 50}), 0));
+        refused("query", || live.query("nats.subscribe", None, json!({"subscribe": [{"subject": "secret.q", "queue": "w"}], "wait_ms": 50}), 0));
+        live.do_("publish", None, json!({"subject": "ok.sub", "data": "still here"}));
+        let (_, got) = live.rows("nats.subscribe", None, json!({"subscribe": ["ok.sub"], "wait_ms": 1000}), 0);
+        assert_eq!(column(&got, "data"), ["still here"], "{user}");
+    }
+    // `reader` may ask about streams but not make a consumer: browsing says so instead of waiting.
+    let mut admin = Live::open(&format!("nats://admin:admin@{}:63030", host()));
+    let name = unique();
+    admin.do_("stream_create", Some(&name), json!({"config": {"subjects": [format!("ok.{name}")], "storage": "memory"}}));
+    publish(&mut admin, &format!("ok.{name}"), "x");
+    let mut reader = Live::open(&format!("nats://reader:reader@{}:63030", host()));
+    refused("query", || reader.query("nats.messages", Some(&name), json!({}), 0));
+    refused("query", || reader.query("nats.subscribe", None, json!({"subscribe": ["ok.a"], "wait_ms": 50}), 0));
+    let (_, info) = reader.rows("nats.stream_info", Some(&name), json!({}), 0);
+    assert!(info.num_rows() > 5);
+    admin.do_("stream_delete", Some(&name), json!({}));
 }
