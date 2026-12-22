@@ -65,8 +65,7 @@ fn the_format_shortcut_formats_the_editor_as_one_undo_step_and_keeps_the_cursor(
     let at = original.find("t where").unwrap();
     sql_select(&mut rig, tab, at..at);
 
-    rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
-    settle(rig.visual);
+    sql_format_and_wait(&mut rig, |rig| sql_text(rig, tab) != original);
     assert_eq!(sql_text(&rig, tab), SQL_TWO);
     assert_eq!(sql_tab_text(&rig, tab), SQL_TWO, "the tab follows the editor");
     let editor = sql_editor(&rig, tab);
@@ -94,7 +93,7 @@ fn the_palette_formats_the_statements_a_selection_touches(cx: &mut TestAppContex
     palette_open(rig.visual);
     palette_type(rig.visual, "format sql");
     rig.visual.simulate_keystrokes("enter");
-    settle(rig.visual);
+    sql_wait_for(&mut rig, "the formatter to answer", |rig| sql_text(rig, tab) != original);
     assert_eq!(sql_text(&rig, tab), format!("select 1;\n{SQL_TWO};\nselect  3"));
     // The formatted statement stays selected.
     let editor = sql_editor(&rig, tab);
@@ -117,8 +116,8 @@ fn the_formatting_settings_change_the_output(cx: &mut TestAppContext) {
         settings.editor.format_lines_between_statements = 2;
     });
     sql_select(&mut rig, tab, 0..0);
-    rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
-    settle(rig.visual);
+    let before = sql_text(&rig, tab);
+    sql_format_and_wait(&mut rig, |rig| sql_text(rig, tab) != before);
     assert_eq!(
         sql_text(&rig, tab),
         "select\n    a\nfrom\n    t\nwhere\n    x = 1;\n\n\nselect\n    2"
@@ -133,8 +132,7 @@ fn the_formatting_settings_change_the_output(cx: &mut TestAppContext) {
     rig.visual.simulate_keystrokes(&sql_primary("a"));
     rig.visual.simulate_input("Select a From t");
     settle(rig.visual);
-    rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
-    settle(rig.visual);
+    sql_format_and_wait(&mut rig, |rig| sql_text(rig, tab) != "Select a From t");
     assert_eq!(sql_text(&rig, tab), "Select\n   a\nFrom\n   t");
 }
 
@@ -143,8 +141,8 @@ fn identifiers_keep_their_case_and_the_guard_refuses_what_it_cannot_prove(cx: &m
     let mut rig = ExplainRig::new(cx);
     let tab = rig.tab(ConnectionKind::Postgres, "select action, \"Mixed\" from t where action = 'X'");
     sql_select(&mut rig, tab, 0..0);
-    rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
-    settle(rig.visual);
+    let before = sql_text(&rig, tab);
+    sql_format_and_wait(&mut rig, |rig| sql_text(rig, tab) != before);
     let formatted = sql_text(&rig, tab);
     assert!(formatted.contains("action,") && formatted.contains("\"Mixed\"") && formatted.contains("'X'"), "{formatted}");
     assert!(formatted.starts_with("SELECT") && formatted.contains("FROM") && formatted.contains("WHERE"), "{formatted}");
@@ -153,8 +151,7 @@ fn identifiers_keep_their_case_and_the_guard_refuses_what_it_cannot_prove(cx: &m
     // A MySQL executable comment is code to the server: nothing is changed and the user is told.
     let mysql = rig.tab(ConnectionKind::Mysql, "select /*!50000 1 */ ,2 from t");
     sql_select(&mut rig, mysql, 0..0);
-    rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
-    settle(rig.visual);
+    sql_format_and_wait(&mut rig, |rig| sql_notes(rig) > 0);
     assert_eq!(sql_text(&rig, mysql), "select /*!50000 1 */ ,2 from t");
     assert_eq!(sql_notes(&mut rig), 1, "the refusal is announced");
 }
@@ -172,7 +169,7 @@ fn a_format_does_not_overwrite_text_typed_while_it_ran(cx: &mut TestAppContext) 
         app.update(cx, |this, cx| this.format_sql(window, cx));
         editor.update(cx, |state, cx| state.insert("x", window, cx));
     });
-    settle(rig.visual);
+    sql_wait_for(&mut rig, "the late result", |rig| sql_notes(rig) > 0);
     let text = sql_text(&rig, tab);
     assert_eq!(text, "xselect a,b from t", "the late result was dropped");
     assert_eq!(sql_notes(&mut rig), 1, "and the user was told");
@@ -222,7 +219,6 @@ fn sql_use_command(rig: &mut ExplainRig<'_>, program: &std::path::Path, args: &s
     });
 }
 
-#[cfg(unix)]
 fn sql_format_and_wait(rig: &mut ExplainRig<'_>, done: impl FnMut(&mut ExplainRig<'_>) -> bool) {
     rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
     sql_wait_for(rig, "the formatter to answer", done);

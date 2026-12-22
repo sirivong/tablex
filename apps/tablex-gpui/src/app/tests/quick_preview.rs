@@ -184,12 +184,14 @@ struct FakeMongo {
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The server does not answer until this opens.
     gate: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    /// Commands that reached the server, answered or not.
+    arrived: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeMongo {
     fn new(listed: serde_json::Value, stats: QpReply) -> Self {
         let listed = Ok(Some(serde_json::json!({ "ok": { "$numberDouble": "1.0" }, "cursor": { "firstBatch": [listed] } })));
-        Self { replies: vec![("listCollections", listed), ("collStats", stats)], indexes: Ok(vec![qp_index("_id_", &[("_id", "1")], false)]), asked: Default::default(), gate: None }
+        Self { replies: vec![("listCollections", listed), ("collStats", stats)], indexes: Ok(vec![qp_index("_id_", &[("_id", "1")], false)]), asked: Default::default(), gate: None, arrived: Default::default() }
     }
 
     fn asked(&self) -> Vec<String> {
@@ -216,6 +218,7 @@ impl MongoSource for FakeMongo {
     }
 
     fn command(&mut self, command: serde_json::Value) -> QpReply {
+        self.arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             let (open, changed) = &**gate;
             let mut open = open.lock().unwrap();
@@ -425,6 +428,8 @@ fn a_collection_card_closed_before_the_server_answers_is_dropped_and_its_answer_
     qp_click(&app, visual, &collection);
     visual.simulate_keystrokes("space");
     let weak = qp_card(&app, visual).expect("the card is open").downgrade();
+    // A read that has not started yet is dropped with the card, and there would be no late answer.
+    wait_until(visual, "the read to reach the server", |_| server.arrived.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     assert!(qp_facts(&app, visual).is_none(), "the server has not answered");
     visual.simulate_keystrokes("escape");
     settle(visual);
