@@ -3313,7 +3313,7 @@ impl ConnectionDialogInputs {
         self.kind.get() == saved.kind
             && self
                 .current_persisted_uri(cx)
-                .is_some_and(|uri| crate::connections::persisted_uris_match(saved.kind, &saved.uri, &uri))
+                .is_some_and(|uri| ConnectionFormState::is_saved_address(saved.kind, &saved.uri, &uri))
     }
 
     /// The address the fields (or a URL used as entered) would be saved with, no password in it.

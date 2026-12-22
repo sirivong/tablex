@@ -244,7 +244,7 @@ pub(super) fn with_saved_sentinel_password<S: CredentialStore>(
             && form.redis_mode == crate::connection_form::RedisMode::Sentinel
             && form.sentinel_password_from_uri().is_none()
             && crate::connections::uri_has_sentinels(&record.uri)
-            && form.persisted_uri().is_ok_and(|persisted| crate::connections::persisted_uris_match(form.kind, &record.uri, &persisted))
+            && form.persisted_uri().is_ok_and(|persisted| ConnectionFormState::is_saved_address(form.kind, &record.uri, &persisted))
     }) else {
         return uri;
     };
@@ -268,7 +268,7 @@ pub(super) fn with_saved_wallet_password<S: CredentialStore>(
         form.kind == ConnectionKind::Oracle
             && form.wallet_password_from_uri().is_none()
             && crate::connections::uri_has_wallet(&record.uri)
-            && form.persisted_uri().is_ok_and(|persisted| crate::connections::persisted_uris_match(form.kind, &record.uri, &persisted))
+            && form.persisted_uri().is_ok_and(|persisted| ConnectionFormState::is_saved_address(form.kind, &record.uri, &persisted))
     }) else {
         return uri;
     };
@@ -293,7 +293,7 @@ fn password_uri_for_form(
     {
         if let Some(record) = original_record {
             if !record.save_password
-                && crate::connections::persisted_uris_match(form.kind, &record.uri, &form.persisted_uri()?)
+                && ConnectionFormState::is_saved_address(form.kind, &record.uri, &form.persisted_uri()?)
             {
                 if let Some(uri) = session.runtime_uri(&SavedConnection::from_record(record)) {
                     return uri;
@@ -309,7 +309,7 @@ fn password_uri_for_form(
     {
         if let Some(record) = original_record {
             if record.save_password
-                && crate::connections::persisted_uris_match(
+                && ConnectionFormState::is_saved_address(
                     form.kind,
                     &record.uri,
                     &form.persisted_uri()?,
@@ -916,7 +916,7 @@ impl AppRoot {
             !(form.save_password && engine_connect::key_home::passwords_saved())
                 && !form.password.is_empty()
                 && form.persisted_uri().is_ok_and(|uri| {
-                    crate::connections::persisted_uris_match(form.kind, &record.uri, &uri)
+                    ConnectionFormState::is_saved_address(form.kind, &record.uri, &uri)
                 })
         }) {
             self.connection_ui

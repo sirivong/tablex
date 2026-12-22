@@ -604,6 +604,18 @@ impl ConnectionFormState {
         Ok(())
     }
 
+    /// Whether `uri`, an address this kind of connection would be saved with, is still the one of the saved `original`: the
+    /// same address, or what the form writes for `original` when nobody touches it. The form has its own spelling (another
+    /// name of a scheme or an option, an option at its default left out, a path not encoded), and a secret must not be lost
+    /// over that.
+    pub fn is_saved_address(kind: ConnectionKind, original: &str, uri: &str) -> bool {
+        connections::persisted_uris_match(kind, original, uri) || {
+            let mut untouched = Self { kind, uri: original.to_owned(), ..Self::default() };
+            untouched.parse_uri_fields();
+            untouched.persisted_uri().is_ok_and(|untouched| connections::persisted_uris_match(kind, &untouched, uri))
+        }
+    }
+
     pub fn persisted_uri(&self) -> Result<String, String> {
         self.validate()?;
         connections::sanitized_uri(&self.effective_uri()?)
@@ -721,7 +733,7 @@ impl ConnectionFormState {
         let reuses_saved_password = self.password.is_empty()
             && original.is_some_and(|original| {
                 original.save_password
-                    && connections::persisted_uris_match(self.kind, &original.uri, &record.uri)
+                    && Self::is_saved_address(self.kind, &original.uri, &record.uri)
             });
         if let Some(color) = &self.color_hex {
             record.color_hex = color.clone();
@@ -734,7 +746,7 @@ impl ConnectionFormState {
         } else {
             original.is_some_and(|original| {
                 original.save_password
-                    && connections::persisted_uris_match(self.kind, &original.uri, &record.uri)
+                    && Self::is_saved_address(self.kind, &original.uri, &record.uri)
             })
         };
         record.is_pinned = self.is_pinned;
@@ -2400,7 +2412,7 @@ mod tests {
             (ConnectionKind::Redis, "redis://a@h:6379/0"),
             (ConnectionKind::Clickhouse, "clickhouse://a@h:8443/db?ca_cert=%2Fca.pem&secure=true"),
             (ConnectionKind::Mssql, "mssql://a@h:1433/shop?trust_cert=true&encrypt=true"),
-            (ConnectionKind::Oracle, "oracle://a@h:2484/svc?wallet=%2Fw&tls=true"),
+            (ConnectionKind::Oracle, "oracle://a@h:2484/svc?tls=true&connect_timeout=5"),
             (ConnectionKind::Db2, "db2://a@h:50443/SAMPLE?security=encrypted&tls=true&ca_cert=%2Fca.pem"),
             (ConnectionKind::Firebird, "firebird://A@h:3050/employee?wire_crypt=required&charset=UTF8"),
             (ConnectionKind::Trino, "trino://a@h:8443/hive?ca_cert=%2Fca.pem&secure=true"),
@@ -2413,12 +2425,17 @@ mod tests {
             (ConnectionKind::Nats, "nats://h:4222?tls=true&auth=token"),
             (ConnectionKind::Nats, "nats://h:4222?tls=true&auth=nkey"),
         ];
+        // The form checks that a certificate file is there.
+        let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let ca: String = url::form_urlencoded::byte_serialize(ca.to_string_lossy().as_bytes()).collect();
+        let mut lost = Vec::new();
         for (kind, uri) in cases {
+            let uri = uri.replace("%2Fca.pem", &ca);
             let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
             let original = SavedConnectionRecord {
                 id: id.to_string(),
                 name: "Saved".into(),
-                uri: uri.into(),
+                uri: uri.clone(),
                 db_type: kind.driver_id().into(),
                 color_hex: "#34C759".into(),
                 save_password: true,
@@ -2433,9 +2450,20 @@ mod tests {
             };
             let mut form = ConnectionFormState::from_saved(&SavedConnection::from_record(&original));
             form.name = "Renamed".into();
-            let record = form.to_record_saving(2.0, Some(&original), true).unwrap_or_else(|error| panic!("{uri}: {error}"));
-            assert!(record.save_password, "{uri} was saved as {}", record.uri);
+            match form.to_record_saving(2.0, Some(&original), true) {
+                Ok(record) if record.save_password => {}
+                Ok(record) => lost.push(format!("{uri} was saved as {}", record.uri)),
+                Err(error) => lost.push(format!("{uri}: {error}")),
+            }
+            // Another server, port or user does not get it.
+            for (from, to) in [("@h", "@evil"), ("//h", "//evil"), ("@b1", "@evil"), (":", ":1"), ("a@", "b@"), ("A@", "B@")] {
+                let at = if from == ":" { uri.rfind(':').filter(|at| *at > 12) } else { uri.find(from) };
+                let Some(at) = at else { continue };
+                let moved = format!("{}{to}{}", &uri[..at], &uri[at + from.len()..]);
+                assert!(!ConnectionFormState::is_saved_address(kind, &uri, &moved), "{uri} and {moved}");
+            }
         }
+        assert!(lost.is_empty(), "{lost:#?}");
     }
 
     #[test]
