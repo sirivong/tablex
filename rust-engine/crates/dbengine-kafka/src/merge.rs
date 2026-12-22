@@ -2,7 +2,8 @@
 //!
 //! **The order.** A partition's messages keep their offset order (descending for newest first). Between partitions a message goes by
 //! its *time*, which is monotone within a partition whatever the producers wrote: the largest timestamp from the start of the range up
-//! to it (newest first: the smallest from the end of the range down to it), equal times by partition. So the order is total and does
+//! to it (newest first: the smallest from the end of the range down to it), equal times by partition. A record with no timestamp
+//! (-1) does not move it. So the order is total and does
 //! not depend on how much was read or on the page size: page `k + 1` goes on where page `k` ended.
 //!
 //! **The reading** is a k-way merge. A partition is fetched only when what it has not read yet could come next: everything read of it
@@ -192,7 +193,10 @@ impl<L: Log> Reader<'_, L> {
     fn take(&mut self, cursor: &mut Cursor, message: Message) -> usize {
         let weight = weigh(&message);
         self.budget = self.budget.saturating_sub(weight);
-        cursor.time = if self.newest { cursor.time.min(message.timestamp) } else { cursor.time.max(message.timestamp) };
+        // -1 is no time at all: newest first it would put the whole partition last.
+        if message.timestamp >= 0 {
+            cursor.time = if self.newest { cursor.time.min(message.timestamp) } else { cursor.time.max(message.timestamp) };
+        }
         if matches(self.filter, &message) {
             cursor.queue.push_back((cursor.time, message));
         }
@@ -445,7 +449,9 @@ mod tests {
                 }
                 let mut time = if newest { i64::MAX } else { i64::MIN };
                 for record in records {
-                    time = if newest { time.min(record.time) } else { time.max(record.time) };
+                    if record.time >= 0 {
+                        time = if newest { time.min(record.time) } else { time.max(record.time) };
+                    }
                     if filter.is_none_or(|filter| String::from_utf8_lossy(&record.value).contains(filter)) {
                         all.push((time, range.partition, record.offset));
                     }
@@ -511,7 +517,8 @@ mod tests {
                     offset += if random.below(10) == 0 { 1 + random.below(500) as i64 } else { 1 };
                     let size = if random.below(4) == 0 { random.below(9_000) as usize } else { random.below(40) as usize };
                     let tag = if random.below(5) == 0 { "needle" } else { "hay" };
-                    Stored { offset, time: random.below(40) as i64, value: Bytes::from(format!("{tag}{}", "x".repeat(size))) }
+                    let time = if random.below(20) == 0 { -1 } else { random.below(40) as i64 };
+                    Stored { offset, time, value: Bytes::from(format!("{tag}{}", "x".repeat(size))) }
                 })
                 .collect();
             logs = logs.with(partition, records, 1 + random.below(9) as usize);
@@ -555,6 +562,15 @@ mod tests {
         let ranges = logs.ranges();
         assert_eq!(paged(&mut logs, &ranges, false, None, 1, MIB).0, [(0, 0), (0, 1), (0, 2)]);
         assert_eq!(paged(&mut logs, &ranges, true, None, 1, MIB).0, [(0, 2), (0, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn a_record_with_no_time_does_not_put_its_partition_last() {
+        let records = |times: &[i64]| times.iter().enumerate().map(|(offset, &time)| Stored { offset: offset as i64, time, value: Bytes::from_static(b"v") }).collect();
+        let mut logs = Logs::default().with(0, records(&[10, -1, 30]), 1).with(1, records(&[5, 20]), 1);
+        let ranges = logs.ranges();
+        // The record with no time goes with the one given before it.
+        assert_eq!(paged(&mut logs, &ranges, true, None, 2, MIB).0, [(0, 2), (0, 1), (1, 1), (0, 0), (1, 0)]);
     }
 
     #[test]
