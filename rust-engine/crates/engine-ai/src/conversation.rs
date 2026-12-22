@@ -68,6 +68,9 @@ pub enum Attached {
         names: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left_out: Vec<String>,
+        /// Mentioned ones whose definition has no columns: an empty or dropped collection.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        no_fields: Vec<String>,
         text: String,
     },
     /// A text file: `text` is its content as sent, named, fenced and marked as data. `size` is

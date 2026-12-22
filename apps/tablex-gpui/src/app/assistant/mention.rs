@@ -509,6 +509,7 @@ pub(super) fn definitions(
     };
     let mut names = Vec::new();
     let mut left_out = Vec::new();
+    let mut no_fields = Vec::new();
     let mut why = Vec::new();
     let mut digests = Vec::new();
     let mut budget = DEFINITIONS_BUDGET;
@@ -545,6 +546,15 @@ pub(super) fn definitions(
             Ok(ToolOutcome::Success(value)) => {
                 let included = value["tables_included"].as_u64().unwrap_or(0) > 0;
                 match value["text"].as_str().filter(|_| included) {
+                    // A definition of nothing but the name: every line of a column, key or
+                    // index is indented.
+                    Some(text)
+                        if value["columns_omitted"].as_u64() == Some(0)
+                            && !text.lines().any(|line| line.starts_with("  ")) =>
+                    {
+                        no_fields.push(shown(mention));
+                        continue;
+                    }
                     Some(text) => {
                         let used = value["estimated_tokens"].as_u64().unwrap_or(0);
                         budget = budget.saturating_sub(usize::try_from(used).unwrap_or(usize::MAX));
@@ -575,12 +585,20 @@ pub(super) fn definitions(
         text.push_str("\n\n");
         text.push_str(digest.trim_end());
     }
+    if !no_fields.is_empty() {
+        let quoted: Vec<String> = no_fields.iter().map(|name| Scope::quote(name)).collect();
+        text.push_str(&format!(
+            "\n\nNo fields found in {}: it is empty, or it is not there any more.",
+            quoted.join(", ")
+        ));
+    }
     if !why.is_empty() {
         text.push_str(&format!("\n\nNot included: {}.", why.join(", ")));
     }
     Some(Attached::Tables {
         names,
         left_out,
+        no_fields,
         text,
     })
 }

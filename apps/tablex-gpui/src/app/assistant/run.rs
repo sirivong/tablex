@@ -297,12 +297,16 @@ pub(super) fn work(
                         mention::definitions(&layer, connection, &message.mentions, &cancel)
                     {
                         if let engine_ai::Attached::Tables {
-                            names, left_out, ..
+                            names,
+                            left_out,
+                            no_fields,
+                            ..
                         } = &tables
                         {
                             shared.update(Update::Tables {
                                 names: names.clone(),
                                 left_out: left_out.clone(),
+                                no_fields: no_fields.clone(),
                             });
                         }
                         input.attached.push(tables);

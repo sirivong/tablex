@@ -373,6 +373,7 @@ fn a_picked_and_a_typed_table_go_to_the_model_with_their_definitions(cx: &mut Te
         names,
         left_out,
         text,
+        ..
     }] = attached.as_slice()
     else {
         panic!("{attached:?}")
@@ -392,7 +393,8 @@ fn a_picked_and_a_typed_table_go_to_the_model_with_their_definitions(cx: &mut Te
         items[1],
         ChatItem::Tables {
             names: vec!["public.orders".into()],
-            left_out: vec![]
+            left_out: vec![],
+            no_fields: vec![]
         }
     );
     assert!(shown(visual, "assistant-tables-1"));

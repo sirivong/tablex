@@ -1064,3 +1064,7 @@ assistant:
     en: "Connect to list tables"
     vi: "Kết nối để liệt kê các bảng"
     zh-CN: "连接以列出表"
+  tables_no_fields:
+    en: "No fields found: %{names}"
+    vi: "Không tìm thấy trường nào: %{names}"
+    zh-CN: "未找到任何字段：%{names}"

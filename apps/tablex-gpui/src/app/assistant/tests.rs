@@ -3629,6 +3629,7 @@ fn mentioned_tables_are_read_by_the_tool_layer_and_the_ones_left_out_are_named(
         names,
         left_out,
         text,
+        ..
     }] = attached.as_slice()
     else {
         panic!("{attached:?}")
@@ -3673,7 +3674,8 @@ fn a_restored_conversation_shows_what_was_typed_and_which_tables_went() {
             ChatItem::User("about @orders".into()),
             ChatItem::Tables {
                 names: vec!["public.orders".into()],
-                left_out: vec![]
+                left_out: vec![],
+                no_fields: vec![]
             },
             ChatItem::Assistant("Fine.".into()),
         ]
@@ -3731,4 +3733,50 @@ fn attachments_name_the_conversation_and_an_image_is_not_written_to_disk(cx: &mu
             .collect::<Vec<_>>(),
         [("chart.png", true, false), ("revenue.sql", false, true)]
     );
+}
+
+/// A dropped MongoDB collection samples as no documents: it is said to have no fields, not listed
+/// as included.
+#[test]
+fn a_definition_without_fields_is_not_called_included() {
+    let session = FakeSession::new(ConnectionKind::MongoDb).arc();
+    session.set_mongo(|_, command, _| {
+        let documents = if command["find"] == "users" {
+            json!([{"_id": 1, "email": "a@example.com"}])
+        } else {
+            json!([])
+        };
+        Ok(json!({"cursor": {"firstBatch": documents, "id": 0, "ns": "shop.x"}, "ok": 1}))
+    });
+    let catalog = FakeCatalog::new(vec![connection(
+        CONN,
+        ConnectionKind::MongoDb,
+        Some(AgentAccess::Read),
+    )]);
+    let sessions = FakeProvider::new().with_session(CONN, session);
+    let layer = Arc::new(ToolLayer::new(catalog, sessions, FRONT_END));
+    let mentions: Vec<_> = ["users", "dropped"]
+        .into_iter()
+        .map(|name| super::mention::Mention {
+            connection: CONN.into(),
+            database: Some("shop".into()),
+            schema: None,
+            name: name.into(),
+        })
+        .collect();
+    let tables = super::mention::definitions(&layer, CONN, &mentions, &CancelToken::new())
+        .expect("not cancelled");
+    let engine_ai::Attached::Tables {
+        names,
+        no_fields,
+        left_out,
+        text,
+    } = tables
+    else {
+        panic!("tables")
+    };
+    assert_eq!(names, ["users"], "{text}");
+    assert_eq!(no_fields, ["dropped"], "{text}");
+    assert!(left_out.is_empty(), "{text}");
+    assert!(text.contains("No fields found in dropped"), "{text}");
 }

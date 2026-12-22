@@ -10,6 +10,7 @@ fn tables() -> Attached {
     Attached::Tables {
         names: vec!["users".into()],
         left_out: vec!["gone".into()],
+        no_fields: Vec::new(),
         text: "DEFINITIONS".into(),
     }
 }

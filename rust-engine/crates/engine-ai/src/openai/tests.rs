@@ -680,6 +680,7 @@ fn definitions_are_joined_before_the_typed_text() {
             attached: vec![crate::Attached::Tables {
                 names: vec!["users".into()],
                 left_out: Vec::new(),
+                no_fields: Vec::new(),
                 text: "DEFINITIONS".into(),
             }],
         }],

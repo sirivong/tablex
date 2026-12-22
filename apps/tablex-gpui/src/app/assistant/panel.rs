@@ -1331,8 +1331,8 @@ impl AssistantPanel {
         enum Row {
             /// A user's message: as typed, or one an action composed (instruction and boxes).
             User(Result<SharedString, Arc<super::ask::Composed>>),
-            /// The tables that went with a message, and those that did not.
-            Tables(Vec<String>, Vec<String>),
+            /// The tables that went with a message, those that did not and those without fields.
+            Tables(Vec<String>, Vec<String>, Vec<String>),
             Files(Vec<FileChip>),
             /// An answer's text, and whether nothing of the turn follows it (a text the model
             /// wrote before a tool call is not "the answer").
@@ -1353,9 +1353,11 @@ impl AssistantPanel {
                     None => Ok(self.shared_text(ix, 0, text, true)),
                 }),
                 Some(ChatItem::Files(files)) => Row::Files(files.clone()),
-                Some(ChatItem::Tables { names, left_out }) => {
-                    Row::Tables(names.clone(), left_out.clone())
-                }
+                Some(ChatItem::Tables {
+                    names,
+                    left_out,
+                    no_fields,
+                }) => Row::Tables(names.clone(), left_out.clone(), no_fields.clone()),
                 Some(ChatItem::Assistant(text)) => {
                     let range = self
                         .blocks
@@ -1483,7 +1485,7 @@ impl AssistantPanel {
                         )
                 }))
                 .into_any_element(),
-            Row::Tables(names, left_out) => div()
+            Row::Tables(names, left_out, no_fields) => div()
                 .debug_selector(move || format!("assistant-tables-{ix}"))
                 .flex()
                 .flex_col()
@@ -1493,6 +1495,14 @@ impl AssistantPanel {
                     this.child(div().max_w_full().text_color(theme::text_faint()).child(
                         SharedString::from(
                             t!("assistant.tables_included", names = names.join(", ")).into_owned(),
+                        ),
+                    ))
+                })
+                .when(!no_fields.is_empty(), |this| {
+                    this.child(div().max_w_full().text_color(theme::warning()).child(
+                        SharedString::from(
+                            t!("assistant.tables_no_fields", names = no_fields.join(", "))
+                                .into_owned(),
                         ),
                     ))
                 })

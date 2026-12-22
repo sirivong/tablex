@@ -26,6 +26,7 @@ pub enum ChatItem {
     Tables {
         names: Vec<String>,
         left_out: Vec<String>,
+        no_fields: Vec<String>,
     },
     /// The model's answer as Markdown source; it grows while the answer streams.
     Assistant(String),
@@ -326,6 +327,7 @@ pub(super) enum Update {
     Tables {
         names: Vec<String>,
         left_out: Vec<String>,
+        no_fields: Vec<String>,
     },
     ToolStarted {
         id: String,
@@ -453,11 +455,15 @@ impl Transcript {
                                 for added in attached {
                                     match added {
                                         Attached::Tables {
-                                            names, left_out, ..
+                                            names,
+                                            left_out,
+                                            no_fields,
+                                            ..
                                         } => {
                                             tables = Some(ChatItem::Tables {
                                                 names: names.clone(),
                                                 left_out: left_out.clone(),
+                                                no_fields: no_fields.clone(),
                                             })
                                         }
                                         Attached::File { name, size, .. } => files.push(FileChip {
@@ -779,9 +785,15 @@ impl Transcript {
                 Some(ChatItem::Reasoning(text)) => text.push_str(&delta),
                 _ => self.items.push(ChatItem::Reasoning(delta)),
             },
-            Update::Tables { names, left_out } => {
-                self.items.push(ChatItem::Tables { names, left_out })
-            }
+            Update::Tables {
+                names,
+                left_out,
+                no_fields,
+            } => self.items.push(ChatItem::Tables {
+                names,
+                left_out,
+                no_fields,
+            }),
             Update::ToolStarted { id, name } => self.items.push(ChatItem::Tool(ToolStep {
                 id,
                 name,
