@@ -633,10 +633,10 @@ impl AppRoot {
     /// Remembers what the statement `sql` run from the tab `tab_id` changed in the navigator (nothing for a
     /// statement that does not create, drop, alter or rename an object); [`Self::refresh_navigator_after_ddl`] acts on it.
     pub(in crate::app) fn note_ddl_run(&mut self, tab_id: u64, sql: &str) {
-        let targets = if self.tab_connection_kind(tab_id) == Some(ConnectionKind::Elasticsearch) {
-            crate::ddl_refresh::search_ddl_targets(sql)
-        } else {
-            crate::ddl_refresh::ddl_targets(sql, &self.sql_lex(tab_id))
+        let targets = match self.tab_connection_kind(tab_id) {
+            Some(ConnectionKind::Elasticsearch) => crate::ddl_refresh::search_ddl_targets(sql),
+            Some(ConnectionKind::Kafka) => crate::ddl_refresh::kafka_ddl_targets(sql, &self.sql_lex(tab_id)),
+            _ => crate::ddl_refresh::ddl_targets(sql, &self.sql_lex(tab_id)),
         };
         if let Some(runtime) = self.workspace.runtime_mut(tab_id).filter(|_| !targets.is_empty()) {
             for target in targets {

@@ -88,6 +88,25 @@ pub fn search_ddl_targets(text: &str) -> Vec<DdlTarget> {
     [ObjectGroup::Tables, ObjectGroup::Views].map(|group| DdlTarget { scope: DdlScope::Group(group), qualifier: None }).to_vec()
 }
 
+/// The folders the commands of a Kafka script change: a topic made or deleted lists the topics again, a group deleted (or one that
+/// moving its offsets may have made) the groups. Messages, partitions and configs change no list.
+pub fn kafka_ddl_targets(text: &str, lex: &SqlLexOptions) -> Vec<DdlTarget> {
+    use engine_driver_kit::kafka::{parse, Command};
+    let mut found = Vec::new();
+    for range in crate::sql_script::statement_ranges(text, lex) {
+        let schema = match parse(&text[range]) {
+            Ok(Command::CreateTopic { .. } | Command::DeleteTopic(_)) => "topics",
+            Ok(Command::DeleteGroup(_) | Command::ResetOffsets { .. }) => crate::sql_table::KAFKA_GROUPS,
+            _ => continue,
+        };
+        let target = DdlTarget { scope: DdlScope::Group(ObjectGroup::Tables), qualifier: Some(schema.to_owned()) };
+        if !found.contains(&target) {
+            found.push(target);
+        }
+    }
+    found
+}
+
 /// The folders the statements of `sql` change, each once, in the order they first appear. Read as a
 /// stream: a statement that does not begin with a [`LEADING`] word is skipped to its `;` without
 /// keeping a token, so a multi-megabyte `INSERT` costs the lexer's pass and no allocation.
@@ -175,6 +194,19 @@ mod tests {
     fn targets(sql: &str) -> Vec<(DdlScope, Option<String>)> {
         let lex = if sql.contains('`') { SqlLexOptions::mysql() } else { SqlLexOptions::postgres() };
         ddl_targets(sql, &lex).into_iter().map(|target| (target.scope, target.qualifier)).collect()
+    }
+
+    #[test]
+    fn a_kafka_command_that_makes_or_removes_a_topic_or_a_group_lists_them_again() {
+        let targets = |text: &str| kafka_ddl_targets(text, &SqlLexOptions::postgres()).into_iter().map(|target| target.qualifier.unwrap()).collect::<Vec<_>>();
+        assert_eq!(targets("create topic orders partitions 3;"), ["topics"]);
+        assert_eq!(targets("DELETE TOPIC orders"), ["topics"]);
+        assert_eq!(targets("DELETE GROUP workers"), ["groups"]);
+        assert_eq!(targets("RESET GROUP g TOPIC t TO EARLIEST"), ["groups"]);
+        assert_eq!(targets("SHOW TOPICS; CREATE TOPIC a; CREATE TOPIC b; DELETE GROUP g"), ["topics", "groups"]);
+        for text in ["CONSUME orders", "PRODUCE orders VALUE 'DELETE TOPIC x'", "ALTER TOPIC t ADD PARTITIONS TO 6", "-- DELETE TOPIC t\nSHOW TOPICS", "nonsense", ""] {
+            assert!(targets(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

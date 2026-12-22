@@ -252,3 +252,13 @@ fn the_kafka_console_completes_its_command_words_and_topic_names_and_nothing_of_
         assert!(!open, "{typed}: {labels:?}");
     }
 }
+
+/// The tree's reload after a run: what a Kafka command changed is noted as the run lands.
+#[gpui::test]
+fn a_run_that_deletes_a_topic_notes_the_topics_to_be_listed_again(cx: &mut TestAppContext) {
+    let (app, visual, tab) = sql_header_app(cx);
+    make_fixture_kafka(&app, visual);
+    app.update(visual, |this, _| this.note_ddl_run(tab, "DELETE TOPIC orders"));
+    let noted = app.read_with(visual, |this, _| this.workspace.runtime(tab).unwrap().pending_ddl.clone());
+    assert_eq!(noted, [crate::ddl_refresh::DdlTarget { scope: crate::ddl_refresh::DdlScope::Group(ObjectGroup::Tables), qualifier: Some("topics".into()) }]);
+}
