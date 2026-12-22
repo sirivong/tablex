@@ -20,13 +20,14 @@ use bytes::Bytes;
 use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::kafka::{Command, Consume, Produce, ResetTo, Resource, Start};
 use engine_driver_kit::BackendError;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The most messages of one partition a page may need to read.
 pub(crate) const MAX_WINDOW: usize = 100_001;
 /// The most bytes of keys and values one request looks at, matching or not.
-const SCAN_BUDGET: usize = 2 * 1024 * 1024 * 1024;
+const SCAN_BUDGET: usize = 256 * 1024 * 1024;
+const _: () = assert!(SCAN_BUDGET <= 256 * 1024 * 1024);
 /// The most bytes of keys and values one request keeps.
 const KEEP_BYTES: usize = 256 * 1024 * 1024;
 
@@ -391,37 +392,129 @@ fn matches(filter: Option<&str>, message: &Message) -> bool {
     })
 }
 
+/// What the bookkeeping of one kept message costs beyond its bytes (the struct, its header list, the heap slot).
+const MESSAGE_OVERHEAD: usize = 64;
+
+fn weigh(message: &Message) -> usize {
+    MESSAGE_OVERHEAD
+        + message.key.as_ref().map_or(0, Bytes::len)
+        + message.value.as_ref().map_or(0, Bytes::len)
+        + message.headers.iter().map(|(name, value)| name.len() + value.as_ref().map_or(0, Bytes::len) + MESSAGE_OVERHEAD / 2).sum::<usize>()
+}
+
+/// A message with the key it is ranked by: the page keeps the `want` smallest keys of every partition together.
+struct Ranked {
+    key: (i64, i32, i64),
+    message: Message,
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+/// The messages a page can show, from every partition, in at most `want` slots: a bounded heap that drops the one that would come last
+/// when a better one arrives, so a topic of any size costs the page and no more. `newest` ranks the latest time first.
+struct Keep {
+    want: usize,
+    newest: bool,
+    heap: std::collections::BinaryHeap<Ranked>,
+    bytes: usize,
+}
+
+impl Keep {
+    fn new(want: usize, newest: bool) -> Self {
+        Self { want, newest, heap: std::collections::BinaryHeap::new(), bytes: 0 }
+    }
+
+    fn rank(&self, message: &Message) -> (i64, i32, i64) {
+        let key = (message.timestamp, message.partition, message.offset);
+        // `!` reverses the order of an integer without overflowing at the smallest one.
+        if self.newest { (!key.0, !key.1, !key.2) } else { key }
+    }
+
+    /// Keeps `message` if it ranks among the best `want`. `Err` when what is kept grows past [`KEEP_BYTES`].
+    fn push(&mut self, message: Message) -> Result<(), BackendError> {
+        let key = self.rank(&message);
+        if self.heap.len() >= self.want && self.heap.peek().is_some_and(|worst| worst.key <= key) {
+            return Ok(());
+        }
+        self.bytes += weigh(&message);
+        self.heap.push(Ranked { key, message });
+        while self.heap.len() > self.want {
+            if let Some(dropped) = self.heap.pop() {
+                self.bytes -= weigh(&dropped.message);
+            }
+        }
+        if self.bytes > KEEP_BYTES {
+            return Err(BackendError::with_code(
+                "query.reply_too_large",
+                "the messages are too large to show: narrow the range with PARTITION, FROM or FILTER",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The kept messages, best first.
+    fn into_sorted(self) -> Vec<Message> {
+        self.heap.into_sorted_vec().into_iter().map(|ranked| ranked.message).collect()
+    }
+}
+
+/// The offset a ListOffsets answer holds for `partition`: a reply that leaves one out is a broker that does not follow the protocol.
+fn offset_of(offsets: &BTreeMap<i32, i64>, partition: i32, what: &str) -> Result<i64, BackendError> {
+    offsets
+        .get(&partition)
+        .copied()
+        .ok_or_else(|| BackendError::with_code("connect.protocol", format!("the broker's {what} offsets do not hold partition {partition}")))
+}
+
 struct Scan<'a> {
     topic: &'a TopicMeta,
     filter: Option<&'a str>,
-    /// Bytes still allowed to be looked at, and bytes kept.
+    /// Bytes of keys and values still allowed to be looked at.
     budget: usize,
-    bytes: usize,
     /// The budget ended a read before it had what it was asked for.
     cut: bool,
+    keep: Keep,
 }
 
 impl Scan<'_> {
+    /// Reads `[from, to)` of `partition` forward, keeping the matching messages until `need` of them were found. `max_bytes` is what one
+    /// fetch asks for.
     fn forward(
         &mut self,
         cluster: &mut Cluster,
         partition: i32,
-        from: i64,
-        to: i64,
+        range: (i64, i64),
         need: usize,
+        max_bytes: i32,
         control: &Control<'_>,
-    ) -> Result<Vec<Message>, BackendError> {
-        let (mut position, mut found) = (from, Vec::new());
+    ) -> Result<usize, BackendError> {
+        let (from, to) = range;
+        let (mut position, mut found) = (from, 0usize);
         let mut moved = false;
-        while position < to && found.len() < need && self.budget > 0 {
+        while position < to && found < need && self.budget > 0 {
             control.check()?;
-            let fetched = match cluster.fetch(self.topic, partition, position, FETCH_BYTES, control) {
+            let fetched = match cluster.fetch(self.topic, partition, position, max_bytes, control) {
                 Ok(fetched) => fetched,
                 // Retention moved the start of the log since it was read: start again where it is now.
                 Err(error) if error.code.as_deref() == Some("kafka.offset_out_of_range") && !moved => {
                     moved = true;
                     let low = cluster.list_offsets(self.topic, &[partition], -2, control)?;
-                    position = low.get(&partition).copied().unwrap_or(position).max(position + 1);
+                    position = offset_of(&low, partition, "earliest")?.max(position.saturating_add(1));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -437,15 +530,9 @@ impl Scan<'_> {
                     break;
                 }
                 if matches(self.filter, &message) {
-                    self.bytes += message.key.as_ref().map_or(0, Bytes::len) + message.value.as_ref().map_or(0, Bytes::len);
-                    if self.bytes > KEEP_BYTES {
-                        return Err(BackendError::with_code(
-                            "query.reply_too_large",
-                            "the messages are too large to show: narrow the range with PARTITION, FROM or FILTER",
-                        ));
-                    }
-                    found.push(message);
-                    if found.len() >= need {
+                    self.keep.push(message)?;
+                    found += 1;
+                    if found >= need {
                         break;
                     }
                 }
@@ -455,34 +542,31 @@ impl Scan<'_> {
             }
             position = fetched.next;
         }
-        self.cut |= position < to && found.len() < need && self.budget == 0;
+        self.cut |= position < to && found < need && self.budget == 0;
         Ok(found)
     }
 
-    /// The last `need` messages of `[from, to)` that match, oldest first.
+    /// The last `need` messages of `[from, to)` that match: chunks from the end, each read forward, until enough were found.
     fn backward(
         &mut self,
         cluster: &mut Cluster,
         partition: i32,
-        from: i64,
-        to: i64,
+        range: (i64, i64),
         need: usize,
         control: &Control<'_>,
-    ) -> Result<Vec<Message>, BackendError> {
+    ) -> Result<(), BackendError> {
+        let (from, to) = range;
         let chunk = i64::try_from(need).unwrap_or(i64::MAX).max(1000);
-        let (mut end, mut found) = (to, Vec::<Message>::new());
-        while end > from && found.len() < need && self.budget > 0 {
-            let start = (end - chunk).max(from);
-            let mut part = self.forward(cluster, partition, start, end, usize::MAX, control)?;
-            part.append(&mut found);
-            found = part;
+        // About what a chunk of messages takes, not the most a fetch may: a page of 200 does not read 4 MiB each time.
+        let max_bytes = i32::try_from(chunk.saturating_mul(512)).unwrap_or(i32::MAX).clamp(64 * 1024, FETCH_BYTES);
+        let (mut end, mut found) = (to, 0usize);
+        while end > from && found < need && self.budget > 0 {
+            let start = end.saturating_sub(chunk).max(from);
+            found += self.forward(cluster, partition, (start, end), usize::MAX, max_bytes, control)?;
             end = start;
         }
-        self.cut |= end > from && found.len() < need && self.budget == 0;
-        if found.len() > need {
-            found.drain(..found.len() - need);
-        }
-        Ok(found)
+        self.cut |= end > from && found < need && self.budget == 0;
+        Ok(())
     }
 }
 
@@ -506,42 +590,42 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
     }
     let low = cluster.list_offsets(&topic, &partitions, -2, control)?;
     let high = cluster.list_offsets(&topic, &partitions, -1, control)?;
-    let starts = match &consume.start {
-        Start::Newest | Start::Oldest => low.clone(),
-        Start::Offset(offset) => partitions
-            .iter()
-            .map(|partition| (*partition, (*offset).clamp(low[partition], high[partition])))
-            .collect(),
-        Start::Timestamp(millis) => cluster
-            .list_offsets(&topic, &partitions, *millis, control)?
-            .into_iter()
-            // -1: no message at or after the time.
-            .map(|(partition, offset)| (partition, if offset < 0 { high[&partition] } else { offset }))
-            .collect(),
-    };
-    let filter = consume.filter.as_deref().map(str::to_lowercase);
-    let mut scan = Scan { topic: &topic, filter: filter.as_deref(), budget: SCAN_BUDGET, bytes: 0, cut: false };
-    let mut messages = Vec::new();
-    for partition in &partitions {
-        let (from, to) = (starts[partition], high[partition]);
-        let found = match consume.start {
-            Start::Newest => scan.backward(cluster, *partition, from, to, want, control)?,
-            _ => scan.forward(cluster, *partition, from, to, want, control)?,
-        };
-        messages.extend(found);
+    let mut starts = BTreeMap::new();
+    match &consume.start {
+        Start::Newest | Start::Oldest => starts.clone_from(&low),
+        Start::Offset(offset) => {
+            for partition in &partitions {
+                let (earliest, latest) = (offset_of(&low, *partition, "earliest")?, offset_of(&high, *partition, "latest")?);
+                starts.insert(*partition, (*offset).clamp(earliest.min(latest), latest));
+            }
+        }
+        Start::Timestamp(millis) => {
+            let found = cluster.list_offsets(&topic, &partitions, *millis, control)?;
+            for partition in &partitions {
+                let offset = offset_of(&found, *partition, "timestamp")?;
+                // -1: no message at or after the time.
+                starts.insert(*partition, if offset < 0 { offset_of(&high, *partition, "latest")? } else { offset });
+            }
+        }
     }
+    let filter = consume.filter.as_deref().map(str::to_lowercase);
     let newest = consume.start == Start::Newest;
-    messages.sort_by(|a, b| {
-        let order = (a.timestamp, a.partition, a.offset).cmp(&(b.timestamp, b.partition, b.offset));
-        if newest { order.reverse() } else { order }
-    });
-    let truncated = scan.cut || messages.len() > options.offset.saturating_add(options.limit);
-    let total = consume.filter.is_none().then(|| {
-        partitions
-            .iter()
-            .map(|partition| (high[partition] - starts[partition]).max(0) as u64)
-            .sum()
-    });
+    let mut scan = Scan { topic: &topic, filter: filter.as_deref(), budget: SCAN_BUDGET, cut: false, keep: Keep::new(want, newest) };
+    let mut total = Some(0u64);
+    for partition in &partitions {
+        let range = (offset_of(&starts, *partition, "start")?, offset_of(&high, *partition, "latest")?);
+        total = total.map(|sum| sum.saturating_add((range.1 - range.0).max(0) as u64));
+        if newest {
+            scan.backward(cluster, *partition, range, want, control)?;
+        } else {
+            scan.forward(cluster, *partition, range, want, FETCH_BYTES, control)?;
+        }
+    }
+    let (cut, kept) = (scan.cut, scan.keep.heap.len());
+    let messages = scan.keep.into_sorted();
+    let truncated = cut || kept > options.offset.saturating_add(options.limit);
+    // A filter hides how many messages match: the count is only known without one.
+    let total = total.filter(|_| consume.filter.is_none());
     let mut table = Table::new(&[
         ("partition", Ty::Int),
         ("offset", Ty::Long),
@@ -679,7 +763,8 @@ fn reset(
 ) -> Result<Outcome, BackendError> {
     let (_, meta) = cluster.topic_meta(topic, control)?;
     cluster.metadata(Some(&[]), control)?;
-    // The coordinator takes a commit that is no member's only while the group has no member.
+    // The coordinator takes a commit that is no member's only while the group has no member. `Dead` is a group that does not exist
+    // (`describe_group` asks the new protocol too before it says so): its first commit makes it.
     let described = cluster.describe_group(group, control)?;
     if !matches!(described.state.as_str(), "Empty" | "Dead") {
         return Err(BackendError::with_code(
@@ -702,26 +787,27 @@ fn reset(
     };
     let low = cluster.list_offsets(&meta, &indexes, -2, control)?;
     let high = cluster.list_offsets(&meta, &indexes, -1, control)?;
-    let targets = match to {
-        ResetTo::Earliest => low.clone(),
-        ResetTo::Latest => high.clone(),
+    let mut targets = BTreeMap::new();
+    match to {
+        ResetTo::Earliest => targets.clone_from(&low),
+        ResetTo::Latest => targets.clone_from(&high),
         ResetTo::Offset(offset) => {
             for index in &indexes {
-                if *offset < low[index] || *offset > high[index] {
-                    return Err(bad(format!(
-                        "offset {offset} is outside partition {index} of `{topic}`, which holds {} to {}",
-                        low[index], high[index]
-                    )));
+                let (earliest, latest) = (offset_of(&low, *index, "earliest")?, offset_of(&high, *index, "latest")?);
+                if *offset < earliest || *offset > latest {
+                    return Err(bad(format!("offset {offset} is outside partition {index} of `{topic}`, which holds {earliest} to {latest}")));
                 }
+                targets.insert(*index, *offset);
             }
-            indexes.iter().map(|index| (*index, *offset)).collect()
         }
-        ResetTo::Timestamp(millis) => cluster
-            .list_offsets(&meta, &indexes, *millis, control)?
-            .into_iter()
-            .map(|(index, offset)| (index, if offset < 0 { high[&index] } else { offset }))
-            .collect(),
-    };
+        ResetTo::Timestamp(millis) => {
+            let found = cluster.list_offsets(&meta, &indexes, *millis, control)?;
+            for index in &indexes {
+                let offset = offset_of(&found, *index, "timestamp")?;
+                targets.insert(*index, if offset < 0 { offset_of(&high, *index, "latest")? } else { offset });
+            }
+        }
+    }
     let before = cluster.committed(group, control)?;
     let offsets: Vec<(String, i32, i64)> = targets.iter().map(|(index, offset)| (topic.to_owned(), *index, *offset)).collect();
     cluster.commit(group, &offsets, control)?;
@@ -774,5 +860,63 @@ mod tests {
     fn partition_and_assignment_texts() {
         assert_eq!(join(&[1, 2, 3]), "1,2,3");
         assert_eq!(assignment_text(&[("a".into(), vec![0, 1]), ("b".into(), vec![2])]), "a[0,1]; b[2]");
+    }
+
+    fn message(partition: i32, offset: i64, timestamp: i64, value: &str) -> Message {
+        Message { partition, offset, timestamp, key: None, value: Some(Bytes::from(value.to_owned())), headers: Vec::new() }
+    }
+
+    #[test]
+    fn the_page_keeps_only_the_messages_it_can_show_from_all_partitions_together() {
+        // Three partitions of 100 messages each, one page of 5 wants 6: memory is 6 messages, not 300.
+        let mut oldest = Keep::new(6, false);
+        let mut newest = Keep::new(6, true);
+        for partition in 0..3 {
+            for offset in 0..100 {
+                for keep in [&mut oldest, &mut newest] {
+                    keep.push(message(partition, offset, i64::from(partition) + offset * 10, "v")).unwrap();
+                }
+            }
+        }
+        assert_eq!((oldest.heap.len(), newest.heap.len()), (6, 6));
+        let key = |messages: Vec<Message>| messages.into_iter().map(|m| (m.timestamp, m.partition, m.offset)).collect::<Vec<_>>();
+        assert_eq!(key(oldest.into_sorted()), [(0, 0, 0), (1, 1, 0), (2, 2, 0), (10, 0, 1), (11, 1, 1), (12, 2, 1)]);
+        assert_eq!(key(newest.into_sorted()), [(992, 2, 99), (991, 1, 99), (990, 0, 99), (982, 2, 98), (981, 1, 98), (980, 0, 98)]);
+        // Equal times are told apart by partition and offset, and the oldest time and offset do not overflow the ranking.
+        let mut keep = Keep::new(2, true);
+        for (partition, offset, time) in [(0, 0, i64::MIN), (1, 0, i64::MIN), (0, 1, i64::MAX), (0, 2, i64::MAX)] {
+            keep.push(message(partition, offset, time, "v")).unwrap();
+        }
+        assert_eq!(key(keep.into_sorted()), [(i64::MAX, 0, 2), (i64::MAX, 0, 1)]);
+    }
+
+    #[test]
+    fn what_the_page_keeps_is_counted_with_its_overhead_and_given_back_when_it_drops() {
+        let mut keep = Keep::new(2, false);
+        keep.push(message(0, 0, 0, "ab")).unwrap();
+        assert_eq!(keep.bytes, MESSAGE_OVERHEAD + 2);
+        keep.push(message(0, 1, 1, "cd")).unwrap();
+        // A message that ranks last is not kept and costs nothing; a better one pushes the last out.
+        keep.push(message(0, 2, 5, "ef")).unwrap();
+        assert_eq!(keep.bytes, 2 * (MESSAGE_OVERHEAD + 2));
+        keep.push(message(0, 3, 0, "gh-longer")).unwrap();
+        assert_eq!(keep.bytes, MESSAGE_OVERHEAD + 2 + MESSAGE_OVERHEAD + 9);
+        // The overhead is part of the bytes: many tiny messages are refused too, where the payloads alone would not add up to the limit.
+        let tiny = Message { partition: 0, offset: 0, timestamp: 0, key: None, value: None, headers: Vec::new() };
+        assert!(weigh(&tiny) >= MESSAGE_OVERHEAD);
+        let mut keep = Keep::new(usize::MAX, false);
+        keep.bytes = KEEP_BYTES - MESSAGE_OVERHEAD;
+        let error = keep.push(tiny).and_then(|()| keep.push(message(1, 1, 1, "x"))).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("query.reply_too_large"));
+    }
+
+    #[test]
+    fn a_listing_that_leaves_a_partition_out_is_a_protocol_error_not_a_panic() {
+        let mut offsets = BTreeMap::new();
+        offsets.insert(0, 5);
+        let error = offset_of(&offsets, 1, "latest").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"));
+        assert!(error.message.contains("partition 1"), "{}", error.message);
+        assert_eq!(offset_of(&offsets, 0, "latest").unwrap(), 5);
     }
 }

@@ -11,7 +11,7 @@ use bytes::Bytes;
 use engine_driver_kit::BackendError;
 use kafka_protocol::messages::{
     ApiKey, BrokerId, CreatePartitionsRequest, CreateTopicsRequest, DeleteGroupsRequest, DeleteTopicsRequest,
-    DescribeClusterRequest, DescribeConfigsRequest, DescribeGroupsRequest, FetchRequest, FindCoordinatorRequest,
+    ConsumerGroupDescribeRequest, DescribeClusterRequest, DescribeConfigsRequest, DescribeGroupsRequest, FetchRequest, FindCoordinatorRequest,
     GroupId, IncrementalAlterConfigsRequest, ListGroupsRequest, ListOffsetsRequest, MetadataRequest,
     OffsetCommitRequest, OffsetFetchRequest, ProduceRequest, TopicName,
 };
@@ -42,6 +42,8 @@ pub(crate) struct PartitionMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TopicMeta {
     pub name: String,
+    /// The topic's id (a UUID), which the consumer group descriptions of the new protocol name it by.
+    pub id: String,
     pub internal: bool,
     pub error: i16,
     pub partitions: Vec<PartitionMeta>,
@@ -93,6 +95,8 @@ pub(crate) struct Cluster {
     bootstrap: Option<Conn>,
     /// The brokers of the last metadata reply.
     brokers: HashMap<i32, (String, u16)>,
+    /// Topic id -> name, from the metadata replies (the descriptions of consumer groups name topics by id).
+    topic_names: HashMap<String, String>,
 }
 
 fn utf8(bytes: &StrBytes) -> String {
@@ -109,7 +113,7 @@ fn str_bytes(text: &str) -> StrBytes {
 
 impl Cluster {
     pub(crate) fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
-        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new() }
+        Self { config, tls, conns: HashMap::new(), bootstrap: None, brokers: HashMap::new(), topic_names: HashMap::new() }
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -137,7 +141,8 @@ impl Cluster {
             self.bootstrap = None;
         }
         if self.bootstrap.is_none() {
-            let mut candidates: Vec<(String, u16)> = self.config.brokers.clone();
+            // A bootstrap entry that is a tunnel's local forward is opened as the broker it forwards to.
+            let mut candidates: Vec<(String, u16)> = self.config.brokers.iter().map(|(host, port)| self.config.bootstrap_name(host, *port)).collect();
             candidates.extend(self.brokers.values().cloned());
             let mut last = None;
             for (host, port) in candidates {
@@ -228,12 +233,13 @@ impl Cluster {
         self.brokers = brokers.iter().map(|broker| (broker.id, (broker.host.clone(), broker.port))).collect();
         // Connections to brokers that left the cluster (or changed address) are dropped.
         self.conns.retain(|id, conn| self.brokers.get(id).is_some_and(|(host, port)| *host == conn.host && *port == conn.port));
-        let topics = response
+        let topics: Vec<TopicMeta> = response
             .topics
             .iter()
             .filter_map(|topic| {
                 Some(TopicMeta {
                     name: utf8(&topic.name.as_ref()?.0),
+                    id: topic.topic_id.to_string(),
                     internal: topic.is_internal,
                     error: topic.error_code,
                     partitions: topic
@@ -250,6 +256,7 @@ impl Cluster {
                 })
             })
             .collect();
+        self.topic_names.extend(topics.iter().map(|topic: &TopicMeta| (topic.id.clone(), topic.name.clone())));
         Ok(Metadata {
             cluster_id: response.cluster_id.as_ref().map(utf8),
             controller: response.controller_id.0,
@@ -313,10 +320,13 @@ impl Cluster {
                 .collect();
             request.topics = vec![entry];
             let response = self.call_broker(leader, &request, 6, control)?;
-            for answer in response.topics.iter().flat_map(|topic| &topic.partitions) {
-                check(answer.error_code, &format!("ListOffsets {}:{}", topic.name, answer.partition_index), None)?;
-                offsets.insert(answer.partition_index, answer.offset);
-            }
+            let answers: Vec<(i32, i16, i64)> = response
+                .topics
+                .iter()
+                .flat_map(|answered| &answered.partitions)
+                .map(|answer| (answer.partition_index, answer.error_code, answer.offset))
+                .collect();
+            offsets.extend(offsets_of(&topic.name, &indexes, &answers)?);
         }
         Ok(offsets)
     }
@@ -618,8 +628,28 @@ impl Cluster {
         Ok(groups.into_iter().map(|(id, (protocol, state))| (id, protocol, state)).collect())
     }
 
+    /// The group as its coordinator describes it. A group of the new consumer protocol (KIP-848, Kafka 4) is described by
+    /// `ConsumerGroupDescribe`, which the classic `DescribeGroups` cannot answer for (it says `Dead`); a classic group by `DescribeGroups`.
+    /// `Dead` from the classic call is a group that does not exist only once the new call has said so too (or the broker has none).
     pub(crate) fn describe_group(&mut self, group: &str, control: &Control<'_>) -> Result<Group, BackendError> {
         let coordinator = self.coordinator(group, control)?;
+        if self.broker_conn(coordinator, control)?.supports(ApiKey::ConsumerGroupDescribe as i16) {
+            let mut request = ConsumerGroupDescribeRequest::default();
+            request.group_ids = vec![GroupId(str_bytes(group))];
+            let response = self.call_broker(coordinator, &request, 1, control)?;
+            if let Some(described) = response.groups.into_iter().next() {
+                match described.error_code {
+                    0 => return Ok(self.new_protocol_group(coordinator, described)),
+                    // GROUP_ID_NOT_FOUND (69): not a group of the new protocol (a classic one, or none); UNSUPPORTED_VERSION (35):
+                    // the broker's own refusal of the call. The classic call then answers.
+                    69 | 35 => {}
+                    code => {
+                        let message = described.error_message.as_ref().map(utf8);
+                        return Err(check(code, &format!("ConsumerGroupDescribe {group}"), message.as_deref()).unwrap_err());
+                    }
+                }
+            }
+        }
         let mut request = DescribeGroupsRequest::default();
         request.groups = vec![GroupId(str_bytes(group))];
         let response = self.call_broker(coordinator, &request, 5, control)?;
@@ -646,6 +676,35 @@ impl Cluster {
                 })
                 .collect(),
         })
+    }
+
+    /// A group of the new consumer protocol from its `ConsumerGroupDescribe` entry.
+    fn new_protocol_group(&self, coordinator: i32, described: kafka_protocol::messages::consumer_group_describe_response::DescribedGroup) -> Group {
+        Group {
+            state: utf8(&described.group_state),
+            protocol_type: "consumer".to_owned(),
+            protocol: utf8(&described.assignor_name),
+            coordinator,
+            members: described
+                .members
+                .iter()
+                .map(|member| GroupMember {
+                    id: utf8(&member.member_id),
+                    client_id: utf8(&member.client_id),
+                    host: utf8(&member.client_host),
+                    assignment: member
+                        .assignment
+                        .topic_partitions
+                        .iter()
+                        .map(|entry| {
+                            let name = utf8(&entry.topic_name.0);
+                            let name = if name.is_empty() { self.topic_names.get(&entry.topic_id.to_string()).cloned().unwrap_or_else(|| entry.topic_id.to_string()) } else { name };
+                            (name, entry.partitions.clone())
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
     }
 
     /// `(topic, partition, committed offset)` of everything `group` committed.
@@ -722,6 +781,23 @@ impl Cluster {
     }
 }
 
+/// The offsets of `requested` partitions from the `(partition, error code, offset)` answers of a ListOffsets reply: an error code is an
+/// error, and a reply that leaves a requested partition out is a broker that does not follow the protocol (never an offset made up).
+pub(crate) fn offsets_of(topic: &str, requested: &[i32], answers: &[(i32, i16, i64)]) -> Result<BTreeMap<i32, i64>, BackendError> {
+    let mut offsets = BTreeMap::new();
+    for (partition, code, offset) in answers {
+        check(*code, &format!("ListOffsets {topic}:{partition}"), None)?;
+        offsets.insert(*partition, *offset);
+    }
+    if let Some(missing) = requested.iter().find(|partition| !offsets.contains_key(partition)) {
+        return Err(BackendError::with_code(
+            "connect.protocol",
+            format!("the broker's ListOffsets reply for `{topic}` does not hold partition {missing}"),
+        ));
+    }
+    Ok(offsets)
+}
+
 /// What a broker's protocol range says about its version, for the cluster summary: `Fetch` v11 is
 /// Kafka 2.3, v12 2.7, v13 3.0 (topic ids), v16 3.7, v17 4.0 (the API keys of a Kafka release only
 /// grow, so this is a lower bound).
@@ -760,6 +836,21 @@ pub(crate) struct Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listoffsets_reply_that_misses_a_partition_or_carries_an_error_is_refused() {
+        let answers = [(0, 0, 10), (1, 0, 20)];
+        assert_eq!(offsets_of("t", &[0, 1], &answers).unwrap().into_iter().collect::<Vec<_>>(), [(0, 10), (1, 20)]);
+        // Asked for three, answered two.
+        let error = offsets_of("t", &[0, 1, 2], &answers).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"));
+        assert!(error.message.contains("partition 2") && error.message.contains("`t`"), "{}", error.message);
+        // An answer with an error code (6, NotLeaderOrFollower) is that error, and a retryable one.
+        let error = offsets_of("t", &[0], &[(0, 6, -1)]).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("kafka.not_leader_or_follower"));
+        assert!(error.retryable);
+        assert!(offsets_of("t", &[], &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn the_protocol_range_names_the_release_of_the_broker() {

@@ -58,6 +58,8 @@ hash_functions!(hmac512, hash512, hi512, Sha512);
 /// The more iterations a server asks for, the longer the login takes: a server that asks for more
 /// than this is refused instead of keeping the connection busy (Kafka's own limit is 16384).
 const MAX_ITERATIONS: u32 = 1_000_000;
+/// The fewest iterations a server may ask for (the same floor as Kafka's own client).
+const MIN_ITERATIONS: u32 = 4096;
 
 /// One SCRAM exchange of the client side.
 pub(crate) struct Scram {
@@ -119,8 +121,10 @@ impl Scram {
         if !nonce.starts_with(&self.nonce) || nonce.len() == self.nonce.len() {
             return Err(failed("the SCRAM reply does not extend the client nonce"));
         }
-        if iterations == 0 || iterations > MAX_ITERATIONS {
-            return Err(failed(format!("the broker asks for {iterations} SCRAM iterations")));
+        // The floor is Kafka's own client rule (4096): a lower count is a broker (or something in the way) that makes the salted
+        // password cheap to guess.
+        if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
+            return Err(failed(format!("the broker asks for {iterations} SCRAM iterations (this client takes {MIN_ITERATIONS} to {MAX_ITERATIONS})")));
         }
         let salt = B64.decode(salt).map_err(|_| failed("the SCRAM salt is not base64"))?;
         let salted = if self.sha512 {
@@ -209,6 +213,11 @@ mod tests {
         assert!(scram.respond(b"r=abc,s=c2FsdA==,i=4096").is_err());
         assert!(scram.respond(b"r=abcd,s=c2FsdA==,i=99999999").is_err());
         assert!(scram.respond(b"r=abcd,s=c2FsdA==,i=0").is_err());
+        // Below Kafka's own floor of 4096, and the floor itself.
+        let low = scram.respond(b"r=abcd,s=c2FsdA==,i=4095").unwrap_err();
+        assert!(low.message.contains("4095") && low.message.contains("4096"), "{}", low.message);
+        assert!(scram.respond(b"r=abcd,s=c2FsdA==,i=1").is_err());
+        assert!(scram.respond(b"r=abcd,s=c2FsdA==,i=4096").is_ok());
         assert!(scram.respond(b"r=abcd,s=!!,i=4096").is_err());
         assert!(scram.respond(b"e=other-error").unwrap_err().message.contains("other-error"));
     }

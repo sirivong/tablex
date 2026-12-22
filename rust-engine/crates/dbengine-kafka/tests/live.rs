@@ -1,34 +1,21 @@
-//! Live tests against a dedicated single-node Kafka (never a real cluster: the tests create and
-//! delete topics and groups, and one fills a topic with 300 000 messages). They run only with
-//! `TABLEX_KAFKA_URL` set and are `#[ignore]`d like the other drivers' live tests:
+//! Live tests against dedicated Kafka brokers (never a real cluster: the tests create and delete topics and groups, and one fills a
+//! topic with 300 000 messages). They are `#[ignore]`d like the other drivers' live tests. `tests/live-brokers.sh` starts the two
+//! containers they need (`apache/kafka:4.0.0`, KRaft, one node each) and prints the environment:
 //!
 //! ```text
-//! docker run -d --name tablex-live-kafka-plain -p 127.0.0.1:64000:9092 \
-//!   -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-//!   -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,INTERNAL://:9094 \
-//!   -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:64000,INTERNAL://localhost:9094 \
-//!   -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
-//!   -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT \
-//!   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
-//!   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
-//!   -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
-//!   apache/kafka:4.0.0
-//! TABLEX_KAFKA_URL='kafka://127.0.0.1:64000' TABLEX_KAFKA_CONTAINER=tablex-live-kafka-plain \
-//!   cargo test -p dbengine-kafka --test live -- --ignored --nocapture --test-threads=1
+//! rust-engine/crates/dbengine-kafka/tests/live-brokers.sh        # prints the `export ...` line
+//! eval "$(... the line ...)"
+//! cargo test -p dbengine-kafka --test live -- --ignored --nocapture --test-threads=1
+//! rust-engine/crates/dbengine-kafka/tests/live-brokers.sh stop
 //! ```
 //!
-//! The secure tests need a second broker (`TABLEX_KAFKA_CERTS` is the directory of its certificates: `ca.pem`, `client.pem`,
-//! `client.key`; the broker has SASL_SSL on 127.0.0.1:64011 with the user `alice` / `alice-secret` for PLAIN, SCRAM-SHA-256 and
-//! SCRAM-SHA-512, and SSL with a required client certificate on 127.0.0.1:64012; the server certificate names `localhost` and
-//! 127.0.0.1, and the broker advertises `localhost`). It is a KRaft node of `apache/kafka:4.0.0` with a `server.properties` mounted
-//! at `/mnt/shared/config` (PEM keystore and truststore, `listener.name.sasl_ssl.*.sasl.jaas.config` for the three mechanisms,
-//! `listener.name.ssl.ssl.client.auth=required`, the SCRAM credentials added with `kafka-configs.sh`); without the variable those
-//! tests are skipped.
-//!
-//! `TABLEX_KAFKA_CONTAINER` names the container the tests run Kafka's own command line tools in
-//! (a real consumer for the group tests, the producer benchmark for compression and a large
-//! topic; they reach the broker on its `INTERNAL` listener, `localhost:9094`); the tests that need it are skipped without it. `TABLEX_KAFKA_SASL_URL` and
-//! `TABLEX_KAFKA_TLS_URL` (see the tests at the end) point at brokers with SCRAM and with TLS.
+//! * `TABLEX_KAFKA_URL`: the plain broker, `kafka://127.0.0.1:64000`.
+//! * `TABLEX_KAFKA_CONTAINER`: its container, in which the tests run Kafka's own command line tools (a real consumer of either
+//!   protocol for the group tests, the producer benchmark for compression and a large topic; they reach the broker on its `INTERNAL`
+//!   listener, `localhost:9094`). Without it those tests are skipped.
+//! * `TABLEX_KAFKA_CERTS`: the directory of the certificates of the second broker (`ca.pem`, `client.pem`, `client.key`), which has
+//!   SASL_SSL on 64011 (user `alice` / `alice-secret`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512) and SSL with a required client certificate
+//!   on 64012. Its server certificate names `localhost` only, which is also what it advertises. Without it those tests are skipped.
 
 use engine_driver_api::QueryPage;
 use engine_driver_conformance::build_release_dylib;
@@ -424,6 +411,18 @@ fn a_group_with_no_member_has_lag_and_its_offsets_can_be_reset_then_deleted() {
 #[test]
 #[ignore = "needs a Kafka broker and its container: see the top of this file"]
 fn a_group_with_a_consumer_has_members_an_assignment_and_refuses_a_reset() {
+    a_group_with_a_consumer("classic");
+}
+
+/// Kafka 4 groups of the new consumer protocol (KIP-848) are described by their own request: the classic one says `Dead` for them,
+/// and a reset must still be refused while the group has a member.
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn a_group_of_the_new_consumer_protocol_has_members_an_assignment_and_refuses_a_reset() {
+    a_group_with_a_consumer("consumer");
+}
+
+fn a_group_with_a_consumer(protocol: &str) {
     let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
     let ctx = load(&url());
     let mut conn = ok(ctx.connect());
@@ -435,7 +434,7 @@ fn a_group_with_a_consumer_has_members_an_assignment_and_refuses_a_reset() {
     let group = format!("txlive_member_{}", unique());
     // One real consumer reads three messages and commits.
     let mut consumer = Reaped(Command::new("docker")
-        .args(["exec", &container, "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "localhost:9094", "--topic", name, "--group", &group, "--from-beginning", "--max-messages", "11"])
+        .args(["exec", &container, "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "localhost:9094", "--topic", name, "--group", &group, "--from-beginning", "--max-messages", "11", "--consumer-property", &format!("group.protocol={protocol}")])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -447,6 +446,7 @@ fn a_group_with_a_consumer_has_members_an_assignment_and_refuses_a_reset() {
         if rows.first().is_some_and(|row| row[0] == "Stable" && !row[4].is_empty()) {
             let member = &rows[0];
             assert_eq!(member[1], "consumer");
+            assert!(!member[0].is_empty() && member[3] == "1", "{member:?}");
             assert!(member[5].contains("console-consumer"), "{member:?}");
             assert!(member[7].starts_with(&format!("{name}[")), "{member:?}");
             stable = true;
@@ -496,6 +496,9 @@ fn the_navigator_lists_the_cluster_its_schemas_topics_groups_brokers_and_columns
     assert_eq!(databases.nodes.len(), 1);
     assert_eq!(databases.nodes[0].kind, "database");
     let database = databases.nodes[0].label.clone();
+    // The cluster is the one database, called `cluster`; its id is the subtitle.
+    assert_eq!(database, "cluster");
+    assert!(databases.nodes[0].subtitle.as_deref().is_some_and(|id| !id.is_empty()));
     let schemas = ok_nav(&mut conn, json!({"database": database, "payload": {"database": database}, "limit": 0}));
     assert_eq!(schemas.nodes.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["topics", "groups", "brokers"]);
     assert!(schemas.nodes.iter().all(|node| node.kind == "schema"));
@@ -579,9 +582,12 @@ fn a_scan_of_a_large_topic_reads_only_the_page_and_a_cancel_stops_a_slow_one() {
     assert!(first.flags.truncated);
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert_eq!(first.total_count, Some(300_000));
-    // A filter nothing matches reads the whole topic and finds nothing: not cut, nothing more to show.
-    let (none, rows) = page(&mut conn, &format!("CONSUME {name} FILTER 'no-such-text'"), 0, 10);
-    assert!(rows.is_empty() && !none.flags.truncated);
+    // A filter nothing matches reads one partition (about 100 MB) whole and finds nothing: not cut, nothing more to show.
+    let (none, rows) = page(&mut conn, &format!("CONSUME {name} PARTITION 0 FILTER 'no-such-text'"), 0, 10);
+    assert!(rows.is_empty() && !none.flags.truncated, "{:?}", none.flags);
+    // On all three (300 MB) it stops at the budget of 256 MiB of keys and values, and the page says it was cut.
+    let (cut, rows) = page(&mut conn, &format!("CONSUME {name} FILTER 'no-such-text'"), 0, 10);
+    assert!(rows.is_empty() && cut.flags.truncated, "{:?}", cut.flags);
     // A page deeper than one request reads is refused with the way out.
     let (code, _, message) = rejected(conn.open_page(&format!("CONSUME {name}"), 200_000, 200, false));
     assert_eq!(code, "query.not_pageable");
@@ -678,10 +684,10 @@ fn failure(ctx: &Ctx<'_>, uri: &str) -> String {
 #[ignore = "needs the secure Kafka broker: see the top of this file"]
 fn sasl_plain_and_scram_over_tls_sign_in_and_a_wrong_password_or_name_or_ca_is_said_plainly() {
     let Some(dir) = certs() else { return eprintln!("TABLEX_KAFKA_CERTS is not set: skipped") };
-    let ctx = load("kafka://127.0.0.1:64011");
+    let ctx = load("kafka://localhost:64011");
     let tls = format!("tls=true&ca_cert={dir}/ca.pem");
     for mechanism in ["plain", "scram-sha-256", "scram-sha-512"] {
-        let mut conn = ok(ctx.connect_to(&format!("kafka://alice:alice-secret@127.0.0.1:64011/?sasl={mechanism}&{tls}")));
+        let mut conn = ok(ctx.connect_to(&format!("kafka://alice:alice-secret@localhost:64011/?sasl={mechanism}&{tls}")));
         let summary = run(&mut conn, "SHOW CLUSTER");
         assert_eq!(summary.iter().find(|row| row[0] == "brokers").unwrap()[1], "1", "{mechanism}");
         // The broker advertises `localhost`: the other requests go there, checked against the name it advertises.
@@ -693,20 +699,20 @@ fn sasl_plain_and_scram_over_tls_sign_in_and_a_wrong_password_or_name_or_ca_is_s
     }
     // A wrong password, an unknown user and a mechanism the broker does not offer.
     for (uri, expected) in [
-        (format!("kafka://alice:wrong@127.0.0.1:64011/?sasl=scram-sha-256&{tls}"), "authentication failed"),
-        (format!("kafka://alice:wrong@127.0.0.1:64011/?sasl=plain&{tls}"), "authentication failed"),
-        (format!("kafka://nobody:alice-secret@127.0.0.1:64011/?sasl=scram-sha-512&{tls}"), "authentication failed"),
+        (format!("kafka://alice:wrong@localhost:64011/?sasl=scram-sha-256&{tls}"), "authentication failed"),
+        (format!("kafka://alice:wrong@localhost:64011/?sasl=plain&{tls}"), "authentication failed"),
+        (format!("kafka://nobody:alice-secret@localhost:64011/?sasl=scram-sha-512&{tls}"), "authentication failed"),
     ] {
         let message = failure(&ctx, &uri);
         assert!(message.contains("connect.auth_failed") && message.contains(expected), "{message}");
         assert!(!message.contains("alice-secret") && !message.contains("wrong"), "the password stays out of the error: {message}");
     }
     // No credentials: the broker closes the connection at the first request; plain text to a TLS port is no Kafka.
-    assert!(failure(&ctx, &format!("kafka://127.0.0.1:64011/?{tls}")).contains("connect."));
-    let message = failure(&ctx, "kafka://alice:alice-secret@127.0.0.1:64011/?sasl=plain&connect_timeout=3");
+    assert!(failure(&ctx, &format!("kafka://localhost:64011/?{tls}")).contains("connect."));
+    let message = failure(&ctx, "kafka://alice:alice-secret@localhost:64011/?sasl=plain&connect_timeout=3");
     assert!(message.contains("connect."), "{message}");
     // TLS: an unknown CA is refused, `tls_verify=none` accepts it, a wrong name is refused with `full` and accepted with `ca`.
-    let login = "kafka://alice:alice-secret@127.0.0.1:64011/?sasl=plain&tls=true";
+    let login = "kafka://alice:alice-secret@localhost:64011/?sasl=plain&tls=true";
     assert!(failure(&ctx, &format!("{login}&ca_cert={dir}/client.pem")).contains("connect.tls"));
     ok(ctx.connect_to(&format!("{login}&tls_verify=none")));
     ok(ctx.connect_to(&format!("{login}&tls_verify=ca&ca_cert={dir}/ca.pem")));
@@ -716,28 +722,39 @@ fn sasl_plain_and_scram_over_tls_sign_in_and_a_wrong_password_or_name_or_ca_is_s
 #[ignore = "needs the secure Kafka broker: see the top of this file"]
 fn a_client_certificate_is_needed_where_the_broker_asks_for_one_and_a_route_dials_the_local_address() {
     let Some(dir) = certs() else { return eprintln!("TABLEX_KAFKA_CERTS is not set: skipped") };
-    let ctx = load("kafka://127.0.0.1:64012");
-    let base = format!("kafka://127.0.0.1:64012/?tls=true&ca_cert={dir}/ca.pem");
-    let mut conn = ok(ctx.connect_to(&format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key")));
+    let ctx = load("kafka://localhost:64012");
+    let client = format!("client_cert={dir}/client.pem&client_key={dir}/client.key");
+    let base = format!("kafka://localhost:64012/?tls=true&ca_cert={dir}/ca.pem");
+    let mut conn = ok(ctx.connect_to(&format!("{base}&{client}")));
     assert_eq!(run(&mut conn, "SHOW BROKERS").len(), 1);
     // Without it the handshake fails, and a certificate without its key is refused before any connection.
     assert!(failure(&ctx, &base).contains("connect."));
     assert!(failure(&ctx, &format!("{base}&client_cert={dir}/client.pem")).contains("go together"));
     assert!(failure(&ctx, &format!("{base}&client_cert={dir}/nope.pem&client_key={dir}/client.key")).contains("nope.pem"));
-    // A tunnel: the broker advertises `localhost:64012`, which is dialled at the local forward the route names, and certified for
-    // `localhost`. The bootstrap address is a forward of its own.
-    let routed = format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key&route=localhost%3A64012%3E127.0.0.1%3A64012");
+    // The certificate names `localhost` only: the address `127.0.0.1` is refused by the full check, accepted by `ca`.
+    let by_address = "kafka://127.0.0.1:64012/?tls=true";
+    assert!(failure(&ctx, &format!("{by_address}&ca_cert={dir}/ca.pem&{client}")).contains("connect.tls"));
+    ok(ctx.connect_to(&format!("{by_address}&tls_verify=ca&ca_cert={dir}/ca.pem&{client}")));
+    // A tunnel: the bootstrap address is the local forward `127.0.0.1:64012`, and the route says it is the broker `localhost:64012`.
+    // The connection is opened as that broker (the dial goes through the route, the certificate is checked for `localhost`, not for
+    // `127.0.0.1`), and so is every later one to the broker the metadata advertises.
+    let tunnel = format!("{by_address}&ca_cert={dir}/ca.pem&{client}");
+    let routed = format!("{tunnel}&route=localhost%3A64012%3E127.0.0.1%3A64012");
     let mut conn = ok(ctx.connect_to(&routed));
-    run(&mut conn, "SHOW TOPICS");
-    // A broker the tunnel does not forward is not dialled outside it: with a route for something else, the bootstrap server (a local
-    // forward) answers, and the broker it names, which leads the topic, is refused.
-    let unrouted = format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key&route=other.example%3A9092%3E127.0.0.1%3A1");
-    let mut conn = ok(ctx.connect_to(&unrouted));
     let name = format!("txroute_{}", unique());
     run(&mut conn, &format!("CREATE TOPIC {name}"));
+    assert_eq!(run(&mut conn, &format!("DESCRIBE TOPIC {name}")).len(), 1);
+    run(&mut conn, "SHOW CLUSTER");
+    // The route names another broker: the connection is opened as it, and its certificate does not name it.
+    let wrong = format!("{tunnel}&route=other.example%3A64012%3E127.0.0.1%3A64012");
+    assert!(failure(&ctx, &wrong).contains("connect.tls"), "the certificate is checked for the name behind the route");
+    // A broker the tunnel does not forward is not dialled outside it: with a route for something else, the bootstrap server (a local
+    // forward) answers, and the broker it names, which leads the topic, is refused.
+    let unrouted = format!("kafka://127.0.0.1:64012/?tls=true&tls_verify=none&{client}&route=other.example%3A9092%3E127.0.0.1%3A1");
+    let mut conn = ok(ctx.connect_to(&unrouted));
     let (code, _, message) = rejected(conn.open_page(&format!("DESCRIBE TOPIC {name}"), 0, 10, false));
     assert_eq!(code, "connect.unrouted_broker");
     assert!(message.contains("localhost:64012") && message.contains("tunnel"), "{message}");
-    let mut direct = ok(ctx.connect_to(&format!("{base}&client_cert={dir}/client.pem&client_key={dir}/client.key")));
+    let mut direct = ok(ctx.connect_to(&format!("{base}&{client}")));
     run(&mut direct, &format!("DELETE TOPIC {name}"));
 }

@@ -83,10 +83,11 @@ pub(crate) fn list_nav_nodes(connection: &KafkaConnection, request: &NavigatorRe
         if object.is_some() {
             return Err(bad_request("an object parent needs its database"));
         }
-        // The one database is the cluster, named by its id.
+        // The one database is the cluster, called `cluster`: its id (a base64 text nobody can read) is the node's subtitle.
+        let _gate = connection.lock("navigator.busy", "navigator.not_connected")?;
         let mut cluster = connection.cluster("navigator.not_connected")?;
-        let name = cluster_name(&mut cluster, &control)?;
-        return Ok(NavigatorPage { nodes: vec![database_node(&name)], next_cursor: None });
+        let id = cluster_id(&mut cluster, &control)?;
+        return Ok(NavigatorPage { nodes: vec![database_node(CLUSTER, id)], next_cursor: None });
     };
     let Some(schema) = schema else {
         let nodes = [(TOPICS, "topics"), (GROUPS, "consumer groups"), (BROKERS, "brokers")]
@@ -109,6 +110,9 @@ pub(crate) fn list_nav_nodes(connection: &KafkaConnection, request: &NavigatorRe
         return Ok(empty());
     }
     let filter = payload_str(request, "filter").map(str::to_lowercase);
+    // The same gate as a query: behind a running one the listing waits at most [`crate::GATE_WAIT`] and then says the connection is busy,
+    // instead of waiting on the lock of the cluster for as long as the query runs.
+    let _gate = connection.lock("navigator.busy", "navigator.not_connected")?;
     let mut cluster = connection.cluster("navigator.not_connected")?;
     let mut entries: Vec<(String, Option<String>)> = match schema {
         TOPICS => {
@@ -149,8 +153,11 @@ pub(crate) fn list_nav_nodes(connection: &KafkaConnection, request: &NavigatorRe
     })
 }
 
-/// The name of the cluster: its id, else the first bootstrap server.
-fn cluster_name(cluster: &mut crate::cluster::Cluster, control: &Control<'_>) -> Result<String, BackendError> {
+/// The name of the cluster's one database.
+pub(crate) const CLUSTER: &str = "cluster";
+
+/// The id of the cluster (the first bootstrap server's name when the brokers give none).
+fn cluster_id(cluster: &mut crate::cluster::Cluster, control: &Control<'_>) -> Result<String, BackendError> {
     let metadata = cluster.describe_cluster(control)?;
     Ok(metadata
         .cluster_id
@@ -158,12 +165,12 @@ fn cluster_name(cluster: &mut crate::cluster::Cluster, control: &Control<'_>) ->
         .unwrap_or_else(|| cluster.config().brokers.first().map_or_else(|| "kafka".to_owned(), |(host, port)| format!("{host}:{port}"))))
 }
 
-fn database_node(name: &str) -> NavigatorNode {
+fn database_node(name: &str, cluster_id: String) -> NavigatorNode {
     NavigatorNode {
         id: format!("database:{name}"),
         kind: "database".into(),
         label: name.into(),
-        subtitle: None,
+        subtitle: Some(cluster_id),
         icon: Some("database".into()),
         has_children: true,
         payload: json!({ "database": name }),
@@ -259,6 +266,14 @@ fn column_node(database: &str, schema: &str, object: &str, details: TableColumn)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_database_is_called_cluster_and_keeps_the_id_as_its_subtitle() {
+        let node = database_node(CLUSTER, "MkU3OEVBNTcwNTJENDM2Qg".into());
+        assert_eq!((node.label.as_str(), node.id.as_str()), ("cluster", "database:cluster"));
+        assert_eq!(node.subtitle.as_deref(), Some("MkU3OEVBNTcwNTJENDM2Qg"));
+        assert_eq!(node.payload, json!({"database": "cluster"}));
+    }
 
     #[test]
     fn nodes_follow_the_sql_contract() {

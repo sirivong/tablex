@@ -21,7 +21,7 @@
 //!
 //! Nothing else is accepted: an unknown parameter is an error, never ignored. The password is
 //! never part of an error message and `Config` has no `Debug`. The user info is everything up to
-//! the last `@`, so a password may hold a raw `/`, `?` or `#`.
+//! the last `@` before the first `?`, so a password may hold a raw `/` (a `?` or `#` is written `%3F`, `%23`).
 
 use engine_driver_kit::BackendError;
 use percent_encoding::percent_decode_str;
@@ -166,15 +166,16 @@ impl Config {
         let rest = uri
             .strip_prefix("kafka://")
             .ok_or_else(|| bad("the URI does not start with kafka://"))?;
-        // Credentials end at the last `@` of the whole text.
-        let (userinfo, rest) = match rest.rfind('@') {
-            Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
-            None => (None, rest),
-        };
+        // The query starts at the first `?` (a `?` in a password is written `%3F`), so an `@` in an option value is the value's.
         let rest = rest.split('#').next().unwrap_or_default();
-        let (authority, query) = match rest.split_once('?') {
+        let (before_query, query) = match rest.split_once('?') {
             Some((before, query)) => (before, query),
             None => (rest, ""),
+        };
+        // Credentials end at the last `@` before the query: a password may hold a raw `/`.
+        let (userinfo, authority) = match before_query.rfind('@') {
+            Some(at) => (Some(&before_query[..at]), &before_query[at + 1..]),
+            None => (None, before_query),
         };
         let hosts = authority.split('/').next().unwrap_or_default();
         let brokers = hosts
@@ -273,6 +274,16 @@ impl Config {
             .map_or_else(|| (host.to_owned(), port), |route| route.local.clone())
     }
 
+    /// The broker a bootstrap entry stands for: the real address of the route whose local address it is (a tunnel's forward), else
+    /// itself. Opened under that name, the dial goes through the route and TLS is checked against the broker's own name, not
+    /// against `127.0.0.1`.
+    pub(crate) fn bootstrap_name(&self, host: &str, port: u16) -> (String, u16) {
+        self.routes
+            .iter()
+            .find(|route| route.local.1 == port && route.local.0.eq_ignore_ascii_case(host))
+            .map_or_else(|| (host.to_owned(), port), |route| route.real.clone())
+    }
+
     /// Whether the routes name every broker that is dialled through one (a tunnel): a broker that
     /// is not routed while routes exist would be dialled directly, outside the tunnel.
     pub(crate) fn routed(&self) -> bool {
@@ -318,9 +329,13 @@ mod tests {
 
     #[test]
     fn credentials_need_a_mechanism_and_a_mechanism_needs_credentials() {
-        let config = parse("kafka://alice:p%40ss/w?rd@h:9092?sasl=SCRAM_SHA_512");
+        let config = parse("kafka://alice:p%40ss/w%3Frd@h:9092?sasl=SCRAM_SHA_512");
         let sasl = config.sasl.unwrap();
         assert_eq!((sasl.mechanism, sasl.user.as_str(), sasl.password.as_str()), (Mechanism::Scram512, "alice", "p@ss/w?rd"));
+        assert_eq!(config.brokers, [("h".into(), 9092)]);
+        // An `@` in an option value is the value's, not the end of the user info.
+        let config = parse("kafka://h:9092/?client_id=a%40b&ca_cert=/x@y&tls=true");
+        assert!(config.sasl.is_none() && config.client_id == "a@b");
         assert_eq!(config.brokers, [("h".into(), 9092)]);
         assert!(refused("kafka://alice:x@h").contains("sasl"));
         assert!(refused("kafka://h?sasl=plain").contains("user name"));
@@ -359,5 +374,9 @@ mod tests {
         assert_eq!(config.dial("other", 9092), ("other".into(), 9092));
         assert!(config.routed() && config.is_routed("broker-1.internal", 9092) && !config.is_routed("other", 9092));
         assert!(refused("kafka://h?route=a:1").contains("route"));
+        // A bootstrap entry that is the local side of a route stands for the broker behind it.
+        assert_eq!(config.bootstrap_name("127.0.0.1", 50002), ("broker-2.internal".into(), 9092));
+        assert_eq!(config.bootstrap_name("127.0.0.1", 50001), ("broker-1.internal".into(), 9092));
+        assert_eq!(config.bootstrap_name("elsewhere", 1), ("elsewhere".into(), 1));
     }
 }

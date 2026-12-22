@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 const DRIVER: &str = "kafka";
 /// How long a call waits for the connection while another call still holds it.
-const GATE_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const GATE_WAIT: Duration = Duration::from_secs(30);
 
 /// Guards the connection for the whole of one user operation, so requests never interleave.
 pub(crate) struct Gate;
@@ -228,6 +228,32 @@ engine_driver_kit::export_driver!(Kafka; cancel_operation, describe_object);
 mod tests {
     use super::*;
     use engine_driver_kit::ExportedSymbols;
+
+    fn test_connection() -> KafkaConnection {
+        let config = Config::parse("kafka://127.0.0.1:1").unwrap();
+        KafkaConnection {
+            gate: Mutex::new(Gate),
+            cluster: Mutex::new(Cluster::new(Arc::new(config), None)),
+            show_internal: false,
+            request_timeout: Duration::from_secs(1),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn a_listing_behind_a_request_that_does_not_end_says_the_connection_is_busy_instead_of_waiting_with_it() {
+        let connection = test_connection();
+        let running = connection.lock("query.busy", "query.not_connected").expect("a query holds the gate");
+        let started = Instant::now();
+        let error = connection
+            .lock_within("navigator.busy", "navigator.not_connected", Duration::from_millis(150))
+            .err()
+            .expect("busy");
+        assert_eq!(error.code.as_deref(), Some("navigator.busy"));
+        assert!(error.retryable && started.elapsed() >= Duration::from_millis(150) && started.elapsed() < Duration::from_secs(3));
+        drop(running);
+        assert!(connection.lock_within("navigator.busy", "navigator.not_connected", Duration::from_millis(150)).is_ok());
+    }
 
     #[test]
     fn capabilities_match_the_exported_symbols_and_describe_the_dialect() {
