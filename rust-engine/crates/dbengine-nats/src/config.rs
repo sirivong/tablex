@@ -191,6 +191,13 @@ impl Config {
         self.no_discovery || self.servers.iter().any(|server| is_loopback(server))
     }
 
+    /// Only a name for the certificate is given (a tunnelled address has one, and no `tls=true`): TLS is then the server's to ask for. A
+    /// name alone makes async-nats ask for TLS, which a plain server does not offer; `tls_optional` makes nothing ask, while a server whose
+    /// INFO says it needs TLS still gets it, checked against the name. It cannot go with `require_tls` or `tls_first`.
+    pub(crate) fn leaves_tls_to_the_server(&self) -> bool {
+        self.tls_server_name.is_some() && !self.require_tls && !self.tls_first
+    }
+
     /// The `nats://` / `tls://` addresses the client dials.
     pub(crate) fn urls(&self) -> Vec<String> {
         let scheme = if self.require_tls { "tls" } else { "nats" };
@@ -265,6 +272,21 @@ mod tests {
         let tunnelled = Config::parse("nats://u:p@127.0.0.1:40001?tls=true&tls_server_name=nats.example.com").unwrap();
         assert_eq!(tunnelled.tls_server_name.as_deref(), Some("nats.example.com"));
         assert!(Config::parse("nats://h?tls=true").unwrap().tls_server_name.is_none());
+    }
+
+    #[test]
+    fn a_name_alone_leaves_tls_to_the_server_and_an_asked_for_tls_does_not() {
+        for (uri, left) in [
+            ("nats://127.0.0.1:1?tls_server_name=n.example.com", true),
+            ("nats://127.0.0.1:1?tls_server_name=n.example.com&ca_cert=/x/ca.pem", true),
+            ("nats://127.0.0.1:1?tls=true&tls_server_name=n.example.com", false),
+            ("nats://127.0.0.1:1?secure=true&tls_server_name=n.example.com", false),
+            ("nats://127.0.0.1:1?tls_first=true&tls_server_name=n.example.com", false),
+            ("nats://127.0.0.1:1?tls_verify=false&tls_server_name=n.example.com", false),
+            ("nats://127.0.0.1:1", false),
+        ] {
+            assert_eq!(Config::parse(uri).unwrap().leaves_tls_to_the_server(), left, "{uri}");
+        }
     }
 
     #[test]

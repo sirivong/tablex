@@ -264,6 +264,9 @@ async fn open(config: &Config) -> Result<Client, BackendError> {
     }
     if let Some(name) = &config.tls_server_name {
         options = options.tls_server_name(name);
+        if config.leaves_tls_to_the_server() {
+            options = options.tls_optional();
+        }
     }
     if config.ignore_discovered() {
         options = options.ignore_discovered_servers();

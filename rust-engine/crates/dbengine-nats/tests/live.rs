@@ -948,3 +948,19 @@ fn one_message_bigger_than_a_fetch_default_is_read_whole() {
     assert_eq!(text(&whole, "data", 0).unwrap().len(), 900 << 10);
     assert_eq!(text(&whole, "truncated", 0).as_deref(), Some("false"));
 }
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_name_alone_leaves_tls_to_the_server_plain_connects_and_tls_is_checked_against_the_name() {
+    let host = host();
+    let ca = dir().join("ca.pem");
+    // A plain server with a name given (what a tunnel writes): no TLS is asked, the connection works.
+    let mut plain = Live::open(&format!("nats://{host}:63000?tls_server_name=localhost&discover=false"));
+    let (_, info) = plain.rows("nats.info", None, json!({}), 0);
+    assert!(info.num_rows() > 5);
+    // A server that needs TLS, the address not asking for it: TLS is made, and checked against the name.
+    let mut secure = Live::open(&format!("nats://{host}:63020?tls_server_name=localhost&ca_cert={}", ca.display()));
+    let (_, info) = secure.rows("nats.info", None, json!({}), 0);
+    assert!(info.num_rows() > 5);
+    assert!(Live::connect(&format!("nats://{host}:63020?tls_server_name=wrong.example.com&ca_cert={}", ca.display())).is_err(), "a name the certificate does not carry is refused");
+}

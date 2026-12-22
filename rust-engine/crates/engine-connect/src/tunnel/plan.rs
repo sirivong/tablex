@@ -950,7 +950,8 @@ fn rewrite_nats(parts: &Parts<'_>, local: SocketAddr) -> String {
     let named = parts.param("tls_server_name").is_some_and(|name| !name.is_empty());
     let real_host = parts.single_host(ConnectionKind::Nats).ok().flatten().map(|entry| entry.name).unwrap_or_default();
     // The name is written even when the address does not ask for TLS: a server that demands it is then checked against its own name,
-    // not against the tunnel's `127.0.0.1` (which no certificate carries). The driver ignores it when there is no TLS.
+    // not against the tunnel's `127.0.0.1` (which no certificate carries). The driver leaves TLS to the server then (`tls_optional`),
+    // so a plain server still connects.
     // The servers the cluster announces are never dialled through a tunnel's local address, whatever the address said.
     let rebuilt = rebuilt.without(&["discover"]).with("discover=false");
     if !unchecked && !named && !real_host.is_empty() {
