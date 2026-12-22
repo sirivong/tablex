@@ -334,6 +334,8 @@ pub(in crate::app) fn detail_of(pane: Pane, grid: &Grid, row: usize) -> Option<D
         .enumerate()
         .filter(|(_, column)| column.name != value_column && !matches!(column.name.as_str(), "seq" | "key" | "format"))
         .filter(|(index, _)| !grid.nulls[row][*index])
+        // Said only when the value is cut.
+        .filter(|(index, column)| column.name != "truncated" || grid.rows[row][*index] == "true")
         .map(|(index, column)| (column.name.clone().into(), grid.rows[row][index].clone()))
         .collect();
     Some(Detail { title: title.into(), facts, value: shown, json, binary: format == "base64" })

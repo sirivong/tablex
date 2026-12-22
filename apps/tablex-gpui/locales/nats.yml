@@ -641,15 +641,15 @@ nats:
     vi: "Subject và queue group không có khoảng trắng"
     zh-CN: "主题和队列组不能包含空格"
   subscribe_queue_placeholder:
-    en: "Queue group (shares messages)"
-    vi: "Queue group (chia tin)"
-    zh-CN: "队列组（分摊消息）"
+    en: "Queue group (optional)"
+    vi: "Queue group (tuỳ chọn)"
+    zh-CN: "队列组（可选）"
   subscribe_subject_placeholder:
     en: "Subject: orders.*  or  orders.>"
     vi: "Subject: orders.*  hoặc  orders.>"
     zh-CN: "主题：orders.* 或 orders.>"
   subscribe_subtitle:
-    en: "%{subscriptions} subscriptions · %{messages} messages"
+    en: "Subscriptions: %{subscriptions} · Messages: %{messages}"
     vi: "%{subscriptions} đăng ký · %{messages} tin nhắn"
     zh-CN: "%{subscriptions} 个订阅 · %{messages} 条消息"
   tab_server:
