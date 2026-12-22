@@ -129,6 +129,9 @@ pub(in crate::app) struct NatsView {
     editing: Option<(String, u64)>,
     /// The editor's text differs from the value it was filled with: there is something to save.
     edited: bool,
+    /// The connection dropped with a value typed: the detail keeps it, its row gone or not, until another row is picked, the pane
+    /// changes or it is saved.
+    held: bool,
     // The controls of the panes.
     start_select: Entity<SelectState<Vec<SharedString>>>,
     start: Start,
@@ -244,6 +247,7 @@ impl NatsView {
             detail_input,
             editing: None,
             edited: false,
+            held: false,
             start_select,
             start: Start::Newest,
             start_value,
@@ -464,7 +468,12 @@ impl NatsView {
             table.refresh(cx);
             cx.notify();
         });
-        self.select(None, cx);
+        if self.held {
+            self.selected = None;
+            self.full_generation += 1;
+        } else {
+            self.select(None, cx);
+        }
         cx.notify();
     }
 
@@ -472,6 +481,7 @@ impl NatsView {
 
     fn select(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         self.selected = row.filter(|row| *row < self.grid.rows.len());
+        self.held = false;
         // The table draws the selection it holds: a selection made here (a read that ends, the app) is put there too.
         let at = self.selected;
         self.table.update(cx, |table, cx| match at {
@@ -575,6 +585,7 @@ impl NatsView {
         if self.pane != pane {
             self.pane = pane;
             self.config = None;
+            self.held = false;
         }
         self.reload(cx);
     }
@@ -641,6 +652,7 @@ impl NatsView {
                         let said = if kind == "publish" && changed.affected == 0 { t!("nats.publish_duplicate").into_owned() } else { done };
                         this.notice = Some((changed.partial.unwrap_or(said), false));
                         this.config = None;
+                        this.held &= kind != "kv_put";
                         Some((this.root.clone(), this.connection.clone(), this.tab_id))
                     }
                     Err(error) => {
@@ -814,7 +826,11 @@ impl NatsView {
         self.loading = false;
         self.notice = None;
         self.config = None;
-        self.select(None, cx);
+        // A value being typed is not thrown away by a dropped connection or a wake.
+        self.held |= self.edited;
+        if !self.held {
+            self.select(None, cx);
+        }
         self.error = Some(t!("nats.connection_closed").into_owned());
         cx.notify();
     }

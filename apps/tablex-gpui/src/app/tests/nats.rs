@@ -939,6 +939,29 @@ fn a_file_picked_in_a_prompt_left_open_over_a_reconnect_is_not_uploaded(cx: &mut
 }
 
 #[gpui::test]
+fn a_value_being_typed_survives_a_dropped_connection_and_is_saved_at_the_revision_it_was_read(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    rig.open(crate::app::nats::Target::Bucket("cfg".into()));
+    rig.wait_rows(2);
+    rig.click("nats-cell-1-0");
+    rig.type_into("nats-detail-value", "light");
+    let typed = |rig: &mut NatsRig<'_>| rig.view().read_with(rig.visual, |view, cx| view.value_edit(cx));
+    let draft = Some(("app.theme".to_owned(), 9, "light".to_owned()));
+    rig.disconnect();
+    assert_eq!(typed(&mut rig), draft, "kept while closed");
+    let new = nats_server();
+    rig.reconnect(&new);
+    rig.wait_rows(2);
+    assert_eq!(typed(&mut rig), draft, "kept over the read of the reopened tab");
+    rig.click("nats-save-value");
+    let server = new.clone();
+    wait_until(rig.visual, "the value to be written", |_| !server.lock().unwrap().changes.is_empty());
+    assert_eq!(new.lock().unwrap().changes[0].2, serde_json::json!({"key": "app.theme", "data": "light", "revision": 9}));
+    let view = rig.view();
+    wait_until(rig.visual, "the saved draft to go", |visual| view.read_with(visual, |view, cx| view.value_edit(cx).is_none()));
+}
+
+#[gpui::test]
 fn a_question_left_open_over_a_disconnect_changes_nothing_when_it_is_answered(cx: &mut TestAppContext) {
     let mut rig = nats_rig(cx);
     rig.open(crate::app::nats::Target::Stream("orders".into()));
