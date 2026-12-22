@@ -406,6 +406,8 @@ impl ConnectionStore {
                 continue;
             }
             let route = Self::route_of(&record, kind);
+            // Where it goes instead, when the address names `host` but dials another (`hostaddr=`).
+            let mut elsewhere = Vec::new();
             if let Some(host) = &host {
                 let on_server = |servers: &[(String, u16)]| {
                     servers.iter().any(|(name, port)| {
@@ -413,7 +415,14 @@ impl ConnectionStore {
                     })
                 };
                 let named = on_server(&new_connection::servers_of(&record.uri)) || route.as_ref().is_some_and(|route| on_server(&route.servers));
-                if !named || request.kind.is_some_and(|wanted| wanted.driver_id() != kind.driver_id()) {
+                if !named {
+                    elsewhere = new_connection::names_behind(&record.uri)
+                        .into_iter()
+                        .filter(|(name, port, _)| name == host && request.port.is_none_or(|wanted| wanted == i64::from(*port)))
+                        .map(|(_, _, address)| address)
+                        .collect();
+                }
+                if (!named && elsewhere.is_empty()) || request.kind.is_some_and(|wanted| wanted.driver_id() != kind.driver_id()) {
                     continue;
                 }
             }
@@ -423,6 +432,10 @@ impl ConnectionStore {
                 None if host.is_some() && route.is_some() => Err(
                     "it goes through an SSH tunnel or a proxy, so its address does not say which server it reaches: change it by `connection_id`".to_owned(),
                 ),
+                None if !elsewhere.is_empty() => Err(format!(
+                    "it connects to {}, not to the host its address names: select it by that address or change it by `connection_id`",
+                    elsewhere.join(", ")
+                )),
                 // A tunnel rewrites the address before the driver sees it, so only a direct one is judged by the driver.
                 None if host.is_some() && new_connection::driver_refusal(&record.uri).is_some() => Err(format!(
                     "the database driver refuses its address ({}), so which server it reaches cannot be told: change it by `connection_id`",

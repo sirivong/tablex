@@ -1175,6 +1175,11 @@ async fn an_update_by_host_reads_the_port_and_address_options_of_postgresql() {
         let body = structured(&rig.harness.call("update_connection", args.clone()).await);
         let changed: Vec<&str> = body["connections"].as_array().unwrap().iter().map(|one| one["connection_id"].as_str().unwrap()).collect();
         assert_eq!(changed, [shown_id(record).as_str()], "{args}: {body}");
+        // The name alone does not select the one that dials another address, and the answer says so.
+        if record.id == plain.id {
+            assert_eq!(body["skipped"][0]["connection_id"], shown_id(&pinned).as_str(), "{body}");
+            assert!(body["skipped"][0]["reason"].as_str().unwrap().contains("it connects to 10.77.0.9"), "{body}");
+        }
         let question = rig.seen.asked().last().unwrap().0.clone();
         assert!(question.contains(shown), "{args}: {question}");
     }
