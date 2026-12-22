@@ -381,21 +381,13 @@ async fn apply(connection: &NatsConn, request: &MutationRequest) -> Result<u64, 
     }
 }
 
-/// Whether the failure left the change unanswered: a timeout or a lost connection, anywhere down the chain.
-fn unanswered(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |link| link.source()).any(|link| {
-        let text = link.to_string();
-        text.contains("timed out") || text.contains("broken pipe")
-    })
-}
-
 fn may_have_been_applied(what: String) -> BackendError {
     BackendError::with_code("operation.timeout", format!("{what}; the change may have been applied"))
 }
 
 /// A change that failed. With no answer from the server nothing says whether it was applied.
 fn failed(what: String, error: &(dyn std::error::Error + 'static)) -> BackendError {
-    if unanswered(error) {
+    if js::unanswered(error) {
         may_have_been_applied(format!("{what}: no answer from the server ({error})"))
     } else {
         bad(format!("{what}: {error}"))
@@ -445,8 +437,8 @@ async fn publish(connection: &NatsConn, payload: &Value) -> Result<u64, BackendE
         (None, Some(reply)) => client.publish_with_reply(subject.to_owned(), reply.to_owned(), data.into()).await,
         (None, None) => client.publish(subject.to_owned(), data.into()).await,
     };
-    sent.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
-    client.flush().await.map_err(|error| bad(format!("cannot publish to `{subject}`: {error}")))?;
+    sent.map_err(|error| failed(format!("cannot publish to `{subject}`"), &error))?;
+    client.flush().await.map_err(|error| failed(format!("cannot publish to `{subject}`"), &error))?;
     // Core NATS answers a publish with nothing but a refusal: wait for what the server has to say about it.
     let answered = connection.violations.round_trip(client).await;
     match connection.violations.published(mark, |refused| refused == subject || Some(refused) == reply) {

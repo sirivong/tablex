@@ -19,8 +19,17 @@ pub(crate) fn request_error(error: &async_nats::RequestError, what: &str) -> Bac
         RequestErrorKind::TimedOut => BackendError::with_code("operation.timeout", format!("{what}: no answer in time")).retryable(),
         RequestErrorKind::InvalidSubject => BackendError::with_code("query.bad_request", format!("{what}: not a valid subject")),
         RequestErrorKind::MaxPayloadExceeded => BackendError::with_code("query.bad_request", format!("{what}: the message is larger than the server's maximum payload")),
+        RequestErrorKind::Other if unanswered(error) => BackendError::with_code("operation.timeout", format!("{what}: the connection was lost ({error})")).retryable(),
         RequestErrorKind::Other => BackendError::new(format!("{what}: {error}")),
     }
+}
+
+/// Whether a failure says nothing of what the server did: a timeout or a lost connection, anywhere down the chain.
+pub(crate) fn unanswered(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |link| link.source()).any(|link| {
+        let text = link.to_string();
+        ["timed out", "broken pipe", "channel closed", "connection closed", "connection reset", "failed to send"].iter().any(|sign| text.contains(sign))
+    })
 }
 
 /// `$JS.API.<tail>` with an optional JSON body; the server's `error` object becomes a failure.
@@ -112,6 +121,14 @@ mod tests {
         for bad in ["", "a.b", "a*", ">", "a b", "a/b", "$JS.API", "a\nb"] {
             assert!(token(bad, "stream").is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_timeout_or_a_lost_connection_is_no_answer() {
+        for text in ["request timed out: no responses", "broken pipe", "failed to send message", "channel closed", "Connection reset by peer"] {
+            assert!(unanswered(&std::io::Error::other(text.to_lowercase())), "{text}");
+        }
+        assert!(!unanswered(&std::io::Error::other("wrong last sequence: 4")));
     }
 
     #[test]
