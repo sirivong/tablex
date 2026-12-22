@@ -162,6 +162,8 @@ struct Cursor {
     copied: bool,
     /// The first record of the step that found no place in the queue, with its time: the partition is read from there again.
     cut: Option<(i64, i64)>,
+    /// Newest first: a queue was cut once, so its records are dense here and later steps stay within the places.
+    dense: bool,
     /// The time of the last message read: no unread one is before it in the order.
     time: i64,
     /// Newest first: the offsets the next step covers.
@@ -251,6 +253,15 @@ impl<L: Log> Reader<'_, L> {
             cursor.from = cursor.from.max(start);
         }
         Ok(())
+    }
+
+    /// About what the queued records are on the wire: what the next fetch of a partition whose queue was cut is for.
+    fn queued_bytes(cursor: &Cursor) -> i32 {
+        let bytes = cursor.queue.iter().map(|(_, queued)| match queued {
+            Queued::Held(message) => weigh(message) - MESSAGE_OVERHEAD,
+            Queued::Parked(_) => 0,
+        });
+        i32::try_from(bytes.sum::<usize>()).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES)
     }
 
     fn charge(&mut self, bytes: usize) {
@@ -386,12 +397,15 @@ impl<L: Log> Reader<'_, L> {
             read += weight;
             self.take(cursor, message);
         }
+        let queued = Self::queued_bytes(cursor);
         self.hold(cursor, read);
         cursor.from = fetched.next.min(cursor.to);
         if let Some((offset, time)) = cursor.cut.take() {
-            (cursor.from, cursor.time) = (offset, time);
+            // The queue took what it had places for: the next fetch is for as much again, not for twice what was read.
+            (cursor.from, cursor.time, cursor.max_bytes) = (offset, time, queued);
+        } else {
+            cursor.max_bytes = cursor.max_bytes.saturating_mul(2).min(FETCH_BYTES);
         }
-        cursor.max_bytes = cursor.max_bytes.saturating_mul(2).min(FETCH_BYTES);
         Ok(None)
     }
 
@@ -438,6 +452,7 @@ impl<L: Log> Reader<'_, L> {
         for message in found.into_iter().rev() {
             self.take(cursor, message);
         }
+        let queued = Self::queued_bytes(cursor);
         self.hold(cursor, usize::try_from(bytes).unwrap_or(usize::MAX));
         cursor.to = low.max(cursor.from);
         let covered = u64::try_from(end.saturating_sub(cursor.to)).unwrap_or(0).max(1);
@@ -450,7 +465,12 @@ impl<L: Log> Reader<'_, L> {
         let expected = (bytes / covered).saturating_mul(next).min(CHUNK_BYTES);
         cursor.max_bytes = i32::try_from(expected).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES);
         if let Some((offset, time)) = cursor.cut.take() {
-            (cursor.to, cursor.time) = (offset.saturating_add(1), time);
+            (cursor.to, cursor.time, cursor.dense) = (offset.saturating_add(1), time, true);
+        }
+        if cursor.dense {
+            // No more offsets than there are places for records, and a fetch for what they weigh on the wire.
+            cursor.span = cursor.span.min(i64::try_from(self.room).unwrap_or(i64::MAX));
+            cursor.max_bytes = queued;
         }
         Ok(None)
     }
@@ -472,6 +492,7 @@ pub(crate) fn read(log: &mut impl Log, ranges: &[Range], query: &Query<'_>, cont
             held: 0,
             copied: false,
             cut: None,
+            dense: false,
             time: if newest { i64::MAX } else { i64::MIN },
             span: i64::try_from(share.min(FIRST_SPAN)).unwrap_or(1),
             max_bytes: i32::try_from(share.saturating_mul(512)).unwrap_or(FETCH_BYTES).clamp(MIN_FETCH, FETCH_BYTES),
@@ -599,6 +620,8 @@ mod tests {
         fetches: usize,
         /// Replies with nothing in them a partition gives before it answers.
         empty: BTreeMap<i32, u32>,
+        /// The bytes of the values the fetches returned.
+        served: usize,
         /// What happens to the log after the first fetch of partition 0: these records are compacted away, and the log starts here.
         compacted: Vec<i64>,
         trimmed: Option<i64>,
@@ -636,6 +659,7 @@ mod tests {
                     break;
                 }
                 next = batch.last().expect("a batch holds a record").offset + 1;
+                self.served += batch.iter().filter(|record| record.offset >= floor).map(|record| record.value.len()).sum::<usize>();
                 messages.extend(batch.iter().filter(|record| record.offset >= floor).map(|record| Message {
                     partition,
                     offset: record.offset,
@@ -926,6 +950,31 @@ mod tests {
             let page = run(&mut logs, &ranges, &Query { places: 64 * 100, budget: 2048 * MIB, ..query(newest, None, 90_000, 200) });
             assert_eq!(places(&page), logs.expected(&ranges, newest, None)[90_000..90_200], "newest {newest}");
             assert!(page.peak_slots <= 64 * 100, "newest {newest}: {} places", page.peak_slots);
+        }
+    }
+
+    #[test]
+    fn a_partition_whose_queue_was_cut_is_not_read_far_past_what_it_can_queue() {
+        // Partition 0 holds what comes first in the order, 100 000 records; 63 others hold ten each that come after it.
+        let value = Bytes::from(vec![b'x'; 100]);
+        for newest in [false, true] {
+            let mut logs = Logs::default();
+            for partition in 0..64 {
+                let (count, first) = match (partition, newest) {
+                    (0, false) => (100_000, 0),
+                    (0, true) => (100_000, 1_000_000),
+                    (_, false) => (10, 2_000_000),
+                    (_, true) => (10, 0),
+                };
+                let records = (0..count).map(|offset| Stored { offset, time: first + offset, value: value.clone() }).collect();
+                logs = logs.with(partition, records, 100);
+            }
+            let ranges = logs.ranges();
+            // A deep page of one partition with 1000 places each.
+            let page = run(&mut logs, &ranges, &Query { places: 64 * 1000, ..query(newest, None, 50_000, 200) });
+            assert_eq!(places(&page), logs.expected(&ranges, newest, None)[50_000..50_200], "newest {newest}");
+            let needed = 50_201 * value.len();
+            assert!(logs.served <= 2 * needed, "newest {newest}: {} bytes fetched for {needed}", logs.served);
         }
     }
 
