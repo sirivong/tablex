@@ -135,7 +135,8 @@ pub(crate) fn parse_endpoint(text: &str) -> Result<(String, u16), BackendError> 
         match after.strip_prefix(':') {
             Some(port) => (host, Some(port)),
             None if after.is_empty() => (host, None),
-            None => return Err(bad(format!("`{text}` is not host:port"))),
+            // Not echoed: what is here may be a piece of a password with a raw `?` or `#`.
+            None => return Err(bad("an IPv6 address in brackets is followed by `:port` or nothing")),
         }
     } else {
         match text.rsplit_once(':') {
@@ -156,7 +157,7 @@ pub(crate) fn parse_endpoint(text: &str) -> Result<(String, u16), BackendError> 
             .parse::<u16>()
             .ok()
             .filter(|port| *port != 0)
-            .ok_or_else(|| bad(format!("`{port}` is not a port")))?,
+            .ok_or_else(|| bad("the port of a server is not a number from 1 to 65535 (a `?` or `#` in a password is written %3F or %23)"))?,
     };
     Ok((host.to_owned(), port))
 }
@@ -167,7 +168,7 @@ impl Config {
             .strip_prefix("kafka://")
             .ok_or_else(|| bad("the URI does not start with kafka://"))?;
         // The query starts at the first `?` (a `?` in a password is written `%3F`), so an `@` in an option value is the value's.
-        let rest = rest.split('#').next().unwrap_or_default();
+        let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
         let (before_query, query) = match rest.split_once('?') {
             Some((before, query)) => (before, query),
             None => (rest, ""),
@@ -177,6 +178,11 @@ impl Config {
             Some(at) => (Some(&before_query[..at]), &before_query[at + 1..]),
             None => (None, before_query),
         };
+        // With no `@` before the query, one in a parameter's name or after `#` is the end of a user info that a raw `?` or `#` cut:
+        // said as such, without repeating what may be the password.
+        if userinfo.is_none() && (fragment.contains('@') || query.split('&').any(|pair| pair.split('=').next().is_some_and(|name| name.contains('@')))) {
+            return Err(bad("a `?` or `#` in a user name or password is written %3F or %23"));
+        }
         let hosts = authority.split('/').next().unwrap_or_default();
         let brokers = hosts
             .split(',')
@@ -204,7 +210,7 @@ impl Config {
             routes: Vec::new(),
         };
         let mut mechanism = None;
-        let (mut tls, mut verify) = (false, Verify::Full);
+        let (mut tls, mut verify) = (false, None);
         let (mut ca, mut cert, mut key) = (None, None, None);
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -218,12 +224,12 @@ impl Config {
                 }
                 "tls" => tls = flag("tls", &value)?,
                 "tls_verify" => {
-                    verify = match value.to_ascii_lowercase().as_str() {
+                    verify = Some(match value.to_ascii_lowercase().as_str() {
                         "full" => Verify::Full,
                         "ca" => Verify::Ca,
                         "none" | "false" => Verify::None,
                         _ => return Err(bad("`tls_verify` is `full`, `ca` or `none`")),
-                    }
+                    })
                 }
                 "ca_cert" => ca = Some(PathBuf::from(value)),
                 "client_cert" => cert = Some(PathBuf::from(value)),
@@ -246,14 +252,15 @@ impl Config {
                 other => return Err(bad(format!("`{other}` is not a parameter of a Kafka connection"))),
             }
         }
-        if !tls && (ca.is_some() || cert.is_some() || key.is_some()) {
-            return Err(bad("`ca_cert`, `client_cert` and `client_key` need `tls=true`"));
+        // Asking how to check a certificate and getting plain text would be a surprise.
+        if !tls && (ca.is_some() || cert.is_some() || key.is_some() || verify.is_some()) {
+            return Err(bad("`tls_verify`, `ca_cert`, `client_cert` and `client_key` need `tls=true`"));
         }
         if cert.is_some() != key.is_some() {
             return Err(bad("`client_cert` and `client_key` go together"));
         }
         if tls {
-            config.tls = Some(Tls { ca_cert: ca, client_cert: cert, client_key: key, verify });
+            config.tls = Some(Tls { ca_cert: ca, client_cert: cert, client_key: key, verify: verify.unwrap_or(Verify::Full) });
         }
         match (mechanism, user, password) {
             (Some(mechanism), Some(user), Some(password)) if !user.is_empty() => {
@@ -350,9 +357,30 @@ mod tests {
         assert_eq!(tls.verify, Verify::Ca);
         assert_eq!(tls.ca_cert.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
         assert!(refused("kafka://h?ca_cert=/x").contains("tls=true"));
+        assert!(refused("kafka://h?tls_verify=full").contains("tls=true"));
+        assert!(refused("kafka://h?tls=false&tls_verify=ca").contains("tls=true"));
         assert!(refused("kafka://h?tls=true&client_cert=/x").contains("go together"));
         assert!(refused("kafka://h?tls=true&tls_verify=sometimes").contains("full"));
         assert_eq!(parse("kafka://h?tls=true").tls.unwrap().verify, Verify::Full);
+    }
+
+    #[test]
+    fn a_password_with_a_raw_question_mark_or_hash_is_refused_without_repeating_it() {
+        for uri in [
+            "kafka://u:sec?ret@h?sasl=plain",
+            "kafka://u:sec#ret@h?sasl=plain",
+            "kafka://u:12?secret&more@h",
+            "kafka://u:12#secret@h",
+            "kafka://u:se?cret@h",
+        ] {
+            let message = refused(uri);
+            assert!(message.contains("%3F"), "{uri}: {message}");
+            for piece in ["sec", "ret", "cret"] {
+                assert!(!message.contains(&format!("`{piece}")), "{uri}: {message}");
+            }
+        }
+        // An `@` in an option value is still the value's.
+        assert_eq!(parse("kafka://h?client_id=a@b").client_id, "a@b");
     }
 
     #[test]
