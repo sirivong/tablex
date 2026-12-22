@@ -1251,3 +1251,28 @@ fn a_cancelled_connect_is_told_to_the_open_list(cx: &mut TestAppContext) {
         keys(visual, "escape");
     }
 }
+
+/// The row Enter picks is the row the list highlights: after the tables arrive under an open list,
+/// and after Up and Down.
+#[gpui::test]
+fn the_highlighted_row_is_the_one_enter_picks(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    // The list opens empty and the tables come while it is open.
+    typed(visual, "@");
+    wait_rows(&app, visual, "orders");
+    assert_eq!(mention_rows(&app, visual).unwrap().1, Some(0));
+    keys(visual, "down");
+    keys(visual, "down");
+    assert_eq!(mention_rows(&app, visual).unwrap().1, Some(2));
+    keys(visual, "up");
+    let (rows, selected) = mention_rows(&app, visual).unwrap();
+    assert_eq!(selected, Some(1));
+
+    // A load that ends under the open list keeps the choice.
+    app.update(visual, |this, cx| this.assistant_mention_loaded(true, cx));
+    settle(visual);
+    assert_eq!(mention_rows(&app, visual).unwrap().1, Some(1));
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), format!("@{} ", rows[1]));
+}

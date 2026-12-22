@@ -794,8 +794,8 @@ struct Open {
 #[derive(Default)]
 pub(super) struct MentionUi {
     open: Option<Open>,
-    /// Made on first use and kept.
-    list: Option<(Entity<ListState<Rows>>, Subscription)>,
+    /// Made on first use and kept, with the window it is in.
+    list: Option<(Entity<ListState<Rows>>, Subscription, gpui::AnyWindowHandle)>,
     /// The `@` the user closed the list of: typing on after it does not reopen it.
     dismissed: Option<usize>,
     /// The length of the composer's text at its last change, to tell typing from a paste.
@@ -808,10 +808,10 @@ struct Row {
     kind: TableKind,
 }
 
-/// The rows of the list.
+/// The rows of the list. Which one is chosen is the `List`'s own selection: it draws the
+/// highlight from that and nothing else.
 pub(super) struct Rows {
     rows: Vec<Row>,
-    selected: Option<IndexPath>,
 }
 
 impl ListDelegate for Rows {
@@ -832,7 +832,6 @@ impl ListDelegate for Rows {
         Some(
             ListItem::new(("assistant-mention-item", n))
                 .h(px(ROW_HEIGHT))
-                .selected(self.selected == Some(ix))
                 .child(
                     div()
                         .debug_selector(move || format!("assistant-mention-row-{n}"))
@@ -876,11 +875,10 @@ impl ListDelegate for Rows {
 
     fn set_selected_index(
         &mut self,
-        ix: Option<IndexPath>,
+        _: Option<IndexPath>,
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
-        self.selected = ix;
         cx.notify();
     }
 }
@@ -961,27 +959,40 @@ impl AssistantPanel {
     }
 
     fn mention_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ListState<Rows>> {
-        if let Some((list, _)) = &self.mention.list {
+        if let Some((list, ..)) = &self.mention.list {
             return list.clone();
         }
-        let list = cx.new(|cx| {
-            ListState::new(
-                Rows {
-                    rows: Vec::new(),
-                    selected: None,
-                },
-                window,
-                cx,
-            )
-        });
+        let list = cx.new(|cx| ListState::new(Rows { rows: Vec::new() }, window, cx));
         // A click on a row.
         let events = cx.subscribe_in(&list, window, |this, _, event: &ListEvent, window, cx| {
             if let ListEvent::Confirm(ix) = event {
                 this.mention_pick(Some(ix.row), window, cx);
             }
         });
-        self.mention.list = Some((list.clone(), events));
+        self.mention.list = Some((list.clone(), events, window.window_handle()));
         list
+    }
+
+    /// The row the list highlights.
+    fn mention_chosen(&self, cx: &gpui::App) -> Option<usize> {
+        let (list, ..) = self.mention.list.as_ref()?;
+        Some(list.read(cx).selected_index()?.row)
+    }
+
+    /// Puts the filtered rows in the list, with the one at `chosen` (or the last) highlighted.
+    fn mention_show(&mut self, chosen: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(open), Some((list, ..))) = (&self.mention.open, &self.mention.list) else {
+            return;
+        };
+        let rows = rows_of(open);
+        list.update(cx, |list, cx| {
+            let chosen =
+                (!rows.is_empty()).then(|| IndexPath::default().row(chosen.min(rows.len() - 1)));
+            list.delegate_mut().rows = rows;
+            list.set_selected_index(chosen, window, cx);
+            cx.notify();
+        });
+        cx.notify();
     }
 
     /// The app's answer: the tables and where their loading stands.
@@ -1001,18 +1012,20 @@ impl AssistantPanel {
         };
         open.candidates = candidates;
         open.status = status;
-        let Some((list, _)) = &self.mention.list else {
+        open.rows = filter(&open.candidates, &open.query);
+        let Some((_, _, window)) = self.mention.list else {
             return;
         };
-        let rows = rows_of(open);
-        list.update(cx, |list, cx| {
-            let delegate = list.delegate_mut();
-            // The choice stays on its row; the first one when there was none.
-            let selected = delegate.selected.map_or(0, |ix| ix.row);
-            delegate.selected =
-                (!rows.is_empty()).then(|| IndexPath::default().row(selected.min(rows.len() - 1)));
-            delegate.rows = rows;
-            cx.notify();
+        // Choosing a row needs the window, which the app's loads do not carry here.
+        let panel = cx.entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    // The choice stays on its row; the first one when there was none.
+                    let chosen = panel.mention_chosen(cx).unwrap_or(0);
+                    panel.mention_show(chosen, window, cx);
+                });
+            });
         });
         cx.notify();
     }
@@ -1022,18 +1035,14 @@ impl AssistantPanel {
         let Some(open) = self.mention.open.as_mut() else {
             return;
         };
-        let rows = rows_of(open);
-        let Some((list, _)) = &self.mention.list else {
+        open.rows = filter(&open.candidates, &open.query);
+        self.mention_show(0, window, cx);
+        let Some((list, ..)) = &self.mention.list else {
             return;
         };
         list.update(cx, |list, cx| {
-            let first = (!rows.is_empty()).then(IndexPath::default);
-            list.delegate_mut().rows = rows;
-            list.set_selected_index(first, window, cx);
             list.scroll_to_item(IndexPath::default(), ScrollStrategy::Top, window, cx);
-            cx.notify();
         });
-        cx.notify();
     }
 
     pub(super) fn mention_is_open(&self) -> bool {
@@ -1059,7 +1068,7 @@ impl AssistantPanel {
 
     /// Up (`-1`) and Down (`1`) move the choice, around the ends.
     pub(super) fn mention_move(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((list, _)) = &self.mention.list else {
+        let Some((list, ..)) = &self.mention.list else {
             return;
         };
         list.update(cx, |list, cx| {
@@ -1067,7 +1076,7 @@ impl AssistantPanel {
             if count == 0 {
                 return;
             }
-            let now = list.delegate().selected.map_or(0, |ix| ix.row);
+            let now = list.selected_index().map_or(0, |ix| ix.row);
             let next = IndexPath::default().row((now + count).wrapping_add_signed(by) % count);
             list.set_selected_index(Some(next), window, cx);
             list.scroll_to_item(next, ScrollStrategy::Nearest, window, cx);
@@ -1083,10 +1092,7 @@ impl AssistantPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = row.or_else(|| {
-            let (list, _) = self.mention.list.as_ref()?;
-            Some(list.read(cx).delegate().selected?.row)
-        }) else {
+        let Some(row) = row.or_else(|| self.mention_chosen(cx)) else {
             // With nothing to choose, Enter takes the offer to connect if there is one.
             if matches!(
                 self.mention.open.as_ref().map(|open| &open.status),
@@ -1127,7 +1133,7 @@ impl AssistantPanel {
     /// The popup above the composer, while the list is open.
     pub(super) fn mention_popup(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let open = self.mention.open.as_ref()?;
-        let (list, _) = self.mention.list.as_ref()?;
+        let (list, ..) = self.mention.list.as_ref()?;
         let area = self.transcript_bounds.get();
         let width = area.map_or(280.0, |bounds| (f32::from(bounds.size.width) - 24.0).max(200.0));
         let shown = open.rows.len().min(VISIBLE_ROWS);
@@ -1271,16 +1277,20 @@ impl AssistantPanel {
     /// The open list: the names shown and the chosen row.
     pub fn mention_for_test(&self, cx: &gpui::App) -> Option<(Vec<String>, Option<usize>)> {
         self.mention.open.as_ref()?;
-        let rows = self.mention.list.as_ref()?.0.read(cx).delegate();
+        let list = self.mention.list.as_ref()?.0.read(cx);
         Some((
-            rows.rows.iter().map(|row| row.name.to_string()).collect(),
-            rows.selected.map(|ix| ix.row),
+            list.delegate()
+                .rows
+                .iter()
+                .map(|row| row.name.to_string())
+                .collect(),
+            // What the list draws the highlight from.
+            list.selected_index().map(|ix| ix.row),
         ))
     }
 }
 
-fn rows_of(open: &mut Open) -> Vec<Row> {
-    open.rows = filter(&open.candidates, &open.query);
+fn rows_of(open: &Open) -> Vec<Row> {
     open.rows
         .iter()
         .map(|&ix| {
