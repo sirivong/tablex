@@ -5,9 +5,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 # The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
-# minAppVersion): the Kafka driver is new in 0.1.24.
+# minAppVersion): the Kafka driver is new in 0.1.25.
 [package.metadata.tablex]
-min-app-version = "0.1.24"
+min-app-version = "0.1.25"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
