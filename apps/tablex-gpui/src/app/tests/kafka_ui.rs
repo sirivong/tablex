@@ -285,3 +285,29 @@ fn cancelling_a_kafka_change_that_was_sent_says_it_may_have_been_applied(cx: &mu
         assert_eq!(warned(&rig), expected, "{command}");
     }
 }
+
+/// The same is said when the run is dropped because its tab is closed, or because the connection is.
+#[gpui::test]
+fn closing_the_tab_or_disconnecting_says_the_same_of_a_sent_kafka_change(cx: &mut TestAppContext) {
+    for close in [true, false] {
+        let db = SqliteDb::new("CREATE TABLE t (a int);");
+        let rig = SqlRig::sqlite(cx, &db);
+        let (tab, key) = (rig.tab, rig.key.clone());
+        rig.app.update(rig.visual, |this, cx| {
+            this.saved_connections.iter_mut().find(|saved| saved.matches_id(&key)).unwrap().kind = ConnectionKind::Kafka;
+            this.workspace.tab_mut(tab).unwrap().sql = "DELETE TOPIC orders".into();
+            this.run_tab_query(tab, cx);
+            assert!(this.driver_runtime.query_operations.contains_key(&tab), "the statement was sent");
+            if close {
+                this.close_tab(tab, cx);
+            } else {
+                this.disconnect_connection(&key, cx);
+            }
+        });
+        settle(rig.visual);
+        rig.app.read_with(rig.visual, |this, _| {
+            assert_eq!(this.workspace.tab(tab).is_none(), close);
+            assert!(format!("{:?}", this.error_log.log).contains("may have been applied"), "close: {close}");
+        });
+    }
+}
