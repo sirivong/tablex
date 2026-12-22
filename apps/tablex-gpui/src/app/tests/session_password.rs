@@ -760,7 +760,7 @@ fn broker_logins() -> Vec<(&'static str, ConnectionFormState, Option<&'static st
 }
 
 /// An app whose saved connections keep their passwords in `store`.
-fn broker_app<'a>(cx: &'a mut TestAppContext, store: std::sync::Arc<dyn crate::credentials::CredentialStore + Send + Sync>) -> (gpui::Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+fn broker_app(cx: &mut TestAppContext, store: std::sync::Arc<dyn crate::credentials::CredentialStore + Send + Sync>) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext) {
     cx.dispatcher.allow_parking();
     cx.update(|cx| cx.set_reduce_motion(true));
     let (app, visual) = sidebar_test_app(cx);

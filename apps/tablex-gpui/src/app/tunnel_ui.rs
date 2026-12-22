@@ -1140,7 +1140,7 @@ impl AppRoot {
                 window,
                 cx,
                 Decision {
-                    title: title.into(),
+                    title,
                     width: 460.0,
                     body: Rc::new(move || {
                         let keep = body_keep.clone();
