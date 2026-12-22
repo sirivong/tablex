@@ -47,10 +47,13 @@ const CHIP_WIDTH: f32 = 10.25;
 const CHIPS_HEIGHT: f32 = 132.0;
 /// The longest side of a thumbnail, in pixels.
 const THUMBNAIL_PX: u32 = 96;
-/// The largest picture that is decoded, and the memory decoding one may take. Past either, the
-/// chip has an icon.
+/// The largest picture that is decoded: each side, and the bytes of the decoded picture. Past
+/// either, the chip has an icon. The second bounds only the buffer the decoder writes into, not
+/// what it takes while it works, which can be several times that; so one picture is decoded at a
+/// time, however many were dropped.
 const MAX_DECODE_SIDE: u32 = 16_384;
-const MAX_DECODE_BYTES: u64 = 192 * 1024 * 1024;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -164,9 +167,10 @@ fn file_name(name: &str) -> SharedString {
     clean(&one_line, NAME_CHARS).into()
 }
 
-/// Runs a decoder over a file's bytes. A panic in it (a malformed animated WebP does that) is a
+/// Runs a decoder over a file's bytes, after whichever runs now. A panic in it (a malformed animated WebP does that) is a
 /// failure like any other: unwound into GPUI's executor, it would end the app.
 fn guarded<T>(work: impl FnOnce() -> Option<T>) -> Option<T> {
+    let _one = DECODING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     catch_unwind(AssertUnwindSafe(work)).ok().flatten()
 }
 
@@ -939,6 +943,36 @@ mod tests {
         let (data, thumbnail) = image_of(&file);
         assert!(thumbnail.is_none());
         assert_eq!(decoded(data), webp, "it is still sent");
+    }
+
+    #[test]
+    fn a_picture_past_the_memory_limit_has_no_thumbnail() {
+        // As RGBA: 61 MB, under the limit, and 67.2 MB, past it.
+        for (side, shown) in [(4_000, true), (4_100, false)] {
+            let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::new(side, side));
+            let png = as_png(&picture).unwrap();
+            let file = image("big.png", png).unwrap();
+            assert_eq!(image_of(&file).1.is_some(), shown, "{side}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_decoded_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    guarded(|| {
+                        most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        Some(())
+                    })
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 
     #[test]
