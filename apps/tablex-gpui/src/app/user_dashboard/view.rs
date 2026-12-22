@@ -330,6 +330,11 @@ impl UserDashboardView {
 
     // ---- runs -------------------------------------------------------------------------------------------------
 
+    /// The connection is closing: its sessions are not used again, and a run in flight on one is neither kept nor shown.
+    pub(in crate::app) fn connection_released(&self, connection: &str) {
+        self.pool.release_connection(connection);
+    }
+
     /// Starts every widget (the first load, and "Refresh").
     pub(in crate::app) fn refresh_all(&mut self, cx: &mut Context<Self>) {
         let all: Vec<String> = self.dashboard.widgets.iter().map(|widget| widget.id.clone()).collect();
@@ -410,6 +415,7 @@ impl UserDashboardView {
         if let Some(why) = run::refusal(&context.language, &statement) {
             return Err(why);
         }
+        let releases = self.pool.releases(&context.connection);
         Ok(Job {
             widget: widget.clone(),
             connection: context.connection,
@@ -421,6 +427,7 @@ impl UserDashboardView {
             max_points: 1024,
             cancelled,
             cancel,
+            releases,
         })
     }
 

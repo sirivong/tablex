@@ -1517,6 +1517,7 @@ impl AppRoot {
         self.gridfs_connection_released(connection_id, cx);
         self.nats_connection_released(connection_id, cx);
         self.dashboard_connection_released(connection_id, cx);
+        self.user_dashboard_connection_released(connection_id, cx);
         self.redis_panels_connection_released(connection_id, cx);
         self.navigator_ui.create_database_after_connect.remove(connection_id);
         if self.scenario_ui.service.is_some() {

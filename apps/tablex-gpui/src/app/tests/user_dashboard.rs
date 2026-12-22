@@ -257,6 +257,66 @@ fn an_error_shows_in_its_widget_only_and_the_others_go_on(cx: &mut TestAppContex
 
 // ---- filters -----------------------------------------------------------------------------------------------------
 
+/// The rig's connection is opened again, on the database at `uri` (the profile was edited while it was closed).
+fn reconnect_to(rig: &mut SqlRig<'_>, uri: &str) {
+    let (key, handle, uri) = (rig.key.clone(), rig.handle.clone(), uri.to_owned());
+    rig.app.update(rig.visual, |this, cx| {
+        this.saved_connections.iter_mut().find(|saved| saved.matches_id(&key)).unwrap().uri = uri.clone();
+        let session = handle.connect(&serde_json::json!({ "uri": uri }).to_string()).expect("the driver connects");
+        this.driver_runtime.connection_ids.insert(key.clone(), session.connection_id());
+        this.driver_runtime.sessions.insert(key.clone(), std::sync::Arc::new(engine_driver_host::SharedDriverSession::new(session)));
+        this.driver_runtime.session_handles.insert(key.clone(), handle.clone());
+        this.driver_runtime.capabilities.insert(key.clone(), std::sync::Arc::new(handle.capabilities().clone()));
+        let attempt = this.sessions.begin_connect(&key).expect("closed");
+        this.sessions.finish_connect(&key, attempt, Ok(()));
+        cx.notify();
+    });
+    settle(rig.visual);
+}
+
+/// The first cell of each widget's rows, in the order of the file.
+fn first_cells(view: &gpui::Entity<UserDashboardView>, visual: &mut gpui::VisualTestContext) -> Vec<String> {
+    view.read_with(visual, |view, _| view.dashboard().widgets.iter().map(|widget| view.status_text(&widget.id)).collect())
+}
+
+#[gpui::test]
+fn a_dashboard_reads_the_new_server_after_its_connection_was_closed_edited_and_opened(cx: &mut TestAppContext) {
+    let old = SqliteDb::new("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (11);");
+    let new = SqliteDb::new("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (22);");
+    let mut rig = SqlRig::sqlite(cx, &old);
+    let key = rig.key.clone();
+    // A number that takes a while to count, so that a run can be caught in flight.
+    let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT n FROM t WHERE (SELECT count(*) FROM c) > 0";
+    let mut widget = Widget::new("Number");
+    widget.connection = key.clone();
+    widget.database = "main".into();
+    widget.query = slow.into();
+    widget.view = "number".into();
+    widget.columns.value = "n".into();
+    let mut dashboard = Dashboard::new("Released");
+    dashboard.widgets.push(widget);
+    let (view, _, _) = open_dashboard(&rig.app, rig.visual, &dashboard);
+    assert_eq!(first_cells(&view, rig.visual), ["number: 11"]);
+    let disconnect = |rig: &mut SqlRig<'_>| {
+        rig.app.update(rig.visual, |this, cx| this.disconnect_connection(&key, cx));
+        settle(rig.visual);
+    };
+    disconnect(&mut rig);
+    reconnect_to(&mut rig, &new.uri());
+    click_selector(rig.visual, "udash-refresh-now");
+    wait_ready(rig.visual, &view);
+    assert_eq!(first_cells(&view, rig.visual), ["number: 22"], "the idle session of the old server is not used");
+    // A run in flight when the connection closes: what it read is not shown, and its session is not kept.
+    rig.visual.update(|_, cx| view.update(cx, |view, cx| view.refresh_all(cx)));
+    rig.app.update(rig.visual, |this, cx| this.disconnect_connection(&key, cx));
+    wait_ready(rig.visual, &view);
+    assert_eq!(first_cells(&view, rig.visual), [format!("failed: {}", t!("user_dashboard.connection_closed"))]);
+    reconnect_to(&mut rig, &old.uri());
+    click_selector(rig.visual, "udash-refresh-now");
+    wait_ready(rig.visual, &view);
+    assert_eq!(first_cells(&view, rig.visual), ["number: 11"]);
+}
+
 #[gpui::test]
 fn changing_a_filter_runs_again_only_the_widgets_that_use_it(cx: &mut TestAppContext) {
     let (app, visual, fake) = dash_app(cx);

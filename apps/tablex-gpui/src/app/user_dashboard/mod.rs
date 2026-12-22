@@ -93,6 +93,13 @@ impl AppRoot {
         self.saved_connections.iter().find(|saved| saved.matches_id(&record.id))
     }
 
+    /// The connection's session is going (Disconnect, a lost or replaced session): the dashboards drop their sessions of it.
+    pub(in crate::app) fn user_dashboard_connection_released(&mut self, connection: &str, cx: &mut Context<Self>) {
+        for view in self.user_dashboards.views.values() {
+            view.read(cx).connection_released(connection);
+        }
+    }
+
     /// The id of the saved connection a widget file names.
     pub(in crate::app) fn user_dashboard_connection_id(&self, name: &str, project: Option<&Path>) -> Option<String> {
         self.user_dashboard_connection(name, project).map(|saved| saved.id.to_string())

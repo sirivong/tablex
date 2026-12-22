@@ -139,6 +139,8 @@ pub(in crate::app) struct Job {
     pub(in crate::app) cancelled: Arc<AtomicBool>,
     /// Where the cancel of the statement in flight is kept.
     pub(in crate::app) cancel: Arc<Mutex<Option<CancelOperation>>>,
+    /// [`Pool::releases`] of the connection when the job was made: its session spec is of that time.
+    pub(in crate::app) releases: u64,
 }
 
 /// How a run is done: the driver's, or a test double.
@@ -147,25 +149,62 @@ pub(in crate::app) type Runner = Arc<dyn Fn(Job) -> Result<WidgetData, String> +
 /// The idle sessions of a dashboard, by connection.
 #[derive(Default)]
 pub(in crate::app) struct Pool {
-    idle: Mutex<HashMap<String, Vec<DriverCatalog>>>,
+    idle: Mutex<HashMap<String, Sessions>>,
+}
+
+/// One connection's idle sessions, and how many times the connection was released. A run is made with that count: after a release
+/// (the connection may have been edited to another server meanwhile) its session is neither used again nor kept.
+#[derive(Default)]
+struct Sessions {
+    releases: u64,
+    idle: Vec<DriverCatalog>,
 }
 
 impl Pool {
-    fn take(&self, connection: &str) -> Option<DriverCatalog> {
-        self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(connection).and_then(Vec::pop)
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Sessions>> {
+        self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn give_back(&self, connection: &str, session: DriverCatalog) {
-        let mut idle = self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sessions = idle.entry(connection.to_owned()).or_default();
-        if sessions.len() < POOL_IDLE {
-            sessions.push(session);
+    /// How many times `connection` was released.
+    pub(in crate::app) fn releases(&self, connection: &str) -> u64 {
+        self.sessions().get(connection).map_or(0, |sessions| sessions.releases)
+    }
+
+    fn take(&self, connection: &str, releases: u64) -> Option<DriverCatalog> {
+        self.sessions().get_mut(connection).filter(|sessions| sessions.releases == releases).and_then(|sessions| sessions.idle.pop())
+    }
+
+    /// Keeps the session of a run made at `releases`. `false`: the connection was released since, and the session is dropped here
+    /// (on the run's worker thread).
+    fn give_back(&self, connection: &str, releases: u64, session: DriverCatalog) -> bool {
+        let mut all = self.sessions();
+        let sessions = all.entry(connection.to_owned()).or_default();
+        if sessions.releases != releases {
+            drop(all);
+            drop(session);
+            return false;
+        }
+        if sessions.idle.len() < POOL_IDLE {
+            sessions.idle.push(session);
+        }
+        true
+    }
+
+    /// The connection is closing: its idle sessions go (on a worker thread, a disconnect is a round trip).
+    pub(in crate::app) fn release_connection(&self, connection: &str) {
+        let mut all = self.sessions();
+        let sessions = all.entry(connection.to_owned()).or_default();
+        sessions.releases += 1;
+        let taken = std::mem::take(&mut sessions.idle);
+        drop(all);
+        if !taken.is_empty() {
+            std::thread::spawn(move || drop(taken));
         }
     }
 
-    /// Lets go of every idle session (the tab closes, a connection is gone): on a worker thread, a disconnect is a round trip.
+    /// Lets go of every idle session (the tab closes): on a worker thread.
     pub(in crate::app) fn release(&self) {
-        let taken: Vec<DriverCatalog> = self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain().flat_map(|(_, sessions)| sessions).collect();
+        let taken: Vec<DriverCatalog> = self.sessions().drain().flat_map(|(_, sessions)| sessions.idle).collect();
         if !taken.is_empty() {
             std::thread::spawn(move || drop(taken));
         }
@@ -183,11 +222,16 @@ pub(in crate::app) fn cancel_off_thread(cancel: &Arc<Mutex<Option<CancelOperatio
 /// Runs `job` on a session of the pool (opened from the job's spec when none is idle). Blocking.
 pub(in crate::app) fn run_on_driver(pool: &Pool, job: Job) -> Result<WidgetData, String> {
     let started = Instant::now();
-    let Job { widget, connection, kind, database, statement, spec, read_only, max_points, cancelled, cancel } = job;
+    let Job { widget, connection, kind, database, statement, spec, read_only, max_points, cancelled, cancel, releases } = job;
     if cancelled.load(Ordering::Relaxed) {
         return Err(t!("user_dashboard.cancelled").into_owned());
     }
-    let mut session = match pool.take(&connection) {
+    // Released while it waited for a worker: its spec is of the connection as it was.
+    let closed = || t!("user_dashboard.connection_closed").into_owned();
+    if pool.releases(&connection) != releases {
+        return Err(closed());
+    }
+    let mut session = match pool.take(&connection, releases) {
         Some(session) => session,
         None => DriverCatalog::open(spec?).map_err(|error| error.to_string())?,
     };
@@ -220,7 +264,10 @@ pub(in crate::app) fn run_on_driver(pool: &Pool, job: Job) -> Result<WidgetData,
     cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     match read {
         Ok(rows) => {
-            pool.give_back(&connection, session);
+            // What a released session read is not shown: it may be another server's.
+            if !pool.give_back(&connection, releases, session) {
+                return Err(closed());
+            }
             let millis = started.elapsed().as_millis() as u64;
             Ok(WidgetData::new(&widget, rows.batch, &rows.types, rows.truncated, millis, max_points, &cancelled))
         }
