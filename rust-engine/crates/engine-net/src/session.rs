@@ -471,6 +471,9 @@ pub(crate) async fn establish(
     let std_stream = tcp
         .into_std()
         .map_err(|e| first.wrap(transport_error(first, e)))?;
+    // Windows: a clone made before the system was asked for the peer may believe it is not connected, and the kill
+    // switch's `shutdown` then fails.
+    let _ = std_stream.peer_addr();
     let kill = KillSwitch(Arc::new(
         std_stream
             .try_clone()

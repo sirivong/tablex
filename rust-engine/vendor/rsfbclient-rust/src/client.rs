@@ -2875,6 +2875,9 @@ fn connect_tcp_until(host: &str, port: u16, deadline: Instant) -> Result<TcpStre
         match TcpStream::connect_timeout(addr, share) {
             Ok(socket) => {
                 keep_alive(&socket);
+                // Windows: a clone made before the system was asked for the peer may believe it is not connected, and
+                // its `shutdown` (the login's deadline, a cancel) then fails with WSAENOTCONN.
+                let _ = socket.peer_addr();
                 return Ok(socket);
             }
             Err(e) => last = Some(e),

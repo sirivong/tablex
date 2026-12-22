@@ -129,6 +129,7 @@ change we take is taken from `master` (patch 3); the other patches have no upstr
     cannot stretch the login to the sum of its reads. A cancel waits at most 2 s for the writer of the
     wire (`lock_within`) instead of for ever behind a stuck write. Test:
     `connect_tests::a_login_that_is_answered_a_byte_at_a_time_ends_at_the_deadline`.
+    The peer is asked for before the socket is cloned: a clone made earlier can fail to shut down on Windows.
 18. **Dates and times are converted with chrono, and `ibase` is a short list** (`rsfbclient-core`
     `date_time.rs`, `ibase.rs`). The conversions were ported from the Firebird sources (with their
     comments) and panicked on a value out of range; they are written again from the documented
