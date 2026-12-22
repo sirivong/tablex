@@ -48,6 +48,8 @@ Each database has its own driver, installed from **Driver Manager** inside the a
 - Data grid with in-place editing, staged changes, filters, cell and row detail panes, copy and export.
 - SQL and MongoDB editors with completion, query history and saved scripts.
 - Tabs, split panes with drag and drop, a command palette, table and database diagrams.
+- Dashboards of your own queries, and a server dashboard with the process list for the databases that have one.
+- Schema and data compare, data transfer, import from CSV and JSON, export to CSV, JSON, XML, Excel and Parquet, backup and restore, scheduled tasks.
 - Languages: English, Vietnamese and Simplified Chinese (简体中文, beta). Improvements to any translation are welcome: see [`CONTRIBUTING-translations.md`](CONTRIBUTING-translations.md).
 - An AI assistant (Anthropic, OpenAI, OpenAI-compatible servers, Ollama) that reads the schema and runs queries with the access you give each connection; every statement that changes data asks first.
 - `tablex-mcp`, a standalone MCP server over your saved connections, installed from Driver Manager → Tools. On macOS, run `tablex-mcp --authorize-keychain` once (or use Allow Keychain access there) so it can read saved passwords without prompting; run it once after installing, and again only if macOS asks after an update (releases are signed with a stable certificate, so an Always Allow normally survives updates). It speaks stdio, or Streamable HTTP with `--http`; see [`apps/tablex-mcp/README.md`](apps/tablex-mcp/README.md).

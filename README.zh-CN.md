@@ -50,6 +50,8 @@
 - 数据表格：支持行内编辑、暂存修改、筛选、单元格和行详情面板、复制与导出。
 - SQL 和 MongoDB 查询编辑器：支持自动补全、查询历史和已保存的脚本。
 - 标签页、可拖拽的分屏、命令面板，以及表和数据库的关系图。
+- 用自己的查询搭建仪表板；支持的数据库还有服务器仪表板和进程列表。
+- 结构与数据对比、数据迁移、导入（CSV、JSON）、导出（CSV、JSON、XML、Excel、Parquet）、备份与恢复、定时任务。
 - 界面语言：英语、越南语和简体中文（beta）。欢迎改进任何翻译，详见 [`CONTRIBUTING-translations.md`](CONTRIBUTING-translations.md)。
 - AI 助手（Anthropic、OpenAI、兼容 OpenAI 的服务器、Ollama）：能读取表结构，并按你为每个连接设定的权限执行查询；任何修改数据的语句都会先征求你的同意。
 - `tablex-mcp`：基于你已保存连接的独立 MCP 服务器，在驱动管理器 → Tools 中安装。在 macOS 上，请先运行一次 `tablex-mcp --authorize-keychain`（或在那里使用 Allow Keychain access），这样它读取已保存的密码时就不会弹出提示；安装后运行一次即可，之后只有当 macOS 在更新后再次询问时才需要重新运行（发布版本使用固定的证书签名，因此“始终允许”通常能在更新后保留）。它支持 stdio，也可以加上 `--http` 使用 Streamable HTTP；详见 [`apps/tablex-mcp/README.md`](apps/tablex-mcp/README.md)。
