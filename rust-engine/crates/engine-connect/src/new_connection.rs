@@ -8,6 +8,7 @@
 
 use crate::records::{self, ConnectionKind, SHAREABLE_OPTIONS};
 use crate::tunnel::plan;
+use std::collections::BTreeSet;
 use engine_storage::connection::SavedConnectionRecord;
 
 /// The longest connection name.
@@ -226,13 +227,61 @@ pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     servers
 }
 
+/// Whether two saved URIs may reach one server: what a new connection is held to. Database files are
+/// compared as files; servers by name and port, over every server either names (PostgreSQL's `hostaddr=`
+/// by its address and by the name). The plain and TLS default ports of an engine count as one port, so
+/// that turning TLS on does not make another server.
+pub fn same_server(one: &str, other: &str) -> bool {
+    !server_keys(one).is_disjoint(&server_keys(other))
+}
+
+fn server_keys(uri: &str) -> BTreeSet<String> {
+    // First the URI as a URL reads it, whatever its options say, then every server those name.
+    let mut servers = BTreeSet::new();
+    let mut keys = BTreeSet::from([address_key(uri)]);
+    servers.extend(servers_of(uri));
+    let scheme = uri.split_once("://").map_or(String::new(), |(scheme, _)| scheme.to_ascii_lowercase());
+    if matches!(scheme.as_str(), "postgresql" | "postgres") {
+        for (name, dialled) in plan::postgres_servers(uri).into_iter().flatten() {
+            servers.extend(name.map(|name| (normalize_host(&name), dialled.port)));
+        }
+    }
+    keys.extend(servers.iter().map(|(host, port)| format!("{host}:{port}")));
+    // A port nobody wrote also counts as what it was taken for before the TLS options were read.
+    let earlier = match scheme.as_str() {
+        "clickhouse" | "http" => Some(8123),
+        "https" => Some(8443),
+        "redis" | "rediss" => Some(6379),
+        _ => None,
+    };
+    if let (Some(port), Ok(url)) = (earlier, url::Url::parse(uri)) {
+        if let (None, Some(host)) = (url.port(), url.host_str()) {
+            keys.insert(format!("{}:{port}", normalize_host(host)));
+        }
+    }
+    let defaults: &[u16] = match scheme.as_str() {
+        "clickhouse" | "http" | "https" => &[8123, 8443, 80, 443],
+        "trino" => &[8080, 443],
+        "redis" | "rediss" => &[6379, 26379],
+        _ => &[],
+    };
+    let on_a_default: Vec<String> = keys
+        .iter()
+        .filter_map(|key| key.rsplit_once(':'))
+        .filter(|(_, port)| port.parse().is_ok_and(|port| defaults.contains(&port)))
+        .map(|(host, _)| format!("{host}:default"))
+        .collect();
+    keys.extend(on_a_default);
+    keys
+}
+
 /// Where a saved URI goes, as one comparable text: the canonical file for SQLite and DuckDB, else
 /// `host:port` (a name of this machine is `localhost`, a missing port is the scheme's own). The host is
 /// compared **by name** (lowercase, without a trailing dot): two names that resolve to one server are
 /// not recognised as the same. The
 /// database is **not** part of it: the credentials that reach one database of a server reach the
 /// others, so a new connection to the same server is the same address as an old one.
-pub fn address_key(uri: &str) -> String {
+fn address_key(uri: &str) -> String {
     let lower = uri.to_ascii_lowercase();
     for scheme in ["sqlite://", "duckdb://"] {
         if lower.starts_with(scheme) {
@@ -1026,6 +1075,43 @@ mod server_tests {
             assert_eq!(servers(uri), expected, "{uri}");
         }
         assert!(servers("postgresql:///shop").is_empty());
+    }
+
+    #[test]
+    fn a_new_connection_is_held_to_one_of_the_same_server_on_either_default_port() {
+        for (one, other) in [
+            // TLS turned on or off keeps the server.
+            ("clickhouse://ch.example.com", "clickhouse://ch.example.com?secure=true"),
+            ("clickhouse://ch.example.com", "http://ch.example.com"),
+            ("clickhouse://ch.example.com:8123", "https://CH.example.com./db"),
+            ("http://ch.example.com:80", "clickhouse://ch.example.com:8443?ssl=1"),
+            ("trino://t.example.com/tpch", "trino://t.example.com/tpch?secure=true"),
+            ("trino://t.example.com:8080", "trino://t.example.com:443?secure=true"),
+            ("redis://s.example.com?mode=sentinel&master=m", "redis://s.example.com"),
+            ("elasticsearch://es.example.com", "opensearch://es.example.com:9200?secure=true"),
+            // The options of PostgreSQL, against a plain address of the same server.
+            ("postgresql:///shop?user=app&host=db.example.com&port=6432", "postgresql://db.example.com:6432/x"),
+            ("postgresql://db.example.com/shop?hostaddr=10.0.0.9", "postgresql://db.example.com/x"),
+            ("postgresql://db.example.com/shop?hostaddr=10.0.0.9", "postgresql://10.0.0.9/x"),
+            ("postgresql:///shop?host=db.example.com&hostaddr=10.0.0.9", "postgresql://db.example.com/x"),
+            ("postgresql:///shop?host=a.example.com,b.example.com", "postgresql://b.example.com/x"),
+            // One member of a list is one of its servers.
+            ("mongodb://a.example.com,b.example.com/shop", "mongodb://b.example.com/x"),
+            ("cassandra://a.example.com,b.example.com/k", "cassandra://b.example.com/k"),
+        ] {
+            assert!(same_server(one, other) && same_server(other, one), "{one} and {other}");
+        }
+        for (one, other) in [
+            ("clickhouse://ch.example.com", "clickhouse://ch.example.com:9000"),
+            ("clickhouse://ch.example.com:9440?secure=true", "clickhouse://ch.example.com?secure=true"),
+            ("clickhouse://ch.example.com", "clickhouse://ch2.example.com"),
+            ("trino://t.example.com", "trino://t.example.com:9999"),
+            ("postgresql://db.example.com", "postgresql://db.example.com:6432"),
+            ("postgresql:///shop?host=db.example.com&port=6432", "postgresql://db.example.com/x"),
+            ("mysql://db.example.com", "postgresql://db.example.com"),
+        ] {
+            assert!(!same_server(one, other) && !same_server(other, one), "{one} and {other}");
+        }
     }
 
     #[test]

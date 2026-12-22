@@ -287,7 +287,7 @@ impl ConnectionStore {
     }
 
     /// A new connection to an address that is already saved must not be a way round the old one's
-    /// limits. For every saved connection of the same address (see [`new_connection::address_key`]:
+    /// limits. For every saved connection of the same address (see [`new_connection::same_server`]:
     /// the server, not the database): when its type is a production one the new connection gets that
     /// type, and when it gives agents less access than the new one would get, the new one gets that
     /// lower level as its own. (Refusing would also be safe; this keeps a legitimate second
@@ -298,10 +298,9 @@ impl ConnectionStore {
     ) -> Result<Option<Inherited>, AgentError> {
         let saved = connection::list_connections()
             .map_err(|error| store_error("the saved connections could not be read", error))?;
-        let key = new_connection::address_key(&record.uri);
         let (types, globals) = (&settings.connection_types, settings.globals());
         let mut inherited = Inherited::default();
-        for other in saved.iter().filter(|other| other.id != record.id && new_connection::address_key(&other.uri) == key) {
+        for other in saved.iter().filter(|other| other.id != record.id && new_connection::same_server(&record.uri, &other.uri)) {
             let info = ConnectionType::agent_info_in(types, &other.connection_type, globals.agent_access);
             let mine = ConnectionType::agent_info_in(types, &record.connection_type, globals.agent_access);
             let mut limited = false;
