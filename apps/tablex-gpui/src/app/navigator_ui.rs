@@ -417,14 +417,20 @@ fn row_glyph(
                 .text_color(if provider_kind == Some(mongo_index_tree::FOLDER_KIND) { theme::icon_folder() } else { theme::text_muted() })
                 .into_any_element(),
             Some("bucket") | Some("gridfs") => icon(SidebarGlyph::Table, theme::icon_bucket()),
-            // NATS: a group is a folder, a stream a collection, a Key-Value bucket and an Object store buckets, the server a database.
+            // NATS: a group is a folder; a stream, a Key-Value bucket, an Object store and the server each have their own icon.
             Some("nats_group") => {
                 let name = if row.expanded { IconName::FolderOpen } else { IconName::FolderClosed };
                 component(name, theme::icon_folder())
             }
-            Some("nats_stream") => icon(SidebarGlyph::Table, theme::icon_collection()),
-            Some("nats_kv") | Some("nats_objects") => icon(SidebarGlyph::Table, theme::icon_bucket()),
-            Some("nats_server") => icon(SidebarGlyph::Database, theme::icon_database()),
+            Some(kind @ ("nats_stream" | "nats_kv" | "nats_objects" | "nats_server")) => {
+                let (path, color) = match kind {
+                    "nats_stream" => ("icons/rows-3.svg", theme::icon_collection()),
+                    "nats_kv" => ("icons/key-round.svg", theme::icon_bucket()),
+                    "nats_objects" => ("icons/file.svg", theme::icon_bucket()),
+                    _ => ("icons/network.svg", theme::icon_database()),
+                };
+                Icon::empty().path(path).size(px(theme::SIDEBAR_ICON_SIZE)).text_color(color).into_any_element()
+            }
             // Redis: a key wears the color of its type, a namespace is a folder.
             Some(crate::navigator::redis_tree::KEY) => Icon::empty()
                 .path("icons/key-round.svg")

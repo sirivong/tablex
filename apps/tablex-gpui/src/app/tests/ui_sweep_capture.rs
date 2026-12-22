@@ -6203,7 +6203,7 @@ fn sweep_v024_nats_dialog(c: &mut SweepCapture, form: bool) -> Result<(), String
 /// A NATS server in the sidebar: the Streams, Key-Value and Object Stores groups (each with its count) and the server.
 fn sweep_v024_nats_sidebar(c: &mut SweepCapture) -> Result<(), String> {
     use crate::connections::ConnectionKind;
-    use crate::navigator::{provider_child, NavigatorNodeId};
+    use crate::navigator::NavigatorNodeId;
     c.settle();
     let connection = uuid::Uuid::new_v4().to_string();
     c.with_app(|this, _, cx| {
@@ -6225,28 +6225,29 @@ fn sweep_v024_nats_sidebar(c: &mut SweepCapture) -> Result<(), String> {
             payload,
             actions: if has_children { Vec::new() } else { vec!["open".into()] },
         };
-        let load = |navigator: &mut crate::navigator::NavigatorState, id: &NavigatorNodeId, children: Vec<crate::navigator::LoadedChild>| {
+        // What the driver lists under a node, applied as the app applies a provider's page (that is what records each node's kind).
+        let load = |navigator: &mut crate::navigator::NavigatorState, id: &NavigatorNodeId, nodes: Vec<engine_driver_api::NavigatorNode>| {
             if let Some(request) = navigator.toggle_expansion(id).request {
-                let generation = navigator.generation();
-                navigator.apply_load(&request, generation, Ok(children));
+                let generation = navigator.load_generation(&request).expect("the load has a generation");
+                navigator.apply_provider_page(&request, generation, Ok(engine_driver_api::NavigatorPage { nodes, next_cursor: None }));
             }
         };
         let root = NavigatorNodeId::Connection { connection: connection.clone() };
         let groups: Vec<_> = [("streams", "Streams", "3"), ("kv", "Key-Value", "2"), ("objects", "Object Stores", "1")]
             .iter()
-            .map(|(group, label, count)| provider_child(&root, node(&format!("group:{group}"), "nats_group", label, Some(count), true, serde_json::json!({"group": group}))))
-            .chain([provider_child(&root, node("group:server", "nats_server", "Server", None, false, serde_json::json!({"group": "server"})))])
+            .map(|(group, label, count)| node(&format!("group:{group}"), "nats_group", label, Some(count), true, serde_json::json!({"group": group})))
+            .chain([node("group:server", "nats_server", "Server", None, false, serde_json::json!({"group": "server"}))])
             .collect();
-        let group_ids: Vec<_> = groups.iter().map(|group| group.id.clone()).collect();
+        let group_ids: Vec<_> = groups.iter().map(|group| crate::navigator::provider_child_id(&root, &group.id)).collect();
         load(&mut this.navigator, &root, groups);
         let streams: Vec<_> = [("orders", "1,204 msgs, 312.0 KB"), ("payments", "88 msgs, 20.1 KB"), ("audit", "9,310 msgs, 2.4 MB")]
             .iter()
-            .map(|(name, subtitle)| provider_child(&group_ids[0], node(&format!("stream:{name}"), "nats_stream", name, Some(subtitle), false, serde_json::json!({"group": "streams", "name": name}))))
+            .map(|(name, subtitle)| node(&format!("stream:{name}"), "nats_stream", name, Some(subtitle), false, serde_json::json!({"group": "streams", "name": name})))
             .collect();
         load(&mut this.navigator, &group_ids[0], streams);
         let buckets: Vec<_> = [("cfg", "14 values, 2.1 KB"), ("sessions", "320 values, 41.0 KB")]
             .iter()
-            .map(|(name, subtitle)| provider_child(&group_ids[1], node(&format!("kv:{name}"), "nats_kv", name, Some(subtitle), false, serde_json::json!({"group": "kv", "name": name}))))
+            .map(|(name, subtitle)| node(&format!("kv:{name}"), "nats_kv", name, Some(subtitle), false, serde_json::json!({"group": "kv", "name": name})))
             .collect();
         load(&mut this.navigator, &group_ids[1], buckets);
         let selected = crate::navigator::provider_child_id(&group_ids[0], "stream:orders");
@@ -6269,7 +6270,7 @@ impl crate::app::nats::session::NatsApi for SweepNats {
         let time = |n: u64| (1_704_103_200_000_000 + n * 1_300_000).to_string();
         let (batch, truncated) = match kind {
             "nats.messages" => {
-                let message = |seq: u64, subject: &str, format: &str, headers: &str, data: &str| vec![seq.to_string(), subject.into(), time(seq), headers.into(), data.len().to_string(), format.into(), data.into()];
+                let message = |seq: u64, subject: &str, format: &str, headers: &str, data: &str| vec![seq.to_string(), subject.into(), data.into(), time(seq), data.len().to_string(), "false".into(), format.into(), headers.into()];
                 let rows = vec![
                     message(1201, "orders.created", "json", "{\"Nats-Msg-Id\":\"a91\"}", "{\"id\":1201,\"customer\":\"Zoë Ünï\",\"items\":[{\"sku\":\"A-1\",\"qty\":2}],\"total\":41.5}"),
                     message(1202, "orders.paid", "json", "", "{\"id\":1201,\"method\":\"card\"}"),
@@ -6278,12 +6279,12 @@ impl crate::app::nats::session::NatsApi for SweepNats {
                     message(1205, "orders.created", "base64", "", "//4AAQID"),
                     message(1206, "orders.shipped", "json", "{\"Carrier\":\"dhl\"}", "{\"id\":1201,\"tracking\":\"JD014600006\"}"),
                 ];
-                (test_batch(&[("seq", 'i'), ("subject", 's'), ("time", 't'), ("headers", 's'), ("size", 'i'), ("format", 's'), ("data", 's')], &rows), true)
+                (test_batch(&[("seq", 'i'), ("subject", 's'), ("data", 's'), ("time", 't'), ("size", 'i'), ("truncated", 'b'), ("format", 's'), ("headers", 's')], &rows), true)
             }
             "nats.kv_keys" => {
-                let key = |name: &str, value: &str, revision: u64| vec![name.into(), value.into(), "text".into(), revision.to_string(), time(revision), "PUT".into(), value.len().to_string()];
+                let key = |name: &str, value: &str, revision: u64| vec![name.into(), value.into(), revision.to_string(), time(revision), "PUT".into(), value.len().to_string(), "false".into(), "text".into()];
                 let rows = vec![key("app.name", "tablex", 4), key("app.theme", "dark", 9), key("feature.beta", "true", 12), key("limits.rate", "{\"per_minute\":600}", 15)];
-                (test_batch(&[("key", 's'), ("value", 's'), ("format", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i')], &rows), false)
+                (test_batch(&[("key", 's'), ("value", 's'), ("revision", 'i'), ("created", 't'), ("operation", 's'), ("size", 'i'), ("truncated", 'b'), ("format", 's')], &rows), false)
             }
             "nats.subscribe" => {
                 // The first poll delivers the messages, the next ones are empty.
@@ -6336,12 +6337,10 @@ fn sweep_nats_tab(c: &mut SweepCapture, target: crate::app::nats::Target, select
     }
     c.settle();
     if select_row {
-        c.with_app(|this, _, cx| {
-            let tab = this.active_id();
-            if let Some(crate::app::nats::NatsTab::Browse(view)) = this.nats_tabs.get(&tab).cloned() {
-                view.update(cx, |view, cx| view.select_for_sweep(1, cx));
-            }
-        });
+        // Outside the app's update: selecting reads the app for the session.
+        if let Some(crate::app::nats::NatsTab::Browse(view)) = c.with_app(|this, _, _| this.nats_tabs.get(&this.active_id()).cloned()) {
+            c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.select_for_sweep(1, cx))).expect("the window is open");
+        }
         c.settle();
     }
     let name = c.name.clone();
@@ -6361,23 +6360,18 @@ fn sweep_v024_nats_subscribe(c: &mut SweepCapture) -> Result<(), String> {
     sweep_make_nats(c);
     c.with_app(|this, window, cx| this.open_nats_subscribe(crate::ui_fixture::POSTGRES_ID, window, cx));
     c.settle();
-    c.with_app(|this, window, cx| {
-        let tab = this.active_id();
-        if let Some(crate::app::nats::NatsTab::Subscribe(view)) = this.nats_tabs.get(&tab).cloned() {
-            view.update(cx, |view, cx| view.subscribe_for_sweep("orders.*", window, cx));
-        }
-    });
+    // On the view outside the app's own update: subscribing reads the app (for the session), which must not be mid-update.
+    if let Some(crate::app::nats::NatsTab::Subscribe(view)) = c.with_app(|this, _, _| this.nats_tabs.get(&this.active_id()).cloned()) {
+        c.cx.update_window(c.handle, |_, window, app| view.update(app, |view, cx| view.subscribe_for_sweep("orders.*", window, cx))).expect("the window is open");
+    }
     for _ in 0..10 {
         c.settle();
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     c.settle();
-    c.with_app(|this, _, cx| {
-        let tab = this.active_id();
-        if let Some(crate::app::nats::NatsTab::Subscribe(view)) = this.nats_tabs.get(&tab).cloned() {
-            view.update(cx, |view, cx| view.select_for_sweep(3, cx));
-        }
-    });
+    if let Some(crate::app::nats::NatsTab::Subscribe(view)) = c.with_app(|this, _, _| this.nats_tabs.get(&this.active_id()).cloned()) {
+        c.cx.update_window(c.handle, |_, _, app| view.update(app, |view, cx| view.select_for_sweep(3, cx))).expect("the window is open");
+    }
     c.settle();
     let name = c.name.clone();
     c.shot(&name, c.handle)
