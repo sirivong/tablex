@@ -7,6 +7,7 @@
 //! stores it in the credential store.
 
 use crate::records::{self, ConnectionKind, SHAREABLE_OPTIONS};
+use crate::tunnel::plan;
 use engine_storage::connection::SavedConnectionRecord;
 
 /// The longest connection name.
@@ -167,9 +168,10 @@ pub fn normalize_host(host: &str) -> String {
     }
 }
 
-/// Every server a saved URI names, with its port: the hosts of the authority (a replica set, a
+/// Every server a saved URI reaches, with its port: the hosts of the authority (a replica set, a
 /// cluster's contact points) and of the options that list more (`servers` of NATS, `nodes` of
-/// Redis, `host` of PostgreSQL). Empty for a database file.
+/// Redis). PostgreSQL also takes `host`, `port` and `hostaddr` options, and the address of
+/// `hostaddr` is the one reached. Empty for a database file.
 pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Vec::new();
@@ -178,6 +180,18 @@ pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     if matches!(scheme.as_str(), "sqlite" | "duckdb") {
         return Vec::new();
     }
+    if matches!(scheme.as_str(), "postgresql" | "postgres") {
+        if let Some(found) = plan::postgres_servers(uri) {
+            let mut servers = Vec::new();
+            for (_, dialled) in found {
+                let server = (normalize_host(&dialled.host), dialled.port);
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+            return servers;
+        }
+    }
     let port = default_port(uri);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let hosts = authority.rsplit_once('@').map_or(authority, |(_, hosts)| hosts);
@@ -185,7 +199,6 @@ pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
     let listing = match scheme.as_str() {
         "nats" => "servers",
         "redis" | "rediss" => "nodes",
-        "postgresql" | "postgres" => "host",
         _ => "",
     };
     if let Some((_, query)) = rest.split_once('?') {
@@ -991,6 +1004,28 @@ mod server_tests {
 
     fn servers(uri: &str) -> Vec<String> {
         servers_of(uri).into_iter().map(|(host, port)| format!("{host} {port}")).collect()
+    }
+
+    #[test]
+    fn postgresql_options_name_the_server_as_the_driver_dials_it() {
+        for (uri, expected) in [
+            ("postgresql:///shop?user=app&host=db.example.com", vec!["db.example.com 5432"]),
+            ("postgresql:///shop?user=app&host=db.example.com&port=6432", vec!["db.example.com 6432"]),
+            ("postgresql://app@db.example.com/shop?port=6432", vec!["db.example.com 6432"]),
+            // A port written with the host wins.
+            ("postgresql://app@db.example.com:7000/shop?port=6432", vec!["db.example.com 7000"]),
+            ("postgresql:///shop?host=db.example.com&hostaddr=10.0.0.9", vec!["10.0.0.9 5432"]),
+            ("postgresql://app@db.example.com/shop?hostaddr=10.0.0.9&port=6432", vec!["10.0.0.9 6432"]),
+            ("postgresql:///shop?hostaddr=10.0.0.9", vec!["10.0.0.9 5432"]),
+            ("postgresql:///shop?host=a.example.com,b.example.com&port=1,2", vec!["a.example.com 1", "b.example.com 2"]),
+            ("postgresql:///shop?host=a.example.com,b.example.com&port=6432", vec!["a.example.com 6432", "b.example.com 6432"]),
+            ("postgresql:///shop?host=a.example.com,b.example.com&hostaddr=10.0.0.1,10.0.0.2&port=1,", vec!["10.0.0.1 1", "10.0.0.2 5432"]),
+            ("postgresql://app@a.example.com:1,b.example.com/shop", vec!["a.example.com 1", "b.example.com 5432"]),
+            ("postgresql:///shop?host=%2Fvar%2Frun%2Fpostgresql&port=5433", vec!["localhost 5433"]),
+        ] {
+            assert_eq!(servers(uri), expected, "{uri}");
+        }
+        assert!(servers("postgresql:///shop").is_empty());
     }
 
     #[test]

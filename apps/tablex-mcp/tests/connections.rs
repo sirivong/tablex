@@ -1158,3 +1158,24 @@ async fn the_question_shows_the_port_the_tls_options_give() {
     let question = rig.seen.asked()[0].0.clone();
     assert!(question.contains("server `tlsport.example.test:8443`"), "{question}");
 }
+
+#[tokio::test]
+async fn an_update_by_host_reads_the_port_and_address_options_of_postgresql() {
+    let rig = approving().await;
+    let by_options = saving(&unique("pg-options"), "postgresql:///shop?user=app&host=pgopts.example.test&port=6432", "postgresql", "development", VISIBLE);
+    let plain = saving(&unique("pg-plain"), "postgresql://app@pgopts.example.test/shop", "postgresql", "development", VISIBLE);
+    let pinned = saving(&unique("pg-hostaddr"), "postgresql://app@pgopts.example.test/shop?hostaddr=10.77.0.9", "postgresql", "development", VISIBLE);
+    for (args, record, shown) in [
+        (json!({"host": "pgopts.example.test", "port": 6432}), &by_options, "server `pgopts.example.test:6432`"),
+        (json!({"host": "pgopts.example.test", "port": 5432}), &plain, "server `pgopts.example.test:5432`"),
+        (json!({"host": "10.77.0.9"}), &pinned, "server `10.77.0.9:5432`"),
+    ] {
+        let mut args = args;
+        args["password"] = json!(ROTATED);
+        let body = structured(&rig.harness.call("update_connection", args.clone()).await);
+        let changed: Vec<&str> = body["connections"].as_array().unwrap().iter().map(|one| one["connection_id"].as_str().unwrap()).collect();
+        assert_eq!(changed, [shown_id(record).as_str()], "{args}: {body}");
+        let question = rig.seen.asked().last().unwrap().0.clone();
+        assert!(question.contains(shown), "{args}: {question}");
+    }
+}

@@ -655,31 +655,64 @@ fn postgres_host(parts: &Parts<'_>) -> Result<PostgresHost, PlanError> {
     }
 }
 
+/// What the driver dials for the `at`th host of a URI, `name`, written with `port`: `hostaddr=` is where the
+/// TCP connection really goes (`host` stays the TLS name); a port written with the host wins, else `port=` (one
+/// for every host, or one each), else 5432.
+fn postgres_dialled(parts: &Parts<'_>, at: usize, name: &str, port: Option<u16>) -> Result<Endpoint, PlanError> {
+    let nth = |key: &str| {
+        parts.param(key).and_then(|list| {
+            let mut values = list.split(',');
+            let first = values.next()?.to_owned();
+            Some(if at == 0 { first } else { values.nth(at - 1).map_or(first, str::to_owned) })
+        })
+    };
+    let connect_to = nth("hostaddr").filter(|addr| !addr.is_empty()).unwrap_or_else(|| name.to_owned());
+    let port = match port {
+        Some(port) => port,
+        None => match nth("port") {
+            None => POSTGRES_PORT,
+            // An empty entry of a list is the default, as the driver reads it.
+            Some(text) if text.is_empty() && parts.param("port").is_some_and(|list| list.contains(',')) => POSTGRES_PORT,
+            Some(text) => text
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or(PlanError::InvalidUri("the port is not a number from 1 to 65535"))?,
+        },
+    };
+    Ok(Endpoint::new(connect_to, port))
+}
+
 fn postgres_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
     let host = postgres_host(parts)?;
-    // An explicit `hostaddr` is the address the TCP connection really goes to; the bastion
-    // has to reach that one, while `host` stays the TLS name.
-    let connect_to = match parts.param("hostaddr") {
-        Some(addr) if addr.contains(',') => {
-            return Err(PlanError::MultipleHosts(ConnectionKind::Postgres))
-        }
-        Some(addr) if !addr.is_empty() => addr,
-        _ => host.name.clone(),
-    };
-    let port =
-        match host.port {
-            Some(port) => port,
-            None => match parts.param("port") {
-                None => POSTGRES_PORT,
-                Some(text) if text.contains(',') => {
-                    return Err(PlanError::MultipleHosts(ConnectionKind::Postgres))
-                }
-                Some(text) => text.parse::<u16>().ok().filter(|port| *port != 0).ok_or(
-                    PlanError::InvalidUri("the port is not a number from 1 to 65535"),
-                )?,
-            },
-        };
-    Ok(Endpoint::new(connect_to, port))
+    // A tunnel forwards one address.
+    let listed = |key: &str| parts.param(key).is_some_and(|value| value.contains(','));
+    if listed("hostaddr") || (host.port.is_none() && listed("port")) {
+        return Err(PlanError::MultipleHosts(ConnectionKind::Postgres));
+    }
+    postgres_dialled(parts, 0, &host.name, host.port)
+}
+
+/// Every server a PostgreSQL URI names, by the rule of [`postgres_target`] taken over each host of its
+/// lists: the authority's hosts and those of `host=`. For each, the name as written and the address the
+/// driver dials (`hostaddr=`, else the name). `None` for a URI that cannot be split.
+pub(crate) fn postgres_servers(uri: &str) -> Option<Vec<(Option<String>, Endpoint)>> {
+    let parts = Parts::parse(uri).ok()?;
+    let mut hosts: Vec<(String, Option<u16>)> =
+        parts.host_entries().ok()?.into_iter().filter(|entry| !entry.name.is_empty()).map(|entry| (entry.name, entry.port)).collect();
+    for pair in parts.pairs().into_iter().filter(|pair| pair.key == "host") {
+        hosts.extend(pair.value.split(',').filter(|name| !name.is_empty()).map(|name| (name.to_owned(), None)));
+    }
+    // `hostaddr=` alone names servers too.
+    let addresses = parts.param("hostaddr").map_or(0, |list| list.split(',').filter(|address| !address.is_empty()).count());
+    let servers = (0..hosts.len().max(addresses)).map(|at| {
+        let (name, port) = hosts.get(at).cloned().unwrap_or_default();
+        // A port that is no number leaves the default: the driver refuses such a URI.
+        let dialled = postgres_dialled(&parts, at, &name, port)
+            .unwrap_or_else(|_| Endpoint::new(name.clone(), port.unwrap_or(POSTGRES_PORT)));
+        (Some(name).filter(|name| !name.is_empty()), dialled)
+    });
+    Some(servers.filter(|(_, dialled)| !dialled.host.is_empty()).collect())
 }
 
 fn rewrite_postgres(parts: &Parts<'_>, local: SocketAddr) -> String {
