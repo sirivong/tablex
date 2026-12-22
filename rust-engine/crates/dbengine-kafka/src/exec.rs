@@ -451,6 +451,14 @@ impl Keep {
         if self.heap.len() >= self.want && self.heap.peek().is_some_and(|worst| worst.key <= key) {
             return Ok(());
         }
+        // A kept message owns its bytes: a slice of the fetch's buffer would keep the whole decompressed frame alive, and the accounting
+        // below counts only what the message holds.
+        let message = Message {
+            key: message.key.map(|bytes| Bytes::copy_from_slice(&bytes)),
+            value: message.value.map(|bytes| Bytes::copy_from_slice(&bytes)),
+            headers: message.headers.into_iter().map(|(name, value)| (name, value.map(|bytes| Bytes::copy_from_slice(&bytes)))).collect(),
+            ..message
+        };
         self.bytes += weigh(&message);
         self.heap.push(Ranked { key, message });
         while self.heap.len() > self.want {
@@ -888,6 +896,20 @@ mod tests {
             keep.push(message(partition, offset, time, "v")).unwrap();
         }
         assert_eq!(key(keep.into_sorted()), [(i64::MAX, 0, 2), (i64::MAX, 0, 1)]);
+    }
+
+    #[test]
+    fn a_kept_message_owns_its_bytes_so_the_frame_it_came_from_can_be_freed() {
+        let frame = Bytes::from(vec![7u8; 1 << 20]);
+        let (first, second) = (frame.slice(10..20), frame.slice(100..130));
+        let mut keep = Keep::new(4, false);
+        keep.push(Message { partition: 0, offset: 0, timestamp: 0, key: Some(first.clone()), value: Some(second.clone()), headers: vec![("h".into(), Some(first.clone()))] }).unwrap();
+        let kept = keep.into_sorted().remove(0);
+        let (key, value) = (kept.key.unwrap(), kept.value.unwrap());
+        assert_eq!((&key[..], &value[..]), (&first[..], &second[..]));
+        // Not slices of the frame: other storage, equal in content.
+        let inside = |bytes: &Bytes| frame.as_ptr() <= bytes.as_ptr() && bytes.as_ptr() < frame.as_ptr().wrapping_add(frame.len());
+        assert!(!inside(&key) && !inside(&value) && !inside(kept.headers[0].1.as_ref().unwrap()));
     }
 
     #[test]
