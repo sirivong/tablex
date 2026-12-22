@@ -1029,6 +1029,36 @@ fn a_json_string_key_opens_pretty_printed_with_text_and_hex_views(cx: &mut TestA
 }
 
 #[gpui::test]
+fn a_json_string_is_shown_and_saved_with_its_numbers_and_keys_as_stored(cx: &mut TestAppContext) {
+    let (app, visual) = redis_scenario_app(cx);
+    app.update(visual, |this, cx| {
+        this.navigator.set_settings_defaults(false, 500);
+        this.apply_redis_filter(&fixture_db_node(), crate::redis::KeyFilter::default(), cx);
+        this.open_redis_key_tab(crate::ui_fixture::REDIS_ID, "0", &crate::redis::encode_key(b"config:app"), "config:app", cx);
+    });
+    settle(visual);
+    let tab = app.read_with(visual, |this, _| this.workspace.active_tab().unwrap().id);
+    // What another client stored.
+    let stored = r#"{"id":12345678901234567890123,"rate":1.10,"d":1,"d":2}"#;
+    visual.update(|window, cx| {
+        let editor = app.read(cx).redis_ui.string_editors[&tab].clone();
+        editor.update(cx, |state, cx| state.set_value(stored, window, cx));
+    });
+    settle(visual);
+    click_button(visual, "redis-string-save");
+    let shown = "{\n  \"id\": 12345678901234567890123,\n  \"rate\": 1.10,\n  \"d\": 1,\n  \"d\": 2\n}";
+    let text = app.read_with(visual, |this, cx| this.redis_ui.string_editors[&tab].read(cx).value().to_string());
+    assert_eq!(text, shown);
+    // A space typed at the end is a change: what is written is the shown text and it.
+    click_button(visual, "redis-string-view");
+    visual.simulate_keystrokes(&format!("{} space", if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" }));
+    settle(visual);
+    click_button(visual, "redis-string-save");
+    let written = fixture_redis(&app, visual, |redis| redis.key(0, "config:app").map(|key| key.value.clone()));
+    assert_eq!(written, Some(crate::ui_fixture_redis::Value::Text(format!("{shown} "))));
+}
+
+#[gpui::test]
 fn editing_through_the_dialogs_changes_the_server_and_the_view(cx: &mut TestAppContext) {
     let (app, visual) = redis_scenario_app(cx);
     // Hash: edit the first field's value from the footer.

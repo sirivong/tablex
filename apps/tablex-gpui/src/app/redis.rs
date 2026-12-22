@@ -533,9 +533,10 @@ impl AppRoot {
         }
         let text = match want.1 {
             StringView::Text => String::from_utf8_lossy(&value.bytes).into_owned(),
+            // Only the whitespace changes: the string is saved back as this text, so no number is rounded and no key dropped.
             StringView::Json => {
                 let text = String::from_utf8_lossy(&value.bytes);
-                redis::json_pretty(&text).unwrap_or_else(|| text.into_owned())
+                crate::value_view::json_pretty(&text).unwrap_or_else(|| text.into_owned())
             }
             StringView::Hex => redis::hex_dump(&value.bytes),
         };
