@@ -60,6 +60,10 @@ fn an_agent_reads_and_changes_streams_and_buckets_through_the_real_driver() {
         let messages = success(read(json!({"kind": "messages", "name": stream})), "messages");
         assert_eq!(cells(&messages, "data"), ["m1", "m2", "m3"]);
         assert!(cells(&success(read(json!({"kind": "streams"})), "streams"), "name").contains(&stream));
+        // The server's own subjects are not for a publish: the stream cannot be deleted through the JetStream API.
+        let api = write(json!({"kind": "publish", "subject": format!("$JS.API.STREAM.DELETE.{stream}"), "data": "", "dangerous": true}));
+        assert_eq!(api.code(), Some("agent.invalid_arguments"), "{api:?}");
+        assert!(!read(json!({"kind": "stream_info", "name": stream})).is_error(), "the stream is still there");
         // Deleting a message needs `dangerous`; with it, it is put to the user and runs.
         let refused = write(json!({"kind": "stream_delete_message", "name": stream, "seq": 2}));
         assert_eq!(refused.code(), Some("agent.invalid_arguments"));

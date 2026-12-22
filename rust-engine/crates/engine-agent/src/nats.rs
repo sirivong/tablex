@@ -88,6 +88,11 @@ fn subject_of(value: &str, wildcards: bool, what: &str) -> Result<String, AgentE
     if !wildcards && subject.split('.').any(|token| token == "*" || token == ">") {
         return Err(invalid(format!("`{what}` names one subject: wildcards are for reading")));
     }
+    // The server's own APIs (`$JS.API.STREAM.DELETE.orders` deletes a stream): a message to one is a change the typed kinds make, with
+    // their own `dangerous` and approval.
+    if !wildcards && ["$JS.", "$KV.", "$O.", "$SYS."].iter().any(|prefix| subject.starts_with(prefix) || subject == prefix.trim_end_matches('.')) {
+        return Err(invalid(format!("`{what}` is one of the server's own subjects (`$JS.`, `$KV.`, `$O.`, `$SYS.`): use the kind of change that does what you mean (stream_delete, kv_purge, ...)")));
+    }
     Ok(subject.to_owned())
 }
 
@@ -284,6 +289,10 @@ mod tests {
         let plan = write_plan(&publish).unwrap();
         assert_eq!((plan.dangerous, plan.object, plan.payload), (None, None, json!({"subject": "orders.new", "data": "{}", "jetstream": true})));
         assert!(write_plan(&NatsWriteRequest { subject: Some("orders.*".into()), ..write("publish") }).is_err(), "a message goes to one subject");
+        for api in ["$JS.API.STREAM.DELETE.orders", "$KV.cfg.k", "$O.files.M.x", "$SYS.REQ.SERVER.PING", "$JS.ACK.x.y"] {
+            let refused = write_plan(&NatsWriteRequest { subject: Some(api.into()), data: Some("{}".into()), dangerous: Some(true), ..write("publish") });
+            assert!(refused.unwrap_err().to_string().contains("own subjects"), "{api}: even with `dangerous`");
+        }
         let put = NatsWriteRequest { name: Some("cfg".into()), key: Some("app.name".into()), data: Some("x".into()), ..write("kv_put") };
         assert_eq!(write_plan(&put).unwrap().payload, json!({"key": "app.name", "data": "x"}));
         for kind in ["kv_delete", "kv_purge", "stream_delete", "stream_purge", "stream_update", "consumer_delete", "kv_delete_bucket", "object_delete", "object_delete_store"] {
