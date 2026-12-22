@@ -3780,3 +3780,56 @@ fn a_definition_without_fields_is_not_called_included() {
     assert!(left_out.is_empty(), "{text}");
     assert!(text.contains("No fields found in dropped"), "{text}");
 }
+
+/// A mention is read with the access a tool call has: a database the user did not allow is
+/// refused, and a MongoDB collection needs `read`, since its fields are read from its documents.
+#[test]
+fn allowed_databases_and_the_access_level_apply_to_a_mention() {
+    let read = |info: engine_agent::ConnectionInfo, session: Arc<FakeSession>, database: &str| {
+        let catalog = FakeCatalog::new(vec![info]);
+        let sessions = FakeProvider::new().with_session(CONN, session);
+        let layer = Arc::new(ToolLayer::new(catalog, sessions, FRONT_END));
+        let mention = super::mention::Mention {
+            connection: CONN.into(),
+            database: Some(database.into()),
+            schema: Some("public".into()),
+            name: "orders".into(),
+        };
+        match super::mention::definitions(&layer, CONN, &[mention], &CancelToken::new()) {
+            Some(engine_ai::Attached::Tables {
+                names,
+                left_out,
+                text,
+                ..
+            }) => (names, left_out, text),
+            other => panic!("{other:?}"),
+        }
+    };
+    let orders = || {
+        let session = FakeSession::new(ConnectionKind::PostgreSql).arc();
+        session.tables.lock().unwrap().push(described("orders"));
+        session
+    };
+
+    let mut limited = connection(CONN, ConnectionKind::PostgreSql, Some(AgentAccess::Read));
+    limited.allowed_databases = Some(vec!["shop".into()]);
+    let (names, _, text) = read(limited.clone(), orders(), "shop");
+    assert_eq!(names, ["public.orders"], "{text}");
+    let (names, left_out, text) = read(limited, orders(), "payroll");
+    assert!(names.is_empty());
+    assert_eq!(left_out, ["public.orders"]);
+    assert!(
+        text.contains("could not be read: agent.access_denied") && !text.contains("orders_id"),
+        "{text}"
+    );
+
+    // Schema-only access reads a SQL definition and no MongoDB one.
+    let schema_only = connection(CONN, ConnectionKind::PostgreSql, Some(AgentAccess::SchemaOnly));
+    assert_eq!(read(schema_only, orders(), "shop").0, ["public.orders"]);
+    let schema_only = connection(CONN, ConnectionKind::MongoDb, Some(AgentAccess::SchemaOnly));
+    let session = FakeSession::new(ConnectionKind::MongoDb).arc();
+    let (names, _, text) = read(schema_only, Arc::clone(&session), "shop");
+    assert!(names.is_empty(), "{text}");
+    assert!(text.contains("needs `read`"), "{text}");
+    assert!(session.mongo_calls().is_empty(), "no document was sampled");
+}
