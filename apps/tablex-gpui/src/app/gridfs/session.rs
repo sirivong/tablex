@@ -255,11 +255,10 @@ pub(in crate::app) fn api_of(slot: &Slot, source: Result<Source, String>) -> Res
     Ok(api)
 }
 
-/// Lets go of the session without waiting for the server (a disconnect is a network round trip). A request that still holds it
-/// is the last to, and lets go on its own thread.
-pub(in crate::app) fn release(slot: &Slot) {
-    let taken = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-    if taken.is_some() {
-        std::thread::spawn(move || drop(taken));
-    }
+/// Lets go of the session without waiting for the server (a disconnect is a network round trip), nor for an open in progress,
+/// which holds the slot's lock. The tab gets an empty slot; the old one is dropped on a worker thread, or by the thread of the
+/// request still using it, which is then the last to hold it.
+pub(in crate::app) fn release(slot: &mut Slot) {
+    let old = std::mem::take(slot);
+    std::thread::spawn(move || drop(old));
 }

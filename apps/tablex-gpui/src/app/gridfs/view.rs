@@ -184,6 +184,8 @@ struct Pending {
     subject: String,
     needs_ack: bool,
     acked: bool,
+    /// The connection's releases when it was asked.
+    released: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,6 +257,8 @@ pub(in crate::app) struct GridFsView {
     session: Slot,
     /// Counts the reads given up on or replaced: the answer of an earlier one is dropped.
     generation: u64,
+    /// Counts the times the connection closed under the tab: what was asked before is not done after.
+    released: u64,
     list_transfer: Option<Arc<Transfer>>,
     watchdog: Option<Task<()>>,
     filter_task: Option<Task<()>>,
@@ -330,6 +334,7 @@ impl GridFsView {
             anchor: None,
             session: Slot::default(),
             generation: 0,
+            released: 0,
             list_transfer: None,
             watchdog: None,
             filter_task: None,
@@ -431,9 +436,6 @@ impl GridFsView {
         self.watchdog = None;
         self.list_transfer = None;
         self.loaded = true;
-        if self.disconnected {
-            release(&self.session);
-        }
         match result {
             Ok(listing) => {
                 self.error = None;
@@ -681,12 +683,19 @@ impl GridFsView {
             return self.refuse(message, cx);
         }
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t!("gridfs.choose_files").into()) });
+        let released = self.released;
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = prompt.await else { return };
             if paths.is_empty() {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| this.upload_chosen(paths, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The picker stayed open over a disconnect: the connection may be another server's now.
+                if this.released != released {
+                    return this.refuse(t!("gridfs.connection_closed").into_owned(), cx);
+                }
+                this.upload_chosen(paths, window, cx)
+            });
         })
         .detach();
     }
@@ -889,7 +898,7 @@ impl GridFsView {
 
     /// Opens the dialog that asks. Nothing is sent from here.
     fn ask(&mut self, action: Action, question: String, subject: String, needs_ack: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending = Some(Pending { action, question, subject, needs_ack, acked: false });
+        self.pending = Some(Pending { action, question, subject, needs_ack, acked: false, released: self.released });
         self.notice = None;
         let view = cx.entity();
         let rename_input = self.rename_input.clone();
@@ -957,7 +966,7 @@ impl GridFsView {
         let Some(pending) = self.pending.take() else { return };
         let gate = self.fresh_gate(cx).map(|gate| (gate.read_only, gate.needs_ack));
         let blocked = match gate {
-            _ if self.disconnected => Some(t!("gridfs.connection_closed").into_owned()),
+            _ if self.disconnected || pending.released != self.released => Some(t!("gridfs.connection_closed").into_owned()),
             None => Some(t!("gridfs.window_closing").into_owned()),
             Some((Some(message), _)) => Some(message),
             Some((None, true)) if !pending.acked => Some(t!("gridfs.confirm_the_connection_first").into_owned()),
@@ -1007,7 +1016,6 @@ impl GridFsView {
         self.anchor = None;
         self.query.page = page_after_removal(self.query.page, shown, removed);
         if self.disconnected {
-            release(&self.session);
             return cx.notify();
         }
         self.refresh(cx);
@@ -1035,7 +1043,6 @@ impl GridFsView {
             Err(error) => (t!("gridfs.rename_failed", error = error).into_owned(), true),
         });
         if self.disconnected {
-            release(&self.session);
             return cx.notify();
         }
         self.refresh(cx);
@@ -1046,6 +1053,7 @@ impl GridFsView {
     /// The connection closed: the tab lets go of its session and says so; what it shows stays as it was read.
     pub(in crate::app) fn connection_released(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
+        self.released += 1;
         self.generation += 1;
         self.loading = false;
         self.watchdog = None;
@@ -1058,7 +1066,7 @@ impl GridFsView {
         if let Some(job) = self.job.as_mut() {
             job.cancelled = true;
         }
-        release(&self.session);
+        release(&mut self.session);
         self.error = Some(t!("gridfs.connection_closed").into_owned());
         cx.notify();
     }
@@ -1070,6 +1078,15 @@ impl GridFsView {
         }
         self.too_old = too_old;
         self.error = None;
+        // The rows are the old session's (another server's, when the connection was edited meanwhile): none can be picked for a
+        // change before the new list is here.
+        self.files = Arc::new(Vec::new());
+        self.total = None;
+        self.selected.clear();
+        self.anchor = None;
+        self.loaded = false;
+        self.apply_view(cx);
+        self.show_preview(cx);
         self.read_with(source, cx);
     }
 
@@ -1156,7 +1173,7 @@ impl Drop for GridFsView {
         if let Some(current) = self.job.as_ref().and_then(|job| job.current.clone()) {
             current.cancel();
         }
-        release(&self.session);
+        release(&mut self.session);
     }
 }
 

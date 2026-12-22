@@ -721,6 +721,84 @@ fn upload_picks_files_guesses_the_content_type_and_reads_the_list_again(cx: &mut
     assert!(snapshot.notice.is_some_and(|(text, failed)| !failed && text == "Uploaded 2 files."));
 }
 
+// ---- a reconnect under the tab ---------------------------------------------------------------------------------------------
+
+/// The connection closes and opens again (perhaps edited meanwhile) with the tab open.
+fn gf_reconnect(rig: &mut GfRig<'_>) {
+    rig.app.update(rig.visual, |this, cx| {
+        this.gridfs_connection_released(crate::ui_fixture::MONGO_ID, cx);
+        this.gridfs_connection_reopened(crate::ui_fixture::MONGO_ID, cx);
+    });
+    settle(rig.visual);
+}
+
+#[gpui::test]
+fn a_delete_or_rename_asked_before_a_reconnect_is_not_sent_after_it(cx: &mut TestAppContext) {
+    let mut rig = gf_rig(cx, 0);
+    rig.open();
+    for button in ["gridfs-delete", "gridfs-rename"] {
+        let row = rig.row_of("Notes.TXT");
+        rig.select(row);
+        rig.click(button);
+        assert!(rig.dialog_open(), "{button}");
+        gf_reconnect(&mut rig);
+        rig.wait_idle();
+        rig.click("gridfs-confirm-run");
+        rig.wait_idle();
+        assert!(rig.snap().notice.is_some_and(|(text, failed)| failed && text.contains("closed")), "{button}");
+        let bucket = rig.bucket.lock().unwrap();
+        assert!(bucket.deleted.is_empty() && bucket.renamed.is_empty(), "{button}");
+    }
+}
+
+#[gpui::test]
+fn files_picked_in_a_picker_left_open_over_a_reconnect_are_not_uploaded(cx: &mut TestAppContext) {
+    let mut rig = gf_rig(cx, 0);
+    rig.open();
+    rig.click("gridfs-upload");
+    wait_until(rig.visual, "the file picker", |visual| visual.did_prompt_for_paths());
+    let file = rig.dir.path().join("new.txt");
+    std::fs::write(&file, b"abc").unwrap();
+    gf_reconnect(&mut rig);
+    rig.wait_idle();
+    rig.visual.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    settle(rig.visual);
+    assert!(rig.snap().notice.is_some_and(|(text, failed)| failed && text.contains("closed")));
+    assert!(rig.bucket.lock().unwrap().uploads.is_empty());
+}
+
+#[gpui::test]
+fn a_disconnect_does_not_wait_for_a_session_that_is_still_opening_and_the_old_rows_are_not_offered(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rig = gf_rig(cx, 0);
+    rig.open();
+    let row = rig.row_of("Notes.TXT");
+    rig.select(row);
+    // The next session takes long to open.
+    let held = std::sync::Arc::new(AtomicBool::new(true));
+    let (wired, hold) = (rig.bucket.clone(), held.clone());
+    rig.app.update(rig.visual, |this, _| {
+        this.gridfs_injected = Some(std::sync::Arc::new(move || -> std::sync::Arc<dyn GridFsApi> {
+            let since = std::time::Instant::now();
+            while hold.load(Ordering::SeqCst) && since.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            wired.lock().unwrap().opened += 1;
+            std::sync::Arc::new(GfApi(wired.clone()))
+        }) as std::sync::Arc<InjectedGridFs>);
+    });
+    gf_reconnect(&mut rig);
+    let snapshot = rig.snap();
+    assert!(snapshot.names.is_empty() && snapshot.selected.is_empty(), "{snapshot:?}");
+    // The read is now inside the open. Closing again returns at once.
+    let since = std::time::Instant::now();
+    rig.app.update(rig.visual, |this, cx| this.gridfs_connection_released(crate::ui_fixture::MONGO_ID, cx));
+    assert!(since.elapsed() < std::time::Duration::from_secs(5), "{:?}", since.elapsed());
+    held.store(false, Ordering::SeqCst);
+    settle(rig.visual);
+    assert!(rig.snap().error.is_some_and(|text| text.contains("closed")));
+}
+
 // ---- delete and rename -----------------------------------------------------------------------------------------------------
 
 #[gpui::test]
