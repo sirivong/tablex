@@ -641,6 +641,9 @@ fn produce(cluster: &mut Cluster, produce: Produce, control: &Control<'_>) -> Re
         (None, Some(key)) => indexes[records::partition_of_key(key, indexes.len())],
         (None, None) => indexes[NEXT_PARTITION.fetch_add(1, Ordering::Relaxed) % indexes.len()],
     };
+    // Asked of the leader first. One that is not ready (a topic just made, a leader just moved) refuses here, where nothing was sent
+    // and asking again is safe; the same answer to the record itself would leave open whether it was written.
+    cluster.list_offsets(&topic, &[partition], -1, control)?;
     let headers: Vec<(String, Bytes)> = produce.headers.into_iter().map(|(name, value)| (name, Bytes::from(value.into_bytes()))).collect();
     let timestamp = now_millis();
     let batch = records::encode(key, value, &headers, timestamp)?;
@@ -1066,15 +1069,27 @@ mod tests {
         run(&mut cluster, engine_driver_kit::kafka::parse(text).unwrap(), &Options { offset: 0, limit: 10, show_internal: false }, &control)
     }
 
-    /// A broker whose topic `t` answers a produce with `code`; `leaderless` metadata replies say that no broker leads it yet.
-    fn producing(code: i16, leaderless: usize) -> crate::fake::Fake {
+    /// The answer of a leader for the end of partition 0 of `t`, `code` when it is not ready.
+    fn end_offset(code: i16, version: i16) -> crate::fake::Answer {
+        use crate::fake::{name, reply};
+        use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
+        use kafka_protocol::messages::{ListOffsetsResponse, TopicName};
+        let partition = ListOffsetsPartitionResponse::default().with_partition_index(0).with_error_code(code).with_offset(0);
+        let topic = ListOffsetsTopicResponse::default().with_name(TopicName(name("t"))).with_partitions(vec![partition]);
+        reply(&ListOffsetsResponse::default().with_topics(vec![topic]), version)
+    }
+
+    /// A broker whose topic `t` answers a produce with `code`. No broker leads it in the first `leaderless` metadata replies, and
+    /// the leader is not ready for the first `unready` requests for its offsets.
+    fn producing(code: i16, leaderless: usize, unready: usize) -> crate::fake::Fake {
         use crate::fake::{api_versions, metadata, name, reply, serve, Answer};
         use kafka_protocol::messages::metadata_response::{MetadataResponsePartition, MetadataResponseTopic};
         use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
         use kafka_protocol::messages::{ApiKey, BrokerId, MetadataResponse, ProduceResponse, TopicName};
-        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let (asked, offsets) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
         serve(move |seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
+            ApiKey::ListOffsets => end_offset(if offsets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < unready { 6 } else { 0 }, seen.version),
             ApiKey::Metadata if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < leaderless => {
                 let partition = MetadataResponsePartition::default().with_partition_index(0).with_leader_id(BrokerId(-1));
                 let topic = MetadataResponseTopic::default().with_name(Some(TopicName(name("t")))).with_partitions(vec![partition]);
@@ -1094,15 +1109,19 @@ mod tests {
         use kafka_protocol::messages::ApiKey;
         // NOT_LEADER_OR_FOLLOWER can follow the append; LEADER_NOT_AVAILABLE (5) is what a moving cluster says to a read.
         for code in [6, 56, 5] {
-            let fake = producing(code, 0);
+            let fake = producing(code, 0, 0);
             let error = command(&fake, "PRODUCE t VALUE 'v'").err().unwrap();
             assert_eq!(fake.count(ApiKey::Produce), 1, "{code}: {}", error.message);
             assert_eq!(error.message.contains("may have been applied"), code != 5, "{code}: {}", error.message);
         }
         // What is asked before the record goes out is asked again while the cluster moves.
-        let fake = producing(0, 2);
+        let fake = producing(0, 2, 0);
         command(&fake, "PRODUCE t VALUE 'v'").unwrap();
         assert_eq!((fake.count(ApiKey::Metadata), fake.count(ApiKey::Produce)), (3, 1));
+        // A leader that is not ready says so before the record is sent.
+        let fake = producing(0, 0, 3);
+        command(&fake, "PRODUCE t VALUE 'v'").unwrap();
+        assert_eq!((fake.count(ApiKey::ListOffsets), fake.count(ApiKey::Produce)), (4, 1));
     }
 
     /// A broker that coordinates every group, answering the changes with `codes` one after the other (the last one repeats).
@@ -1183,6 +1202,7 @@ mod tests {
         let fake = serve(|seen, port| match seen.api {
             ApiKey::ApiVersions => Answer::Reply(api_versions(seen.version)),
             ApiKey::Metadata => Answer::Reply(metadata(port, seen.version)),
+            ApiKey::ListOffsets => end_offset(0, seen.version),
             _ => {
                 let partition = PartitionProduceResponse::default().with_index(0).with_base_offset(7).with_log_append_time_ms(1234);
                 let topic = TopicProduceResponse::default().with_name(TopicName(name("t"))).with_partition_responses(vec![partition]);
