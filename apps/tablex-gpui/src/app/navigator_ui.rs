@@ -1695,7 +1695,9 @@ impl AppRoot {
         // search runs) prefix; inside-right: the component's cleanable x
         // (non-empty only), the
         // `.*` regex text toggle and the Local-search switch. Locate, list
-        // options and connected-only are 24px bordered buttons outside.
+        // options and connected-only are 24px bordered buttons outside. In a
+        // narrow sidebar they go to a line of their own, all four together: the
+        // field keeps room for its own two buttons, which would be drawn over them.
         let regex_invalid = search.regex && self.sidebar.search_error.is_some();
         let searching = self.sidebar.remote.loading;
         let local_search = self.navigator.preferences().local_search();
@@ -1732,6 +1734,7 @@ impl AppRoot {
             }));
         let search_bar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(4.0))
             .px(px(8.0))
@@ -1741,7 +1744,8 @@ impl AppRoot {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(130.0))
+                    .debug_selector(|| "sidebar-search-field".into())
                     .when(regex_invalid, |this| {
                         this.debug_selector(|| "sidebar-search-invalid".into())
                     })
@@ -1813,7 +1817,7 @@ impl AppRoot {
                             ),
                     ),
             )
-            .child(probe_btn(
+            .child(div().flex().flex_shrink_0().items_center().gap(px(4.0)).child(probe_btn(
                 Button::new("sidebar-locate")
                     .debug_selector(|| "sidebar-locate".into())
                     .icon(Icon::new(SidebarGlyph::Locate))
@@ -2133,7 +2137,7 @@ impl AppRoot {
                         .into_any_element()
                 },
                 "connected-only",
-            ));
+            )));
 
         let menu_root = root.clone();
         let selected_drag_ids: Option<Arc<[NavigatorNodeId]>> =

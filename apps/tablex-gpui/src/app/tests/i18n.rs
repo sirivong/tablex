@@ -392,5 +392,5 @@ fn the_placeholders_of_inputs_made_before_a_language_change_follow_it(cx: &mut T
     app.update_in(visual, |this, window, cx| this.settings_language_changed(window, cx));
     let now = placeholder(&app, visual);
     i18n::set(Locale::En);
-    assert_eq!(now.as_deref(), Some("Tìm kiếm..."));
+    assert_eq!(now.as_deref(), Some("Tìm..."));
 }

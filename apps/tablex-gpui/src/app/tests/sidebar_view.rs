@@ -388,6 +388,8 @@ fn the_table_stats_setting_shows_and_hides_the_row_estimates_without_a_refresh(c
 #[gpui::test]
 fn hiding_and_showing_the_sidebar_and_resizing_the_window_follow_at_once(cx: &mut TestAppContext) {
     let (app, visual, ..) = sv_app(cx);
+    // One width before and after hiding: the search row takes two lines in a narrow sidebar.
+    sv_drag_sidebar(&app, visual, 300.0);
     let full = sv_rows_drawn(visual);
     assert!(full > 8, "{full}");
 
@@ -915,4 +917,50 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
             );
         }
     }
+}
+
+/// Drags the divider beside the sidebar until the sidebar is `width` wide.
+fn sv_drag_sidebar(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, width: f32) {
+    // The hide button is the last of the header, 12 points off the edge.
+    let edge = visual.debug_bounds("sidebar-hide").expect("the hide button").right() + px(12.0);
+    let from = gpui::point(edge, px(500.0));
+    let to = gpui::point(px(width), from.y);
+    visual.simulate_mouse_move(from, None, Default::default());
+    settle(visual);
+    visual.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+    settle(visual);
+    for at in [gpui::point((from.x + to.x) / 2.0, from.y), to, to] {
+        visual.simulate_mouse_move(at, gpui::MouseButton::Left, Default::default());
+        settle(visual);
+    }
+    visual.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+    settle(visual);
+    let now = app.read_with(visual, |this, _| this.shell.sidebar_width);
+    assert!((now - width).abs() <= 1.0, "dragged from {edge:?} to {width}, is {now}");
+}
+
+/// The search row at every width the sidebar can be dragged to: the field keeps its own buttons inside it, and the four
+/// buttons beside it are whole, on its line or together on the next one.
+#[gpui::test]
+fn the_search_row_keeps_its_buttons_apart_at_every_sidebar_width(cx: &mut TestAppContext) {
+    let (app, visual, ..) = sv_app(cx);
+    let outside = ["sidebar-locate", "sidebar-link-editor", "sidebar-connected-only"];
+    let mut lines = Vec::new();
+    for width in [400.0, 260.0, 250.0, 220.0, 180.0] {
+        sv_drag_sidebar(&app, visual, width);
+        let mut bounds = |selector: &'static str| visual.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} at {width}"));
+        let field = bounds("sidebar-search-field");
+        for inside in ["sidebar-regex", "sidebar-global-search"] {
+            let button = bounds(inside);
+            assert!(button.left() > field.left() + px(20.0) && button.right() <= field.right(), "{inside} at {width}: {button:?} in {field:?}");
+        }
+        let buttons = outside.map(&mut bounds);
+        for button in &buttons {
+            assert!(button.right() <= px(width) && button.size.width == px(24.0), "{button:?} at {width}");
+            assert!(!button.intersects(&field), "{button:?} over {field:?} at {width}");
+            assert_eq!(button.top(), buttons[0].top(), "all on one line at {width}");
+        }
+        lines.push(buttons[0].top() > field.bottom());
+    }
+    assert_eq!(lines, [false, false, true, true, true], "a second line only when there is no room");
 }
