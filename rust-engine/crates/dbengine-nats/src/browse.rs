@@ -8,8 +8,9 @@
 //! threshold is the net under that.
 //!
 //! A stream with work-queue or interest retention removes what its consumers acknowledge, so it is
-//! read without one: message by message by sequence (`STREAM.MSG.GET`), which consumes nothing.
-//! Browsing never acknowledges, consumes or removes a message, whatever the retention.
+//! read without one: by sequence (`STREAM.MSG.GET`, a message a request, up to [`WALK_WIDTH`] at
+//! once), which consumes nothing. Browsing never acknowledges, consumes or removes a message,
+//! whatever the retention.
 //!
 //! `payload` of `nats.messages` (`object` is the stream):
 //!
@@ -25,9 +26,13 @@
 //! whole message), `truncated`, `format` (`json`, `text` or `base64`) and `headers` (a JSON object
 //! text). The page's `truncated` flag says there are more messages in the direction read.
 //!
-//! A read looks at no more than a window it can name: going back it reads the span `[start, end]`
-//! below the page it was asked for (widening it by four while the filter finds too few), going
-//! forward it stops at the page, so a deep page of a huge stream costs the page, not the stream.
+//! A page costs about itself, not the stream. Going forward a read stops at the page. Going back it
+//! first finds, without reading, a span `[start, end]` below what was asked for that holds more
+//! matches than the page and at most four pages of them ([`window_by_count`]: a consumer says how
+//! many are at or after a sequence; [`walk_back`] where there is no consumer), then reads it.
+//! So a page back delivers at most twice the span (512 messages for a small page, eight pages of a
+//! larger one: the span, and at most one fetch past its end), plus what is published while it is
+//! looked for, over `O(log sequences)` requests, whatever lies above or below the matches.
 //! A page also stops at [`PAGE_BYTES`] of payload and headers (the flag then says there is more),
 //! and with `full` it is one message.
 
@@ -64,6 +69,8 @@ const MAX_SCAN: u64 = 200_000;
 const MAX_KEY_SCAN: u64 = 5_000_000;
 /// Values fetched at once for a page of keys.
 const VALUE_FETCHES: usize = 16;
+/// Messages asked for at once by a read without a consumer.
+const WALK_WIDTH: u64 = 16;
 /// Messages the last page of a listing looks at among those written since it began (see [`written_since`]).
 const CATCH_UP: usize = 64;
 
@@ -196,6 +203,7 @@ async fn open_consumer(stream: &Stream, filter: Option<&str>, policy: DeliverPol
         ..Default::default()
     };
     // Armed before the consumer is asked for: a cancel while the server makes it still deletes it (the delete goes after the create).
+    // Armed before the consumer is asked for: a cancel while the server makes it still deletes it (the delete goes after the create).
     let mut guard = Browse { stream: stream.clone(), name, live: true };
     let consumer = stream.create_consumer(config).await.map_err(|error| {
         guard.live = false;
@@ -217,6 +225,8 @@ struct Pull<'a> {
     after: u64,
     /// The consumer's `num_pending` when it was made: what there is to read at most.
     pending: u64,
+    /// Ask for no more than this many at once.
+    batch: u64,
     /// Look at no more than this many messages.
     scan: u64,
     keep: &'a dyn Fn(&Msg) -> bool,
@@ -296,7 +306,7 @@ async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, B
     // Messages up to `after` are passed over without counting toward the cap, so a read that goes on from a cursor makes progress.
     let mut looked = 0u64;
     'fetches: while scanned < plan.pending && looked < plan.scan {
-        let want = (plan.pending - scanned).min(FETCH_BATCH);
+        let want = (plan.pending - scanned).min(plan.batch.clamp(1, FETCH_BATCH));
         let mut batch = consumer
             .fetch()
             .max_messages(usize::try_from(want).unwrap_or(usize::MAX))
@@ -371,21 +381,55 @@ async fn next_stored(stream: &Stream, subject: &str, from: u64) -> Result<Option
     }
 }
 
-/// [`pull_messages`] without a consumer, one message a request, for a stream whose retention removes what consumers acknowledge: a
-/// work queue takes no consumer that does not acknowledge, and on an interest stream reading through one would count as interest met.
+/// The matches from a sequence on, without a consumer, a few asked for at once: the first match at or after each of `from`,
+/// `from + 1`, ... together are every match up to the furthest of them, in order.
+struct Walker<'a> {
+    stream: &'a Stream,
+    subject: &'a str,
+    from: u64,
+    /// Asked at once: grows while every ask brings another message, so a sparse filter is not asked over and over.
+    width: u64,
+    ready: VecDeque<StreamMessage>,
+    done: bool,
+}
+
+impl<'a> Walker<'a> {
+    fn new(stream: &'a Stream, subject: Option<&'a str>, from: u64) -> Self {
+        Self { stream, subject: subject.unwrap_or(">"), from, width: 1, ready: VecDeque::new(), done: false }
+    }
+
+    async fn next(&mut self) -> Result<Option<StreamMessage>, BackendError> {
+        if self.ready.is_empty() && !self.done {
+            let asks = (0..self.width).map(|ahead| next_stored(self.stream, self.subject, self.from.saturating_add(ahead)));
+            for found in futures_util::future::try_join_all(asks).await? {
+                match found {
+                    Some(message) if self.ready.back().is_none_or(|last| last.sequence < message.sequence) => self.ready.push_back(message),
+                    Some(_) => {}
+                    // Nothing from there on, and everything before it was asked for.
+                    None => self.done = true,
+                }
+            }
+            let got = self.ready.len() as u64;
+            self.width = if got == self.width { (self.width * 2).min(WALK_WIDTH) } else { got.max(1) };
+            if let Some(last) = self.ready.back() {
+                self.from = last.sequence.saturating_add(1);
+            }
+        }
+        Ok(self.ready.pop_front())
+    }
+}
+
+/// [`pull_messages`] without a consumer, for a stream whose retention removes what consumers acknowledge: a work queue takes no
+/// consumer that does not acknowledge, and on an interest stream reading through one would count as interest met.
 async fn walk_messages(stream: &Stream, subject: Option<&str>, from: u64, plan: &Pull<'_>) -> Result<Pulled, BackendError> {
-    let subject = subject.unwrap_or(">");
+    let mut walker = Walker::new(stream, subject, from);
     let mut keeper = Keeper::new(plan);
-    let (mut from, mut last_seq, mut looked) = (from, 0u64, 0u64);
+    let (mut last_seq, mut looked) = (0u64, 0u64);
     let reached_end = loop {
         if looked >= plan.scan {
             break false;
         }
-        let Some(raw) = next_stored(stream, subject, from).await? else { break true };
-        if plan.until.is_some_and(|until| raw.sequence > until) {
-            break true;
-        }
-        from = raw.sequence + 1;
+        let Some(raw) = walker.next().await? else { break true };
         last_seq = raw.sequence;
         looked += 1;
         let item = Msg::stored(raw, plan.full);
@@ -394,6 +438,126 @@ async fn walk_messages(stream: &Stream, subject: Option<&str>, from: u64, plan: 
         }
     };
     Ok(keeper.end(reached_end, last_seq))
+}
+
+/// The matches in `[start, end)`, or `None` when there are more than `room`.
+async fn walk_range(stream: &Stream, subject: Option<&str>, start: u64, end: u64, room: usize, full: bool) -> Result<Option<VecDeque<Msg>>, BackendError> {
+    let mut walker = Walker::new(stream, subject, start);
+    let mut found = VecDeque::new();
+    while let Some(raw) = walker.next().await? {
+        if raw.sequence >= end {
+            break;
+        }
+        if found.len() == room {
+            return Ok(None);
+        }
+        found.push_back(Msg::stored(raw, full));
+    }
+    Ok(Some(found))
+}
+
+/// The sequence of the last match in `[start, end)`, which holds one: by halving, a request a step.
+async fn last_match(stream: &Stream, subject: Option<&str>, start: u64, end: u64) -> Result<u64, BackendError> {
+    let subject = subject.unwrap_or(">");
+    let (mut low, mut high) = (next_stored(stream, subject, start).await?.map_or(start, |message| message.sequence), end);
+    while high.saturating_sub(low) > 1 {
+        let middle = low + (high - low) / 2;
+        match next_stored(stream, subject, middle).await? {
+            Some(message) if message.sequence < high => low = message.sequence,
+            _ => high = middle,
+        }
+    }
+    Ok(low)
+}
+
+/// The newest matches up to `end`, more than `take` of them unless the stream holds no more, without a consumer: the span below
+/// `end` is widened while it holds too few and halved when it holds more than four pages, so no more than that is ever read past
+/// what is kept. Every match walked is a request.
+async fn walk_back(stream: &Stream, subject: Option<&str>, first: u64, end: u64, take: usize, full: bool) -> Result<VecDeque<Msg>, BackendError> {
+    let floor = first.max(1);
+    let room = (take + 1) * 4;
+    // Every match in `[near, end]`, and a start from which `[far, near)` was found to hold more than there is room for.
+    let (mut held, mut near, mut far) = (VecDeque::<Msg>::new(), end.saturating_add(1), None::<u64>);
+    let mut width = take as u64 + 1;
+    let mut located = false;
+    while held.len() <= take && near > floor {
+        let start = match far {
+            None => near.saturating_sub(width).max(floor),
+            Some(far) => far + (near - far) / 2,
+        };
+        match walk_range(stream, subject, start, near, room - held.len(), full).await? {
+            Some(mut found) => {
+                found.append(&mut held);
+                held = found;
+                near = start;
+                far = far.filter(|far| *far < near);
+                if far.is_none() {
+                    width = width.saturating_mul(4);
+                }
+            }
+            // The first span found too full: rather than halving down to where its matches are, go on from the last of them.
+            None if held.is_empty() && !located => {
+                near = last_match(stream, subject, start, near).await? + 1;
+                located = true;
+                width = take as u64 + 1;
+            }
+            None => far = Some(start),
+        }
+    }
+    Ok(held)
+}
+
+/// A span `[start, end]` to page back over, with the consumer at `start` that counted it.
+struct Window {
+    start: u64,
+    consumer: Consumer,
+    pending: u64,
+    /// The matches in the span, at least.
+    within: u64,
+    guard: Browse,
+}
+
+/// What a consumer at `start` counts: the matches at or after it.
+async fn count_from(stream: &Stream, filter: Option<&str>, start: u64) -> Result<(Consumer, u64, Browse), BackendError> {
+    open_consumer(stream, filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await
+}
+
+/// The span below `near` (which holds at most `take` matches up to `end`) that holds more than `take` of them, or starts at the
+/// stream's first message, and at most four pages: found by count alone. `newest` pages have no `end` to count past: what is
+/// written meanwhile is newer still and part of them.
+async fn window_by_count(stream: &Stream, filter: Option<&str>, first: u64, end: u64, newest: bool, near: u64, take: usize) -> Result<Window, BackendError> {
+    let floor = first.max(1);
+    let room = ((take as u64 + 1) * 4).max(256);
+    let (mut near, mut far, mut width) = (near, None::<u64>, room);
+    loop {
+        let start = match far {
+            None => near.saturating_sub(width).max(floor),
+            Some(far) => far + (near - far) / 2,
+        };
+        let (consumer, pending, guard) = count_from(stream, filter, start).await?;
+        let above = if newest {
+            0
+        } else {
+            // Counted after `start`, so what is written meanwhile can only make the span look emptier, never fuller.
+            let (_, above, counted) = count_from(stream, filter, end.saturating_add(1)).await?;
+            counted.finish().await;
+            above
+        };
+        let within = pending.saturating_sub(above);
+        // With `far` next to `near` one sequence is left: whatever it holds is the span.
+        if within > room && far.is_none_or(|_| near - start > 1) {
+            far = Some(start);
+        } else if within <= take as u64 && start > floor {
+            near = start;
+            far = far.filter(|far| *far < near);
+            if far.is_none() {
+                width = width.saturating_mul(4);
+            }
+        } else {
+            return Ok(Window { start, consumer, pending, within, guard });
+        }
+        guard.finish().await;
+    }
 }
 
 /// The sequence a read from `time` starts at, found by halving (messages are stored in the order of their times).
@@ -516,37 +680,45 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
     let all = |_: &Msg| true;
     match read.start {
         Start::Last => {
+            let newest = read.before.is_none();
             let end = read.before.map_or(last, |before| before.saturating_sub(1).min(last));
             if end < first {
                 return Ok(page(Vec::new(), false, 0));
             }
-            // Without a consumer every message looked at is a request, so the first window is the page itself.
-            let mut window = if walk { take as u64 + 1 } else { (take as u64).saturating_mul(4).max(256) };
+            let mut plan = Pull { limit: take + 1, tail: true, until: (!newest).then_some(end), after: 0, pending: 0, batch: FETCH_BATCH, scan: u64::MAX, keep: &all, full: read.full, max_bytes };
+            if walk {
+                let found = walk_back(&stream, filter, first, end, take, read.full).await?;
+                // The walk goes on until it holds more than the page, unless the stream has no more.
+                let more = found.len() > take;
+                let mut keeper = Keeper::new(&plan);
+                for message in found {
+                    keeper.push(message);
+                }
+                let more = more || keeper.left_out;
+                let mut kept: Vec<Msg> = keeper.kept.into();
+                kept.drain(..kept.len().saturating_sub(take));
+                return Ok(page(kept, more, 0));
+            }
+            // A start that holds at most a page: none at first.
+            let mut near = end.saturating_add(1);
             loop {
-                let start = end.saturating_sub(window - 1).max(first).max(1);
-                // The window is `[start, end]`; a filter that finds too few in it widens it until it starts at the stream's first
-                // message, so a page with no row never says there is more.
-                let mut plan = Pull { limit: take + 1, tail: true, until: Some(end), after: 0, pending: 0, scan: end - start + 1, keep: &all, full: read.full, max_bytes };
-                let found = if walk {
-                    walk_messages(&stream, filter, start, &plan).await?
-                } else {
-                    let (consumer, pending, guard) = open_consumer(&stream, filter, DeliverPolicy::ByStartSequence { start_sequence: start }, false).await?;
-                    // The consumer counts to the end of the stream.
-                    plan.pending = pending;
-                    let found = pull_messages(&consumer, &plan).await;
-                    guard.finish().await;
-                    found?
-                };
+                let window = window_by_count(&stream, filter, first, end, newest, near, take).await?;
+                plan.pending = window.pending;
+                // A fetch past the end of the span brings no more than the span itself holds.
+                plan.batch = window.within.saturating_add(1);
+                let found = pull_messages(&window.consumer, &plan).await;
+                window.guard.finish().await;
+                let found = found?;
                 let mut kept = found.kept;
                 if kept.len() > take {
-                    let skip = kept.len() - take;
-                    kept.drain(..skip);
+                    kept.drain(..kept.len() - take);
                     return Ok(page(kept, true, 0));
                 }
-                if found.left_out || start <= first {
+                if found.left_out || window.start <= first.max(1) {
                     return Ok(page(kept, found.left_out, 0));
                 }
-                window = window.saturating_mul(4);
+                // Fewer than were counted (removed since): look further back, so a page with no row never says there is more.
+                near = window.start;
             }
         }
         ref start => {
@@ -556,7 +728,7 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             let live_only = read.live_only;
             let keep = move |message: &Msg| !live_only || crate::kv::operation_of(message) == "PUT";
             let scan = read.scan_cap.unwrap_or(if keys { MAX_KEY_SCAN } else { MAX_SCAN });
-            let mut plan = Pull { limit: take, tail: false, until: None, after: read.after, pending: 0, scan, keep: &keep, full: read.full, max_bytes };
+            let mut plan = Pull { limit: take, tail: false, until: None, after: read.after, pending: 0, batch: FETCH_BATCH, scan, keep: &keep, full: read.full, max_bytes };
             let found = if walk {
                 let from = match start {
                     Start::Seq(seq) => (*seq).max(first),
