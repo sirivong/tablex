@@ -1,6 +1,6 @@
 {
   "name": "@tablex/mcp-server",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "description": "tablex-mcp: an MCP server that gives AI agents governed access to the database connections saved in tablex",
   "keywords": ["mcp", "model-context-protocol", "database", "sql", "postgresql", "mysql", "sqlite", "mongodb", "redis", "tablex"],
   "homepage": "https://github.com/tablex-org/tablex/tree/main/apps/tablex-mcp",
@@ -27,12 +27,12 @@
     "test": "node --test tests/*.test.js"
   },
   "optionalDependencies": {
-    "@tablex/mcp-darwin-arm64": "0.1.18",
-    "@tablex/mcp-darwin-x64": "0.1.18",
-    "@tablex/mcp-linux-arm64-gnu": "0.1.18",
-    "@tablex/mcp-linux-x64-gnu": "0.1.18",
-    "@tablex/mcp-win32-arm64": "0.1.18",
-    "@tablex/mcp-win32-x64": "0.1.18"
+    "@tablex/mcp-darwin-arm64": "0.1.19",
+    "@tablex/mcp-darwin-x64": "0.1.19",
+    "@tablex/mcp-linux-arm64-gnu": "0.1.19",
+    "@tablex/mcp-linux-x64-gnu": "0.1.19",
+    "@tablex/mcp-win32-arm64": "0.1.19",
+    "@tablex/mcp-win32-x64": "0.1.19"
   },
   "engines": {
     "node": ">=18"
