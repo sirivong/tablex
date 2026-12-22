@@ -52,7 +52,14 @@ mod tests {
         let produce = classify("PRODUCE orders VALUE 'v'");
         assert_eq!((produce.class, produce.danger.as_deref(), produce.schema), (StatementClass::Write, None, false));
         let create = classify("CREATE TOPIC t");
-        assert_eq!((create.class, create.schema), (StatementClass::Write, true));
+        assert_eq!((create.class, create.danger.as_deref(), create.schema), (StatementClass::Write, None, true));
+        // More partitions and a changed config cannot be undone (and a retention change can delete data): they ask at the default level.
+        for text in ["ALTER TOPIC t ADD PARTITIONS TO 4", "ALTER TOPIC t SET CONFIG 'retention.ms'='1'", "alter topic t reset config 'retention.ms'"] {
+            let altered = classify(text);
+            assert_eq!((altered.class, altered.schema), (StatementClass::Write, true), "{text}");
+            assert!(altered.danger.is_some(), "{text}");
+            assert_eq!(altered.verb, "ALTER TOPIC");
+        }
         for text in ["DELETE TOPIC t", "delete group g", "RESET GROUP g TOPIC t TO EARLIEST"] {
             let danger = classify(text);
             assert_eq!(danger.class, StatementClass::Write, "{text}");

@@ -122,7 +122,9 @@ impl Command {
             | Self::DescribeGroup(_)
             | Self::Lag(_)
             | Self::Consume(_) => Class::Read,
-            Self::Produce(_) | Self::CreateTopic { .. } | Self::AddPartitions { .. } | Self::AlterConfigs { .. } => Class::Write,
+            Self::Produce(_) | Self::CreateTopic { .. } => Class::Write,
+            Self::AddPartitions { .. } => Class::Dangerous("ALTER TOPIC ADD PARTITIONS cannot be undone (a topic never loses partitions) and changes which partition a key goes to"),
+            Self::AlterConfigs { .. } => Class::Dangerous("ALTER TOPIC SET or RESET CONFIG changes how the brokers keep or delete the messages of the topic (retention, compaction), which can remove data"),
             Self::DeleteTopic(_) => Class::Dangerous("DELETE TOPIC removes the topic and every message in it"),
             Self::DeleteGroup(_) => Class::Dangerous("DELETE GROUP removes the group and its committed offsets"),
             Self::ResetOffsets { .. } => Class::Dangerous("RESET GROUP moves the committed offsets of the group: its consumers read again or skip messages"),
@@ -311,7 +313,11 @@ impl Parser {
     /// A time: milliseconds since the epoch, or `'2026-12-01 10:30:00'` (UTC).
     fn time(&mut self) -> Result<i64, String> {
         match self.next() {
-            Some(Token::Word(word)) => word.parse().map_err(|_| format!("`{word}` is not a time in milliseconds")),
+            Some(Token::Word(word)) => word
+                .parse::<i64>()
+                .ok()
+                .filter(|millis| *millis >= 0)
+                .ok_or_else(|| format!("`{word}` is not a time in milliseconds since 1970")),
             Some(Token::Text(text)) => parse_time(&text).ok_or_else(|| format!("`{text}` is not a time: use 2026-12-01 10:30:00 (UTC) or milliseconds")),
             _ => Err("expected a time: milliseconds or '2026-12-01 10:30:00'".into()),
         }
@@ -361,7 +367,14 @@ pub fn parse_time(text: &str) -> Option<i64> {
     };
     let mut parts = date.split('-');
     let (year, month, day) = (parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<i64>().ok()?);
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=days_in_month).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
     let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
@@ -369,7 +382,7 @@ pub fn parse_time(text: &str) -> Option<i64> {
     let hour = fields.next().filter(|field| !field.is_empty()).map_or(Some(0), |field| field.parse::<i64>().ok())?;
     let minute = fields.next().map_or(Some(0), |field| field.parse::<i64>().ok())?;
     let second = fields.next().map_or(Some(0), |field| field.parse::<i64>().ok())?;
-    if fields.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+    if fields.next().is_some() || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let millis = if fraction.is_empty() {
@@ -665,6 +678,16 @@ mod tests {
         assert_eq!(parse_time("2026-13-01"), None);
         assert_eq!(parse_time("yesterday"), None);
         assert_eq!(parse_time("2026-12-01 25:00"), None);
+        // A day the month does not have, and a leap day only in a leap year.
+        assert_eq!(parse_time("2026-02-31"), None);
+        assert_eq!(parse_time("2026-04-31"), None);
+        assert_eq!(parse_time("2025-02-29"), None);
+        assert_eq!(parse_time("2100-02-29"), None);
+        assert_eq!(parse_time("2000-02-29"), Some(951_782_400_000));
+        // Milliseconds before 1970 are no time to read from.
+        assert!(parse("CONSUME t FROM TIMESTAMP -5").is_err());
+        assert!(parse("RESET GROUP g TOPIC t TO TIMESTAMP -1").is_err());
+        assert!(parse("CONSUME t FROM TIMESTAMP '2026-02-31'").is_err());
     }
 
     #[test]
@@ -705,10 +728,17 @@ mod tests {
         for read in ["SHOW TOPICS", "show groups", "SHOW BROKERS", "SHOW CLUSTER", "SHOW CONFIGS TOPIC t", "SHOW CONFIGS BROKER 1", "DESCRIBE TOPIC t", "DESCRIBE GROUP g", "LAG g", "CONSUME t"] {
             assert_eq!(class(read), Class::Read, "{read}");
         }
-        for write in ["PRODUCE t VALUE 'v'", "CREATE TOPIC t", "ALTER TOPIC t ADD PARTITIONS TO 2", "ALTER TOPIC t SET CONFIG 'a'='b'"] {
+        for write in ["PRODUCE t VALUE 'v'", "CREATE TOPIC t"] {
             assert_eq!(class(write), Class::Write, "{write}");
         }
-        for danger in ["DELETE TOPIC t", "DELETE GROUP g", "RESET GROUP g TOPIC t TO EARLIEST"] {
+        for danger in [
+            "DELETE TOPIC t",
+            "DELETE GROUP g",
+            "RESET GROUP g TOPIC t TO EARLIEST",
+            "ALTER TOPIC t ADD PARTITIONS TO 2",
+            "ALTER TOPIC t SET CONFIG 'a'='b'",
+            "ALTER TOPIC t RESET CONFIG 'a'",
+        ] {
             assert!(matches!(class(danger), Class::Dangerous(_)), "{danger}");
         }
         assert!(parse("DROP TOPIC t").is_err());

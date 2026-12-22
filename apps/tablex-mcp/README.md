@@ -192,7 +192,7 @@ On Kafka (`kafka://`) `execute_query` takes one command of the connection's own 
 `SHOW CONFIGS TOPIC <name>` or `BROKER <id>`, `DESCRIBE TOPIC <name>` (partitions, leaders, replicas, watermarks), `DESCRIBE GROUP <id>` (members and their assignment), `LAG <group>`,
 and `CONSUME <topic> [PARTITION n] [FROM NEWEST | OLDEST | OFFSET n | TIMESTAMP t] [FILTER 'text']`, which browses messages straight from the brokers (newest first by default, JSON
 values as text) and never joins a consumer group or commits an offset. Those are reads and run read-only. `PRODUCE <topic> [PARTITION n] [KEY 'k'] [VALUE 'v'] [HEADER 'n' = 'v']`,
-`CREATE TOPIC`, `ALTER TOPIC ... ADD PARTITIONS TO n | SET CONFIG | RESET CONFIG` are changes the user approves; `DELETE TOPIC`, `DELETE GROUP` and `RESET GROUP <id> TOPIC <t> TO EARLIEST | LATEST |
+`CREATE TOPIC` are changes the user approves; `ALTER TOPIC ... ADD PARTITIONS TO n | SET CONFIG | RESET CONFIG` (partitions are never removed again, and a retention or compaction config decides what the brokers delete), `DELETE TOPIC`, `DELETE GROUP` and `RESET GROUP <id> TOPIC <t> TO EARLIEST | LATEST |
 OFFSET n | TIMESTAMP t` (it moves what a group's consumers read; only while the group has no member) are dangerous changes. A text that is not one command is judged a change that needs approval and
 the driver refuses it. The brokers hold no database named in a command, so a production-database list never matches a Kafka change. The tools find no process list, no statistics and no
 dependencies there, `explain_query` and `execute_batch` are refused, and there is no transaction.
