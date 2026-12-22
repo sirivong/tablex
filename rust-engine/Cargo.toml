@@ -42,9 +42,12 @@ members = [
 # tiberius (the SQL Server driver's TDS client) with two patches: ring instead of aws-lc, and a
 # cancel that keeps the session. See vendor/tiberius/PATCHES.md.
 # scylla (the Cassandra driver's CQL client): rustls without its aws-lc default. See vendor/scylla/PATCHES.md.
+# kafka-protocol (the Kafka driver's codecs): a count from the wire allocates nothing it cannot fill. See
+# vendor/kafka-protocol/PATCHES.md.
 [patch.crates-io]
 tiberius = { path = "vendor/tiberius" }
 scylla = { path = "vendor/scylla" }
+kafka-protocol = { path = "vendor/kafka-protocol" }
 
 # Faster, smaller dev/test builds: dependencies carry no debug info, our
 # crates keep line tables (panics and backtraces still show file:line).

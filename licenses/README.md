@@ -24,7 +24,7 @@ with the client library of its database, which keeps its own licence:
 | Trino | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
 | Cassandra, ScyllaDB | `scylla`, `scylla-cql`, `scylla-cql-core`, `scylla-macros` (ScyllaDB's Rust CQL driver; `scylla` is vendored in `rust-engine/vendor/scylla`, changed), and what it brings in (`dashmap` MIT, `darling` MIT, `rand_pcg` MIT OR Apache-2.0, `hashbrown` 0.14 MIT OR Apache-2.0) | MIT OR Apache-2.0 |
 | Elasticsearch, OpenSearch | none (HTTP with `ureq`, as ClickHouse) | MIT OR Apache-2.0 |
-| Kafka | `kafka-protocol` (the codecs of Kafka's wire protocol, generated from its schemas; pure Rust), and what it brings in (`crc` MIT OR Apache-2.0, `crc32c` Apache-2.0 OR MIT, `crc-catalog` MIT OR Apache-2.0, `uuid`, `indexmap`, `bytes`, `anyhow`, `flate2`, `snap` BSD-3-Clause); `lz4_flex` (MIT, the LZ4 frames of messages), `ruzstd` (MIT, the Zstandard frames), `hmac` and `sha2` (SCRAM), `rustls` on `ring` (TLS) | MIT OR Apache-2.0 (`snap` BSD-3-Clause, `lz4_flex` and `ruzstd` MIT) |
+| Kafka | `kafka-protocol` (the codecs of Kafka's wire protocol, generated from its schemas; pure Rust; vendored in `rust-engine/vendor/kafka-protocol`, changed), and what it brings in (`crc` MIT OR Apache-2.0, `crc32c` Apache-2.0 OR MIT, `crc-catalog` MIT OR Apache-2.0, `uuid`, `indexmap`, `bytes`, `anyhow`, `flate2`, `snap` BSD-3-Clause); `lz4_flex` (MIT, the LZ4 frames of messages), `ruzstd` (MIT, the Zstandard frames), `hmac` and `sha2` (SCRAM), `rustls` on `ring` (TLS) | MIT OR Apache-2.0 (`snap` BSD-3-Clause, `lz4_flex` and `ruzstd` MIT) |
 | NATS | `async-nats` (the official NATS client, Apache-2.0, on `tokio-rustls` with `ring`), and what it brings in (`nkeys` and `nuid` Apache-2.0, `ed25519-dalek` and `curve25519-dalek` BSD-3-Clause, `signatory` Apache-2.0 OR MIT, `fiat-crypto` MIT OR Apache-2.0 OR BSD-1-Clause, `tryhard` and `serde_nanos` MIT OR Apache-2.0, `tokio-stream` MIT, and from the same crypto stack `ed25519`, `signature`, `der`, `pkcs8`, `spki`, `const-oid` and `pem-rfc7468`, Apache-2.0 OR MIT) | Apache-2.0 |
 
 ## Vendored code
@@ -33,6 +33,7 @@ with the client library of its database, which keeps its own licence:
 | --- | --- | --- | --- |
 | `tiberius` 0.13.0 | `rust-engine/vendor/tiberius` | MIT OR Apache-2.0 | see its `PATCHES.md` |
 | `scylla` 1.10.0 | `rust-engine/vendor/scylla` | MIT OR Apache-2.0 | rustls without its aws-lc default, see its `PATCHES.md` |
+| `kafka-protocol` 0.18.0 | `rust-engine/vendor/kafka-protocol` | MIT OR Apache-2.0 | counts from the wire are bounded, see its `PATCHES.md` |
 | `oracledb` 26.0.0-beta.6 | `rust-engine/vendor/oracledb` | UPL-1.0 OR Apache-2.0 | see its `PATCHES.md` |
 | `rsfbclient` 0.30.0, `rsfbclient-core` 0.30.0, `rsfbclient-rust` 0.30.0 | `rust-engine/vendor/rsfbclient`, `rust-engine/vendor/rsfbclient-core`, `rust-engine/vendor/rsfbclient-rust` | MIT | see `rust-engine/vendor/rsfbclient/PATCHES.md` |
 | `gpui-macros` 0.3.0 | `vendor/gpui-macros` | Apache-2.0 | proc macros (build time only); test teardown changed, see its `PATCHES.md` |

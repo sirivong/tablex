@@ -21,6 +21,8 @@ mod cluster;
 mod config;
 mod describe;
 mod exec;
+#[cfg(test)]
+mod fake;
 mod navigator;
 mod query;
 mod records;

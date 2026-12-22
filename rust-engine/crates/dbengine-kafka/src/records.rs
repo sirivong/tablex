@@ -674,6 +674,15 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_claims_more_headers_than_its_bytes_hold_is_an_error_not_an_allocation() {
+        let plain = plain_batch(1, false);
+        // One record: its length (10), attributes, timestamp and offset deltas, no key, no value, then 2 147 483 647 headers.
+        let record = [0x14, 0, 0, 0, 1, 1, 0xfe, 0xff, 0xff, 0xff, 0x0f];
+        let error = decode(rebatch(&plain, Compression::None, &record, Some(1)).freeze(), 0, 0).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"), "{}", error.message);
+    }
+
+    #[test]
     fn control_batches_move_the_position_but_show_no_message() {
         let control = plain_batch(2, true);
         let decoded = decode(control.clone(), 0, 0).unwrap();

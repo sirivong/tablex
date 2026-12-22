@@ -457,6 +457,25 @@ mod tests {
         assert_eq!(error_name(0), None);
     }
 
+    /// Opens a connection to a broker that answers `ApiVersions` with `body`.
+    fn open_with(body: &'static [u8]) -> Result<(), BackendError> {
+        let fake = crate::fake::serve(move |_, _| crate::fake::Answer::Reply(BytesMut::from(body)));
+        let config = Config::parse(&format!("kafka://127.0.0.1:{}", fake.port)).unwrap();
+        let never = || false;
+        let control = Control { cancelled: &never, timeout: Duration::from_secs(5) };
+        Conn::open(&config, None, "127.0.0.1", fake.port, &control).map(|_| ())
+    }
+
+    #[test]
+    fn a_reply_that_claims_more_than_it_holds_is_an_error_not_an_allocation() {
+        // ApiVersions v3: error code 0, then a compact array of 4 294 967 294 entries, none of which follow.
+        let error = open_with(&[0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"), "{}", error.message);
+        // One entry, then a tagged field that claims 4 GiB.
+        let error = open_with(&[0, 0, 2, 0, 18, 0, 0, 0, 3, 1, 0, 0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("connect.protocol"), "{}", error.message);
+    }
+
     #[test]
     fn camel_case_becomes_snake_case() {
         assert_eq!(snake("NotLeaderOrFollower"), "not_leader_or_follower");
