@@ -280,6 +280,10 @@ user_dashboard:
     en: "A widget only reads: this statement is not a plain SELECT."
     vi: "Widget chỉ đọc: câu lệnh này không phải SELECT thường."
     zh-CN: "组件只能读取：此语句不是普通的 SELECT。"
+  no_nats:
+    en: "A widget cannot read from a NATS connection: it has no query to run."
+    vi: "Widget không đọc được từ kết nối NATS: không có truy vấn để chạy."
+    zh-CN: "组件无法读取 NATS 连接：没有可运行的查询。"
   refuse_empty:
     en: "The query is empty."
     vi: "Truy vấn đang trống."

@@ -81,7 +81,7 @@ impl UserDashboardView {
         let project = self.project().map(std::path::Path::to_path_buf);
         let (view, root) = (cx.entity().downgrade(), self.root_handle());
         let connections: Vec<(String, ConnectionKind, String)> = root
-            .read_with(cx, |root, _| root.saved_connections.iter().filter(|saved| !saved.disabled).map(|saved| (saved.id.to_string(), saved.kind, saved.name.clone())).collect())
+            .read_with(cx, |root, _| root.saved_connections.iter().filter(|saved| !saved.disabled && saved.kind != ConnectionKind::Nats).map(|saved| (saved.id.to_string(), saved.kind, saved.name.clone())).collect())
             .unwrap_or_default();
         let chosen = root.read_with(cx, |root, _| root.user_dashboard_connection_id(&widget.connection, project.as_deref())).ok().flatten();
         let editor = cx.new(|cx| WidgetEditor::new(view, root.clone(), widget, project, connections, chosen, window, cx));

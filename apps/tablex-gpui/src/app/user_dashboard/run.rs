@@ -8,7 +8,7 @@
 //!
 //! **Reads only.** A statement is refused before anything is sent unless it is a single pure read: SQL by the driver kit's
 //! classifier (a script, a write, `SELECT ... INTO`, a data-modifying CTE), a MongoDB script unless it is one `find` or one
-//! read-only `aggregate`, a Redis command unless it is one of the read verbs. SQL also goes with `read_only` set where the driver
+//! read-only `aggregate`, a Redis command unless it is one of the read verbs, a Kafka command unless it only reads. SQL also goes with `read_only` set where the driver
 //! has the capability, so the server refuses what a lexer cannot see (a function with side effects).
 
 use std::collections::HashMap;
@@ -35,6 +35,8 @@ pub(in crate::app) enum Language {
     Sql(SqlLexOptions),
     Mongo,
     Redis,
+    /// Filters are written in as SQL values are (`'…'` is a text of the Kafka language too); the command is judged as Kafka's.
+    Kafka(SqlLexOptions),
 }
 
 impl Language {
@@ -42,6 +44,7 @@ impl Language {
         match kind {
             ConnectionKind::Mongodb => Self::Mongo,
             ConnectionKind::Redis => Self::Redis,
+            ConnectionKind::Kafka => Self::Kafka(lex),
             _ => Self::Sql(lex),
         }
     }
@@ -64,6 +67,12 @@ pub(in crate::app) fn refusal(language: &Language, statement: &str) -> Option<St
             crate::mongo_script::ScriptKind::Read(_) | crate::mongo_script::ScriptKind::Aggregate(_) => None,
             crate::mongo_script::ScriptKind::Empty(_) => Some(t!("user_dashboard.refuse_empty").into_owned()),
             crate::mongo_script::ScriptKind::Shell => Some(t!("user_dashboard.refuse_mongo").into_owned()),
+        },
+        // One command that reads (`CONSUME`, `SHOW`, `DESCRIBE`, `LAG`); the parser refuses a second one.
+        Language::Kafka(_) => match engine_driver_kit::kafka::parse(statement) {
+            Ok(command) if command.class() == engine_driver_kit::kafka::Class::Read => None,
+            Ok(command) => Some(t!("user_dashboard.refuse_write", why = command.verb()).into_owned()),
+            Err(error) => Some(error),
         },
         Language::Redis => {
             let command = statement.trim();
@@ -253,6 +262,17 @@ mod tests {
             "",
         ] {
             assert!(sql(write).is_some(), "{write:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn kafka_runs_one_command_that_reads_and_nothing_else() {
+        let kafka = |text: &str| refusal(&Language::of(ConnectionKind::Kafka, SqlLexOptions::postgres()), text);
+        for read in ["CONSUME orders", "CONSUME orders FILTER 'x';", "SHOW TOPICS", "DESCRIBE GROUP g", "LAG g"] {
+            assert_eq!(kafka(read), None, "{read}");
+        }
+        for other in ["DELETE TOPIC t", "PRODUCE t VALUE 'x'", "CREATE TOPIC t", "SHOW TOPICS; DELETE TOPIC t", "SELECT 1", ""] {
+            assert!(kafka(other).is_some(), "{other:?} must be refused");
         }
     }
 

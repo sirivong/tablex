@@ -750,3 +750,38 @@ fn the_table_rows_sit_under_their_headers_and_the_editor_controls_are_one_height
     let (view_select, refresh, limit) = (height(visual, "udash-field-view"), height(visual, "udash-field-refresh"), height(visual, "udash-field-limit"));
     assert!((refresh - limit).abs() < 1.0 && (view_select - limit).abs() < 1.0, "view {view_select}, refresh {refresh}, limit {limit}");
 }
+
+#[gpui::test]
+fn a_kafka_widget_runs_one_read_and_refuses_what_changes_the_cluster(cx: &mut TestAppContext) {
+    let (app, visual, fake) = dash_app(cx);
+    app.update(visual, |this, _| this.saved_connections.iter_mut().find(|saved| saved.matches_id(PG)).unwrap().kind = ConnectionKind::Kafka);
+    let mut dashboard = Dashboard::new("Kafka");
+    dashboard.widgets.push(widget("Read", "CONSUME orders", "table", 0, 0));
+    dashboard.widgets.push(widget("Delete", "DELETE TOPIC orders", "table", 6, 0));
+    let (view, _, _) = open_dashboard(&app, visual, &dashboard);
+    assert_eq!(fake.statements(), ["CONSUME orders"], "only the read reached the reader");
+    let delete = view.read_with(visual, |view, _| view.dashboard().widgets[1].id.clone());
+    assert!(visual.debug_bounds(selector("udash-error", &delete)).is_some());
+}
+
+#[gpui::test]
+fn the_widget_editor_offers_no_nats_connection(cx: &mut TestAppContext) {
+    let (app, visual, _) = dash_app(cx);
+    app.update(visual, |this, _| {
+        for saved in this.saved_connections.iter_mut().filter(|saved| !saved.matches_id(PG)) {
+            saved.kind = ConnectionKind::Nats;
+        }
+    });
+    let (view, _, _) = open_dashboard(&app, visual, &Dashboard::new("NATS"));
+    oa_click(visual, "udash-edit-mode");
+    oa_click(visual, "udash-add-widget");
+    oa_type(visual, "udash-field-database", "warehouse");
+    click_selector(visual, "udash-field-query");
+    visual.simulate_input("SELECT 1");
+    settle(visual);
+    // Down from the only connection there is to pick: it stays.
+    pick_with_keys(visual, "udash-field-connection", 1);
+    oa_click(visual, "udash-editor-save");
+    wait_ready(visual, &view);
+    assert_eq!(view.read_with(visual, |view, _| view.dashboard().widgets[0].connection.clone()), PG);
+}

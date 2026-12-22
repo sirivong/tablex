@@ -114,6 +114,10 @@ impl AppRoot {
         if saved.disabled {
             return Err(t!("user_dashboard.connection_missing").into_owned());
         }
+        // NATS has no query language a widget could run.
+        if saved.kind == ConnectionKind::Nats {
+            return Err(t!("user_dashboard.no_nats").into_owned());
+        }
         if !self.driver_runtime.sessions.contains_key(&id) && self.scenario_ui.service.is_none() {
             return Err(t!("user_dashboard.connection_closed").into_owned());
         }

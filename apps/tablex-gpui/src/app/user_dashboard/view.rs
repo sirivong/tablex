@@ -398,7 +398,7 @@ impl UserDashboardView {
             .read_with(cx, |root, _| root.user_dashboard_context(widget, project.as_deref()))
             .map_err(|_| t!("user_dashboard.window_closing").into_owned())??;
         let reads = match &context.language {
-            Language::Sql(lex) => Reads::Sql(lex),
+            Language::Sql(lex) | Language::Kafka(lex) => Reads::Sql(lex),
             Language::Mongo => Reads::Mongo,
             Language::Redis => Reads::Redis,
         };
