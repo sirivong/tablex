@@ -2,8 +2,8 @@
 //!
 //! A read is one of the driver's query kinds (`nats.messages`, `nats.kv_keys`, ...) and never changes the server: browsing reads
 //! through an ephemeral consumer the driver deletes again. A change is one of the driver's mutation kinds; the ones that delete or
-//! overwrite data (a purge, a delete, a stream update) are dangerous and need `dangerous: true`, then the user's approval, as does a new
-//! stream that copies from others or republishes. A field a kind does not use is refused, never skipped: an ignored one can turn a narrow
+//! overwrite data (a purge, a delete, a stream update) are dangerous and need `dangerous: true`, then the user's approval, as do a new
+//! stream that copies from others or republishes and a new consumer that sends messages to a subject. A field a kind does not use is refused, never skipped: an ignored one can turn a narrow
 //! request into a wide one. A file upload and a download are not offered: they would read or write files of the machine the agent runs on.
 
 use crate::error::AgentError;
@@ -122,6 +122,11 @@ fn check_config(config: &Map<String, Value>) -> Result<(), AgentError> {
 /// Whether a stream's configuration brings messages in from other streams or sends its own on.
 fn moves_messages(config: &Value) -> bool {
     ["mirror", "sources", "republish"].iter().any(|field| config.get(field).is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty())))
+}
+
+/// The subject a push consumer's configuration sends the stored messages to.
+fn delivers_to(config: &Value) -> Option<&str> {
+    config.get("deliver_subject").and_then(Value::as_str).filter(|subject| !subject.is_empty())
 }
 
 /// A name that goes into a subject of the server's API: one token, as short as a name is.
@@ -272,6 +277,10 @@ fn dangerous_reason(kind: &str, name: &str, payload: &Value) -> Option<String> {
         "stream_update" => format!("changes the configuration of the stream {name}, which can discard messages (its limits)"),
         "stream_create" if moves_messages(&payload["config"]) => {
             format!("creates the stream {name}, which copies messages from other streams or republishes its own to other subjects")
+        }
+        "consumer_create" => {
+            let to = delivers_to(&payload["config"])?.chars().take(MAX_NAME).flat_map(char::escape_debug).collect::<String>();
+            format!("creates a consumer of the stream {name} that sends its messages to the subject {to}")
         }
         "consumer_delete" => format!("deletes the consumer {} of the stream {name}", shown("name")),
         "kv_delete_bucket" => format!("deletes the bucket {name} with every key"),
@@ -499,7 +508,12 @@ mod tests {
             let request = NatsWriteRequest { dangerous: Some(true), ..with(kind, config.clone()) };
             assert!(write_plan(&request).is_err(), "{kind} {config}");
         }
-        assert!(write_plan(&with("consumer_create", json!({"durable_name": "w", "deliver_subject": "push.w"}))).is_ok());
+        // A push consumer sends what is stored to another subject.
+        let push = with("consumer_create", json!({"durable_name": "w", "deliver_subject": "push.w"}));
+        assert!(write_plan(&push).unwrap_err().to_string().contains("dangerous"));
+        let reason = write_plan(&NatsWriteRequest { dangerous: Some(true), ..push }).unwrap().dangerous.unwrap();
+        assert!(reason.contains("sends its messages to the subject push.w"), "{reason}");
+        assert!(write_plan(&with("consumer_create", json!({"durable_name": "w"}))).unwrap().dangerous.is_none());
     }
 
     #[test]

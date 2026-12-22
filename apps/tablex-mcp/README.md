@@ -206,8 +206,8 @@ consumed and nothing is left behind), `keys` (`after_seq`, the last row's revisi
 connection's approval level (by default only dangerous ones are), and the question shows the exact change: `publish`, `kv_put`,
 `stream_create`, `consumer_create`, `kv_create_bucket` and `object_create_store` are plain changes; `kv_delete`, `kv_purge`,
 `stream_purge`, `stream_delete_message`, `stream_update`, `stream_delete`, `consumer_delete`, `kv_delete_bucket`, `object_delete`,
-`object_delete_store` and a `stream_create` with `mirror`, `sources` or `republish` need `dangerous: true`, are dangerous changes, and are
-never run on a production connection. File uploads and downloads of an object store are not
+`object_delete_store`, a `stream_create` with `mirror`, `sources` or `republish` and a `consumer_create` with `deliver_subject` need
+`dangerous: true`, are dangerous changes, and are never run on a production connection. File uploads and downloads of an object store are not
 offered (they would read or write files of the machine the agent runs on). `list_processes` and `server_stats` say why they do not apply
 (the monitoring endpoint is HTTP, not the protocol); `get_ddl`, `object_dependencies` and `generate_code` are for SQL connections.
 

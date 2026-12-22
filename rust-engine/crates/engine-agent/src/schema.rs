@@ -893,7 +893,8 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 those below it, `keep` leaves the newest so many), \
                 `stream_delete_message` (`seq`), `stream_update` (`config`), `stream_delete`, `consumer_delete` (`item` is the consumer), \
                 `kv_delete_bucket`, `object_delete` (`item` is the object) and `object_delete_store`. File uploads and downloads of an \
-                object store are not offered. A `stream_create` whose `config` has `mirror`, `sources` or `republish` needs `dangerous` too. \
+                object store are not offered. A `stream_create` whose `config` has `mirror`, `sources` or `republish`, and a `consumer_create` with `deliver_subject`, need \
+                `dangerous` too. `kv_put` needs `data` (empty text writes an empty value). \
                 The result has the rows affected (messages purged, 1, or 0 for a `jetstream` publish the stream already had).", refusal_text!()),
             input_schema: object(
                 vec![
