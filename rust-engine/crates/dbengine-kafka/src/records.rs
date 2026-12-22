@@ -171,6 +171,14 @@ pub(crate) fn decode(raw: Bytes, partition: i32, from: i64) -> Result<Decoded, B
     let budget = std::cell::Cell::new(MAX_DECOMPRESSED);
     // `base offset` (8), `batch length` (4), then that many bytes.
     while rest.len() >= 12 {
+        // The magic byte is at the same place in every format. The old message sets are not read; said here, as one of them can be
+        // shorter than a batch header and would look like a cut batch, which is an empty topic.
+        if let Some(magic @ 0..=1) = rest.get(16) {
+            return Err(BackendError::with_code(
+                "kafka.unsupported",
+                format!("the partition holds messages in the format of Kafka before 0.11 (magic {magic}), which tablex does not read: start at a newer one with FROM OFFSET or FROM TIMESTAMP"),
+            ));
+        }
         let length = i32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
         let total = usize::try_from(length).ok().and_then(|length| length.checked_add(12));
         let Some(total) = total.filter(|total| *total <= rest.len() && *total >= BATCH_HEADER) else {
@@ -751,6 +759,26 @@ mod tests {
         assert!(error.message.contains("decompressed"), "{}", error.message);
         // What a broker takes by default stays readable.
         assert_eq!(decode(plain_batch(50_000, false), 0, 0).unwrap().messages.len(), 50_000);
+    }
+
+    #[test]
+    fn a_message_set_of_the_old_format_is_an_error_not_an_empty_topic() {
+        for magic in [0u8, 1] {
+            // offset, size, crc, magic, attributes, (magic 1: timestamp), key -1, value "v".
+            let mut message = vec![0, 0, 0, 0, magic, 0];
+            if magic == 1 {
+                message.extend_from_slice(&7i64.to_be_bytes());
+            }
+            message.extend_from_slice(&(-1i32).to_be_bytes());
+            message.extend_from_slice(&1i32.to_be_bytes());
+            message.push(b'v');
+            let mut set = 0i64.to_be_bytes().to_vec();
+            set.extend_from_slice(&(message.len() as i32).to_be_bytes());
+            set.extend_from_slice(&message);
+            let error = decode(Bytes::from(set), 0, 0).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("kafka.unsupported"), "{}", error.message);
+            assert!(error.message.contains(&format!("magic {magic}")), "{}", error.message);
+        }
     }
 
     #[test]
