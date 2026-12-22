@@ -752,6 +752,10 @@ nats:
     en: "%{count} values were cut at 64 KiB (not read whole)"
     vi: "%{count} giá trị bị cắt ở 64 KiB (chưa đọc đầy đủ)"
     zh-CN: "%{count} 个值在 64 KiB 处被截断（未完整读取）"
+  value_base64:
+    en: "Binary data, shown as Base64. It is not edited here."
+    vi: "Dữ liệu nhị phân, hiển thị dạng Base64. Không sửa được ở đây."
+    zh-CN: "二进制数据，以 Base64 显示。此处不可编辑。"
   whole_value_gone:
     en: "That message or key is not there any more (it was removed or written again): the value cannot be shown whole"
     vi: "Tin hoặc khoá đó không còn nữa (đã bị xoá hoặc ghi lại): không thể hiện toàn bộ giá trị"

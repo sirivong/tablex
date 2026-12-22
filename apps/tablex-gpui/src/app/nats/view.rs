@@ -458,7 +458,8 @@ impl NatsView {
     }
 
     fn set_editing(&mut self, row: usize) {
-        if self.grid.text(row, "operation") == Some("PUT") {
+        // A binary value is shown as base64: saving that text would replace the bytes with it.
+        if self.grid.text(row, "operation") == Some("PUT") && !self.detail.as_ref().is_some_and(|detail| detail.binary) {
             if let (Some(key), Some(revision)) = (self.grid.text(row, "key"), self.grid.number(row, "revision")) {
                 self.editing = Some((key.to_owned(), revision));
             }
@@ -1228,6 +1229,7 @@ impl NatsView {
                     .gap(px(8.0))
                     .child(div().debug_selector(|| "nats-detail-title".into()).text_size(px(13.0)).truncate().child(detail.title.clone()))
                     .child(div().flex().flex_col().gap(px(3.0)).text_size(px(11.5)).children(facts))
+                    .children(detail.binary.then(|| div().debug_selector(|| "nats-value-binary".into()).text_size(px(11.5)).text_color(theme::warning()).child(t!("nats.value_base64"))))
                     .child(div().debug_selector(|| "nats-detail-value".into()).flex_1().min_h_0().child(Textarea::new(&self.detail_input).size_full()))
                     .child(
                         div()

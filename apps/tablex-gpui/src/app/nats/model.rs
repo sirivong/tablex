@@ -292,6 +292,8 @@ pub(in crate::app) struct Detail {
     pub(in crate::app) value: String,
     /// The value is JSON (the panel can say so).
     pub(in crate::app) json: bool,
+    /// The bytes are not text: the value shown is their base64, which is never written back as if it were the value.
+    pub(in crate::app) binary: bool,
 }
 
 /// The detail of `row` of a page of `pane`.
@@ -321,7 +323,7 @@ pub(in crate::app) fn detail_of(pane: Pane, grid: &Grid, row: usize) -> Option<D
         .filter(|(index, _)| !grid.nulls[row][*index])
         .map(|(index, column)| (column.name.clone(), grid.rows[row][index].to_string()))
         .collect();
-    Some(Detail { title, facts, value: shown, json })
+    Some(Detail { title, facts, value: shown, json, binary: format == "base64" })
 }
 
 /// The configuration of a stream as the JSON the server takes back, from the rows of `nats.stream_info`.

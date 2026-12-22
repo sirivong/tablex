@@ -899,3 +899,34 @@ fn a_reopened_subscriber_polls_the_new_server_and_drops_the_old_poll(cx: &mut Te
     settle(rig.visual);
     assert_eq!(view.read_with(rig.visual, |view, _| view.snapshot().shown.iter().map(|row| row.1.clone()).collect::<Vec<_>>()), ["orders.new"]);
 }
+
+/// A key whose value is bytes that are no text: the driver sends it as base64.
+fn binary_key(value: &str, truncated: bool) -> Vec<String> {
+    vec!["app.icon".into(), value.into(), "12".into(), "1700000000000002".into(), "PUT".into(), "3".into(), truncated.to_string(), "base64".into()]
+}
+
+#[gpui::test]
+fn a_binary_value_says_it_is_base64_and_is_not_offered_for_editing_even_read_whole(cx: &mut TestAppContext) {
+    let mut rig = nats_rig(cx);
+    let text_key = rig.server.lock().unwrap().pages["nats.kv_keys"][0].clone();
+    rig.server.lock().unwrap().pages.insert("nats.kv_keys".into(), vec![binary_key("AP8Q", false), text_key]);
+    rig.open(crate::app::nats::Target::Bucket("cfg".into()));
+    rig.wait_rows(2);
+    rig.click("nats-cell-0-0");
+    assert_eq!(rig.snapshot().detail.map(|detail| detail.value), Some("AP8Q".to_owned()));
+    assert!(rig.visual.debug_bounds("nats-value-binary").is_some(), "the panel says the value is base64");
+    assert!(rig.visual.debug_bounds("nats-save-value").is_none(), "saving would write the base64 text over the bytes");
+    // A text value next to it is edited as before.
+    rig.click("nats-cell-1-0");
+    assert!(rig.visual.debug_bounds("nats-value-binary").is_none() && rig.visual.debug_bounds("nats-save-value").is_some());
+    // A cut binary value is read whole, and still not edited.
+    rig.server.lock().unwrap().pages.insert("nats.kv_keys".into(), vec![binary_key("AP8", true)]);
+    rig.server.lock().unwrap().whole.insert("nats.kv_keys".into(), vec![binary_key("AP8QAAAA", false)]);
+    rig.click("nats-refresh");
+    rig.wait_rows(1);
+    rig.click("nats-cell-0-0");
+    let view = rig.view();
+    wait_until(rig.visual, "the whole value", |visual| view.read_with(visual, |view, _| view.snapshot().detail.is_some_and(|detail| detail.value == "AP8QAAAA")));
+    settle(rig.visual);
+    assert!(rig.visual.debug_bounds("nats-save-value").is_none());
+}
