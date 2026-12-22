@@ -243,6 +243,18 @@ async fn a_new_connection_to_a_remote_host_defaults_to_tls_and_the_question_show
     assert!(rig.seen.asked()[0].0.contains("sslmode=require"), "{}", rig.seen.asked()[0].0);
 }
 
+#[tokio::test]
+async fn an_add_takes_the_kinds_that_came_after_the_first_twelve() {
+    let rig = approving().await;
+    for (kind, scheme) in [("trino", "trino"), ("cassandra", "cassandra"), ("elasticsearch", "elasticsearch"), ("kafka", "kafka"), ("nats", "nats")] {
+        let name = unique(kind);
+        let result = rig.add(json!({"name": name, "kind": kind, "host": format!("{kind}.kinds.example.test")})).await;
+        assert_eq!(code(&result), "ok", "{kind}: {}", text(&result));
+        let record = stored(&name).unwrap();
+        assert!(record.db_type == kind && record.uri.starts_with(&format!("{scheme}://")), "{record:?}");
+    }
+}
+
 /// A saved connection to `uri` of the connection type `connection_type` with `overrides`.
 fn save_connection(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
     let record = SavedConnectionRecord {

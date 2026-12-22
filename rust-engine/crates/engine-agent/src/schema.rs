@@ -88,7 +88,7 @@ const DDL_KINDS: [&str; 12] = [
     "index",
     "collection",
 ];
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 17] = [
     "postgresql",
     "mysql",
     "mariadb",
@@ -101,6 +101,11 @@ const KINDS: [&str; 12] = [
     "oracle",
     "db2",
     "firebird",
+    "trino",
+    "cassandra",
+    "elasticsearch",
+    "kafka",
+    "nats",
 ];
 
 fn name_item() -> Value {
@@ -2091,6 +2096,11 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn the_schemas_name_every_kind_of_connection() {
+        assert_eq!(KINDS, crate::ports::ConnectionKind::ALL.map(crate::ports::ConnectionKind::driver_id));
     }
 
     #[test]
