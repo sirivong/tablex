@@ -31,6 +31,8 @@ const SCAN_BUDGET: usize = 256 * 1024 * 1024;
 const _: () = assert!(SCAN_BUDGET <= 256 * 1024 * 1024);
 /// The most bytes of records one page holds.
 const KEEP_BYTES: usize = 256 * 1024 * 1024;
+/// The most bytes of fetches one request keeps for records waiting their turn.
+const HOLD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct Options {
     pub offset: usize,
@@ -537,6 +539,7 @@ fn consume_messages(cluster: &mut Cluster, consume: &Consume, options: &Options,
         take: options.limit,
         budget: SCAN_BUDGET,
         page_bytes: KEEP_BYTES,
+        hold_bytes: HOLD_BYTES,
         fixed,
     };
     let page = merge::read(&mut ClusterLog { cluster, topic: &topic, control }, &ranges, &query, control)?;
@@ -833,6 +836,7 @@ mod tests {
             messages: (0..messages).map(|offset| records::Message { partition: 0, offset: offset as i64, timestamp: 0, key: None, value: None, headers: Vec::new() }).collect(),
             more,
             stopped,
+            peak_held: 0,
         };
         // A full read is as the merge said.
         assert!(!finish(page(2, false, None), None, 0).unwrap().more);
