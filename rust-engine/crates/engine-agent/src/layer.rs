@@ -4920,7 +4920,11 @@ impl ToolLayer {
         // What is applied is what was approved: not one connection to that server more or less.
         if let ConnectionChange::Update { request, targets } = change {
             let approved: std::collections::BTreeSet<&str> = targets.iter().map(|target| target.id.as_str()).collect();
-            let now = admin.update_targets(request);
+            let now = match admin.update_targets(request) {
+                // Turned off while the question was open: said as that.
+                Err(error @ AgentError::WriteRefused(_)) => return refuse(trace, "changes were turned off", error),
+                now => now,
+            };
             if !now.is_ok_and(|now| now.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>() == approved) {
                 return refuse(
                     trace,

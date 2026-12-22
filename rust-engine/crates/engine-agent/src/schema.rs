@@ -1264,7 +1264,8 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 Without `user` the saved user name stays. SQLite and DuckDB files, connections that sign in \
                 another way (a token, an NKey, a certificate, an API key) and, for a password, connections that \
                 do not save theirs are refused, or listed in `skipped` when selected by `host`; `host` also \
-                skips connections through an SSH tunnel or proxy (change those by `connection_id`). Check `connections` in the answer: one can fail while \
+                skips connections through an SSH tunnel or proxy (change those by `connection_id`) and finds nothing \
+                on a host where every connection has agent access `off`. Check `connections` in the answer: one can fail while \
                 others are changed.", refusal_text!()),
             input_schema: object(
                 vec![

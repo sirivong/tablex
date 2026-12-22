@@ -888,7 +888,7 @@ async fn an_update_by_host_changes_every_connection_of_the_server_and_says_what_
     pg.save_password = true;
     engine_storage::connection::upsert_connection(&pg).unwrap();
     rig.harness.fixture.keys.write(SecretKind::Database, &pg.id, PASSWORD).unwrap();
-    let mongo = saving(&b, "mongodb://writer@other.example.test:27017,FLEET.example.test.:27018/app?replicaSet=r0", "mongodb", "development", "");
+    let mongo = saving(&b, "mongodb://writer@other.example.test:27017,FLEET.example.test.:27018/app?replicaSet=r0", "mongodb", "development", VISIBLE);
     let nats = saving(&c, "nats://fleet.example.test:4222?auth=token", "nats", "development", VISIBLE);
     let elsewhere = save_connection(&d, "postgresql://reader@fleet2.example.test:5432/main", "postgresql", "development", "");
 
@@ -948,8 +948,8 @@ async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_t
         let harness = Harness::start_with(fixture, asker).await;
         let host = format!("moving-{what}.example.test");
         let uri = format!("postgresql://old@{host}/shop");
-        let first = saving(&unique("moving-a"), &uri, "postgresql", "development", "");
-        let second = saving(&unique("moving-b"), &uri, "postgresql", "development", "");
+        let first = saving(&unique("moving-a"), &uri, "postgresql", "development", VISIBLE);
+        let second = saving(&unique("moving-b"), &uri, "postgresql", "development", VISIBLE);
         let call = harness.start_call("update_connection", json!({"host": host, "user": "new", "password": ROTATED})).await;
         let question = within("a question", desk.recv()).await.expect("the question arrives");
         match what {
@@ -958,7 +958,7 @@ async fn a_connection_edited_removed_or_added_while_the_question_is_open_stops_t
             }
             "removed" => engine_storage::connection::delete_connection(&second.id).unwrap(),
             _ => {
-                saving(&unique("moving-c"), &uri, "postgresql", "development", "");
+                saving(&unique("moving-c"), &uri, "postgresql", "development", VISIBLE);
             }
         }
         question.accept(true);
@@ -995,8 +995,8 @@ async fn an_update_that_makes_no_sense_is_refused_before_anything_is_asked() {
 async fn a_password_that_cannot_be_saved_leaves_that_connection_as_it_was_and_the_others_change() {
     let rig = approving().await;
     let uri = "postgresql://old@partial.example.test/shop";
-    let failing = saving(&unique("partial-a"), uri, "postgresql", "development", "");
-    let working = saving(&unique("partial-b"), uri, "postgresql", "development", "");
+    let failing = saving(&unique("partial-a"), uri, "postgresql", "development", VISIBLE);
+    let working = saving(&unique("partial-b"), uri, "postgresql", "development", VISIBLE);
     rig.harness.fixture.keys.refused_writes.lock().unwrap().push(failing.id.clone());
     let result = rig.harness.call("update_connection", json!({"host": "partial.example.test", "user": "new", "password": ROTATED})).await;
     let body = structured(&result);
@@ -1178,4 +1178,56 @@ async fn an_update_by_host_reads_the_port_and_address_options_of_postgresql() {
         let question = rig.seen.asked().last().unwrap().0.clone();
         assert!(question.contains(shown), "{args}: {question}");
     }
+}
+
+#[tokio::test]
+async fn a_host_that_only_hidden_connections_go_to_answers_as_an_unknown_one() {
+    let rig = approving().await;
+    let name = unique("hidden-only");
+    let hidden = saving(&name, "postgresql://app@only-hidden.example.test/shop", "postgresql", "development", "");
+    let call = |args: Value| rig.harness.call("update_connection", args);
+    let there = call(json!({"host": "only-hidden.example.test", "password": ROTATED})).await;
+    let nowhere = call(json!({"host": "nothing-at-all.example.test", "password": ROTATED})).await;
+    assert_eq!((code(&there), error_message(&there)), (code(&nowhere), error_message(&nowhere)));
+    assert!(rig.seen.asked().is_empty());
+    // By its id it is put to the user like any other.
+    structured(&call(json!({"connection_id": shown_id(&hidden), "password": ROTATED})).await);
+    assert_eq!(rig.secret(&hidden.id).as_deref(), Some(ROTATED));
+    // Beside one the model may see, the host selects both.
+    saving(&unique("hidden-and-seen"), "postgresql://app@only-hidden.example.test/shop", "postgresql", "development", VISIBLE);
+    let both = structured(&call(json!({"host": "only-hidden.example.test", "password": ROTATED})).await);
+    assert_eq!(both["connections"].as_array().unwrap().len(), 2, "{both}");
+}
+
+#[tokio::test]
+async fn with_changes_turned_off_a_saved_host_and_an_unknown_one_are_refused_alike() {
+    let rig = rig(true, Ok(accepted(true)), false).await;
+    let record = saving(&unique("switched-off"), "postgresql://app@switched-off.example.test/shop", "postgresql", "development", VISIBLE);
+    let call = |args: Value| rig.harness.call("update_connection", args);
+    let there = call(json!({"host": "switched-off.example.test", "password": ROTATED})).await;
+    for args in [json!({"host": "nothing.example.test", "password": ROTATED}), json!({"connection_id": shown_id(&record), "password": ROTATED}), json!({"connection_id": "no-such-id", "password": ROTATED})] {
+        let other = call(args).await;
+        assert_eq!((code(&there), error_message(&there)), (code(&other), error_message(&other)));
+    }
+    assert_eq!(code(&there), "agent.write_refused");
+    assert!(error_message(&there).contains("turned off in tablex"), "{}", error_message(&there));
+    assert!(rig.seen.asked().is_empty());
+}
+
+#[tokio::test]
+async fn changes_turned_off_while_the_question_is_open_change_nothing() {
+    let (asker, mut desk) = Asker::manual(true);
+    let app = FakeApp::listening();
+    let fixture = Fixture::with_notify(Some(app.client()));
+    fixture.set_mcp_writes(true);
+    let harness = Harness::start_with(fixture, asker).await;
+    let record = saving(&unique("off-meanwhile"), "postgresql://old@off-meanwhile.example.test/shop", "postgresql", "development", VISIBLE);
+    let call = harness.start_call("update_connection", json!({"connection_id": shown_id(&record), "user": "new"})).await;
+    let question = within("a question", desk.recv()).await.expect("the question arrives");
+    harness.fixture.set_mcp_writes(false);
+    question.accept(true);
+    let result = unwrap_call(within("the call", call.await_response()).await.unwrap());
+    assert_eq!(code(&result), "agent.write_refused", "{}", text(&result));
+    assert!(error_message(&result).contains("turned off in tablex"), "{}", error_message(&result));
+    assert_eq!(record_of(&record.id), record);
 }

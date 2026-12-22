@@ -21,7 +21,9 @@
 //! every one of a server. What is changed is exactly the set the user approved. A server is what a
 //! direct address names: a connection through a tunnel or a proxy is changed by its id only. A
 //! password is never saved for a connection that does not save its own. Of a connection agents have
-//! no access to, the model is told no more than that it was not changed.
+//! no access to, the model is told no more than that it was not changed, and a `host` that only such
+//! connections go to answers as one nothing goes to. While changes are turned off, nothing is looked
+//! up at all.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -67,6 +69,13 @@ const MAX_UPDATED: usize = 40;
 /// would say how it signs in or where it goes.
 const HIDDEN_REASON: &str = "update_connection does not change it; the user can change its sign-in in the tablex app";
 
+/// What the user can do in the app instead of `update_connection`.
+const UPDATE_INSTEAD: &str = "change the sign-in in the tablex app (Edit Connection)";
+
+/// Said of a `host` nothing can be changed for, and of one that only connections with agent access
+/// `off` go to: the two must not differ.
+const NO_SUCH_HOST: &str = "no saved connection to that host (with that port and kind) can be changed by update_connection; list_connections shows the endpoints of the ones you may see, and one can be named by `connection_id`";
+
 /// The tunnel or proxy a connection goes through.
 struct Routed {
     /// What it goes through, each with its `host:port`; empty when the settings cannot be read.
@@ -91,6 +100,8 @@ struct Target {
     type_name: String,
     production: bool,
     route: Option<Routed>,
+    /// Agents have no access to it.
+    hidden: bool,
 }
 
 /// What an `update_connection` request selects.
@@ -406,6 +417,7 @@ impl ConnectionStore {
                     continue;
                 }
             }
+            let hidden = settings.agent_info(&record).is_none_or(|info| info.effective_access() == AgentAccess::Off);
             let uri = match records::sign_in_refusal(kind, &record.uri, user.is_some()) {
                 Some(reason) => Err(reason.to_owned()),
                 None if host.is_some() && route.is_some() => Err(
@@ -423,18 +435,23 @@ impl ConnectionStore {
                         type_name: profile::find_type(types, &record.connection_type).map_or(info.name, |ty| ty.name.clone()),
                         production: info.production,
                         route,
+                        hidden,
                         uri,
                         record,
                     });
                 }
                 Err(reason) => skipped.push(Skipped {
-                    hidden: settings.agent_info(&record).is_none_or(|info| info.effective_access() == AgentAccess::Off),
+                    hidden,
                     one: SkippedConnection { connection_id: id, name: spell_out(&record.name, false).0, reason },
                 }),
             }
         }
+        // A host the model may see nothing of answers as one no connection goes to, whatever is saved there.
+        if host.is_some() && targets.iter().all(|target| target.hidden) && skipped.iter().all(|skipped| skipped.hidden) {
+            return Err(AgentError::invalid(NO_SUCH_HOST));
+        }
         if targets.is_empty() {
-            // Only of the connections the model may see: the others answer as if they were not there.
+            // Only of the connections the model may see.
             let visible: Vec<String> =
                 skipped.iter().filter(|skipped| !skipped.hidden).map(|skipped| format!("`{}` ({})", skipped.one.name, skipped.one.reason)).collect();
             return Err(AgentError::invalid(match (&wanted_id, skipped.first()) {
@@ -447,9 +464,6 @@ impl ConnectionStore {
                     "`{}` is not a saved connection of tablex (a connection from a project folder is changed in the project's file)",
                     wanted.chars().take(64).collect::<String>()
                 ),
-                (None, _) if visible.is_empty() => {
-                    "no saved connection to that host (with that port and kind) can be changed by update_connection; list_connections shows the endpoints of the ones you may see".to_owned()
-                }
                 (None, _) => format!("none of the connections to that host can be changed this way: {}", visible.join("; ")),
             }));
         }
@@ -825,7 +839,7 @@ impl ConnectionStore {
             ConnectionChange::Add(_) => "add the connection in the tablex app (New Connection)",
             ConnectionChange::Duplicate { .. } => "copy the connection in the tablex app",
             ConnectionChange::Remove { .. } => "remove the connection in the tablex app",
-            ConnectionChange::Update { .. } => "change the sign-in in the tablex app (Edit Connection)",
+            ConnectionChange::Update { .. } => UPDATE_INSTEAD,
         }
     }
 
@@ -1044,6 +1058,8 @@ impl ConnectionStore {
 
 impl ConnectionAdmin for ConnectionStore {
     fn update_targets(&self, request: &UpdateConnectionRequest) -> Result<Vec<String>, AgentError> {
+        // Before anything is looked up: what is refused then says nothing about what is saved.
+        self.approver.connection_change_still_allowed(UPDATE_INSTEAD).map_err(AgentError::WriteRefused)?;
         let selection = self.select(request)?;
         Ok(selection.targets.iter().map(|target| records::display_connection_id(&target.record.id)).collect())
     }
