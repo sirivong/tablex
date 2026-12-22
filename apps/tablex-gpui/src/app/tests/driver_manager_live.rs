@@ -19,8 +19,8 @@
 const LIVE_OFFICIAL_KEY: &str = "d3AP0ATwJT0nMlUz5e84cAjxGPzvEYazlqhH7E+TmZI=";
 const LIVE_DEV_KEY: &str = "PcjR2auT+V+YvquR+phRcdjpAX33Rvh+dyHjSg6QCqM=";
 /// Every driver of the published catalog.
-const LIVE_CATALOG: [&str; 14] = [
-    "cassandra", "clickhouse", "db2", "duckdb", "firebird", "mariadb", "mongodb", "mssql", "mysql", "oracle", "postgresql", "redis", "sqlite", "trino",
+const LIVE_CATALOG: [&str; 15] = [
+    "cassandra", "clickhouse", "db2", "duckdb", "elasticsearch", "firebird", "mariadb", "mongodb", "mssql", "mysql", "oracle", "postgresql", "redis", "sqlite", "trino",
 ];
 /// The ones the install proof below has a local container or file for.
 const LIVE_DRIVERS: [&str; 7] = ["clickhouse", "mariadb", "mongodb", "mysql", "postgresql", "redis", "sqlite"];
@@ -945,5 +945,22 @@ fn live_the_published_trino_and_cassandra_drivers_install_and_connect(cx: &mut T
         let version = live_sql(&rig.live_store(), id, &uri, sql);
         eprintln!("LIVE   {id} answers {version}");
         assert!(!version.is_empty(), "{id}");
+    }
+}
+
+/// The published Elasticsearch driver (since drivers-v2026.12.22) installs from the Driver Manager and answers on both servers it is
+/// for: `TABLEX_TEST_ELASTICSEARCH_URI` and `TABLEX_TEST_OPENSEARCH_URI`.
+#[gpui::test]
+#[ignore = "network + an Elasticsearch and an OpenSearch cluster: installs the published driver"]
+fn live_the_published_elasticsearch_driver_installs_and_connects(cx: &mut TestAppContext) {
+    let uri = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let servers = [uri("TABLEX_TEST_ELASTICSEARCH_URI"), uri("TABLEX_TEST_OPENSEARCH_URI")];
+    let mut rig = live_rig(cx);
+    rig.open_live_manager();
+    rig.live_install("elasticsearch");
+    for uri in servers {
+        let answer = live_sql(&rig.live_store(), "elasticsearch", &uri, "GET /_cluster/health");
+        eprintln!("LIVE   elasticsearch answers {answer}");
+        assert!(!answer.is_empty());
     }
 }
