@@ -292,6 +292,22 @@ fn lost() -> BackendError {
     BackendError::new("reading the stream failed: messages the server sent did not arrive (a slow or interrupted link): read again").retryable()
 }
 
+/// What a fetch that brought fewer than it asked for means, by what its consumer says it sent and still has: `Ok(None)` there is no
+/// more (removed since), `Ok(Some(n))` fetch again (`n` fetches in a row have brought nothing).
+fn after_short_fetch(got: u64, scanned: u64, delivered: u64, pending: u64, empties: u32) -> Result<Option<u32>, BackendError> {
+    if delivered > scanned {
+        return Err(lost());
+    }
+    if pending == 0 {
+        return Ok(None);
+    }
+    let empties = if got == 0 { empties + 1 } else { 0 };
+    if empties >= EMPTY_FETCHES {
+        return Err(BackendError::new(format!("reading the stream failed: it has {pending} more messages but delivers none")).retryable());
+    }
+    Ok(Some(empties))
+}
+
 /// Reads the consumer in fetches of at most [`FETCH_BATCH`] messages; the messages kept, and whether the read reached the end of what
 /// there was to read (`false`: it stopped at its limit, its byte budget or its scan cap).
 async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, BackendError> {
@@ -353,16 +369,12 @@ async fn pull_messages(consumer: &Consumer, plan: &Pull<'_>) -> Result<Pulled, B
         // consumer can say which.
         if got < want {
             let info = consumer.get_info().await.map_err(|error| BackendError::new(format!("cannot read the stream: {error}")))?;
-            if info.delivered.consumer_sequence > scanned {
-                return Err(lost());
-            }
-            if info.num_pending == 0 {
-                drained = true;
-                break;
-            }
-            empties = if got == 0 { empties + 1 } else { 0 };
-            if empties >= EMPTY_FETCHES {
-                return Err(BackendError::new(format!("reading the stream failed: it has {} more messages but delivers none", info.num_pending)).retryable());
+            match after_short_fetch(got, scanned, info.delivered.consumer_sequence, info.num_pending, empties)? {
+                Some(count) => empties = count,
+                None => {
+                    drained = true;
+                    break;
+                }
             }
         }
     }
@@ -906,6 +918,33 @@ mod tests {
         assert!(parse_time(&serde_json::json!("yesterday")).is_err());
         assert!(parse_time(&serde_json::json!(true)).is_err());
         assert!(parse_time(&serde_json::json!(1.5)).is_err());
+    }
+
+    #[test]
+    fn only_a_pull_out_of_bytes_ends_a_fetch_quietly() {
+        let status = |code: u16, description: &str| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::other(format!("error while processing messages from the stream: {code}, {:?}", Some(description))))
+        };
+        assert!(fetch_is_full(&*status(409, "Message Size Exceeds MaxBytes")));
+        for other in ["Consumer Deleted", "Leadership Change", "Exceeded MaxRequestBatch of 1", "Exceeded MaxRequestMaxBytes of 1", "Exceeded MaxWaiting", "Server Shutdown", "Consumer is push based"] {
+            assert!(!fetch_is_full(&*status(409, other)), "{other}");
+        }
+        assert!(!fetch_is_full(&*status(503, "Message Size Exceeds MaxBytes")));
+    }
+
+    #[test]
+    fn a_short_fetch_ends_the_read_only_when_the_consumer_has_no_more() {
+        // Nothing pending: the end.
+        assert_eq!(after_short_fetch(0, 5, 5, 0, 0).unwrap(), None);
+        assert_eq!(after_short_fetch(3, 8, 8, 0, 2).unwrap(), None);
+        // Pending: again, counting the fetches in a row that brought nothing, up to the third.
+        assert_eq!(after_short_fetch(3, 8, 8, 4, 2).unwrap(), Some(0));
+        assert_eq!(after_short_fetch(0, 8, 8, 4, 0).unwrap(), Some(1));
+        assert_eq!(after_short_fetch(0, 8, 8, 4, 1).unwrap(), Some(2));
+        let stalled = after_short_fetch(0, 8, 8, 4, 2).unwrap_err();
+        assert!(stalled.retryable && stalled.message.contains("delivers none"), "{}", stalled.message);
+        // More was sent than arrived, whatever is pending.
+        assert!(after_short_fetch(1, 8, 9, 0, 0).unwrap_err().message.contains("did not arrive"));
     }
 
     #[test]
