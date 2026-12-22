@@ -579,57 +579,72 @@ fn announced_size(headers: Option<&async_nats::HeaderMap>) -> usize {
 }
 
 /// The values of `entries` (read with their headers only), fetched by sequence a few at a time: the page pays for its own values and
-/// not for the ones it skipped. An entry written again since the listing is gone at its sequence and left out: its new revision is
-/// after every one listed, so a later page has it, or [`written_since`]. `true`: the byte budget ended the page.
-async fn with_values(stream: &Stream, entries: Vec<Msg>, full: bool) -> Result<(Vec<Msg>, bool), BackendError> {
+/// not for the ones it skipped. An entry written again since the listing is gone at its sequence: its subject is returned with the
+/// values, for [`read_again`]. `true`: the byte budget ended the page.
+async fn with_values(stream: &Stream, entries: Vec<Msg>, full: bool) -> Result<(Vec<Msg>, bool, Vec<String>), BackendError> {
     let count = entries.len();
     let mut fetched = futures_util::stream::iter(entries)
         .map(|entry| async move { (stream.get_raw_message(entry.seq).await, entry) })
         .buffered(VALUE_FETCHES);
-    let (mut out, mut bytes) = (Vec::with_capacity(count), 0usize);
+    let (mut out, mut gone, mut bytes) = (Vec::with_capacity(count), Vec::new(), 0usize);
     while let Some((result, mut entry)) = fetched.next().await {
         match result {
             Ok(raw) => {
                 entry.fill(&raw.payload, full);
                 bytes += entry.cost();
                 if !out.is_empty() && bytes > PAGE_BYTES {
-                    return Ok((out, true));
+                    return Ok((out, true, gone));
                 }
                 out.push(entry);
+            }
+            Err(error) if matches!(error.kind(), LastRawMessageErrorKind::NoMessageFound) => gone.push(entry.subject),
+            Err(error) => return Err(BackendError::new(format!("cannot read a value: {error}"))),
+        }
+    }
+    Ok((out, false, gone))
+}
+
+/// Adds the last message of each of `subjects` (gone at the sequence they were listed with) that is not listed yet. One after
+/// `upto` is left for the page that starts there.
+async fn read_again(stream: &Stream, subjects: Vec<String>, full: bool, upto: u64, keep: &dyn Fn(&Msg) -> bool, listed: &mut Vec<Msg>) -> Result<(), BackendError> {
+    let mut fetched = futures_util::stream::iter(subjects)
+        .map(|subject| async move { stream.get_last_raw_message_by_subject(&subject).await })
+        .buffered(VALUE_FETCHES);
+    while let Some(result) = fetched.next().await {
+        match result {
+            Ok(raw) => {
+                let entry = Msg::stored(raw, full);
+                if entry.seq <= upto && keep(&entry) && !listed.iter().any(|known| known.subject == entry.subject) {
+                    listed.push(entry);
+                }
             }
             Err(error) if matches!(error.kind(), LastRawMessageErrorKind::NoMessageFound) => {}
             Err(error) => return Err(BackendError::new(format!("cannot read a value: {error}"))),
         }
     }
-    Ok((out, false))
+    Ok(())
 }
 
 /// The last page of a listing also takes the keys written since it began (after `from`): a key written again while the server lists
-/// can be missing both at its old sequence and from the listing, and with history 1 it would vanish. `true`: there is no room for
-/// them all, so there is more.
-async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool, listed: &mut Vec<Msg>) -> Result<bool, BackendError> {
-    let mut from = from.saturating_add(1);
-    let mut added = false;
-    let mut more = false;
-    // Bounded: a key that is written all the time has a newer message at every ask.
+/// can be missing from the listing altogether, and with history 1 it would vanish. `Some`: not everything was looked at (the page is
+/// full, or [`CATCH_UP`] messages were), so there is more, after that sequence.
+async fn written_since(stream: &Stream, subject: &str, from: u64, take: usize, full: bool, keep: &dyn Fn(&Msg) -> bool, listed: &mut Vec<Msg>) -> Result<Option<u64>, BackendError> {
+    let mut walker = Walker::new(stream, Some(subject), from.saturating_add(1));
+    let mut seen = from;
+    // Bounded: a bucket that is written all the time has a newer message at every ask.
     for _ in 0..CATCH_UP {
-        let Some(raw) = next_stored(stream, subject, from).await? else { break };
-        from = raw.sequence + 1;
+        let Some(raw) = walker.next().await? else { return Ok(None) };
+        let sequence = raw.sequence;
         let entry = Msg::stored(raw, full);
-        if !keep(&entry) || listed.iter().any(|known| known.subject == entry.subject) {
-            continue;
+        if keep(&entry) && !listed.iter().any(|known| known.subject == entry.subject) {
+            if listed.len() >= take {
+                return Ok(Some(seen));
+            }
+            listed.push(entry);
         }
-        if listed.len() >= take {
-            more = true;
-            break;
-        }
-        listed.push(entry);
-        added = true;
+        seen = sequence;
     }
-    if added {
-        listed.sort_by_key(|entry| entry.seq);
-    }
-    Ok(more)
+    Ok(walker.next().await?.map(|_| seen))
 }
 
 fn policy_of(start: &Start) -> DeliverPolicy {
@@ -747,14 +762,23 @@ pub(crate) async fn read(connection: &NatsConn, read: &Read<'_>) -> Result<Page,
             // One more than the page is asked for: its presence is what says there is a next page.
             let mut more = listed.len() > take || !found.reached_end;
             listed.truncate(take);
-            let reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
+            let mut reached = listed.last().map_or(found.last_seq, |entry| entry.seq);
             if keys {
-                let (values, over_budget) = with_values(&stream, listed, read.full).await?;
+                let (values, over_budget, gone) = with_values(&stream, listed, read.full).await?;
                 listed = values;
-                more |= over_budget;
-                if !more {
-                    more = written_since(&stream, filter.unwrap_or(">"), last.max(read.after), take, read.full, &keep, &mut listed).await?;
+                if over_budget {
+                    more = true;
+                    reached = listed.last().map_or(reached, |entry| entry.seq);
                 }
+                // The next page starts after `upto`: an entry read here must not be later than that, or keys would be skipped.
+                let mut upto = if more { reached } else { u64::MAX };
+                if !more {
+                    if let Some(seen) = written_since(&stream, filter.unwrap_or(">"), last.max(read.after), take, read.full, &keep, &mut listed).await? {
+                        (more, upto, reached) = (true, seen, seen);
+                    }
+                }
+                read_again(&stream, gone, read.full, upto, &keep, &mut listed).await?;
+                listed.sort_by_key(|entry| entry.seq);
             }
             Ok(page(listed, more, reached))
         }
