@@ -1539,6 +1539,151 @@ mod tests {
         assert_eq!(found[0].kind, TableKind::Collection);
     }
 
+    fn server(kind: ConnectionKind) -> NavigatorState {
+        NavigatorState::new(vec![SavedConnection {
+            id: uuid::Uuid::parse_str(CONN).unwrap(),
+            name: "test".into(),
+            uri: "x://h".into(),
+            kind,
+            save_password: false,
+            is_pinned: false,
+            disabled: false,
+            ssh_tunnel: false,
+            preset: None,
+        }])
+    }
+
+    /// Answers the loads of `database` / `schema` until nothing is asked for any more, as a server
+    /// with `databases`, each with `schemas` (none: a driver without them) holding `tables` would.
+    /// Returns the loads answered and whether a choice is asked for.
+    fn load_all(
+        nav: &mut NavigatorState,
+        place: Place<'_>,
+        databases: &[&str],
+        schemas: &[&str],
+        tables: &[&str],
+    ) -> (usize, bool) {
+        use crate::navigator::LoadRequest;
+        let has_schemas = !schemas.is_empty();
+        let mut answered = 0;
+        loop {
+            let loads = crate::app::completion::table_loads(
+                nav,
+                CONN,
+                place.database,
+                place.schema,
+                has_schemas,
+            );
+            let Some(node) = loads.next.first() else {
+                return (answered, loads.choose);
+            };
+            let request = nav.begin_background_load(node).expect("load request");
+            let generation = nav.load_generation(&request).expect("generation");
+            let children = match &request {
+                LoadRequest::Databases { .. } => databases
+                    .iter()
+                    .map(|database| navigator::database_child(CONN, database))
+                    .collect(),
+                LoadRequest::Schemas { database, .. } if has_schemas => schemas
+                    .iter()
+                    .map(|schema| navigator::schema_child(CONN, database, schema))
+                    .collect(),
+                LoadRequest::Schemas { database, .. } => {
+                    vec![navigator::sql_driver::implicit_schema(CONN, database, true)]
+                }
+                LoadRequest::Objects {
+                    database,
+                    schema,
+                    group,
+                    ..
+                } if *group == ObjectGroup::Tables => tables
+                    .iter()
+                    .map(|name| {
+                        let kind = navigator::KindOfObject::Table;
+                        navigator::object_child(CONN, database, schema, name, kind)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            nav.apply_load(&request, generation, Ok(children));
+            answered += 1;
+            assert!(answered <= 8, "{request:?}");
+        }
+    }
+
+    fn texts_of(nav: &NavigatorState, place: Place<'_>, schemas: bool) -> Vec<String> {
+        candidates(nav, CONN, place, schemas)
+            .iter()
+            .map(Candidate::text)
+            .collect()
+    }
+
+    #[test]
+    fn kafka_lists_its_topics_and_nothing_else() {
+        let mut nav = server(ConnectionKind::Kafka);
+        let place = Place {
+            database: None,
+            schema: None,
+        };
+        let schemas = ["topics", "groups", "brokers"];
+        let (answered, choose) = load_all(&mut nav, place, &["cluster"], &schemas, &["orders.v1"]);
+        // The cluster, its three folders and the topics.
+        assert_eq!((answered, choose), (3, false));
+        let found = candidates(&nav, CONN, place, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].kind, found[0].text().as_str()), (TableKind::Topic, "@\"orders.v1\""));
+        assert_eq!(found[0].mention.schema.as_deref(), Some("topics"));
+    }
+
+    #[test]
+    fn elasticsearch_and_cassandra_list_the_one_schema_named_after_the_database() {
+        // A cluster is one database: nothing to choose.
+        let mut nav = server(ConnectionKind::Elasticsearch);
+        let place = Place {
+            database: None,
+            schema: None,
+        };
+        let (_, choose) = load_all(&mut nav, place, &["cluster"], &[], &["logs"]);
+        assert!(!choose);
+        assert_eq!(texts_of(&nav, place, false), ["@logs"]);
+
+        // Cassandra's keyspaces are its databases: one of several must be chosen.
+        let mut nav = server(ConnectionKind::Cassandra);
+        let keyspaces = ["shop", "audit"];
+        assert_eq!(load_all(&mut nav, place, &keyspaces, &[], &["events"]), (1, true));
+        assert!(texts_of(&nav, place, false).is_empty());
+        let chosen = Place {
+            database: Some("shop"),
+            schema: Some("shop"),
+        };
+        assert!(!load_all(&mut nav, chosen, &keyspaces, &[], &["events"]).1);
+        let found = candidates(&nav, CONN, chosen, false);
+        assert_eq!(texts_of(&nav, chosen, false), ["@events"]);
+        assert_eq!(
+            (found[0].mention.database.as_deref(), found[0].mention.schema.as_deref()),
+            (Some("shop"), None)
+        );
+    }
+
+    #[test]
+    fn trino_lists_the_chosen_schema_of_the_chosen_catalog_and_asks_for_one() {
+        let mut nav = server(ConnectionKind::Trino);
+        let catalogs = ["hive", "system"];
+        let schemas = ["sales", "web"];
+        let no_schema = Place {
+            database: Some("hive"),
+            schema: None,
+        };
+        assert!(load_all(&mut nav, no_schema, &catalogs, &schemas, &["orders"]).1);
+        assert!(texts_of(&nav, no_schema, true).is_empty());
+        let chosen = Place {
+            database: Some("hive"),
+            schema: Some("sales"),
+        };
+        assert!(!load_all(&mut nav, chosen, &catalogs, &schemas, &["orders"]).1);
+        assert_eq!(texts_of(&nav, chosen, true), ["@orders"]);
+    }
+
     /// Ten thousand cached tables: what opening the list reads, and what a keystroke filters.
     #[test]
     fn ten_thousand_tables_are_read_and_filtered_fast() {
