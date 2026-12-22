@@ -6,6 +6,8 @@
 //   TABLEX_TEST_KAFKA_URI=kafka://127.0.0.1:64000  TABLEX_TEST_KAFKA_CONTAINER=tablex-live-kafka-plain
 //   TABLEX_TEST_KAFKA_SASL_URI='kafka://alice@localhost:64011/?sasl=scram-sha-256&tls=true&ca_cert=/path/ca.pem'
 //   TABLEX_TEST_KAFKA_SASL_CONTAINER=tablex-live-kafka-secure  TABLEX_TEST_KAFKA_SASL_PASSWORD=<password>
+//   (also with `sasl=plain` and `sasl=scram-sha-512` in that URI)
+//   TABLEX_TEST_KAFKA_CERTS=/path  (the folder of ca.pem, client.pem and client.key; the broker's SSL port is 64012)
 //     cargo nextest run -p tablex-gpui --run-ignored only --test-threads 1 live_verify_kafka
 //
 // Every topic and group the tests make is named `cf_lvk_<random>...`, and is deleted again, pass or fail.
@@ -168,6 +170,42 @@ fn lv_docker(container: &str, args: &[&str], input: Option<&[u8]>) -> Result<Str
     } else {
         Err(format!("{text}{}", String::from_utf8_lossy(&output.stderr)))
     }
+}
+
+/// Waits for the password prompt and answers it.
+fn lv_answer_prompt(visual: &mut gpui::VisualTestContext, secret: &str) {
+    lv_wait(visual, "the password prompt", |visual| {
+        settle(visual);
+        visual.debug_bounds("password-prompt-input").is_some()
+    });
+    visual.simulate_keystrokes("secondary-a");
+    visual.simulate_input(secret);
+    visual.simulate_keystrokes("enter");
+}
+
+/// Waits until the connect fails, and returns what it says.
+fn lv_wait_failed(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, key: &str) -> String {
+    let (reader, wanted) = (app.clone(), key.to_owned());
+    lv_wait(visual, "the failure", |visual| reader.read_with(visual, |this, _| matches!(this.sessions.status(&wanted), ConnectionStatus::Failed(_))));
+    let ConnectionStatus::Failed(message) = lv_status(app, visual, key) else { unreachable!() };
+    message
+}
+
+/// Connects as a user does whose secret is not saved: the `wrong` one first, which fails with `failure` in the message, then the
+/// right one. Neither is ever shown or logged.
+fn lv_sign_in(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, key: &str, wrong: &str, secret: &str, failure: &str) {
+    lv_click_connect(app, visual, key);
+    lv_answer_prompt(visual, wrong);
+    let message = lv_wait_failed(app, visual, key);
+    assert!(message.to_lowercase().contains(failure) && !message.contains(wrong), "{message}");
+    eprintln!("EVIDENCE wrong secret: {message}");
+    // Connecting again asks again.
+    let id = key.to_owned();
+    app.update(visual, |this, cx| this.ensure_connected(id, None, cx));
+    lv_answer_prompt(visual, secret);
+    lv_wait_connected(app, visual, key);
+    let log = app.read_with(visual, |this, _| this.error_log.log.export_text());
+    assert!(!log.contains(secret) && !log.contains(wrong), "no secret in the error log");
 }
 
 // ---- Kafka -----------------------------------------------------------------------------------------------------------------
@@ -827,33 +865,7 @@ fn live_verify_kafka_sasl_over_tls_asks_for_the_password_and_browses(cx: &mut Te
     cli.produce(&topic, "s:secured\n");
 
     let LvApp { app, visual, key, store: _store, driver } = lv_install(cx, ConnectionKind::Kafka, LV_KAFKA, &uri);
-    // A wrong password first: the failure says so, without the password.
-    lv_click_connect(&app, visual, &key);
-    lv_wait(visual, "the password prompt", |visual| {
-        settle(visual);
-        visual.debug_bounds("password-prompt-input").is_some()
-    });
-    visual.simulate_input("wrong-needle-91");
-    visual.simulate_keystrokes("enter");
-    let reader = app.clone();
-    let wanted = key.clone();
-    lv_wait(visual, "the failure", |visual| reader.read_with(visual, |this, _| matches!(this.sessions.status(&wanted), ConnectionStatus::Failed(_))));
-    let ConnectionStatus::Failed(message) = lv_status(&app, visual, &key) else { unreachable!() };
-    assert!(message.to_lowercase().contains("authentication failed") && !message.contains("wrong-needle-91"), "{message}");
-    eprintln!("EVIDENCE wrong password: {message}");
-    // Connecting again asks again.
-    let id = key.clone();
-    app.update(visual, |this, cx| this.ensure_connected(id, None, cx));
-    lv_wait(visual, "the password prompt again", |visual| {
-        settle(visual);
-        visual.debug_bounds("password-prompt-input").is_some()
-    });
-    visual.simulate_keystrokes("secondary-a");
-    visual.simulate_input(&password);
-    visual.simulate_keystrokes("enter");
-    lv_wait_connected(&app, visual, &key);
-    let log = app.read_with(visual, |this, _| this.error_log.log.export_text());
-    assert!(!log.contains(&password) && !log.contains("wrong-needle-91"), "no password in the error log");
+    lv_sign_in(&app, visual, &key, "wrong-needle-91", &password, "authentication failed");
 
     let (session, handle, tab) = app.read_with(visual, |this, _| {
         (this.driver_runtime.sessions.get(&key).cloned().unwrap(), this.driver_runtime.session_handles.get(&key).cloned().unwrap(), this.workspace.active_tab().unwrap().id)
@@ -869,4 +881,39 @@ fn live_verify_kafka_sasl_over_tls_asks_for_the_password_and_browses(cx: &mut Te
     vl_ok(&mut rig, "PRODUCE over SASL_SSL");
     assert_eq!(cli.consume(&topic, 0, 1, 1)[0].4, "from the app");
     eprintln!("EVIDENCE SASL_SSL: prompt, connect, tree, browse, produce read back by CLI");
+}
+
+/// A client certificate and no password: the broker's SSL port takes nobody without one.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_KAFKA_CERTS and TABLEX_TEST_KAFKA_SASL_CONTAINER (a broker of its own that requires a client certificate)"]
+fn live_verify_kafka_a_client_certificate_signs_in(cx: &mut TestAppContext) {
+    let (Some(certs), Some(container)) = (vc_uri("TABLEX_TEST_KAFKA_CERTS"), vc_uri("TABLEX_TEST_KAFKA_SASL_CONTAINER")) else { return };
+    let cli = LvKafka { container, bootstrap: "localhost:9092" };
+    let topic = format!("{}_mtls", vc_name("cf_lvk"));
+    let _cleanup = LvCleanup(cli.clone(), vec![topic.clone()], vec![]);
+    cli.create(&topic, 1);
+    cli.produce(&topic, "s:certified\n");
+    let uri = format!("kafka://localhost:64012/?tls=true&ca_cert={certs}/ca.pem&client_cert={certs}/client.pem&client_key={certs}/client.key");
+    let (mut rig, _store) = lv_kafka_rig(cx, &uri);
+    let topics_node = lvk_open_schema(&mut rig, "topics");
+    assert_eq!(lv_labels(&rig.app, rig.visual, &topics_node), cli.topics());
+    lvk_open_tab(&mut rig, "topics", &topic);
+    lvk_wait_grid(&mut rig, 1, 4, "certified");
+    lvk_editor_tab(&mut rig);
+    rig.run(&format!("PRODUCE {topic} KEY 't' VALUE 'from the app'"));
+    lvk_done(&mut rig);
+    vl_ok(&mut rig, "PRODUCE over SSL");
+    assert_eq!(cli.consume(&topic, 0, 1, 1)[0].4, "from the app");
+    eprintln!("EVIDENCE client certificate: connect, tree, browse, produce read back by CLI");
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_KAFKA_CERTS (a broker of its own that requires a client certificate)"]
+fn live_verify_kafka_without_the_client_certificate_the_connect_fails_and_says_so(cx: &mut TestAppContext) {
+    let Some(certs) = vc_uri("TABLEX_TEST_KAFKA_CERTS") else { return };
+    let LvApp { app, visual, key, store: _store, driver: _driver } = lv_install(cx, ConnectionKind::Kafka, LV_KAFKA, &format!("kafka://localhost:64012/?tls=true&ca_cert={certs}/ca.pem"));
+    lv_click_connect(&app, visual, &key);
+    let message = lv_wait_failed(&app, visual, &key);
+    eprintln!("EVIDENCE without a client certificate: {message}");
+    assert!(message.to_lowercase().contains("certificate"), "{message}");
 }

@@ -9,6 +9,9 @@
 //   TABLEX_TEST_NATS_BOX=tablex-live-nats-box
 //     cargo nextest run -p tablex-gpui --run-ignored only --test-threads 1 live_verify_nats
 //
+// The `..._signs_in_...` tests need the servers of `rust-engine/crates/dbengine-nats/tests/live-secure-servers.sh`, which prints
+// TABLEX_TEST_NATS_SECURE_DIR (its certificates, seed and credentials file) and a TABLEX_TEST_NATS_BOX that has them at `/certs`.
+//
 // Every stream, bucket and store the tests make is named `cf_lvn_<random>...`, and is removed again, pass or fail.
 
 const LV_NATS: &str = "dbengine-nats";
@@ -18,11 +21,14 @@ const LV_NATS: &str = "dbengine-nats";
 struct LvNatsCli {
     container: String,
     url: String,
+    /// The options that sign the tool in, where the server asks for more than the URL holds.
+    login: Vec<String>,
 }
 
 impl LvNatsCli {
     fn try_run(&self, args: &[&str]) -> Result<String, String> {
         let mut all = vec!["nats", "-s", self.url.as_str()];
+        all.extend(self.login.iter().map(String::as_str));
         all.extend_from_slice(args);
         lv_docker(&self.container, &all, None)
     }
@@ -95,7 +101,7 @@ impl Drop for LvNatsCleanup {
 fn lv_nats_env() -> Option<(String, LvNatsCli)> {
     let uri = vc_uri("TABLEX_TEST_NATS_URI")?;
     let container = vc_uri("TABLEX_TEST_NATS_BOX")?;
-    Some((uri.clone(), LvNatsCli { container, url: uri }))
+    Some((uri.clone(), LvNatsCli { container, url: uri, login: Vec::new() }))
 }
 
 struct LvNats<'a> {
@@ -666,7 +672,7 @@ fn live_verify_nats_a_read_only_connection_refuses_the_changes(cx: &mut TestAppC
 #[ignore = "needs TABLEX_TEST_NATS_URI, TABLEX_TEST_NATS_URI_B and TABLEX_TEST_NATS_BOX (two JetStream servers of their own)"]
 fn live_verify_nats_an_edited_host_shows_the_second_server_everywhere(cx: &mut TestAppContext) {
     let (Some((uri, a)), Some(uri_b)) = (lv_nats_env(), vc_uri("TABLEX_TEST_NATS_URI_B")) else { return };
-    let b = LvNatsCli { container: a.container.clone(), url: uri_b.clone() };
+    let b = LvNatsCli { container: a.container.clone(), url: uri_b.clone(), login: Vec::new() };
     let name = vc_name("cf_lvn");
     let (stream, bucket, store) = (format!("{name}_stream"), format!("{name}_kv"), format!("{name}_obj"));
     let (only_a, only_b) = (format!("{name}_only_a"), format!("{name}_only_b"));
@@ -750,4 +756,231 @@ fn live_verify_nats_an_edited_host_shows_the_second_server_everywhere(cx: &mut T
     rig.notice("the publish", false);
     assert_eq!((a.stream_messages(&stream), b.stream_messages(&stream)), (3, 3));
     eprintln!("EVIDENCE save and publish landed on B only (CLI on both servers)");
+}
+
+// ---- signing in ------------------------------------------------------------------------------------------------------------
+
+/// The folder of certificates and secrets of the secured servers, and the container of the tool.
+fn lvn_secure_env() -> Option<(String, String)> {
+    Some((vc_uri("TABLEX_TEST_NATS_SECURE_DIR")?, vc_uri("TABLEX_TEST_NATS_BOX")?))
+}
+
+/// The connection is one that works: the tree lists what the tool made, the stream shows its messages, and a publish of the app is
+/// read back by the tool.
+fn lvn_works(rig: &mut LvNats<'_>, cli: &LvNatsCli) {
+    let stream = format!("{}_stream", vc_name("cf_lvn"));
+    let _cleanup = LvNatsCleanup(vec![cli.clone()], vec![stream.clone()]);
+    lvn_seed_stream(cli, &stream, 2);
+    assert_eq!(rig.listed("Streams"), cli.streams());
+    rig.open_item("Streams", &stream, &format!("stream:{stream}"));
+    rig.wait("the messages", |s| s.rows.len() == 2);
+    rig.publish(&format!("{stream}.new"), "from the app");
+    rig.notice("the publish", false);
+    rig.wait("the stored message", |s| s.rows.len() == 3);
+    assert_eq!(cli.message(&stream, 3), (format!("{stream}.new"), "from the app".to_owned()));
+}
+
+/// Signs in to `uri` with a secret that is asked for (the `wrong` one is refused first), and works with the connection.
+fn lvn_signs_in_with_a_secret(cx: &mut TestAppContext, uri: &str, wrong: &str, secret: &str, cli: LvNatsCli) {
+    let LvApp { app, visual, key, store, driver } = lv_install(cx, ConnectionKind::Nats, LV_NATS, uri);
+    lv_sign_in(&app, visual, &key, wrong, secret, "auth");
+    let mut rig = LvNats { app, visual, key, _store: store, _driver: driver };
+    lvn_works(&mut rig, &cli);
+    eprintln!("EVIDENCE signed in, tree, browse, publish read back by CLI");
+}
+
+fn lvn_fails(cx: &mut TestAppContext, uri: &str, wanted: &str) {
+    let LvApp { app, visual, key, store: _store, driver: _driver } = lv_install(cx, ConnectionKind::Nats, LV_NATS, uri);
+    lv_click_connect(&app, visual, &key);
+    let message = lv_wait_failed(&app, visual, &key);
+    eprintln!("EVIDENCE refused: {message}");
+    assert!(message.to_lowercase().contains(wanted), "{message}");
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_with_a_user_and_password(cx: &mut TestAppContext) {
+    let Some((_, container)) = lvn_secure_env() else { return };
+    let cli = LvNatsCli { container, url: "nats://alice:s3cret@127.0.0.1:63110".into(), login: vec![] };
+    lvn_signs_in_with_a_secret(cx, "nats://alice@127.0.0.1:63110?auth=password", "wrong-needle-91", "s3cret", cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_with_a_token(cx: &mut TestAppContext) {
+    let Some((_, container)) = lvn_secure_env() else { return };
+    let cli = LvNatsCli { container, url: "nats://tok3n@127.0.0.1:63111".into(), login: vec![] };
+    lvn_signs_in_with_a_secret(cx, "nats://127.0.0.1:63111?auth=token", "wrong-needle-91", "tok3n", cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_with_an_nkey(cx: &mut TestAppContext) {
+    let Some((dir, container)) = lvn_secure_env() else { return };
+    let seed = std::fs::read_to_string(format!("{dir}/nkey.seed")).unwrap().trim().to_owned();
+    // A seed of somebody the server does not know.
+    let stranger = lv_docker(&container, &["nk", "-gen", "user"], None).unwrap().trim().to_owned();
+    let cli = LvNatsCli { container, url: "nats://127.0.0.1:63112".into(), login: vec!["--nkey".into(), "/certs/nkey.seed".into()] };
+    lvn_signs_in_with_a_secret(cx, "nats://127.0.0.1:63112?auth=nkey", &stranger, &seed, cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_with_a_credentials_file(cx: &mut TestAppContext) {
+    let Some((dir, container)) = lvn_secure_env() else { return };
+    let cli = LvNatsCli { container, url: "nats://127.0.0.1:63113".into(), login: vec!["--creds".into(), "/certs/user.creds".into()] };
+    let mut rig = lv_nats_rig(cx, &format!("nats://127.0.0.1:63113?auth=creds&creds={dir}/user.creds"));
+    lvn_works(&mut rig, &cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_over_tls(cx: &mut TestAppContext) {
+    let Some((dir, container)) = lvn_secure_env() else { return };
+    let cli = LvNatsCli { container, url: "tls://alice:s3cret@localhost:63114".into(), login: vec!["--tlsca".into(), "/certs/ca.pem".into()] };
+    lvn_signs_in_with_a_secret(cx, &format!("nats://alice@localhost:63114?auth=password&secure=true&ca_cert={dir}/ca.pem"), "wrong-needle-91", "s3cret", cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_with_a_client_certificate(cx: &mut TestAppContext) {
+    let Some((dir, container)) = lvn_secure_env() else { return };
+    let login = ["--tlsca", "/certs/ca.pem", "--tlscert", "/certs/client.pem", "--tlskey", "/certs/client.key"].map(String::from).to_vec();
+    let cli = LvNatsCli { container, url: "tls://localhost:63115".into(), login };
+    let mut rig = lv_nats_rig(cx, &format!("nats://localhost:63115?secure=true&ca_cert={dir}/ca.pem&client_cert={dir}/client.pem&client_key={dir}/client.key"));
+    lvn_works(&mut rig, &cli);
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_nowhere_with_a_certificate_authority_it_does_not_know(cx: &mut TestAppContext) {
+    let Some(_) = lvn_secure_env() else { return };
+    lvn_fails(cx, "nats://localhost:63115?secure=true", "certificate");
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_SECURE_DIR and TABLEX_TEST_NATS_BOX (live-secure-servers.sh)"]
+fn live_verify_nats_signs_in_nowhere_without_the_client_certificate_the_server_requires(cx: &mut TestAppContext) {
+    let Some((dir, _)) = lvn_secure_env() else { return };
+    lvn_fails(cx, &format!("nats://localhost:63115?secure=true&ca_cert={dir}/ca.pem"), "certificate");
+}
+
+// ---- what a user makes and removes -----------------------------------------------------------------------------------------
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_URI and TABLEX_TEST_NATS_BOX (a JetStream server of its own)"]
+fn live_verify_nats_creates_and_deletes_a_stream_a_consumer_a_bucket_and_a_store(cx: &mut TestAppContext) {
+    let Some((uri, cli)) = lv_nats_env() else { return };
+    let name = vc_name("cf_lvn");
+    let (stream, bucket, store) = (format!("{name}_stream"), format!("{name}_kv"), format!("{name}_obj"));
+    let _cleanup = LvNatsCleanup(vec![cli.clone()], vec![stream.clone(), bucket.clone(), store.clone()]);
+    let mut rig = lv_nats_rig(cx, &uri);
+    lvn_open_server(&mut rig);
+
+    rig.more("nats-new-stream");
+    rig.wait_shown("redis-form");
+    rig.type_into("redis-field-0", &format!("{{\"name\": \"{stream}\", \"subjects\": [\"{stream}.*\"]}}"));
+    rig.click("redis-form-ok");
+    rig.notice("the stream", false);
+    assert!(cli.streams().contains(&stream));
+    rig.more("nats-new-bucket");
+    rig.wait_shown("redis-form");
+    rig.type_into("redis-field-0", &bucket);
+    rig.type_into("redis-field-1", "5");
+    rig.click("redis-form-ok");
+    lvn_until("the bucket", &mut rig, || cli.lines(&["kv", "ls", "-n"]).contains(&bucket));
+    assert_eq!(cli.json(&["stream", "info", &format!("KV_{bucket}"), "-j"])["config"]["max_msgs_per_subject"], 5, "its history");
+    rig.more("nats-new-store");
+    rig.wait_shown("redis-form");
+    rig.type_into("redis-field-0", &store);
+    rig.click("redis-form-ok");
+    lvn_until("the store", &mut rig, || cli.lines(&["object", "ls", "-n"]).contains(&store));
+    eprintln!("EVIDENCE made a stream, a bucket and a store (CLI agrees)");
+
+    // The tree shows them without a reconnect, and each opens.
+    rig.open_item("Streams", &stream, &format!("stream:{stream}"));
+    rig.click("nats-pane-nats.consumers");
+    rig.wait("the consumers", |s| s.rows.is_empty());
+    rig.click("nats-new-consumer");
+    rig.wait_shown("redis-form");
+    rig.type_into("redis-field-0", "worker");
+    rig.click("redis-form-ok");
+    rig.wait("the consumer", |s| s.rows.len() == 1);
+    assert_eq!(cli.json(&["consumer", "info", &stream, "worker", "-j"])["config"]["durable_name"], "worker");
+    rig.select("name", "worker");
+    rig.more("nats-delete-consumer");
+    rig.confirm();
+    rig.wait("no consumer", |s| s.rows.is_empty());
+    assert!(cli.try_run(&["consumer", "info", &stream, "worker", "-j"]).is_err());
+    eprintln!("EVIDENCE made and deleted a consumer (CLI agrees)");
+
+    rig.click("nats-pane-nats.stream_info");
+    rig.wait("the stream's info", |s| !s.rows.is_empty());
+    rig.more("nats-delete-stream");
+    rig.confirm();
+    lvn_until("the stream to go", &mut rig, || !cli.streams().contains(&stream));
+    rig.open_item("Key-Value", &bucket, &format!("bucket:{bucket}"));
+    rig.more("nats-delete-bucket");
+    rig.confirm();
+    lvn_until("the bucket to go", &mut rig, || !cli.lines(&["kv", "ls", "-n"]).contains(&bucket));
+    rig.open_item("Object Stores", &store, &format!("store:{store}"));
+    rig.more("nats-delete-store");
+    rig.confirm();
+    lvn_until("the store to go", &mut rig, || !cli.lines(&["object", "ls", "-n"]).contains(&store));
+    eprintln!("EVIDENCE deleted the stream, the bucket and the store (CLI agrees)");
+}
+
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_NATS_URI and TABLEX_TEST_NATS_BOX (a JetStream server of its own)"]
+fn live_verify_nats_a_request_gets_the_reply_of_a_service(cx: &mut TestAppContext) {
+    let Some((uri, cli)) = lv_nats_env() else { return };
+    let subject = format!("{}.svc", vc_name("cf_lvn"));
+    let mut service = std::process::Command::new("docker")
+        .args(["exec", &cli.container, "timeout", "60", "nats", "-s", &cli.url, "reply", &subject, "pong to {{Request}}"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !cli.try_run(&["request", &subject, "ready", "--timeout", "1s", "--raw"]).is_ok_and(|reply| reply.contains("pong to ready")) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the service answers");
+    }
+    let mut rig = lv_nats_rig(cx, &uri);
+    lvn_open_server(&mut rig);
+    let ask = |rig: &mut LvNats<'_>, subject: &str| {
+        rig.click("nats-request");
+        rig.wait_shown("redis-form");
+        rig.type_into("redis-field-0", subject);
+        rig.type_into("redis-field-2", "ping");
+        rig.click("redis-form-ok");
+    };
+    ask(&mut rig, &subject);
+    let page = rig.wait("the reply", |s| s.pane == crate::app::nats::Pane::Reply && s.rows.len() == 1);
+    assert_eq!(LvNats::cell(&page, 0, "data"), "pong to ping");
+    let _ = service.kill();
+    let _ = service.wait();
+    // Nobody listens on another subject: the app says so.
+    ask(&mut rig, &format!("{subject}.nobody"));
+    let failed = rig.wait("no reply", |s| s.error.is_some() || s.notice.as_ref().is_some_and(|notice| notice.1));
+    eprintln!("EVIDENCE request -> `pong to ping`; nobody there -> {:?} {:?}", failed.error, failed.notice);
+}
+
+/// The tab of the server itself.
+fn lvn_open_server(rig: &mut LvNats<'_>) {
+    let root = connection_node(&rig.key);
+    lv_expand(&rig.app, rig.visual, &root);
+    let node = rig.child(&root, "Server");
+    click_node_part(&rig.app, rig.visual, &node, "sidebar-row");
+    settle(rig.visual);
+    rig.wait("the server", |s| !s.rows.is_empty());
+}
+
+fn lvn_until(label: &str, rig: &mut LvNats<'_>, ready: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        settle(rig.visual);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "timed out waiting for {label}: {:?}", rig.snapshot());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    settle(rig.visual);
 }
