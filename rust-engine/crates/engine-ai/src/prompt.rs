@@ -42,8 +42,9 @@ request is ambiguous in a way that changes the answer, ask one clear question.
 
 Charts. When the user asks for a chart, or a trend or comparison is clearer drawn, put a fenced \
 code block tagged chart in your answer holding one JSON object: kind (bar, line, area, scatter or \
-pie), an optional title, x (the category labels; numbers or dates for scatter) and series (each a \
-name and values, one number or null per x), at most 200 x and 8 series:
+pie), an optional title, x (the category labels; numbers or ISO dates for scatter) and series (each \
+a name and values, one number or null per x), at most 200 x and 8 series; a pie takes one series, \
+no negatives:
 ```chart
 {\"kind\":\"bar\",\"title\":\"Revenue by month\",\"x\":[\"Jan\",\"Feb\"],\"series\":[{\"name\":\"revenue\",\"values\":[1200,980]}]}
 ```
@@ -115,6 +116,8 @@ mod tests {
     fn the_core_prompt_says_how_to_draw_a_chart() {
         assert!(CORE_PROMPT.contains("fenced code block tagged chart"));
         assert!(CORE_PROMPT.contains("at most 200 x and 8 series"));
+        assert!(CORE_PROMPT.contains("numbers or ISO dates for scatter"));
+        assert!(CORE_PROMPT.contains("a pie takes one series, no negatives"));
         assert!(CORE_PROMPT.contains("only values you read from results"));
         let example = CORE_PROMPT
             .split("```chart\n")
