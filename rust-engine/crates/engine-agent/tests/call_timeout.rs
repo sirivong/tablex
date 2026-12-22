@@ -199,3 +199,71 @@ fn a_mongodb_shell_command_gets_it_as_its_server_time_limit() {
     assert_eq!(code(&outcome), "ok", "{}", text(&outcome));
     assert_eq!(*rig.session.mongo_max_times.lock().unwrap(), [Duration::from_secs(120)]);
 }
+
+/// Statements that hold `slow` run until they are cancelled; the others answer at once.
+fn slow_statements(rig: &Rig) {
+    rig.session.set_behavior(Behavior::Script(Box::new(|request, cancel| {
+        while request.text.contains("slow") {
+            if cancel.is_cancelled() {
+                return Err(engine_agent::AgentError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(QueryResult {
+            columns: vec![ResultColumn { name: "n".into(), data_type: "integer".into() }],
+            rows: vec![vec!["1".into()]],
+            row_count: 1,
+            truncated: false,
+            truncation: None,
+            cells_truncated: 0,
+            affected_rows: Some(1),
+            row_limit: request.row_limit,
+            read_only_enforced: request.read_only,
+            elapsed_ms: 0,
+        })
+    })));
+}
+
+fn script(rig: &Rig, script: &str) -> Value {
+    match rig.call("execute_batch", json!({"script": script, "continue_on_error": true, "timeout_secs": 1})) {
+        ToolOutcome::Success(value) => value,
+        ToolOutcome::Failure(error) => panic!("{error:?}"),
+    }
+}
+
+/// `ok` of each statement that ran.
+fn outcomes(result: &Value) -> Vec<bool> {
+    result["statements"].as_array().unwrap().iter().map(|one| one["ok"].as_bool().unwrap()).collect()
+}
+
+#[test]
+fn a_statement_that_times_out_does_not_take_the_ones_after_it_with_it() {
+    let rig = rig(ConnectionKind::PostgreSql, None, DEFAULT);
+    slow_statements(&rig);
+    let read = script(&rig, "SELECT slow; SELECT 2");
+    assert_eq!(outcomes(&read), [false, true], "{read}");
+    assert!(read["statements"][0]["error"]["message"].as_str().unwrap().contains("1 s statement timeout"), "{read}");
+    let write = script(&rig, "SELECT slow; INSERT INTO t VALUES (1)");
+    assert_eq!((outcomes(&write), write["changes"].as_u64()), (vec![false, true], Some(1)), "{write}");
+    let around = script(&rig, "INSERT INTO t VALUES (1); SELECT slow; INSERT INTO t VALUES (2)");
+    assert_eq!((outcomes(&around), around["changes"].as_u64()), (vec![true, false, true], Some(2)), "{around}");
+}
+
+#[test]
+fn a_cancel_of_the_call_still_ends_the_script_in_the_statement_it_runs() {
+    let rig = rig(ConnectionKind::PostgreSql, None, DEFAULT);
+    slow_statements(&rig);
+    let cancel = engine_agent::CancelToken::new();
+    let args = json!({"connection_id": ID, "script": "SELECT 1; SELECT slow; SELECT 3", "continue_on_error": true});
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while rig.session.run_count() < 2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            cancel.cancel();
+        });
+        rig.layer.call_cancellable("execute_batch", args, &cancel)
+    });
+    assert_eq!(code(&outcome), "agent.cancelled", "{}", text(&outcome));
+    assert_eq!(rig.session.run_count(), 2, "the third statement never ran");
+}

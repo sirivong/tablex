@@ -2887,6 +2887,13 @@ impl ToolLayer {
         let mut affected = 0u64;
         let mut stop: Option<AgentError> = None;
         for (at, (text, classified, is_write)) in plan.iter().enumerate() {
+            // A token of its own, cancelled with the call's: a statement that runs out of time
+            // expires this one, so the statements after it still run.
+            let one = CancelToken::new();
+            let _link = cancel.on_cancel({
+                let one = one.clone();
+                move || one.cancel()
+            });
             let outcome = match &approval {
                 // The switch or the access may have changed since the answer, or while an earlier
                 // statement ran: the same check as right after the answer, before each change.
@@ -2895,11 +2902,11 @@ impl ToolLayer {
                     .inspect_err(|error| stop = Some(error.clone()))
                     .and_then(|()| {
                         self.run_in_script(
-                            &info, run_slot, text, classified, true, &request, remaining_bytes, transaction, lock_timeout, cancel, trace,
+                            &info, run_slot, text, classified, true, &request, remaining_bytes, transaction, lock_timeout, &one, trace,
                         )
                     }),
                 _ => self.run_in_script(
-                    &info, run_slot, text, classified, *is_write, &request, remaining_bytes, transaction, lock_timeout, cancel, trace,
+                    &info, run_slot, text, classified, *is_write, &request, remaining_bytes, transaction, lock_timeout, &one, trace,
                 ),
             };
             let preview = clean(text, 200);
