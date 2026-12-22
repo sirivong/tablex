@@ -618,11 +618,17 @@ fn a_subscription_streams_messages_through_the_poll() {
         publisher.do_("publish", None, json!({"subject": format!("{base}.x"), "data": format!("m{n}"), "headers": {"H": "v"}}));
     }
     publisher.do_("publish", None, json!({"subject": format!("{base}.x"), "data_base64": "//4A"}));
-    let (_, got) = subscriber.rows("nats.subscribe", None, json!({"wait_ms": 1000}), 0);
-    // A second poll takes what the first did not.
-    let (_, more) = subscriber.rows("nats.subscribe", None, json!({"wait_ms": 300}), 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (_, mut got) = subscriber.rows("nats.subscribe", None, json!({"wait_ms": 1000}), 0);
+    while got.num_rows() == 0 && Instant::now() < deadline {
+        got = subscriber.rows("nats.subscribe", None, json!({"wait_ms": 1000}), 0).1;
+    }
+    // Later polls take what the first did not (a busy machine splits the messages differently from run to run).
     let mut data = column(&got, "data");
-    data.extend(column(&more, "data"));
+    while data.len() < 6 && Instant::now() < deadline {
+        let (_, more) = subscriber.rows("nats.subscribe", None, json!({"wait_ms": 300}), 0);
+        data.extend(column(&more, "data"));
+    }
     assert_eq!(data, ["m0", "m1", "m2", "m3", "m4", "//4A"]);
     assert_eq!(column(&got, "pattern")[0], format!("{base}.*"));
     assert_eq!(text(&got, "headers", 0).as_deref(), Some(r#"{"H":"v"}"#));
@@ -855,6 +861,10 @@ fn the_servers_own_subjects_are_not_for_a_publish_or_a_request() {
     }
     let (code, _) = rejected(live.mutate("publish", None, json!({"subject": "a.b", "reply": "$JS.ACK.x", "data": ""})).map(|_| ()));
     assert_eq!(code, "mutation.bad_request");
+    // A rollup header on a stream's subject deletes messages: refused, whatever the case of its name.
+    let (code, message) = rejected(live.mutate("publish", None, json!({"subject": format!("{}.x", stream.name), "data": "", "headers": {"nats-rollup": "all"}})).map(|_| ()));
+    assert_eq!(code, "mutation.bad_request");
+    assert!(message.contains("purge"), "{message}");
     // The stream is still there.
     let (_, info) = live.rows("nats.stream_info", Some(&stream.name), json!({}), 0);
     assert!(info.num_rows() > 5);
@@ -870,4 +880,71 @@ fn a_tunnelled_address_names_the_server_the_certificate_is_checked_against() {
     assert!(Live::connect(&format!("nats://{host}:63020?tls=true&ca_cert={}&tls_server_name=wrong.example.com", ca.display())).is_err(), "a name the certificate does not carry is refused");
     // A certificate that is not checked is TLS without saying so.
     Live::open(&format!("nats://{host}:63020?tls_verify=false"));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn a_key_page_costs_its_values_and_an_empty_one_that_has_more_says_where_to_go_on() {
+    let mut live = Live::open(&plain_uri());
+    let bucket = unique();
+    live.do_("kv_create_bucket", Some(&bucket), json!({"config": {"history": 1, "storage": "memory"}}));
+    for n in 0..50 {
+        live.do_("kv_put", Some(&bucket), json!({"key": format!("k{n:02}"), "data": format!("v{n}")}));
+    }
+    // The first 50 keys are deleted, then ten more are written: the listing meets 50 delete markers before any live key, so a scan that
+    // stops inside them finds no key but is not at the end.
+    for n in 0..50 {
+        live.do_("kv_delete", Some(&bucket), json!({"key": format!("k{n:02}")}));
+    }
+    for n in 50..60 {
+        live.do_("kv_put", Some(&bucket), json!({"key": format!("k{n:02}"), "data": format!("v{n}")}));
+    }
+    let (page, empty) = live.rows("nats.kv_keys", Some(&bucket), json!({"max_scan": 20}), 5);
+    assert_eq!(empty.num_rows(), 0);
+    assert!(page.flags.truncated, "there is more");
+    let mut cursor = page.total_count.expect("the sequence the scan got to");
+    assert!(cursor > 50, "{cursor}: the scan went over the markers");
+    // Following the cursors, a capped scan at a time, reaches every live key once.
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        let (page, batch) = live.rows("nats.kv_keys", Some(&bucket), json!({"max_scan": 20, "after_seq": cursor}), 5);
+        seen.extend(column(&batch, "key"));
+        if batch.num_rows() > 0 {
+            cursor = *seqs_of(&batch, "revision").last().unwrap();
+        } else if let Some(reached) = page.total_count.filter(|_| page.flags.truncated) {
+            assert!(reached > cursor, "the cursor moves on");
+            cursor = reached;
+        }
+        if !page.flags.truncated {
+            break;
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, (50..60).map(|n| format!("k{n:02}")).collect::<Vec<_>>());
+    // Sizes and truncation come from the headers: a big value is announced, not read, until it is asked for whole.
+    live.do_("kv_put", Some(&bucket), json!({"key": "big", "data": "z".repeat(150_000)}));
+    let (_, page) = live.rows("nats.kv_keys", Some(&bucket), json!({"filter": "big"}), 10);
+    assert_eq!(text(&page, "size", 0).as_deref(), Some("150000"));
+    assert_eq!(text(&page, "truncated", 0).as_deref(), Some("true"));
+    assert_eq!(text(&page, "value", 0).unwrap().len(), 64 << 10);
+    live.do_("kv_delete_bucket", Some(&bucket), json!({}));
+}
+
+#[test]
+#[ignore = "needs the live NATS containers (see the top of this file)"]
+fn one_message_bigger_than_a_fetch_default_is_read_whole() {
+    let mut live = Live::open(&plain_uri());
+    let stream = Stream::new(&mut live);
+    let name = stream.name.clone();
+    // 900 KiB: under the server's default `max_payload` (1 MiB), above what the grid holds.
+    rt().block_on(async {
+        let client = async_nats::connect(format!("{}:63000", host())).await.unwrap();
+        client.publish(format!("{name}.big"), bytes::Bytes::from(vec![b'q'; 900 << 10])).await.unwrap();
+        client.flush().await.unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, whole) = live.rows("nats.messages", Some(&stream.name), json!({"start": "first", "full": true}), 10);
+    assert_eq!(text(&whole, "data", 0).unwrap().len(), 900 << 10);
+    assert_eq!(text(&whole, "truncated", 0).as_deref(), Some("false"));
 }

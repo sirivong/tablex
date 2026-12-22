@@ -284,16 +284,26 @@ async fn open(config: &Config) -> Result<Client, BackendError> {
             options = options.add_client_certificate(cert.clone(), key.clone());
         }
     }
-    options.connect(config.urls()).await.map_err(|error| connect_error(&error))
+    options.connect(config.urls()).await.map_err(|error| connect_error(&error, config))
 }
 
 /// A connect failure in the words the host looks for (`is_auth_failure` reads "authorization
 /// violation" and "authentication").
-fn connect_error(error: &async_nats::ConnectError) -> BackendError {
-    let text = error.to_string();
+fn connect_error(error: &async_nats::ConnectError, config: &Config) -> BackendError {
+    failure_text(&error.to_string(), config)
+}
+
+fn failure_text(text: &str, config: &Config) -> BackendError {
     let lower = text.to_ascii_lowercase();
     if lower.contains("authorization") || lower.contains("authentication") {
         return BackendError::with_code("connect.auth_failed", format!("NATS authentication failed: {text}"));
+    }
+    // A server that needs TLS is checked against the name in the address, and a local address (a tunnel's end) is not a name the
+    // certificate carries: say what to add instead of the certificate error alone.
+    if (lower.contains("certificate") || lower.contains("notvalidforname")) && config.ignore_discovered() && config.tls_server_name.is_none() {
+        return BackendError::new(format!(
+            "NATS connection failed: {text}. The address is a local one, so the server's certificate cannot match it: add `tls_server_name=<the server's name>` to the address (a connection through an SSH tunnel does this by itself)"
+        ));
     }
     BackendError::new(format!("NATS connection failed: {text}"))
 }
@@ -455,6 +465,19 @@ engine_driver_kit::export_driver!(NatsBackend; cancel_operation, mutate);
 mod tests {
     use super::*;
     use engine_driver_kit::ExportedSymbols;
+
+    #[test]
+    fn a_certificate_failure_on_a_local_address_says_to_name_the_server() {
+        let local = Config::parse("nats://127.0.0.1:40001").unwrap();
+        let error = failure_text("invalid peer certificate: NotValidForName", &local);
+        assert!(error.message.contains("tls_server_name"), "{}", error.message);
+        // A named server, a remote address and other failures keep their own words.
+        let named = Config::parse("nats://127.0.0.1:40001?tls_server_name=nats.example.com").unwrap();
+        assert!(!failure_text("invalid peer certificate: NotValidForName", &named).message.contains("add `tls_server_name"));
+        let remote = Config::parse("nats://nats.example.com").unwrap();
+        assert!(!failure_text("invalid peer certificate: UnknownIssuer", &remote).message.contains("local one"));
+        assert_eq!(failure_text("authorization violation", &local).code.as_deref(), Some("connect.auth_failed"));
+    }
 
     #[test]
     fn capabilities_match_the_exported_symbols() {

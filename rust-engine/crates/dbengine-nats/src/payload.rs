@@ -77,6 +77,10 @@ pub(crate) fn header_map(value: Option<&serde_json::Value>) -> Result<Option<asy
         if name.is_empty() || name.contains([':', ' ', '\r', '\n']) {
             return Err(format!("`{name}` is not a header name"));
         }
+        // On a stream's subject this header makes the server drop the messages before the new one: a purge, which has its own change.
+        if name.eq_ignore_ascii_case("Nats-Rollup") {
+            return Err("the `Nats-Rollup` header deletes the messages of a stream: use the purge change, which is approved as what it is".into());
+        }
         let mut add = |value: &serde_json::Value| -> Result<(), String> {
             let text = match value {
                 serde_json::Value::String(text) => text.clone(),
@@ -114,6 +118,15 @@ mod tests {
         assert_eq!(describe(b"hello").0, "hello");
         assert_eq!(describe(&[0xff, 0xfe, 0x00]), ("//4A".to_owned(), BASE64));
         assert_eq!(describe(b"").1, TEXT);
+    }
+
+    #[test]
+    fn a_rollup_header_is_refused_whatever_its_case() {
+        for name in ["Nats-Rollup", "nats-rollup", "NATS-ROLLUP"] {
+            let error = header_map(Some(&serde_json::json!({ name: "all" }))).unwrap_err();
+            assert!(error.contains("purge"), "{name}: {error}");
+        }
+        assert!(header_map(Some(&serde_json::json!({"Nats-Msg-Id": "a", "X-Rollup": "1"}))).unwrap().is_some());
     }
 
     #[test]

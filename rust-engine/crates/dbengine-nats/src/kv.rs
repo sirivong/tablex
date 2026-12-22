@@ -9,7 +9,10 @@
 //!   `app.>`), `payload.include_deleted` keeps the keys whose last operation is a delete or a
 //!   purge (without it they do not count toward the page), `payload.after_seq` starts after a
 //!   revision (the page after the last one shown; the page's `truncated` says there is one),
-//!   `payload.full` keeps `value` whole. Columns `key`, `value` (cut at 64 KiB: then `truncated`),
+//!   `payload.full` keeps `value` whole. The keys are listed from their headers alone and the values
+//!   are fetched for the page, so a page costs its own values. A page with no row that says there
+//!   is more (the scan stopped over deleted keys) has the sequence it got to as its `total_count`:
+//!   the `after_seq` to ask next. `payload.max_scan` lowers how many entries one ask looks at. Columns `key`, `value` (cut at 64 KiB: then `truncated`),
 //!   `revision`, `created`, `operation` (`PUT`, `DEL`, `PURGE`), `size`, `truncated` and `format`.
 //! * `nats.kv_history`: `payload.key`; every revision the bucket still holds, oldest first,
 //!   with the same columns.
@@ -79,10 +82,13 @@ pub(crate) async fn keys(connection: &NatsConn, request: &QueryRequest) -> Resul
     // The page is `take` keys that count: a deleted one is left out before the count, and the next page starts after the last revision.
     let page = read(
         connection,
-        &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, after, live_only: !include_deleted, full, take: page_rows(request.limit) as usize },
+        &Read { stream: &stream, filter: Some(&filter), start: Start::LastPerSubject, before: None, after, live_only: !include_deleted, full, scan_cap: payload.get("max_scan").and_then(serde_json::Value::as_u64), take: page_rows(request.limit) as usize },
     )
     .await?;
-    output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
+    // A page with no key that says there is more (the scan cap was reached over deleted keys): its `total` is the sequence the read got to,
+    // the `after_seq` of the next ask.
+    let cursor = (page.messages.is_empty() && page.more).then_some(page.reached);
+    output(entry_table(bucket, &page.messages), cursor, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
 pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
@@ -90,7 +96,7 @@ pub(crate) async fn history(connection: &NatsConn, request: &QueryRequest) -> Re
     let key = text_of(payload_of(request), "key").ok_or_else(|| bad_request("`key` names the key"))?;
     let stream = stream_of(bucket);
     let filter = format!("$KV.{bucket}.{key}");
-    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, after: 0, live_only: false, full: false, take: page_rows(request.limit) as usize }).await?;
+    let page = read(connection, &Read { stream: &stream, filter: Some(&filter), start: Start::First, before: None, after: 0, live_only: false, full: false, scan_cap: None, take: page_rows(request.limit) as usize }).await?;
     output(entry_table(bucket, &page.messages), None, page.more, PageSource::Kv(bucket.to_owned()))
 }
 
