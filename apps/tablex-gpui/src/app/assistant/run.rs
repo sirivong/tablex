@@ -343,7 +343,7 @@ pub(super) fn work(
     };
     report.result = Some(match outcome {
         Ok(Ok(summary)) => Ok(summary),
-        Ok(Err(AssistantError::Provider(error))) => Err(ChatError::from_provider(&error)),
+        Ok(Err(AssistantError::Provider(error))) => Err(ChatError::from_provider(&error, &setup.model)),
         Ok(Err(other)) => Err(ChatError::internal(
             t!("assistant.could_not_run", error = other).into_owned(),
         )),

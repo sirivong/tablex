@@ -3853,7 +3853,7 @@ fn only_a_refusal_about_images_or_size_offers_to_leave_them_out() {
             Some(429) => ProviderError::RateLimited(failure),
             _ => ProviderError::BadRequest(failure),
         };
-        ChatError::from_provider(&error).images
+        ChatError::from_provider(&error, "claude-test").images
     };
     for (status, message) in [
         (Some(400), "this model does not support images"),

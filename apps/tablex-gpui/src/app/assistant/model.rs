@@ -171,8 +171,9 @@ pub struct ChatError {
 }
 
 /// Whether leaving images out of the request may answer this refusal: the request was too large,
-/// or the provider's own words speak of images.
-fn may_be_about_images(error: &ProviderError) -> bool {
+/// or the provider's own words speak of images. `model` is the configured one: the words of its
+/// name in a "not found" answer are no such words.
+fn may_be_about_images(error: &ProviderError, model: &str) -> bool {
     let Some(failure) = error.api_failure() else {
         return false;
     };
@@ -190,10 +191,18 @@ fn may_be_about_images(error: &ProviderError) -> bool {
     if !refused {
         return false;
     }
+    let mut message = failure.message.to_lowercase();
+    if failure.status == Some(404) || matches!(error, ProviderError::NotFound(_)) {
+        let model = model.to_lowercase();
+        // A gateway may name it without its vendor prefix.
+        for name in [model.as_str(), model.rsplit('/').next().unwrap_or_default()] {
+            if !name.is_empty() {
+                message = message.replace(name, " ");
+            }
+        }
+    }
     // The words of the message with one space before each: `image_url` and `media-type` are two.
-    let words: String = failure
-        .message
-        .to_lowercase()
+    let words: String = message
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .flat_map(|word| [" ", word])
@@ -256,7 +265,7 @@ impl ChatError {
 
     /// The error of a failed run. The engine's texts are scrubbed of the key already; this only
     /// words them for a chat.
-    pub fn from_provider(error: &ProviderError) -> Self {
+    pub fn from_provider(error: &ProviderError, model: &str) -> Self {
         use ErrorAction::{OpenSettings, Retry};
         use ErrorKind as K;
         // The provider's own words follow the sentence, unless they are only its error code ("Overloaded",
@@ -354,7 +363,7 @@ impl ChatError {
             message,
             action,
             request_id: error.request_id().map(str::to_owned),
-            images: may_be_about_images(error),
+            images: may_be_about_images(error, model),
         }
     }
 }
@@ -1418,20 +1427,20 @@ mod tests {
             retry_after: None,
         };
         let auth =
-            ChatError::from_provider(&ProviderError::Authentication(failure("invalid x-api-key")));
+            ChatError::from_provider(&ProviderError::Authentication(failure("invalid x-api-key")), "");
         assert_eq!(auth.kind, ErrorKind::Authentication);
         assert_eq!(auth.action, Some(ErrorAction::OpenSettings));
         assert_eq!(auth.request_id.as_deref(), Some("req_1"));
         assert!(auth.message.contains("invalid x-api-key"));
-        let none = ChatError::from_provider(&ProviderError::Key(engine_ai::KeyError::NotSet));
+        let none = ChatError::from_provider(&ProviderError::Key(engine_ai::KeyError::NotSet), "");
         assert_eq!(
             (none.kind, none.action),
             (ErrorKind::NoKey, Some(ErrorAction::OpenSettings))
         );
-        let limited = ChatError::from_provider(&ProviderError::RateLimited(failure("slow")));
+        let limited = ChatError::from_provider(&ProviderError::RateLimited(failure("slow")), "");
         assert_eq!(limited.action, Some(ErrorAction::Retry));
         let bad =
-            ChatError::from_provider(&ProviderError::BadRequest(failure("max_tokens too big")));
+            ChatError::from_provider(&ProviderError::BadRequest(failure("max_tokens too big")), "");
         assert_eq!(bad.action, None);
     }
 
@@ -1444,17 +1453,39 @@ mod tests {
             retry_after: None,
         };
         // "Overloaded" is the provider's code for what the sentence says: shown once.
-        let busy = ChatError::from_provider(&ProviderError::Overloaded(failure("Overloaded")));
+        let busy = ChatError::from_provider(&ProviderError::Overloaded(failure("Overloaded")), "");
         assert_eq!(busy.message, "The provider is overloaded right now. Try again in a moment.");
-        let coded = ChatError::from_provider(&ProviderError::RateLimited(failure("rate_limit_error")));
+        let coded = ChatError::from_provider(&ProviderError::RateLimited(failure("rate_limit_error")), "");
         assert!(!coded.message.contains('('), "{}", coded.message);
         // An explanation of its own still follows the sentence.
-        let said = ChatError::from_provider(&ProviderError::RateLimited(failure("Rate limit reached for model x")));
+        let said = ChatError::from_provider(&ProviderError::RateLimited(failure("Rate limit reached for model x")), "");
         assert!(said.message.ends_with("(Rate limit reached for model x)"), "{}", said.message);
         // In the interface language.
         crate::i18n::set(crate::i18n::Locale::Vi);
-        let vi = ChatError::from_provider(&ProviderError::Overloaded(failure("Overloaded")));
+        let vi = ChatError::from_provider(&ProviderError::Overloaded(failure("Overloaded")), "");
         crate::i18n::set(crate::i18n::Locale::En);
         assert_eq!(vi.message, "Nhà cung cấp đang quá tải. Hãy thử lại sau giây lát.");
+    }
+
+    /// A 404 names the model it does not know: `vision` in that name says nothing of images.
+    #[test]
+    fn a_404_that_only_names_the_model_keeps_open_settings() {
+        let offered = |message: &str, model: &str| {
+            let error = ProviderError::NotFound(engine_ai::ApiFailure {
+                status: Some(404),
+                message: message.into(),
+                request_id: None,
+                retry_after: None,
+            });
+            let error = ChatError::from_provider(&error, model);
+            assert_eq!(error.action, Some(ErrorAction::OpenSettings));
+            error.images
+        };
+        assert!(!offered("model: llama-3.2-Vision not found", "llama-3.2-vision"));
+        assert!(!offered("The model `vendor/qwen-vision` does not exist", "vendor/qwen-vision"));
+        assert!(!offered("no such model: qwen-vision", "vendor/qwen-vision"));
+        // What speaks of images beside the name still does.
+        assert!(offered("No endpoints found for qwen-vision that support image input", "qwen-vision"));
+        assert!(offered("No endpoints found that support vision", "some-model"));
     }
 }

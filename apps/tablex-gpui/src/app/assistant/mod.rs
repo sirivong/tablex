@@ -1075,7 +1075,7 @@ impl AppRoot {
                     Err(error) => {
                         this.assistant
                             .models_errors
-                            .insert(which, ChatError::from_provider(&error).message);
+                            .insert(which, ChatError::from_provider(&error, "").message);
                     }
                 }
                 cx.notify();
