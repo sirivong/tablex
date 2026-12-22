@@ -76,7 +76,8 @@ pub(crate) async fn list(connection: &NatsConn, request: &QueryRequest) -> Resul
 
 pub(crate) async fn download(connection: &NatsConn, request: &QueryRequest) -> Result<QueryOutput<PageSource>, BackendError> {
     let payload = payload_of(request);
-    let name = text_of(payload, "name").ok_or_else(|| bad_request("`name` names the object"))?;
+    // As it is: a name may begin or end with a space.
+    let name = payload.get("name").and_then(serde_json::Value::as_str).filter(|name| !name.is_empty()).ok_or_else(|| bad_request("`name` names the object"))?;
     let destination = text_of(payload, "destination").ok_or_else(|| bad_request("`destination` names the file to write"))?;
     let store = open_store(connection, store_of(request)?).await?;
     let mut object = store.get(name).await.map_err(|error| {
@@ -88,14 +89,12 @@ pub(crate) async fn download(connection: &NatsConn, request: &QueryRequest) -> R
         }
     })?;
     let destination = std::path::PathBuf::from(destination);
-    let partial = destination.with_file_name(format!(
-        ".{}.tablex-part",
-        destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into())
-    ));
+    // A name nobody can have prepared, opened only when nothing is there: a link put at the part file's name is not followed.
+    let partial = destination.with_file_name(format!(".{}.tablex-part", nuid::next()));
     // Removes the part file when the download fails or is cancelled (the future is dropped).
     let mut guard = PartFile(Some(partial.clone()));
     let copied = async {
-        let mut file = tokio::fs::File::create(&partial).await?;
+        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&partial).await?;
         let bytes = tokio::io::copy(&mut object, &mut file).await?;
         tokio::io::AsyncWriteExt::flush(&mut file).await?;
         drop(file);
