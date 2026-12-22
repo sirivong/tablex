@@ -238,6 +238,9 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
     })
 }
 
+/// A table's name and comment, as the listing has them.
+type Listed = (String, Option<String>);
+
 /// Schemas of the server itself, left out when a search names no schema.
 fn is_system_schema(kind: ConnectionKind, name: &str) -> bool {
     name.eq_ignore_ascii_case("information_schema")
@@ -380,7 +383,7 @@ impl ToolLayer {
         schema: Option<&str>,
         max: usize,
         cancel: &CancelToken,
-    ) -> Result<(Vec<(String, Option<String>)>, bool), AgentError> {
+    ) -> Result<(Vec<Listed>, bool), AgentError> {
         let mut found = Vec::new();
         let mut cursor = None;
         loop {
