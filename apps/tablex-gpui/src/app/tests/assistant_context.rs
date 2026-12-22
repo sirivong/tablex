@@ -1411,3 +1411,39 @@ fn an_edited_draft_is_what_is_sent_without_the_earlier_images(cx: &mut TestAppCo
     assert!(chips(&app, visual).is_empty());
     assert_eq!(composer_value(&app, visual), "");
 }
+
+/// An action's message held for another scope starts a chat of its own: there are no earlier
+/// images there, and its own are not to be taken for them.
+#[gpui::test]
+fn a_held_message_for_another_scope_keeps_its_own_images(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed, dir) =
+        with_an_earlier_image(cx, vec![refusal("images are not supported"), say("ok")]);
+    drop_on_panel(visual, &[write(&dir, "second.png", &png(64))]);
+    wait_read(&app, visual);
+    typed(visual, "and this?");
+    keys(visual, "enter");
+    send_and_wait(&app, visual, &armed, 2);
+    let target = engine_ai::Scope {
+        connection_id: WAREHOUSE.into(),
+        database: Some("reporting".into()),
+        schema: None,
+    };
+    let panel = panel_of(&app, visual);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.hold(
+                "Explain this".into(),
+                "Not sent yet.".into(),
+                Some((target, "warehouse".into())),
+                window,
+                cx,
+            )
+        })
+    });
+    settle(visual);
+
+    click(visual, "assistant-drop-images".into());
+    send_and_wait(&app, visual, &armed, 3);
+    assert!(!leaves_out(&armed, 2));
+}
