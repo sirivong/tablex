@@ -502,20 +502,7 @@ pub(super) fn table_frontier(
         default_namespace: None,
         namespaces: namespace.map(|namespace| Some(namespace.to_owned())).into_iter().collect(),
     };
-    let mut next = need.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views, ObjectGroup::MaterializedViews]);
-    // NATS lists streams, buckets and stores under a folder each.
-    if kind == Some(ConnectionKind::Nats) {
-        let root = NavigatorNodeId::Connection { connection: connection.to_owned() };
-        next.extend(
-            nav.loaded_children(&root)
-                .unwrap_or_default()
-                .iter()
-                .filter(|id| nav.provider_node(id).is_some_and(|node| node.kind == "nats_group"))
-                .filter(|id| nav.loaded_children(id).is_none())
-                .cloned(),
-        );
-    }
-    next
+    need.frontier_of(nav, &[ObjectGroup::Tables, ObjectGroup::Views, ObjectGroup::MaterializedViews])
 }
 
 /// Most nodes the loads that one request starts may total, the chain of levels included.

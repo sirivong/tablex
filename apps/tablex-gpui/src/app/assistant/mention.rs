@@ -60,9 +60,6 @@ pub enum TableKind {
     View,
     MaterializedView,
     Collection,
-    Stream,
-    KeyValue,
-    ObjectStore,
     Topic,
 }
 
@@ -73,9 +70,6 @@ impl TableKind {
             Self::View => t!("assistant.kind_view"),
             Self::MaterializedView => t!("assistant.kind_materialized_view"),
             Self::Collection => t!("assistant.kind_collection"),
-            Self::Stream => t!("assistant.kind_stream"),
-            Self::KeyValue => t!("assistant.kind_key_value"),
-            Self::ObjectStore => t!("assistant.kind_object_store"),
             Self::Topic => t!("assistant.kind_topic"),
         }
     }
@@ -86,6 +80,13 @@ impl TableKind {
             _ => "icons/table.svg",
         }
     }
+}
+
+/// Whether `@` lists anything on a connection of `kind`: only what the tool layer can describe.
+/// Redis browses keys, and NATS streams and stores have no definition to read.
+pub(super) fn lists_tables(kind: crate::connections::ConnectionKind) -> bool {
+    use crate::connections::ConnectionKind;
+    !matches!(kind, ConnectionKind::Redis | ConnectionKind::Nats)
 }
 
 /// One table the list can offer.
@@ -229,7 +230,7 @@ pub(in crate::app) fn candidates(
                 let text = |key: &str| node.payload.get(key).and_then(Value::as_str);
                 let database = text("database").unwrap_or_default();
                 match node.kind.as_str() {
-                    "database" | "nats_group" => stack.extend(children(id)),
+                    "database" => stack.extend(children(id)),
                     "table" | "view" => {
                         if let Some(name) = text("object") {
                             let kind = if node.kind == "view" {
@@ -244,16 +245,6 @@ pub(in crate::app) fn candidates(
                     "collection" if node.payload.get("group").is_none() => {
                         if let Some(name) = text("collection") {
                             add(database, None, name, TableKind::Collection);
-                        }
-                    }
-                    "nats_stream" | "nats_kv" | "nats_objects" => {
-                        if let Some(name) = nav.label(id) {
-                            let kind = match node.kind.as_str() {
-                                "nats_kv" => TableKind::KeyValue,
-                                "nats_objects" => TableKind::ObjectStore,
-                                _ => TableKind::Stream,
-                            };
-                            add(database, None, name, kind);
                         }
                     }
                     _ => {}
@@ -855,6 +846,7 @@ impl AssistantPanel {
         if self.mention.dismissed == Some(at) {
             return;
         }
+        let opens = typed && self.mention_lists(cx);
         match self.mention.open.as_mut() {
             Some(open) if open.at == at => {
                 if open.query != query {
@@ -862,7 +854,7 @@ impl AssistantPanel {
                     self.mention_rows(window, cx);
                 }
             }
-            _ if typed => {
+            _ if opens => {
                 self.mention.open = Some(Open {
                     at,
                     query,
@@ -879,6 +871,18 @@ impl AssistantPanel {
             }
             _ => self.close_mention(cx),
         }
+    }
+
+    /// Whether the connection the composer is about has anything `@` can list.
+    fn mention_lists(&self, cx: &gpui::App) -> bool {
+        let Some((scope, root)) = self.mention_scope(cx).zip(self.root.upgrade()) else {
+            return false;
+        };
+        root.read(cx)
+            .saved_connections
+            .iter()
+            .find(|saved| saved.matches_id(&scope.connection_id))
+            .is_some_and(|saved| lists_tables(saved.kind))
     }
 
     fn mention_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ListState<Rows>> {

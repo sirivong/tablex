@@ -920,3 +920,40 @@ fn a_token_of_another_connection_is_text_and_resolves_nothing(cx: &mut TestAppCo
     assert!(!shown(visual, "assistant-token-plain"), "back where it was picked");
     assert_eq!(mentions(visual).len(), 1);
 }
+
+/// The warehouse connection as if it were of another kind.
+fn make_kind(
+    app: &gpui::Entity<AppRoot>,
+    visual: &mut gpui::VisualTestContext,
+    kind: crate::connections::ConnectionKind,
+) {
+    app.update(visual, |this, cx| {
+        for saved in this.saved_connections.iter_mut() {
+            if saved.matches_id(WAREHOUSE) {
+                saved.kind = kind;
+            }
+        }
+        let saved = this.saved_connections.clone();
+        this.navigator.set_connections(saved);
+        cx.notify();
+    });
+    settle(visual);
+}
+
+/// Redis browses keys and NATS streams cannot be described: `@` stays text there.
+#[gpui::test]
+fn redis_and_nats_open_no_list(cx: &mut TestAppContext) {
+    use crate::connections::ConnectionKind;
+    cx.dispatcher.allow_parking();
+    let (app, visual, armed) = mention_app(cx, vec![say("ok")]);
+    for kind in [ConnectionKind::Redis, ConnectionKind::Nats] {
+        make_kind(&app, visual, kind);
+        typed(visual, " @ord");
+        assert!(mention_rows(&app, visual).is_none(), "{kind:?}");
+        assert!(!shown(visual, "assistant-mention"), "{kind:?}");
+    }
+    // Enter is the composer's again.
+    keys(visual, "enter");
+    wait_chat(visual, "the answer", |visual| !is_running(&app, visual));
+    assert_eq!(armed.provider.calls(), 1);
+}

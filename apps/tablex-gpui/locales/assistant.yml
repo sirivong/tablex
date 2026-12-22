@@ -984,18 +984,6 @@ assistant:
     en: "collection"
     vi: "collection"
     zh-CN: "集合"
-  kind_stream:
-    en: "stream"
-    vi: "stream"
-    zh-CN: "流"
-  kind_key_value:
-    en: "key-value bucket"
-    vi: "bucket key-value"
-    zh-CN: "键值桶"
-  kind_object_store:
-    en: "object store"
-    vi: "object store"
-    zh-CN: "对象存储"
   kind_topic:
     en: "topic"
     vi: "topic"
