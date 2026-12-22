@@ -946,11 +946,14 @@ fn nats_target(parts: &Parts<'_>) -> Result<Endpoint, PlanError> {
 
 fn rewrite_nats(parts: &Parts<'_>, local: SocketAddr) -> String {
     let rebuilt = parts.with_endpoint(&local.ip().to_string(), local.port());
-    let tls = parts.pairs().iter().any(|pair| matches!(pair.key.as_str(), "secure" | "tls" | "tls_first") && is_truthy(&pair.value));
     let unchecked = parts.pairs().iter().any(|pair| pair.key == "tls_verify" && !is_truthy(&pair.value));
     let named = parts.param("tls_server_name").is_some_and(|name| !name.is_empty());
     let real_host = parts.single_host(ConnectionKind::Nats).ok().flatten().map(|entry| entry.name).unwrap_or_default();
-    if tls && !unchecked && !named && !real_host.is_empty() {
+    // The name is written even when the address does not ask for TLS: a server that demands it is then checked against its own name,
+    // not against the tunnel's `127.0.0.1` (which no certificate carries). The driver ignores it when there is no TLS.
+    // The servers the cluster announces are never dialled through a tunnel's local address, whatever the address said.
+    let rebuilt = rebuilt.without(&["discover"]).with("discover=false");
+    if !unchecked && !named && !real_host.is_empty() {
         // An empty `tls_server_name=` is replaced, not left next to the real one.
         rebuilt.without(&["tls_server_name"]).with(&format!("tls_server_name={}", utf8_percent_encode(&real_host, QUERY_VALUE))).build()
     } else {
@@ -1638,19 +1641,22 @@ mod tests {
     fn nats_goes_through_a_tunnel_to_one_server_and_checks_tls_against_the_real_host() {
         assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com"), ("n.example.com".into(), 4222));
         assert_eq!(target(ConnectionKind::Nats, "nats://u@n.example.com:4333").1, 4333);
+        // The tunnelled address never follows the servers the cluster announces, and names the real server for a certificate check (a server
+        // that demands TLS without the address asking for it is checked against its own name, not `127.0.0.1`).
         assert_eq!(
             rewritten(ConnectionKind::Nats, "nats://u:p@n.example.com?auth=password&name=tablex"),
-            "nats://u:p@127.0.0.1:40001?auth=password&name=tablex"
+            "nats://u:p@127.0.0.1:40001?auth=password&name=tablex&discover=false&tls_server_name=n.example.com"
         );
         assert!(matches!(refusal(ConnectionKind::Nats, "redis://u@h"), PlanError::InvalidUri(_)));
         // TLS goes through, checked against the real host: the plan writes its name, and keeps one the user gave.
         for (uri, wanted) in [
-            ("nats://u:p@n.example.com?tls=true", "nats://u:p@127.0.0.1:40001?tls=true&tls_server_name=n.example.com"),
-            ("nats://n.example.com:4333?secure=true&ca_cert=%2Fca.pem", "nats://127.0.0.1:40001?secure=true&ca_cert=%2Fca.pem&tls_server_name=n.example.com"),
-            ("nats://n.example.com?tls_first=true&tls_server_name=", "nats://127.0.0.1:40001?tls_first=true&tls_server_name=n.example.com"),
-            ("nats://n.example.com?tls=true&tls_server_name=other.example.com", "nats://127.0.0.1:40001?tls=true&tls_server_name=other.example.com"),
-            ("nats://n.example.com?tls=true&tls_verify=false", "nats://127.0.0.1:40001?tls=true&tls_verify=false"),
-            ("nats://n.example.com", "nats://127.0.0.1:40001"),
+            ("nats://u:p@n.example.com?tls=true", "nats://u:p@127.0.0.1:40001?tls=true&discover=false&tls_server_name=n.example.com"),
+            ("nats://n.example.com:4333?secure=true&ca_cert=%2Fca.pem", "nats://127.0.0.1:40001?secure=true&ca_cert=%2Fca.pem&discover=false&tls_server_name=n.example.com"),
+            ("nats://n.example.com?tls_first=true&tls_server_name=", "nats://127.0.0.1:40001?tls_first=true&discover=false&tls_server_name=n.example.com"),
+            ("nats://n.example.com?tls=true&tls_server_name=other.example.com", "nats://127.0.0.1:40001?tls=true&tls_server_name=other.example.com&discover=false"),
+            ("nats://n.example.com?tls=true&tls_verify=false", "nats://127.0.0.1:40001?tls=true&tls_verify=false&discover=false"),
+            ("nats://n.example.com?discover=true", "nats://127.0.0.1:40001?discover=false&tls_server_name=n.example.com"),
+            ("nats://n.example.com", "nats://127.0.0.1:40001?discover=false&tls_server_name=n.example.com"),
         ] {
             assert_eq!(rewritten(ConnectionKind::Nats, uri), wanted, "{uri}");
         }
