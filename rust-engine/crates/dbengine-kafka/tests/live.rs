@@ -672,6 +672,38 @@ fn large_messages_are_browsed_from_the_true_end() {
     assert_eq!((rows.len(), rows[0][1].as_str()), (10, "0"));
 }
 
+/// One batch of 1 MB in each of 256 partitions is as much as one request reads: the page comes all the same, from records that are
+/// let go and fetched again when due.
+#[test]
+#[ignore = "needs a Kafka broker and its container: see the top of this file"]
+fn a_wide_topic_of_large_batches_gives_a_page() {
+    let Some(container) = container() else { return eprintln!("TABLEX_KAFKA_CONTAINER is not set: skipped") };
+    let ctx = load(&url());
+    let mut conn = ok(ctx.connect());
+    let topic = Topic::new(&ctx, &mut conn, 256, "");
+    let name = &topic.name;
+    let output = docker(
+        &container,
+        &["/opt/kafka/bin/kafka-producer-perf-test.sh", "--topic", name, "--num-records", "768", "--record-size", "1000000", "--throughput", "-1", "--producer-props", "bootstrap.servers=localhost:9094", "partitioner.class=org.apache.kafka.clients.producer.RoundRobinPartitioner"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let filled = run(&mut conn, &format!("DESCRIBE TOPIC {name}")).iter().filter(|row| row[6] != "0").count();
+    assert!(filled > 100, "only {filled} partitions hold data");
+    // One producer: newest first is by time, and each partition goes down its offsets.
+    let mut last: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut times = Vec::new();
+    for offset in [0, 100] {
+        let (shown, rows) = page(&mut conn, &format!("CONSUME {name}"), offset, 100);
+        assert_eq!((rows.len(), shown.flags.truncated), (100, true), "offset {offset}");
+        for row in rows {
+            let at: i64 = row[1].parse().unwrap();
+            assert!(last.insert(row[0].clone(), at).is_none_or(|before| at == before - 1), "partition {} at {at}", row[0]);
+            times.push(row[2].clone());
+        }
+    }
+    assert!(times.windows(2).all(|pair| pair[0] >= pair[1]), "newest first");
+}
+
 #[test]
 #[ignore = "needs a Kafka broker: see the top of this file"]
 fn the_last_partitions_of_a_wide_topic_are_read() {
