@@ -186,6 +186,7 @@ pub mod codes {
     pub const DESCRIBE_NOT_FOUND: &str = "describe.not_found";
 }
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// A table-like object. `schema` is absent for drivers without a schema level
 /// (`SqlDialectInfo::supports_schemas == false`); `database` is absent when the
@@ -371,6 +372,11 @@ impl SqlRowOp {
 ///
 /// A key that matches zero or more than one row fails the whole request and
 /// rolls back (`mutation.no_rows_affected` / `mutation.identity_not_unique`).
+///
+/// `original`, `original_missing` and `types` say what the host loaded, for a
+/// store whose values carry their own types and which checks an edit against
+/// them (DynamoDB). Every other driver ignores them; all are absent from a
+/// change that has none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlRowChange {
     pub op: SqlRowOp,
@@ -378,6 +384,18 @@ pub struct SqlRowChange {
     pub key: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub values: Map<String, Value>,
+    /// `update`: the edited columns' values as they were loaded, encoded like `values` (a NULL cell is `null`, any other
+    /// cell the text the page shows, a boolean a boolean). The change is refused when the row holds something else now.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub original: Map<String, Value>,
+    /// `update`: the edited columns the loaded row had no value at all for (`MISSING_CELLS_METADATA`), which is not NULL.
+    /// Each column of `values` is in `original` or here, not both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_missing: Vec<String>,
+    /// `insert` and `update`: column name to the type its page column has (`PageColumn::data_type`), for a value whose own
+    /// type nothing else tells: a new attribute, or one that is NULL or missing now.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, String>,
 }
 
 /// Payload of a `batch` mutation: applied in order inside one transaction.
@@ -636,6 +654,18 @@ mod tests {
         assert_eq!(batch.changes[1].key.len(), 2);
         assert_eq!(batch.changes[2].op.kind(), "delete");
         assert_eq!(serde_json::to_value(&batch).unwrap(), wire);
+    }
+
+    #[test]
+    fn what_an_edit_loaded_travels_only_when_it_is_there() {
+        let wire = json!({"op": "update", "key": {"id": "a"}, "values": {"n": "2", "s": "x"},
+                          "original": {"n": "1"}, "original_missing": ["s"], "types": {"n": "decimal"}});
+        let change: SqlRowChange = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!((change.original["n"].as_str(), change.original_missing.as_slice()), (Some("1"), ["s".to_owned()].as_slice()));
+        assert_eq!(change.types["n"], "decimal");
+        assert_eq!(serde_json::to_value(&change).unwrap(), wire);
+        let plain: SqlRowChange = serde_json::from_value(json!({"op": "delete", "key": {"id": "a"}})).unwrap();
+        assert!(plain.original.is_empty() && plain.original_missing.is_empty() && plain.types.is_empty());
     }
 
     #[test]

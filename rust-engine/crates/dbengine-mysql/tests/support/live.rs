@@ -435,6 +435,9 @@ fn change(op: SqlRowOp, key: Value, values: Value) -> SqlRowChange {
         op,
         key: object_of(key),
         values: object_of(values),
+        original: Default::default(),
+        original_missing: Default::default(),
+        types: Default::default(),
     }
 }
 

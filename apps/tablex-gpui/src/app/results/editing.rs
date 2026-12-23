@@ -1581,6 +1581,9 @@ impl AppRoot {
                         op: SqlRowOp::Update,
                         key: edit.key.clone(),
                         values: Default::default(),
+                        original: Default::default(),
+                        original_missing: Default::default(),
+                        types: Default::default(),
                     });
                     *slot.insert(changes.len() - 1)
                 }
@@ -1605,6 +1608,9 @@ impl AppRoot {
                             )
                         })
                         .collect(),
+                    original: Default::default(),
+                    original_missing: Default::default(),
+                    types: Default::default(),
                 },
                 crate::workspace::PendingSqlRow::Delete { row, key, .. } => {
                     if key.is_empty() {
@@ -1614,6 +1620,9 @@ impl AppRoot {
                         op: SqlRowOp::Delete,
                         key: key.clone(),
                         values: Default::default(),
+                        original: Default::default(),
+                        original_missing: Default::default(),
+                        types: Default::default(),
                     }
                 }
             });
