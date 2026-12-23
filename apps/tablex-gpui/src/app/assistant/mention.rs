@@ -125,6 +125,18 @@ impl Candidate {
         text
     }
 
+    /// The ways the table can be named in a query, without quotes: the name alone and behind its
+    /// schema, its database or both.
+    fn names(&self) -> Vec<String> {
+        let Mention { database, schema, name, .. } = &self.mention;
+        let mut names = vec![name.clone()];
+        names.extend([schema, database].into_iter().flatten().map(|place| format!("{place}.{name}")));
+        if let (Some(database), Some(schema)) = (database, schema) {
+            names.push(format!("{database}.{schema}.{name}"));
+        }
+        names
+    }
+
     /// The inline token the composer holds for a picked table.
     fn token(&self) -> InlineToken {
         let id = serde_json::to_string(&self.mention).unwrap_or_default();
@@ -1214,23 +1226,24 @@ impl AssistantPanel {
             }
             return;
         };
-        let Some((token, at)) = self.mention.open.as_ref().and_then(|open| {
+        let Some((token, names, at)) = self.mention.open.as_ref().and_then(|open| {
             let ix = *open.rows.get(row)?;
-            let token = match &open.items {
-                Items::Tables(candidates) => candidates[ix].token(),
+            let (token, names) = match &open.items {
+                Items::Tables(candidates) => (candidates[ix].token(), candidates[ix].names()),
                 Items::Skills(skills) => {
                     let name = &skills[ix].name;
-                    InlineToken::new(format!("{SKILL_TOKEN}{name}"), format!("/{name}"))
+                    let token = InlineToken::new(format!("{SKILL_TOKEN}{name}"), format!("/{name}"));
+                    (token, vec![name.to_string()])
                 }
             };
-            Some((token, open.at))
+            Some((token, names, open.at))
         }) else {
             self.dismiss_mention(cx);
             return;
         };
         self.close_mention(cx);
         self.composer.update(cx, |composer, cx| {
-            replace_query(composer, at, token, window, cx);
+            replace_query(composer, at, token, &names, window, cx);
             composer.focus(window, cx);
         });
     }
@@ -1437,13 +1450,64 @@ fn rows_of(open: &Open) -> Vec<Row> {
         .collect()
 }
 
-/// The `@` query that starts at `at` (and the rest of its word behind the caret) becomes `token`,
-/// with a space after it. A `/` query gives up only what was typed, up to the caret: what stands
-/// behind it may be a message that was there first.
+/// The bytes of `tail`, the text behind the caret, that finish the word `query` began: `None`
+/// unless `query` and that word together are a start of `name`. Case and quotes are passed over,
+/// as the list's filter does.
+fn rest_of_word(name: &str, query: &str, tail: &str) -> Option<usize> {
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let mut name = name.chars().filter(|&c| c != '"').peekable();
+    for typed in query.chars().filter(|&c| c != '"') {
+        if !name.next().is_some_and(|c| same(c, typed)) {
+            return None;
+        }
+    }
+    let mut quoted = query.matches('"').count() % 2 == 1;
+    // Where the word ends so far, and whether a quote is still open there. A quote that only
+    // opens (one around the mention) is not taken.
+    let (mut len, mut open) = (0, quoted);
+    for (at, c) in tail.char_indices() {
+        if c == '"' {
+            if quoted {
+                (len, open) = (at + 1, false);
+            }
+            quoted = !quoted;
+        } else if (quoted || !c.is_whitespace()) && name.next_if(|&next| same(next, c)).is_some() {
+            (len, open) = (at + c.len_utf8(), quoted);
+        } else {
+            break;
+        }
+    }
+    // The word must end there: what the name does not hold is not to be cut off from it.
+    let in_word = |c: char| c.is_alphanumeric() || "_-$#".contains(c);
+    let mut after = tail[len..].chars();
+    let goes_on = match after.next() {
+        Some(c) if in_word(c) => true,
+        Some('.') => after.next().is_some_and(|c| c == '"' || in_word(c)),
+        _ => open && tail[len..].lines().next().is_some_and(|line| line.contains('"')),
+    };
+    (!goes_on).then_some(len)
+}
+
+/// Where what a pick replaces ends. Behind the caret it takes the rest of the word only when what
+/// was typed and that word are a start of one of `names`, so that a caret moved back into the
+/// query leaves no tail. Anything else was there first and stays, as does all of it behind a bare
+/// `@` or `/`.
+fn replaced_to(text: &str, at: usize, cursor: usize, names: &[String]) -> usize {
+    let query = &text[at + 1..cursor];
+    if query.is_empty() {
+        return cursor;
+    }
+    let rest = names.iter().filter_map(|name| rest_of_word(name, query, &text[cursor..])).max();
+    cursor + rest.unwrap_or(0)
+}
+
+/// The `@` or `/` query that starts at `at` becomes `token`, with a space after it, taking the
+/// rest of its word behind the caret as [`replaced_to`] says.
 fn replace_query(
     composer: &mut TextareaState,
     at: usize,
     token: InlineToken,
+    names: &[String],
     window: &mut Window,
     cx: &mut Context<TextareaState>,
 ) {
@@ -1452,13 +1516,7 @@ fn replace_query(
     if at > cursor || !text.get(at..cursor).is_some_and(|query| query.starts_with(['@', '/'])) {
         return;
     }
-    let end = if text[at..].starts_with('/') {
-        cursor
-    } else {
-        text[cursor..]
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(text.len(), |len| cursor + len)
-    };
+    let end = replaced_to(&text, at, cursor, names);
     let spaced = text[end..].starts_with(char::is_whitespace);
     if composer
         .replace_range_with_token(at..end, token, window, cx)
@@ -1477,6 +1535,43 @@ mod tests {
     use std::time::Instant;
 
     const CONN: &str = "11111111-1111-1111-1111-111111111111";
+
+    #[test]
+    fn a_pick_takes_the_word_behind_the_caret_only_when_the_query_began_it() {
+        // `|` is the caret; what the pick leaves behind the token.
+        let kept = |marked: &str, name: &str| {
+            let cursor = marked.find('|').unwrap();
+            let text = marked.replace('|', "");
+            let names = candidate("shop", "public", name, Place::default()).names();
+            text[replaced_to(&text, text.find('@').unwrap(), cursor, &names)..].to_owned()
+        };
+        for (marked, name, left) in [
+            // The caret moved back into the query.
+            ("@ord|ers", "orders", ""),
+            ("@ORD|ers now", "Orders", " now"),
+            ("@ord|ers, then", "orders", ", then"),
+            ("@ord|ers.", "orders", "."),
+            ("(@ord|ers)", "orders", ")"),
+            ("@ord|ers\"", "orders", "\""),
+            ("@ord|er", "orders", ""),
+            ("@pub|lic.orders", "orders", ""),
+            ("@shop.public.ord|ers", "orders", ""),
+            ("@\"Order It|ems\" x", "Order Items", " x"),
+            ("@public.\"Order| Items\"", "Order Items", ""),
+            ("@\"Ord|ers please", "orders", " please"),
+            // What was there first stays.
+            ("@|orders", "orders", "orders"),
+            ("@rev|enue", "orders", "enue"),
+            ("@ord|ers_old", "orders", "ers_old"),
+            ("@ord|ers-old", "orders", "ers-old"),
+            ("@ord|ers.total", "orders", "ers.total"),
+            ("@ord|revenue", "orders", "revenue"),
+            ("@Order| Items", "Order Items", " Items"),
+            ("@\"Order It|ems Old\"", "Order Items", "ems Old\""),
+        ] {
+            assert_eq!(kept(marked, name), left, "{marked:?} {name:?}");
+        }
+    }
 
     #[test]
     fn an_at_sign_opens_a_query_at_the_start_or_after_white_space_only() {

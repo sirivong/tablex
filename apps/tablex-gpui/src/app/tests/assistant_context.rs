@@ -164,6 +164,46 @@ fn a_picked_name_is_deleted_as_one_unit(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_picked_table_keeps_the_word_behind_the_caret_unless_the_query_began_it(
+    cx: &mut TestAppContext,
+) {
+    cx.dispatcher.allow_parking();
+    let (app, visual, _armed) = mention_app(cx, vec![]);
+    let start_over = |visual: &mut gpui::VisualTestContext, word: &str| {
+        keys(visual, &chord("secondary-a"));
+        keys(visual, "backspace");
+        typed(visual, word);
+        to_start(visual);
+    };
+
+    // A bare `@` in front of a word: the word was there first.
+    start_over(visual, "revenue");
+    typed(visual, "@");
+    wait_rows(&app, visual, "orders");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "@orders revenue");
+
+    // Part of a name typed there: it and the word start no table.
+    start_over(visual, "revenue");
+    typed(visual, "@fixture");
+    wait_rows(&app, visual, "fixture_table_01");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "@fixture_table_01 revenue");
+
+    // The caret moved back into the name: no tail of it stays.
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "backspace");
+    typed(visual, "@daily_summary");
+    wait_rows(&app, visual, "daily_summary");
+    for _ in 0..4 {
+        keys(visual, "left");
+    }
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "@daily_summary ");
+    assert_eq!(tokens(&app, visual), [("@daily_summary".to_owned(), 0..14)]);
+}
+
+#[gpui::test]
 fn a_click_picks_and_the_composer_keeps_the_focus(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     let (app, visual, _armed) = mention_app(cx, vec![]);

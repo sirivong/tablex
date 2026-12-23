@@ -431,6 +431,29 @@ fn picking_a_skill_keeps_the_text_behind_the_caret(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn picking_a_skill_takes_the_rest_of_the_name_the_caret_stands_in(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    let (app, visual, _armed) = skills_app(cx, vec![], dir.path());
+    typed(visual, "/revenue");
+    wait_rows(&app, visual, "revenue-rules");
+    for _ in 0..3 {
+        keys(visual, "left");
+    }
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "/revenue-rules ");
+
+    // A bare `/` in front of a word takes nothing.
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "backspace");
+    typed(visual, "revenue");
+    to_start(visual);
+    typed(visual, "/");
+    wait_rows(&app, visual, "naming-rules");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "/naming-rules revenue");
+}
+
+#[gpui::test]
 fn the_list_holds_every_skill_the_folder_may_have(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     for n in 0..engine_ai::skills::MAX_SKILLS {
