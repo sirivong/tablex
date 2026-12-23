@@ -307,6 +307,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn a_save_dialog_name_gets_back_the_extension_the_dialog_hid() {
         let completed = |picked: &str, suggested: &str| {
@@ -326,6 +327,7 @@ mod tests {
         assert_eq!(completed("env", ".env"), None, "a leading dot is not an extension");
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn a_completed_name_that_is_in_use_gets_a_number() {
         let dir = tempfile::tempdir().unwrap();
