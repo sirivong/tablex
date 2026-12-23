@@ -102,6 +102,13 @@ impl GridSource for GridContentSource {
         }
     }
 
+    fn cell_is_read_only(&self, position: CellPosition) -> bool {
+        match self {
+            Self::Arrow(source) => source.cell_is_read_only(position),
+            Self::Bson(_) => false,
+        }
+    }
+
     fn cell_bytes(&self, position: CellPosition) -> Option<&[u8]> {
         match self {
             Self::Arrow(source) => source.cell_bytes(position),

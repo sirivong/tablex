@@ -1,5 +1,5 @@
 use crate::grid::{CellPosition, CellState, GridSearchScan, GridSearchStatus, GridSource, PreviewCache};
-use engine_driver_api::MISSING_CELLS_METADATA;
+use engine_driver_api::{MISSING_CELLS_METADATA, READ_ONLY_CELLS_METADATA};
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     Decimal256Array, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int16Array,
@@ -463,6 +463,13 @@ impl GridSource for ArrowGridSource {
         } else {
             CellState::Null
         }
+    }
+
+    fn cell_is_read_only(&self, position: CellPosition) -> bool {
+        self.rows.locate(position.row).is_some_and(|location| {
+            let field = self.batches.get(location.batch).and_then(|batch| batch.schema_ref().fields().get(position.column));
+            field.and_then(|field| field.metadata().get(READ_ONLY_CELLS_METADATA)).is_some_and(|bitmap| bit(bitmap, location.row))
+        })
     }
 
     fn cell_bytes(&self, position: CellPosition) -> Option<&[u8]> {

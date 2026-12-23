@@ -136,6 +136,10 @@ pub(in crate::app) const INVALID_UTF8_REASON: &str =
 pub(in crate::app) const GEOMETRY_REASON: &str =
     "Geometry values are shown as WKT text and cannot be edited or cloned.";
 
+/// Why a DynamoDB map or list that holds a set or binary is read-only (its JSON text does not say which is which).
+pub(in crate::app) const DYNAMODB_NESTED_REASON: &str =
+    "This map or list holds a set or binary value, which its text cannot say: it cannot be edited or cloned here. Change it with PartiQL.";
+
 /// Why a column the driver delivers as the server's text is read-only.
 pub(in crate::app) const SERVER_TEXT_REASON: &str =
     "This column is shown as the server's text: it cannot be edited, cloned or used as a key.";
@@ -601,6 +605,9 @@ impl AppRoot {
         source_column: usize,
     ) -> Option<&'static str> {
         let grid = self.grid(tab_id);
+        if grid.cell_is_read_only(CellPosition { row, column: source_column }) {
+            return Some(DYNAMODB_NESTED_REASON);
+        }
         let native = grid.native_type(source_column);
         if matches!(
             self.cell_class(tab_id, row, source_column),
@@ -1398,18 +1405,23 @@ impl AppRoot {
         if self.sql_row_key(tab_id, position.row).as_ref() != Ok(key) {
             return Err(SqlEditError::StaleRow);
         }
-        // Nothing typed into an attribute the item does not have (DynamoDB): it stays missing, with nothing staged.
-        let missing = text.is_empty()
-            && self.source_column_for_display(tab_id, position.column).is_some_and(|column| {
-                self.grid(tab_id).cell_state(CellPosition { row: position.row, column }) == crate::grid::CellState::Missing
-            });
-        if missing {
-            if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
-                runtime.pending_edits.retain(|pending| pending.row != position.row || pending.column != position.column);
-                runtime.remove_pending_cell_text(position);
+        // An attribute the item does not have (DynamoDB): whatever is set there is a change, an empty text being the empty
+        // string in a column of numbers too.
+        let missing = self.source_column_for_display(tab_id, position.column).is_some_and(|column| {
+            self.grid(tab_id).cell_state(CellPosition { row: position.row, column }) == crate::grid::CellState::Missing
+        });
+        let empty_string;
+        let payload = match missing && text.is_empty() {
+            true => {
+                let mut typed = payload.clone();
+                if let InlineEditPayload::Sql { data_type, .. } = &mut typed {
+                    *data_type = "text".into();
+                }
+                empty_string = typed;
+                &empty_string
             }
-            return Ok(());
-        }
+            false => payload,
+        };
         let original_is_null = self
             .source_column_for_display(tab_id, position.column)
             .is_some_and(|column| {
@@ -1586,13 +1598,9 @@ impl AppRoot {
         let dynamodb = self.tab_connection_kind(tab.id) == Some(ConnectionKind::Dynamodb);
         let grid = self.grid(tab.id);
         let page_column = |name: &str| (0..grid.column_count()).find(|column| grid.column_name(*column) == Some(name));
-        let page_type = |name: &str| {
-            let page = match grid.source() {
-                GridContentSource::Arrow(source) => page_column(name).and_then(|column| source.driver_type(column)),
-                GridContentSource::Bson(_) => None,
-            };
-            page.unwrap_or_else(|| column_type(name)).to_owned()
-        };
+        // Never the structure's type for DynamoDB: it is a sample of other items.
+        let page_type = |name: &str| page_column(name).and_then(|column| self.page_driver_type(tab.id, column)).unwrap_or_default().to_owned();
+        let value_type = |name: &str| if dynamodb { page_type(name) } else { column_type(name).to_owned() };
         let mut changes: Vec<SqlRowChange> = Vec::with_capacity(edits.len() + rows.len());
         // One update per row; the key's JSON text identifies the row.
         let mut update_of_row: HashMap<String, usize> = HashMap::new();
@@ -1616,7 +1624,7 @@ impl AppRoot {
                 }
             };
             let name = &edit.request.column;
-            changes[index].values.insert(name.clone(), mutation_value_to_json_for(&edit.request.value, column_type(name)));
+            changes[index].values.insert(name.clone(), mutation_value_to_json_for(&edit.request.value, &value_type(name)));
             if dynamodb {
                 // The cell as the page holds it, never the text staged over it, on the row that still has the edit's key.
                 let position = page_column(name)
@@ -1626,7 +1634,13 @@ impl AppRoot {
                 let change = &mut changes[index];
                 change.types.insert(name.clone(), page_type(name));
                 match grid.cell_state(position) {
-                    crate::grid::CellState::Missing => change.original_missing.push(name.clone()),
+                    crate::grid::CellState::Missing => {
+                        change.original_missing.push(name.clone());
+                        // An empty string set on an attribute the item did not have is a string, whatever the others hold.
+                        if matches!(&edit.request.value, MutationValue::Text(text) if text.is_empty()) {
+                            change.types.insert(name.clone(), "string".into());
+                        }
+                    }
                     crate::grid::CellState::Null => {
                         change.original.insert(name.clone(), serde_json::Value::Null);
                     }
@@ -1657,7 +1671,7 @@ impl AppRoot {
                         .map(|(column, value)| {
                             (
                                 column.clone(),
-                                mutation_value_to_json_for(value, column_type(column)),
+                                mutation_value_to_json_for(value, &value_type(column)),
                             )
                         })
                         .collect(),
@@ -1685,8 +1699,12 @@ impl AppRoot {
             let keys: Vec<&str> = self.workspace.runtime(tab.id).map_or_else(Vec::new, |runtime| {
                 runtime.structure_columns.iter().filter(|column| column.primary_key).map(|column| column.name.as_str()).collect()
             });
-            for change in changes.iter_mut().filter(|change| change.op == SqlRowOp::Insert) {
-                change.types = change.values.keys().filter(|name| !keys.contains(&name.as_str())).map(|name| (name.clone(), page_type(name))).filter(|(_, kind)| !kind.is_empty()).collect();
+            let inserts = rows.iter().filter_map(|pending| match pending {
+                crate::workspace::PendingSqlRow::Insert { request, .. } => Some(request),
+                crate::workspace::PendingSqlRow::Delete { .. } => None,
+            });
+            for (change, request) in changes.iter_mut().filter(|change| change.op == SqlRowOp::Insert).zip(inserts) {
+                change.types = request.values.iter().filter(|(name, _)| !keys.contains(&name.as_str())).map(|(name, value)| (name.clone(), new_attribute_type(page_type(name), value))).collect();
             }
         }
         if let Some(op) = changes
@@ -2072,6 +2090,27 @@ pub(in crate::app) fn mutation_value_to_json(value: &MutationValue) -> serde_jso
     }
 }
 
+/// Whether `text` is a JSON object or array.
+pub(in crate::app) fn reads_as_json_container(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// The type a new DynamoDB item's attribute is written in: the page column's, else (an attribute the page has no column for, or
+/// one of no single type) what the value itself says.
+fn new_attribute_type(page: String, value: &MutationValue) -> String {
+    let open = matches!(page.as_str(), "" | "mixed" | "null");
+    match value {
+        MutationValue::Number(_) if open => "decimal".into(),
+        MutationValue::Boolean(_) if open => "boolean".into(),
+        MutationValue::Text(text) if page.is_empty() => match reads_as_json_container(text) {
+            true if text.trim_start().starts_with('{') => "map".into(),
+            true => "list".into(),
+            false => "string".into(),
+        },
+        _ => page,
+    }
+}
+
 /// [`mutation_value_to_json`] for a value of a column of `data_type`: every
 /// number of a `decimal` / `numeric` / `money` column is its exact text, a
 /// whole number too (the driver reads a JSON number there through a float).
@@ -2206,11 +2245,16 @@ pub(in crate::app) fn try_stage_inline_sql_edit(
         .find(|pending| pending.row == row && pending.column == column)
         .map(|pending| (pending.original_text.clone(), pending.original_is_null))
         .unwrap_or_else(|| (std::sync::Arc::<str>::from(original.0), original.1));
-    let unchanged = if original_is_null {
-        matches!(value, MutationValue::Null)
-    } else {
-        !matches!(value, MutationValue::Null) && text == original_text.as_ref()
-    };
+    // An attribute the item does not have (DynamoDB): no value is the one it has.
+    let missing = (0..runtime.grid.column_count())
+        .find(|index| runtime.grid.column_name(*index) == Some(column_name.as_str()))
+        .is_some_and(|source| runtime.grid.cell_state(CellPosition { row, column: source }) == crate::grid::CellState::Missing);
+    let unchanged = !missing
+        && if original_is_null {
+            matches!(value, MutationValue::Null)
+        } else {
+            !matches!(value, MutationValue::Null) && text == original_text.as_ref()
+        };
     if unchanged {
         runtime
             .pending_edits

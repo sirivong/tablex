@@ -111,13 +111,8 @@ impl AppRoot {
         if let Some(reason) = self.sql_column_read_only_reason(tab_id, source_column) {
             return refuse(self, reason.into(), cx);
         }
-        let Some(catalog) = self
-            .workspace
-            .runtime(tab_id)
-            .and_then(|runtime| runtime.structure_columns.iter().find(|catalog| catalog.name == column_name))
-            .cloned()
-        else {
-            return;
+        let Some(catalog) = self.sql_insert_columns(tab_id).into_iter().find(|catalog| catalog.name == column_name) else {
+            return refuse(self, format!("{column_name} is not a column of the table."), cx);
         };
         if catalog.is_generated == Some(true) {
             return refuse(self, format!("{column_name} is generated: the server fills it in."), cx);
@@ -182,22 +177,21 @@ impl AppRoot {
         if !(range.start.row..=range.end.row).all(|row| grid.is_staged_row(row)) {
             return Ok(false);
         }
+        let columns = self.sql_insert_columns(tab_id);
         let mut targets = Vec::new();
         for position in range.cells() {
             let source = self.source_column_for_display(tab_id, position.column).ok_or("Cell is outside the grid")?;
             let name = self.grid(tab_id).column_name(source).ok_or("Cell is outside the grid")?.to_owned();
-            let catalog = self
-                .workspace
-                .runtime(tab_id)
-                .and_then(|runtime| runtime.structure_columns.iter().find(|catalog| catalog.name == name))
-                .ok_or_else(|| SqlEditError::StructureUnavailable.to_string())?;
+            let catalog = columns.iter().find(|catalog| catalog.name == name).ok_or_else(|| SqlEditError::StructureUnavailable.to_string())?;
             if catalog.is_generated == Some(true) || !catalog.nullable {
                 return Err(format!("{name} cannot be NULL"));
             }
             targets.push((position.row, name));
         }
+        // DynamoDB inserts no NULL: the new item goes without the attribute.
+        let value = (!self.tab_is_partiql(tab_id)).then_some(MutationValue::Null);
         for (row, name) in targets {
-            self.set_staged_insert_value(tab_id, row, &name, Some(MutationValue::Null)).map_err(|error| error.to_string())?;
+            self.set_staged_insert_value(tab_id, row, &name, value.clone()).map_err(|error| error.to_string())?;
         }
         Ok(true)
     }

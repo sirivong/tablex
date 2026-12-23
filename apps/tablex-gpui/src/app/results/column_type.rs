@@ -333,6 +333,20 @@ impl AppRoot {
             .is_some_and(|tab| tab.query_mode.is_mongo_find())
     }
 
+    /// Whether `tab_id` is of a DynamoDB connection: an item's attributes have their own types, and the structure is only a
+    /// sample of the table's items.
+    pub(in crate::app) fn tab_is_partiql(&self, tab_id: u64) -> bool {
+        self.workspace.tab(tab_id).is_some_and(|tab| self.sql_table_dialect(tab).partiql)
+    }
+
+    /// The type name the driver gave the page's column (DynamoDB: the one its values hold, `mixed` when they differ).
+    pub(in crate::app) fn page_driver_type(&self, tab_id: u64, source_column: usize) -> Option<&str> {
+        match self.grid(tab_id).source() {
+            crate::grid_source::GridContentSource::Arrow(source) => source.driver_type(source_column),
+            crate::grid_source::GridContentSource::Bson(_) => None,
+        }
+    }
+
     fn resolve_column_type_uncached(
         &self,
         tab_id: u64,
@@ -341,6 +355,11 @@ impl AppRoot {
     ) -> Option<String> {
         let grid = self.grid(tab_id);
         let name = grid.column_name(source_column)?;
+        // DynamoDB: what the page's own values hold. A sample of other items, or a name that differs by case, would write a
+        // value in another type than the item has.
+        if self.tab_is_partiql(tab_id) {
+            return self.page_driver_type(tab_id, source_column).or_else(|| grid.column_type(source_column)).map(str::to_string);
+        }
         let catalog: &[crate::catalog::CatalogColumn] = if mongo {
             &[]
         } else {

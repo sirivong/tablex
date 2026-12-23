@@ -642,6 +642,10 @@ impl AppRoot {
                 None => ValueSide::text(label, Arc::from("")),
             });
         }
+        // An attribute the item does not have (DynamoDB): nothing, not the dash the grid draws for it.
+        if grid.cell_state(source) == crate::grid::CellState::Missing {
+            return Ok(ValueSide::text(label, Arc::from("")));
+        }
         if grid.cell_is_null(source) {
             return Ok(ValueSide::null(label));
         }

@@ -133,6 +133,12 @@ pub trait GridSource {
         false
     }
 
+    /// Whether the page's driver says this value cannot be written back from its text (DynamoDB: a map or a list that holds
+    /// a set or binary).
+    fn cell_is_read_only(&self, _position: CellPosition) -> bool {
+        false
+    }
+
     /// The raw bytes of a binary cell (BLOB, bytea, BINARY), borrowed from the
     /// page; `None` for a NULL, a cell of another type, or a source that holds
     /// no bytes (document stores deliver binary values as text).
@@ -889,6 +895,10 @@ impl<S: GridSource> GridState<S> {
             row: self.source_row(position.row),
             ..position
         })
+    }
+
+    pub fn cell_is_read_only(&self, position: CellPosition) -> bool {
+        self.source.cell_is_read_only(CellPosition { row: self.source_row(position.row), ..position })
     }
 
     pub fn cell_bytes(&self, position: CellPosition) -> Option<&[u8]> {

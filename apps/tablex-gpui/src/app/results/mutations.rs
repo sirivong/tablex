@@ -1,4 +1,5 @@
 use super::super::*;
+use super::editing::reads_as_json_container;
 
 #[derive(Debug)]
 pub(in crate::app) enum CloneSqlRow {
@@ -44,6 +45,61 @@ pub(in crate::app) fn finish_sql_clone_draft(
     }
     request.values = values;
     Ok(request)
+}
+
+/// An attribute of a DynamoDB item as a column of a new row: `data_type` is what the page gives it (empty: nothing does).
+fn new_attribute(name: &str, data_type: &str) -> crate::catalog::CatalogColumn {
+    crate::catalog::CatalogColumn {
+        name: name.to_owned(),
+        data_type: data_type.to_owned(),
+        nullable: true,
+        is_generated: Some(false),
+        auto_increment: Some(false),
+        ..Default::default()
+    }
+}
+
+/// `columns` with every attribute the JSON `text` names besides them: a DynamoDB item takes any. A text that reads as a JSON
+/// object or array is refused for one of those: with no column to say it is a string, it would be stored as a map or a list.
+fn with_new_attributes(mut columns: Vec<crate::catalog::CatalogColumn>, text: &str) -> Result<Vec<crate::catalog::CatalogColumn>, String> {
+    // A text that is no object is reported by the parser of the values.
+    for (name, member) in crate::json_text::object_members(text).unwrap_or_default() {
+        if columns.iter().any(|column| column.name == name) {
+            continue;
+        }
+        if matches!(&member, crate::json_text::Member::String(value) if reads_as_json_container(value)) {
+            return Err(format!("{name}: a text that reads as JSON would be stored as a map or a list: write the object or list itself, or store the text with PartiQL"));
+        }
+        columns.push(new_attribute(&name, ""));
+    }
+    Ok(columns)
+}
+
+/// Whether `text` could be meant as something else than a string (as the driver reads it).
+fn reads_as_another_type(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.parse::<f64>().is_ok() || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") || trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with(['{', '['])
+}
+
+/// [`insert_request_json`] for DynamoDB, where an attribute may have no column to say its type when the text is read again: a
+/// number stays a number, and a map or a list of such an attribute stays one.
+fn partiql_insert_json(request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
+    let members = request
+        .values
+        .iter()
+        .map(|(name, value)| {
+            let typed = !columns.iter().any(|column| column.name == *name && !column.data_type.is_empty());
+            let literal = match value {
+                MutationValue::Null => "null".to_owned(),
+                MutationValue::Boolean(value) => value.to_string(),
+                MutationValue::Number(number) if serde_json::from_str::<serde::de::IgnoredAny>(number).is_ok() => number.clone(),
+                MutationValue::Text(text) if typed && reads_as_json_container(text) => text.clone(),
+                MutationValue::Text(text) | MutationValue::Number(text) => serde_json::to_string(text).ok()?,
+            };
+            Some(format!("  {}: {literal}", serde_json::to_string(name).ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!("{{\n{}\n}}", members.join(",\n")))
 }
 
 /// The values of a staged insert as the pretty JSON object the insert editor takes.
@@ -334,6 +390,7 @@ impl AppRoot {
                     .into(),
             );
         }
+        let partiql = self.tab_is_partiql(tab_id);
         let column = grid.column_name(0).ok_or("Source column unavailable")?;
         super::context_menu::sorted_sql_query(
             self.sql_table_dialect(tab),
@@ -344,9 +401,11 @@ impl AppRoot {
             false,
         )
         .map_err(|error| error.to_string())?;
-        let mut values = Vec::with_capacity(runtime.structure_columns.len());
+        // DynamoDB: the item's own attributes (the page's columns), not the ones a sample of the table has.
+        let columns = self.sql_insert_columns(tab_id);
+        let mut values = Vec::with_capacity(columns.len());
         let mut missing = Vec::new();
-        for column in &runtime.structure_columns {
+        for column in &columns {
             if column.is_generated == Some(true) || column.auto_increment == Some(true) {
                 continue;
             }
@@ -400,6 +459,18 @@ impl AppRoot {
                 )
                 .map_err(|error| format!("{}: {error}", column.name))?
             };
+            if partiql {
+                // An insert leaves a NULL out (see the edit contract): the new item does not have the attribute.
+                if matches!(value, MutationValue::Null) {
+                    continue;
+                }
+                if matches!(column.data_type.as_str(), "mixed" | "null") && matches!(&value, MutationValue::Text(text) if reads_as_another_type(text)) {
+                    return Err(format!(
+                        "{}: the attribute has several types here and this text could be more than a string, so a copy cannot know which: add the item with PartiQL",
+                        column.name
+                    ));
+                }
+            }
             if matches!(value, MutationValue::Null) && !column.nullable {
                 return Err(format!("{} is nonnullable", column.name));
             }
@@ -418,6 +489,41 @@ impl AppRoot {
         })
     }
 
+    /// DynamoDB inserts no NULL (an item lacks the attribute instead): a new row shows what it will store.
+    pub(in crate::app) fn leave_out_nulls(&self, tab_id: u64, request: &mut InsertRowRequest) {
+        if self.tab_is_partiql(tab_id) {
+            request.values.retain(|(_, value)| !matches!(value, MutationValue::Null));
+        }
+    }
+
+    /// The columns a new row of the tab's table is made of. DynamoDB: the attributes of the page's items, each with the type
+    /// the page gives it (the structure is a sample, so it only says which are keys), and a key the page may lack.
+    pub(in crate::app) fn sql_insert_columns(&self, tab_id: u64) -> Vec<crate::catalog::CatalogColumn> {
+        let Some(runtime) = self.workspace.runtime(tab_id) else {
+            return Vec::new();
+        };
+        let structure = &runtime.structure_columns;
+        if !self.tab_is_partiql(tab_id) {
+            return structure.clone();
+        }
+        let grid = self.grid(tab_id);
+        let mut columns: Vec<_> = (0..grid.column_count())
+            .filter_map(|at| {
+                let name = grid.column_name(at)?;
+                Some(match structure.iter().find(|column| column.primary_key && column.name == name) {
+                    Some(key) => key.clone(),
+                    None => new_attribute(name, self.page_driver_type(tab_id, at).unwrap_or_default()),
+                })
+            })
+            .collect();
+        for key in structure.iter().filter(|column| column.primary_key) {
+            if !columns.iter().any(|column| column.name == key.name) {
+                columns.push(key.clone());
+            }
+        }
+        columns
+    }
+
     /// The row of the grid a new row is staged under: the selection's last row (`None`: nothing is selected).
     pub(in crate::app) fn current_grid_row(&self, tab_id: u64) -> Option<usize> {
         self.view(tab_id)
@@ -432,7 +538,7 @@ impl AppRoot {
     /// selected and scrolled into view.
     pub(in crate::app) fn stage_sql_insert(
         &mut self,
-        request: InsertRowRequest,
+        mut request: InsertRowRequest,
         tab_id: u64,
         after: Option<usize>,
         cx: &mut Context<Self>,
@@ -440,6 +546,7 @@ impl AppRoot {
         if self.refuse_read_only_edit(tab_id, cx) {
             return;
         }
+        self.leave_out_nulls(tab_id, &mut request);
         let Some(runtime) = self
             .workspace
             .runtime_mut(tab_id)
@@ -775,6 +882,13 @@ impl AppRoot {
         self.stage_empty_sql_insert(tab_id, cx);
     }
 
+    fn insert_editor_json(&self, tab_id: u64, request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
+        match self.tab_is_partiql(tab_id) {
+            true => partiql_insert_json(request, columns),
+            false => insert_request_json(request),
+        }
+    }
+
     pub(in crate::app) fn open_sql_clone_draft_editor(
         &mut self,
         tab_id: u64,
@@ -786,14 +900,8 @@ impl AppRoot {
         let Some(tab) = self.workspace.tab(tab_id).cloned() else {
             return;
         };
-        let Some(columns) = self
-            .workspace
-            .runtime(tab.id)
-            .map(|runtime| runtime.structure_columns.clone())
-        else {
-            return;
-        };
-        let Some(default_json) = insert_request_json(&request) else {
+        let columns = self.sql_insert_columns(tab_id);
+        let Some(default_json) = self.insert_editor_json(tab_id, &request, &columns) else {
             return;
         };
         self.open_sql_insert_row_editor_with_default(
@@ -822,14 +930,15 @@ impl AppRoot {
         let Some(runtime) = self.workspace.runtime(tab_id).filter(|runtime| !runtime.sql_apply_running) else {
             return;
         };
-        let Some(default_json) = runtime.staged_inserts().nth(index).and_then(insert_request_json) else {
+        let columns = self.sql_insert_columns(tab_id);
+        let Some(default_json) = runtime.staged_inserts().nth(index).and_then(|request| self.insert_editor_json(tab_id, request, &columns)) else {
             return;
         };
-        let columns = runtime.structure_columns.clone();
         self.open_sql_insert_row_editor_with_default(tab, columns, default_json, None, Some(index), window, cx);
     }
 
-    pub(in crate::app) fn replace_staged_sql_insert(&mut self, tab_id: u64, index: usize, request: InsertRowRequest, cx: &mut Context<Self>) {
+    pub(in crate::app) fn replace_staged_sql_insert(&mut self, tab_id: u64, index: usize, mut request: InsertRowRequest, cx: &mut Context<Self>) {
+        self.leave_out_nulls(tab_id, &mut request);
         let Some(runtime) = self.workspace.runtime_mut(tab_id).filter(|runtime| !runtime.sql_apply_running) else {
             return;
         };
@@ -867,6 +976,7 @@ impl AppRoot {
         });
         let root = cx.entity().downgrade();
         let tab_id = tab.id;
+        let partiql = self.tab_is_partiql(tab_id);
         let schema = self.sql_row_schema(&tab);
         let error = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         window.open_alert_dialog(cx, move |dialog, window, _| {
@@ -907,18 +1017,24 @@ impl AppRoot {
                 .confirm()
                 .on_ok(move |_, window, cx| {
                     let text = input.read(cx).value().to_string();
-                    let result = if let Some((template, missing)) = clone_draft.as_ref() {
-                        finish_sql_clone_draft(template.clone(), missing, &text, &columns)
-                    } else {
-                        insert_values_from_json(&text, &columns)
-                            .map(|values| InsertRowRequest {
-                                database: tab.database.clone(),
-                                schema: schema.clone(),
-                                table: tab.collection.clone(),
-                                values,
-                            })
-                            .map_err(String::from)
+                    let columns = match partiql {
+                        true => with_new_attributes(columns.clone(), &text),
+                        false => Ok(columns.clone()),
                     };
+                    let result = columns.and_then(|columns| {
+                        if let Some((template, missing)) = clone_draft.as_ref() {
+                            finish_sql_clone_draft(template.clone(), missing, &text, &columns)
+                        } else {
+                            insert_values_from_json(&text, &columns)
+                                .map(|values| InsertRowRequest {
+                                    database: tab.database.clone(),
+                                    schema: schema.clone(),
+                                    table: tab.collection.clone(),
+                                    values,
+                                })
+                                .map_err(String::from)
+                        }
+                    });
                     let request = match result {
                         Ok(request) => request,
                         Err(message) => {
