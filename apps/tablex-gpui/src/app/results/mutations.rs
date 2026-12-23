@@ -1,5 +1,5 @@
 use super::super::*;
-use super::editing::reads_as_json_container;
+use super::editing::{is_hex_bytes, reads_as_json_container, InsertValuesError};
 
 #[derive(Debug)]
 pub(in crate::app) enum CloneSqlRow {
@@ -11,12 +11,22 @@ pub(in crate::app) enum CloneSqlRow {
 }
 
 pub(in crate::app) fn finish_sql_clone_draft(
-    mut request: InsertRowRequest,
+    request: InsertRowRequest,
     missing: &[String],
     json: &str,
     columns: &[crate::catalog::CatalogColumn],
 ) -> Result<InsertRowRequest, String> {
     let values = insert_values_from_json(json, columns)?;
+    check_clone_draft(request, missing, values, columns)
+}
+
+/// `request` with the `values` of its draft, which must name a new key and keep every column the row was copied from.
+fn check_clone_draft(
+    mut request: InsertRowRequest,
+    missing: &[String],
+    values: Vec<(String, MutationValue)>,
+    columns: &[crate::catalog::CatalogColumn],
+) -> Result<InsertRowRequest, String> {
     for name in missing {
         if !values
             .iter()
@@ -59,20 +69,53 @@ fn new_attribute(name: &str, data_type: &str) -> crate::catalog::CatalogColumn {
     }
 }
 
-/// `columns` with every attribute the JSON `text` names besides them: a DynamoDB item takes any. A text that reads as a JSON
-/// object or array is refused for one of those: with no column to say it is a string, it would be stored as a map or a list.
-fn with_new_attributes(mut columns: Vec<crate::catalog::CatalogColumn>, text: &str) -> Result<Vec<crate::catalog::CatalogColumn>, String> {
-    // A text that is no object is reported by the parser of the values.
-    for (name, member) in crate::json_text::object_members(text).unwrap_or_default() {
-        if columns.iter().any(|column| column.name == name) {
+/// The values of a DynamoDB item written as JSON, and the type of each: the JSON's own, whatever the column of the other
+/// items holds. A string stays a string (but `0x..` in a column of binary values, which JSON has no other way to say), and an
+/// array in a column of sets is a set. Keys are read by their declared types. Any attribute is taken: one without a column is
+/// added to `columns`.
+fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>) -> Result<(Vec<(String, MutationValue)>, Vec<(String, String)>), String> {
+    use crate::json_text::Member;
+    let members = crate::json_text::object_members(text).map_err(|error| String::from(InsertValuesError::Json(error)))?;
+    let (mut values, mut types) = (Vec::with_capacity(members.len()), Vec::new());
+    for (name, member) in members {
+        if !columns.iter().any(|column| column.name == name) {
+            columns.push(new_attribute(&name, ""));
+        }
+        let column = columns.iter().find(|column| column.name == name).expect("just added");
+        if column.primary_key {
+            let value = match member {
+                Member::Null => return Err(InsertValuesError::NullNotAllowed(name).into()),
+                Member::Bool(value) => MutationValue::Boolean(value),
+                Member::Number(literal) => MutationValue::Number(literal.to_string()),
+                Member::String(value) => mutation_value_from_cell(&value, &column.data_type).map_err(|error| String::from(InsertValuesError::InvalidValue { column: name.clone(), error }))?,
+                Member::Json(raw) => MutationValue::Text(raw.to_string()),
+            };
+            values.push((name, value));
             continue;
         }
-        if matches!(&member, crate::json_text::Member::String(value) if reads_as_json_container(value)) {
-            return Err(format!("{name}: a text that reads as JSON would be stored as a map or a list: write the object or list itself, or store the text with PartiQL"));
+        let (value, kind) = match member {
+            Member::Null => (MutationValue::Null, None),
+            Member::Bool(value) => (MutationValue::Boolean(value), Some("boolean")),
+            Member::Number(literal) => (MutationValue::Number(literal.to_string()), Some("decimal")),
+            Member::String(value) => {
+                let binary = column.data_type == "binary" && is_hex_bytes(value.trim());
+                (MutationValue::Text(value.to_string()), Some(if binary { "binary" } else { "string" }))
+            }
+            Member::Json(raw) => {
+                let kind = match raw.trim_start().starts_with('{') {
+                    true => "map",
+                    false if column.data_type.starts_with("set<") => column.data_type.as_str(),
+                    false => "list",
+                };
+                (MutationValue::Text(raw.to_string()), Some(kind))
+            }
+        };
+        if let Some(kind) = kind {
+            types.push((name.clone(), kind.to_owned()));
         }
-        columns.push(new_attribute(&name, ""));
+        values.push((name, value));
     }
-    Ok(columns)
+    Ok((values, types))
 }
 
 /// Whether `text` could be meant as something else than a string (as the driver reads it).
@@ -81,19 +124,20 @@ fn reads_as_another_type(text: &str) -> bool {
     trimmed.parse::<f64>().is_ok() || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") || trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with(['{', '['])
 }
 
-/// [`insert_request_json`] for DynamoDB, where an attribute may have no column to say its type when the text is read again: a
-/// number stays a number, and a map or a list of such an attribute stays one.
+/// [`insert_request_json`] for DynamoDB, where the JSON is read back by its own types (see [`partiql_insert_values`]): a
+/// number stays a number, and a map, a list or a set stays one.
 fn partiql_insert_json(request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
     let members = request
         .values
         .iter()
         .map(|(name, value)| {
-            let typed = !columns.iter().any(|column| column.name == *name && !column.data_type.is_empty());
+            let kind = request.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.as_str()).or_else(|| columns.iter().find(|column| column.name == *name).map(|column| column.data_type.as_str()));
+            let nested = kind.is_some_and(|kind| matches!(kind, "map" | "list") || kind.starts_with("set<"));
             let literal = match value {
                 MutationValue::Null => "null".to_owned(),
                 MutationValue::Boolean(value) => value.to_string(),
                 MutationValue::Number(number) if serde_json::from_str::<serde::de::IgnoredAny>(number).is_ok() => number.clone(),
-                MutationValue::Text(text) if typed && reads_as_json_container(text) => text.clone(),
+                MutationValue::Text(text) if nested && reads_as_json_container(text) => text.clone(),
                 MutationValue::Text(text) | MutationValue::Number(text) => serde_json::to_string(text).ok()?,
             };
             Some(format!("  {}: {literal}", serde_json::to_string(name).ok()?))
@@ -404,6 +448,7 @@ impl AppRoot {
         // DynamoDB: the item's own attributes (the page's columns), not the ones a sample of the table has.
         let columns = self.sql_insert_columns(tab_id);
         let mut values = Vec::with_capacity(columns.len());
+        let mut types = Vec::new();
         let mut missing = Vec::new();
         for column in &columns {
             if column.is_generated == Some(true) || column.auto_increment == Some(true) {
@@ -474,6 +519,14 @@ impl AppRoot {
             if matches!(value, MutationValue::Null) && !column.nullable {
                 return Err(format!("{} is nonnullable", column.name));
             }
+            if partiql {
+                // The type the copied value has: an empty text is a string wherever it was held.
+                let kind = match &value {
+                    MutationValue::Text(text) if text.is_empty() || matches!(column.data_type.as_str(), "mixed" | "null") => "string",
+                    _ => column.data_type.as_str(),
+                };
+                types.push((column.name.clone(), kind.to_owned()));
+            }
             values.push((column.name.clone(), value));
         }
         let request = InsertRowRequest {
@@ -481,6 +534,7 @@ impl AppRoot {
             schema: self.sql_row_schema(tab),
             table: tab.collection.clone(),
             values,
+            types,
         };
         Ok(if missing.is_empty() {
             CloneSqlRow::Ready(request)
@@ -573,6 +627,7 @@ impl AppRoot {
             schema: self.sql_row_schema(tab),
             table: tab.collection.clone(),
             values: Vec::new(),
+            types: Vec::new(),
         };
         let after = self.current_grid_row(tab_id);
         self.stage_sql_insert(request, tab_id, after, cx);
@@ -1017,24 +1072,17 @@ impl AppRoot {
                 .confirm()
                 .on_ok(move |_, window, cx| {
                     let text = input.read(cx).value().to_string();
-                    let columns = match partiql {
-                        true => with_new_attributes(columns.clone(), &text),
-                        false => Ok(columns.clone()),
+                    let mut columns = columns.clone();
+                    let new_row = |values, types| InsertRowRequest { database: tab.database.clone(), schema: schema.clone(), table: tab.collection.clone(), values, types };
+                    let result = match (clone_draft.as_ref(), partiql) {
+                        (Some((template, missing)), false) => finish_sql_clone_draft(template.clone(), missing, &text, &columns),
+                        (None, false) => insert_values_from_json(&text, &columns).map(|values| new_row(values, Vec::new())).map_err(String::from),
+                        // DynamoDB takes any attribute, each with the type the JSON gives it.
+                        (draft, true) => partiql_insert_values(&text, &mut columns).and_then(|(values, types)| match draft {
+                            Some((template, missing)) => check_clone_draft(template.clone(), missing, values, &columns).map(|request| InsertRowRequest { types, ..request }),
+                            None => Ok(new_row(values, types)),
+                        }),
                     };
-                    let result = columns.and_then(|columns| {
-                        if let Some((template, missing)) = clone_draft.as_ref() {
-                            finish_sql_clone_draft(template.clone(), missing, &text, &columns)
-                        } else {
-                            insert_values_from_json(&text, &columns)
-                                .map(|values| InsertRowRequest {
-                                    database: tab.database.clone(),
-                                    schema: schema.clone(),
-                                    table: tab.collection.clone(),
-                                    values,
-                                })
-                                .map_err(String::from)
-                        }
-                    });
                     let request = match result {
                         Ok(request) => request,
                         Err(message) => {

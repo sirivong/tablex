@@ -511,6 +511,7 @@ fn tb_stage_insert(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestCon
                     schema: "main".into(),
                     table: "orders".into(),
                     values: vec![("name".into(), MutationValue::Text("new".into()))],
+                    types: Vec::new(),
                 },
                 row: 0,
             });

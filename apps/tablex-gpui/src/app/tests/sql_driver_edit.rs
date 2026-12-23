@@ -165,6 +165,7 @@ impl SqlRig<'_> {
                 schema: this.sql_row_schema(&target),
                 table: target.collection.clone(),
                 values: insert_values_from_json(json, &columns).expect("valid insert values"),
+                types: Vec::new(),
             };
             this.stage_sql_insert(request, tab, None, cx);
         });

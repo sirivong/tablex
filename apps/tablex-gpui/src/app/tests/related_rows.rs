@@ -283,7 +283,7 @@ fn a_key_that_cannot_be_followed_says_why_and_an_unsaved_row_is_not_counted(cx: 
     assert_eq!(rr_lines(&app, visual, tab_id)[0].1, "name = customer-002, status = active");
     // A row staged for insert is not saved: one line, nothing sent.
     app.update(visual, |this, cx| {
-        let request = crate::staged_sql::InsertRowRequest { database: "warehouse".into(), schema: "public".into(), table: "orders".into(), values: Default::default() };
+        let request = crate::staged_sql::InsertRowRequest { database: "warehouse".into(), schema: "public".into(), table: "orders".into(), values: Default::default(), types: Vec::new() };
         let row = this.workspace.runtime_mut(tab_id).unwrap().stage_insert(request, Some(2));
         this.select_grid_cell(tab_id, CellPosition { row, column: 0 });
         this.notify_tab(tab_id, cx);

@@ -68,6 +68,8 @@ impl AppRoot {
             })
             .ok_or(SqlEditError::StaleRow)?;
         request.values.retain(|(name, _)| name != column);
+        // A cell filled in the grid is of its column.
+        request.types.retain(|(name, _)| name != column);
         if let Some(value) = value {
             request.values.push((column.to_owned(), value));
         }

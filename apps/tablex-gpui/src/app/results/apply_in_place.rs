@@ -490,6 +490,7 @@ mod tests {
                 schema: "public".into(),
                 table: "t".into(),
                 values: values.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect(),
+                types: Vec::new(),
             },
             row,
         }

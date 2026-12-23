@@ -1011,6 +1011,7 @@ fn sorted_sql_insert_and_delete_stage_original_record_without_writing(cx: &mut T
             schema: tab.schema.clone().unwrap_or_else(|| "public".into()),
             table: tab.collection.clone(),
             values: vec![("name".into(), MutationValue::Text(original_name))],
+            types: Vec::new(),
         };
         let detail = this
             .build_cell_detail(&tab, CellPosition { row: 0, column: 1 })

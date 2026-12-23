@@ -1680,9 +1680,10 @@ impl AppRoot {
                         .values
                         .iter()
                         .map(|(column, value)| {
+                            let given = request.types.iter().find(|(name, _)| name == column).map(|(_, kind)| kind.as_str());
                             (
                                 column.clone(),
-                                mutation_value_to_json_for(value, &value_type(column)),
+                                mutation_value_to_json_for(value, given.unwrap_or(&value_type(column))),
                             )
                         })
                         .collect(),
@@ -1715,7 +1716,15 @@ impl AppRoot {
                 crate::workspace::PendingSqlRow::Delete { .. } => None,
             });
             for (change, request) in changes.iter_mut().filter(|change| change.op == SqlRowOp::Insert).zip(inserts) {
-                change.types = request.values.iter().filter(|(name, _)| !keys.contains(&name.as_str())).map(|(name, value)| (name.clone(), new_attribute_type(page_type(name), value))).collect();
+                change.types = request
+                    .values
+                    .iter()
+                    .filter(|(name, _)| !keys.contains(&name.as_str()))
+                    .map(|(name, value)| {
+                        let given = request.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.clone());
+                        (name.clone(), given.unwrap_or_else(|| new_attribute_type(page_type(name), value)))
+                    })
+                    .collect();
             }
         }
         if let Some(op) = changes

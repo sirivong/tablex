@@ -455,6 +455,7 @@ fn reconciling_a_batch_with_a_staged_row_above_a_delete_removes_both() {
         schema: "main".into(),
         table: "orders".into(),
         values: vec![("name".into(), MutationValue::Text("new".into()))],
+        types: Vec::new(),
     };
     runtime.stage_insert(request, None);
     runtime.pending_sql_rows.push(crate::workspace::PendingSqlRow::Delete {
@@ -485,6 +486,7 @@ fn submitted_sql_batch_reconciliation_preserves_later_queue_entries() {
             schema: "main".into(),
             table: "orders".into(),
             values: vec![("name".into(), MutationValue::Text("first".into()))],
+            types: Vec::new(),
         },
         row: 0,
     };
@@ -494,6 +496,7 @@ fn submitted_sql_batch_reconciliation_preserves_later_queue_entries() {
             schema: "main".into(),
             table: "orders".into(),
             values: vec![("name".into(), MutationValue::Text("later".into()))],
+            types: Vec::new(),
         },
         row: 0,
     };

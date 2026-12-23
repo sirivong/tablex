@@ -36,4 +36,7 @@ pub struct InsertRowRequest {
     pub schema: String,
     pub table: String,
     pub values: Vec<(String, MutationValue)>,
+    /// DynamoDB: the type of each attribute the insert's JSON (or the item it copies) gave one; the others are of their
+    /// column. Empty on other engines.
+    pub types: Vec<(String, String)>,
 }
