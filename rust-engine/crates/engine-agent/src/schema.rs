@@ -583,7 +583,9 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             description: "Describe a table: columns with type, nullability and comment, primary key, \
                 unique columns, indexes, foreign keys and (when the database provides it) the DDL. \
                 On a MongoDB connection `table` is the collection (with `database`): it returns its indexes \
-                (and the createIndex calls that rebuild them in `ddl`); a collection has no columns.",
+                (and the createIndex calls that rebuild them in `ddl`); a collection has no columns. DynamoDB \
+                declares the key attributes of a table and its indexes only: with access `read` the others are \
+                sampled from up to 100 items and commented `sampled`, below it they are not listed.",
             input_schema: object(
                 vec![
                     connection.clone(),
@@ -646,7 +648,9 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 comments, then non-key columns of the widest tables, then tables, and says what it omitted. \
                 `tables` picks the tables to describe and `max_tables` (1 to 20) caps how many. On a MongoDB \
                 connection it needs access `read`: a collection has no declared schema, so its fields and \
-                types are read from a sample of 20 documents of each (at most 20 collections).",
+                types are read from a sample of 20 documents of each (at most 20 collections). On DynamoDB only \
+                key attributes are listed, except for the first 10 tables named in `tables` with access `read`, \
+                whose other attributes are sampled from their items.",
             input_schema: object(
                 vec![
                     connection.clone(),
@@ -685,6 +689,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 has a single database; without `schema` every schema of the database is searched. When \
                 `complete` is false, `notes` says what was not searched or not shown. MongoDB: \
                 collection names, and with access `read` the field names of a sample of documents. \
+                DynamoDB: table names and key attributes of tables and indexes; no item is read. \
                 Kafka and NATS: the names of topics, streams and buckets. Redis has no schema: use \
                 SCAN with MATCH through execute_redis_command.",
             input_schema: object(
@@ -1295,7 +1300,8 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 name (never the password); a refusal or a decline is final: do not retry it, tell the user. \
                 Without `user` the saved user name stays. SQLite and DuckDB files, connections that sign in \
                 another way (a token, an NKey, a certificate, an API key) and, for a password, connections that \
-                do not save theirs are refused, or listed in `skipped` when selected by `host`; `host` also \
+                do not save theirs are refused, or listed in `skipped` when selected by `host`; a DynamoDB \
+                connection is changed by `connection_id` only (`user` is its access key id); `host` also \
                 skips connections through an SSH tunnel or proxy (change those by `connection_id`) and finds nothing \
                 on a host where every connection has agent access `off`. Check `connections` in the answer: one can fail while \
                 others are changed.", refusal_text!()),
@@ -1570,7 +1576,8 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 composed from its columns, and `note` says so. On MongoDB `kind` is `collection` (or left out): the \
                 collection's options (capped, time series, view source and pipeline), its validator and its indexes, as \
                 JSON text (`format` is `json`). Redis has no objects with a DDL. Needs access `schema_only` or more; \
-                it reads the catalog, never data. The text is scrubbed of secrets and cut to a byte limit (`truncated`).",
+                it reads the catalog, never data. A DynamoDB table is its CreateTable request as JSON, what else is \
+                known of it in `note`; no item is read. The text is scrubbed of secrets and cut to a byte limit (`truncated`).",
             input_schema: object(
                 vec![
                     connection.clone(),
@@ -1588,7 +1595,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     ("kind", string_enum(&DDL_KINDS, "What was read.")),
                     ("name", string("The object's name.")),
                     ("ddl", string("The statement, or on MongoDB the JSON text of its options, validator and indexes.")),
-                    ("format", string_enum(&["sql", "json"], "What `ddl` is.")),
+                    ("format", string_enum(&["sql", "json", "text"], "What `ddl` is.")),
                     ("truncated", boolean("The text was cut to the byte limit.")),
                     ("note", string("How the text was made when the server does not print it.")),
                 ],
@@ -1869,7 +1876,9 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 of every SQL engine are mapped (nullable columns become `Option<T>`, `*T`, `T | null`, `Optional[T]`, `T?`), \
                 field names follow `naming` (default: the language's own style) and reserved words are escaped. The result is \
                 the code, the name of the type and the file name it would have; the shipped templates are used, not the user's \
-                edited ones. Needs access `schema_only` or more; it reads the columns, never data. Not for MongoDB (a collection \
+                edited ones. Needs access `schema_only` or more; it reads the columns, never data, except on DynamoDB, \
+                where with access `read` the attributes that are no key are sampled from items (below it the type \
+                has the key attributes only). Not for MongoDB (a collection \
                 declares no columns: use get_schema_context) or Redis.",
             input_schema: object(
                 vec![

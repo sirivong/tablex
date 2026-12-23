@@ -2,12 +2,25 @@
 //! offered with its reason. `live_dynamodb` runs the same through the real driver.
 
 use engine_agent::table::{ColumnDescription, TableDescription};
-use engine_agent::testing::{connection, FakeCatalog, FakeProvider, FakeSession, ScriptedApprover};
-use engine_agent::{AgentAccess, ApprovalDecision, ApprovalLevel, ConnectionKind, ToolLayer, ToolOutcome};
+use engine_agent::testing::{connection, Behavior, FakeCatalog, FakeProvider, FakeSession, ScriptedApprover};
+use engine_agent::{AgentAccess, AgentError, AppShow, ApprovalDecision, ApprovalLevel, CancelToken, ConnectionKind, Limits, ToolLayer, ToolOutcome};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
 const REGION: &str = "eu-west-1";
+
+struct NoApp;
+
+impl AppShow for NoApp {
+    fn open_object(&self, _: &str, _: &str, _: Option<&str>, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn show_query(&self, _: &str, _: Option<&str>, _: &str, _: bool) -> Result<Option<String>, AgentError> {
+        Ok(None)
+    }
+}
 
 struct Rig {
     layer: ToolLayer,
@@ -27,6 +40,7 @@ fn rig(access: AgentAccess) -> Rig {
     let layer = ToolLayer::new(catalog.clone(), FakeProvider::new().with_session("d", session.clone()), "test")
         .with_server_tools()
         .with_transactions()
+        .with_app(Arc::new(NoApp))
         .with_approver(approver.clone());
     assert!(!layer.call("open_session", json!({"connection_id": "d"})).is_error());
     Rig { layer, catalog, session, approver }
@@ -178,37 +192,104 @@ fn a_region_marked_as_production_takes_no_write() {
     assert!(!asked.is_empty() && asked.iter().all(|change| change.production), "{asked:?}");
 }
 
-/// Attributes that are no key are read from the items: an agent that may only see the schema does not get them.
-#[test]
-fn sampled_attributes_need_access_read() {
-    for (access, sampled) in [(AgentAccess::SchemaOnly, false), (AgentAccess::Read, true)] {
-        let rig = rig(access);
-        let column = |name: &str| ColumnDescription { name: name.into(), data_type: "string".into(), nullable: true, primary_key: name == "pk", default: None, comment: None };
-        rig.session.tables.lock().unwrap().push(TableDescription {
-            name: "t".into(),
-            database: Some(REGION.into()),
-            schema: None,
-            columns: vec![column("pk"), column("secretfield")],
-            primary_key: vec!["pk".into()],
-            unique_columns: Vec::new(),
-            indexes: Vec::new(),
-            foreign_keys: Vec::new(),
-            ddl: None,
-            ddl_truncated: false,
-        });
-        for (tool, arguments) in [
-            ("describe_table", json!({"table": "t"})),
-            ("get_schema_context", json!({})),
-            ("generate_code", json!({"table": "t", "language": "rust"})),
-        ] {
-            let outcome = rig.call(tool, arguments);
-            let ToolOutcome::Success(value) = outcome else { panic!("{tool} at {access}: {outcome:?}") };
-            assert_eq!(value.to_string().contains("secretfield"), sampled, "{tool} at {access}: {value}");
-        }
-        let found = rig.call("search_schema", json!({"keyword": "secretfield"}));
-        let ToolOutcome::Success(found) = found else { panic!("search at {access}: {found:?}") };
-        assert_eq!(found["total_matches"], usize::from(sampled), "{found}");
+fn table(name: &str) -> TableDescription {
+    let column = |name: &str| ColumnDescription { name: name.into(), data_type: "string".into(), nullable: true, primary_key: name == "pk", default: None, comment: None };
+    TableDescription {
+        name: name.into(),
+        database: Some(REGION.into()),
+        schema: None,
+        columns: vec![column("pk"), column("secretfield")],
+        primary_key: vec!["pk".into()],
+        unique_columns: Vec::new(),
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        ddl: Some("{}".into()),
+        ddl_truncated: false,
     }
+}
+
+/// Which calls ask the session to sample (`dynamodb_requests` sees that no `Scan` leaves the driver otherwise).
+#[test]
+fn only_a_call_at_read_samples_and_a_digest_only_of_named_tables() {
+    let names: Vec<String> = (0..12).map(|n| format!("t{n:02}")).collect();
+    let calls = [
+        ("describe_table", json!({"table": "t00"}), 1),
+        ("generate_code", json!({"table": "t00", "language": "rust"}), 1),
+        ("get_schema_context", json!({"tables": ["t00", "t01"]}), 2),
+        ("get_schema_context", json!({"tables": names}), 10),
+        ("get_schema_context", json!({}), 0),
+        ("search_schema", json!({"keyword": "secretfield"}), 0),
+        ("get_ddl", json!({"name": "t00"}), 0),
+    ];
+    for access in [AgentAccess::SchemaOnly, AgentAccess::Read] {
+        let rig = rig(access);
+        rig.session.tables.lock().unwrap().extend(names.iter().map(|name| table(name)));
+        for (tool, arguments, at_read) in &calls {
+            rig.session.sampled.lock().unwrap().clear();
+            let outcome = rig.call(tool, arguments.clone());
+            let ToolOutcome::Success(value) = outcome else { panic!("{tool} at {access}: {outcome:?}") };
+            let expected = if access == AgentAccess::Read { *at_read } else { 0 };
+            assert_eq!(rig.session.sampled.lock().unwrap().len(), expected, "{tool} {arguments} at {access}");
+            if *tool == "search_schema" {
+                assert!(value["total_matches"] == 0 && value["notes"].to_string().contains("describe_table"), "{value}");
+            } else if *tool != "get_ddl" {
+                assert_eq!(value.to_string().contains("secretfield"), expected > 0, "{tool} at {access}: {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_digest_stops_describing_at_the_statement_timeout() {
+    let mut session = FakeSession::new(ConnectionKind::Dynamodb);
+    session.databases = vec![REGION.into()];
+    session.tables.lock().unwrap().push(table("t00"));
+    let session = session.arc();
+    let catalog = FakeCatalog::new(vec![connection("d", ConnectionKind::Dynamodb, Some(AgentAccess::Read))]);
+    let layer = ToolLayer::new(catalog, FakeProvider::new().with_session("d", session.clone()), "test")
+        .with_limits(Limits { statement_timeout: Duration::ZERO, ..Limits::default() });
+    assert!(!layer.call("open_session", json!({"connection_id": "d"})).is_error());
+    let outcome = layer.call("get_schema_context", json!({"connection_id": "d"}));
+    let ToolOutcome::Success(value) = outcome else { panic!("{outcome:?}") };
+    assert!(value["text"].as_str().is_some_and(|text| text.contains("1 table(s) were not described within the statement timeout")), "{value}");
+    assert!(session.sampled.lock().unwrap().is_empty());
+}
+
+/// A script cancelled while a write is on its way says what is not known and what ran.
+#[test]
+fn a_script_cancelled_during_a_write_says_its_outcome_is_unknown() {
+    let rig = rig(AgentAccess::ReadWrite);
+    rig.session.set_behavior(Behavior::BlockUntilCancelled);
+    let cancel = CancelToken::new();
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while rig.session.run_count() == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.cancel();
+        });
+        rig.layer.call_cancellable(
+            "execute_batch",
+            json!({"connection_id": "d", "script": "UPDATE t SET a=1 WHERE pk='a'; UPDATE t SET a=1 WHERE pk='b'"}),
+            &cancel,
+        )
+    });
+    let (code, message) = refused(outcome, "cancelled batch");
+    assert_eq!(code, "query.cancelled", "{message}");
+    for word in ["statement 1 of the script", "may have been applied", "0 change(s) before it"] {
+        assert!(message.contains(word), "{word}: {message}");
+    }
+    assert_eq!(rig.session.run_count(), 1);
+}
+
+#[test]
+fn another_database_is_refused_where_no_statement_runs_too() {
+    let rig = rig(AgentAccess::ReadWrite);
+    rig.catalog.update("d", |info| info.endpoint = Some(REGION.into()));
+    let (code, message) = refused(rig.call("list_namespaces", json!({"database": "dev"})), "list_namespaces");
+    assert!(code == "agent.invalid_arguments" && message.contains(REGION), "{code} {message}");
+    let (code, message) = refused(rig.call("execute_and_show", json!({"query": "SELECT * FROM t", "database": "dev"})), "execute_and_show");
+    assert!(message.contains("region"), "{code} {message}");
 }
 
 /// The check the app repeats before it runs a query an agent showed.

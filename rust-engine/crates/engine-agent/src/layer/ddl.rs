@@ -71,7 +71,8 @@ impl ToolLayer {
         let mut note = None;
         let ddl = match kind {
             DdlKind::Table | DdlKind::View | DdlKind::MaterializedView => {
-                let mut description = slot.session.describe_table(&TableRef { database, schema, name: request.name.clone() })?;
+                // A definition is what is declared: no item is read for it, at any access.
+                let mut description = slot.session.describe_declared(&TableRef { database, schema, name: request.name.clone() })?;
                 description.sanitize_with(&slot.masks);
                 match description.ddl.take().filter(|ddl| !ddl.trim().is_empty()) {
                     Some(ddl) => ddl,
@@ -91,7 +92,7 @@ impl ToolLayer {
                     ConnectionKind::MySql | ConnectionKind::MariaDb | ConnectionKind::ClickHouse => database.clone(),
                     _ => schema.clone(),
                 };
-                let description = slot.session.describe_table(&TableRef { database, schema, name: table.to_owned() })?;
+                let description = slot.session.describe_declared(&TableRef { database, schema, name: table.to_owned() })?;
                 let Some(index) = description
                     .indexes
                     .iter()
@@ -129,9 +130,16 @@ impl ToolLayer {
                 slot.masks.redact(&slot.session.routine_source(&reference)?)
             }
         };
-        // DynamoDB's is comment lines over the JSON of its CreateTable request.
-        let format = if slot.info.kind == ConnectionKind::Dynamodb { "json" } else { "sql" };
-        Ok(finish(self, kind, name, clean_multiline(&ddl), format, note))
+        let ddl = clean_multiline(&ddl);
+        // DynamoDB's is comment lines over the JSON of its CreateTable request: the lines are the note, the JSON the text.
+        if slot.info.kind == ConnectionKind::Dynamodb && kind == DdlKind::Table {
+            let (about, request): (Vec<&str>, Vec<&str>) = ddl.lines().partition(|line| line.starts_with("-- "));
+            let about = about.iter().map(|line| &line[3..]).collect::<Vec<_>>().join("\n");
+            return Ok(finish(self, kind, name, request.join("\n"), "json", Some(about)));
+        }
+        // A DynamoDB index is described in words.
+        let format = if slot.info.kind == ConnectionKind::Dynamodb { "text" } else { "sql" };
+        Ok(finish(self, kind, name, ddl, format, note))
     }
 
     fn get_ddl_mongo(

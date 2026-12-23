@@ -38,6 +38,10 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How many bytes of DynamoDB items a page may take per byte of the result limit (cells are cut to theirs, so more is
+/// read than is shown).
+const PAGE_BYTES_PER_RESULT_BYTE: usize = 4;
+
 /// Rows rendered per `render_cell_batch` call.
 const READ_CHUNK_ROWS: u64 = 64;
 const TABLE_KINDS: [&str; 4] = ["table", "view", "materialized_view", "collection"];
@@ -243,6 +247,23 @@ impl DriverSessionAdapter {
         ))
     }
 
+    /// The driver's `describe_object` of a table; `sample: false` tells the DynamoDB driver to read no item.
+    fn properties(&self, table: &TableRef, sample: bool) -> Result<TableProperties, AgentError> {
+        if !self.rich_describe() {
+            return Err(AgentError::Unsupported(
+                "this driver describes columns only: it has no keys, triggers or DDL to read".into(),
+            ));
+        }
+        let mut request = serde_json::to_value(object_ref(table))
+            .map_err(|e| AgentError::Internal(e.to_string()))?;
+        if !sample {
+            request["sample"] = json!(false);
+        }
+        let response = self.session.describe_object(&request).map_err(map_error)?;
+        serde_json::from_value(response)
+            .map_err(|error| AgentError::driver("describe.malformed", error.to_string(), false))
+    }
+
     /// What a DynamoDB page says beside its cells: the metadata of its Arrow columns.
     fn page_marks(&self, page: &engine_driver_api::QueryPage) -> Result<PageMarks, AgentError> {
         let unreadable = |error: &dyn std::fmt::Display| AgentError::driver("query.malformed", format!("the page of the driver cannot be read: {error}"), false);
@@ -391,7 +412,9 @@ impl DriverSessionAdapter {
                 let _ = handle.cancel_operation(connection_id, &CancelRequest { operation_id });
             })
         };
+        // What the notes on a DynamoDB page are about: its statement, and whether it went on from a token.
         let sql = (self.kind == ConnectionKind::Dynamodb).then(|| payload["sql"].as_str().map(str::to_owned)).flatten();
+        let resumed = payload.get("next_token").is_some();
         let query = serde_json::to_string(&QueryRequest {
             kind: kind.into(),
             operation_id,
@@ -432,7 +455,7 @@ impl DriverSessionAdapter {
         result.read_only_enforced = read_only;
         if let Some(marks) = marks {
             let text = sql.unwrap_or_default();
-            dynamodb::annotate(&mut result, &text, marks, page.row_count);
+            dynamodb::annotate(&mut result, &text, resumed, marks, page.row_count);
         }
         Ok(result)
     }
@@ -524,17 +547,23 @@ impl Session for DriverSessionAdapter {
         ))
     }
 
-    fn table_properties(&self, table: &TableRef) -> Result<TableProperties, AgentError> {
-        if !self.rich_describe() {
-            return Err(AgentError::Unsupported(
-                "this driver describes columns only: it has no keys, triggers or DDL to read".into(),
-            ));
+    fn describe_declared(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
+        if self.kind != ConnectionKind::Dynamodb {
+            return self.describe_table(table);
         }
-        let request = serde_json::to_value(object_ref(table))
-            .map_err(|e| AgentError::Internal(e.to_string()))?;
-        let response = self.session.describe_object(&request).map_err(map_error)?;
-        serde_json::from_value(response)
-            .map_err(|error| AgentError::driver("describe.malformed", error.to_string(), false))
+        // (Without `describe_object` the columns would come from the navigator, which samples.)
+        let properties = self.properties(table, false)?;
+        Ok(TableDescription::from_properties(
+            table.name.clone(),
+            table.database.clone(),
+            table.schema.clone(),
+            properties,
+            usize::MAX,
+        ))
+    }
+
+    fn table_properties(&self, table: &TableRef) -> Result<TableProperties, AgentError> {
+        self.properties(table, true)
     }
 
     fn list_routines(&self, query: &RoutineQuery) -> Result<RoutinePage, AgentError> {
@@ -640,8 +669,13 @@ impl Session for DriverSessionAdapter {
         if request.confirmed {
             payload["confirmed"] = json!(true);
         }
-        if let (ConnectionKind::Dynamodb, Some(token)) = (self.kind, &request.limits.page_token) {
-            payload["next_token"] = json!(token);
+        if self.kind == ConnectionKind::Dynamodb {
+            if let Some(token) = &request.limits.page_token {
+                payload["next_token"] = json!(token);
+            }
+            // Items of hundreds of kilobytes would have the driver read tens of megabytes of which the cell and result
+            // limits show a little: the page ends at a few times what a result may hold, with the token to go on.
+            payload["page_bytes"] = json!(request.limits.max_result_bytes.saturating_mul(PAGE_BYTES_PER_RESULT_BYTE));
         }
         if read_only {
             payload["read_only"] = json!(true);

@@ -85,6 +85,10 @@ impl Session for Recording {
         self.inner.describe_table(table)
     }
 
+    fn describe_declared(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
+        self.inner.describe_declared(table)
+    }
+
     fn run(&self, request: &RunRequest<'_>, cancel: &CancelToken) -> Result<QueryResult, AgentError> {
         let outcome = self.inner.run(request, cancel);
         let error = outcome.as_ref().err().map(|error| format!("{error:?}"));

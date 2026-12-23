@@ -218,6 +218,8 @@ pub struct FakeSession {
     pub controls: Mutex<Vec<TxControl>>,
     /// `control` fails with this error.
     pub control_error: Mutex<Option<AgentError>>,
+    /// The tables `describe_table` was asked for (on DynamoDB: the ones whose items were sampled).
+    pub sampled: Mutex<Vec<String>>,
     /// `control` waits until its token is cancelled (a server that does not answer).
     pub control_hangs: AtomicBool,
     /// What `mongo_command` answers (`agent.unsupported` while none is set).
@@ -252,6 +254,7 @@ impl FakeSession {
             properties: Mutex::new(HashMap::new()),
             table_comments: Mutex::new(std::collections::HashMap::new()),
             unreadable: Mutex::new(Vec::new()),
+            sampled: Mutex::new(Vec::new()),
             routines: Mutex::new(Vec::new()),
             routine_lookups: Mutex::new(Vec::new()),
             databases: vec!["main".into()],
@@ -324,6 +327,24 @@ impl FakeSession {
         }
     }
 
+    /// The table as the test set it up.
+    fn described(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
+        if lock(&self.unreadable).contains(&table.name) {
+            return Err(AgentError::driver("describe.denied", "permission denied", false));
+        }
+        lock(&self.tables)
+            .iter()
+            .find(|t| t.name == table.name && t.schema == table.schema)
+            .cloned()
+            .ok_or_else(|| {
+                AgentError::driver(
+                    "describe.not_found",
+                    format!("no table named `{}`", table.name),
+                    false,
+                )
+            })
+    }
+
     fn page_of<T>(
         items: Vec<T>,
         cursor: Option<&str>,
@@ -382,20 +403,21 @@ impl Session for FakeSession {
     }
 
     fn describe_table(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
-        if lock(&self.unreadable).contains(&table.name) {
-            return Err(AgentError::driver("describe.denied", "permission denied", false));
+        lock(&self.sampled).push(table.name.clone());
+        self.described(table)
+    }
+
+    fn describe_declared(&self, table: &TableRef) -> Result<TableDescription, AgentError> {
+        let mut description = self.described(table)?;
+        // As the DynamoDB driver without a sample: the key attributes of the table and of its indexes only.
+        if self.info.kind == ConnectionKind::Dynamodb {
+            let mut columns = std::mem::take(&mut description.columns);
+            columns.retain(|column| {
+                description.primary_key.contains(&column.name) || description.indexes.iter().any(|index| index.columns.contains(&column.name))
+            });
+            description.columns = columns;
         }
-        lock(&self.tables)
-            .iter()
-            .find(|t| t.name == table.name && t.schema == table.schema)
-            .cloned()
-            .ok_or_else(|| {
-                AgentError::driver(
-                    "describe.not_found",
-                    format!("no table named `{}`", table.name),
-                    false,
-                )
-            })
+        Ok(description)
     }
 
     fn table_properties(&self, table: &TableRef) -> Result<TableProperties, AgentError> {

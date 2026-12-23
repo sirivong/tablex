@@ -494,7 +494,8 @@ pub struct GetDdlRequest {
 pub struct GetDdlResult {
     pub kind: DdlKind,
     pub name: String,
-    /// The statement (`sql`), or on MongoDB the collection's options, validator and indexes as JSON text (`json`).
+    /// The statement (`sql`); JSON text (`json`) for a MongoDB collection's options, validator and indexes and for a DynamoDB
+    /// table's `CreateTable` request; words (`text`) for a DynamoDB index.
     pub ddl: String,
     pub format: String,
     /// The text was cut to the byte limit.

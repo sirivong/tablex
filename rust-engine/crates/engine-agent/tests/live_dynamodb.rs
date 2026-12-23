@@ -206,17 +206,18 @@ fn an_agent_reads_a_real_table() {
     };
     assert!(comment("note").as_str().is_some_and(|text| text.starts_with("sampled")), "{described}");
     assert!(comment("pk").is_null() && comment("city").is_null(), "{described}");
+    // The declared description is the keys of the table and of its indexes, from the real driver too.
+    let found = rig.ok("search_schema", json!({"keyword": "tags", "tables": [name]}));
+    assert_eq!(found["total_matches"], 0, "{found}");
 
     let context = rig.ok("get_schema_context", json!({"tables": [name]}));
     let text = context["text"].as_str().expect("a digest");
     assert!(text.starts_with("-- DynamoDB") && text.contains("tags"), "{text}");
-    let found = rig.ok("search_schema", json!({"keyword": "tags", "tables": [name]}));
-    assert_eq!(found["total_matches"], 1, "{found}");
-
     let ddl = rig.ok("get_ddl", json!({"name": name}));
-    assert!(ddl["format"] == "json" && ddl["ddl"].as_str().is_some_and(|text| text.contains("\"KeySchema\"")), "{ddl}");
+    let request: Value = serde_json::from_str(ddl["ddl"].as_str().expect("a text")).unwrap_or_else(|error| panic!("{error}: {ddl}"));
+    assert!(ddl["format"] == "json" && request["KeySchema"].is_array() && ddl["note"].as_str().is_some_and(|note| note.contains("billing")), "{ddl}");
     let index = rig.ok("get_ddl", json!({"name": "by_city", "kind": "index", "table": name}));
-    assert!(index["ddl"].as_str().is_some_and(|text| text.contains("partition key city")), "{index}");
+    assert!(index["format"] == "text" && index["ddl"].as_str().is_some_and(|text| text.contains("partition key city")), "{index}");
     let code = rig.ok("generate_code", json!({"table": name, "language": "rust"}));
     assert!(code["code"].as_str().is_some_and(|text| text.contains("pub sk:")), "{code}");
 
@@ -273,8 +274,7 @@ fn an_agent_reads_a_real_table() {
     assert_eq!(table.count(), 9);
 }
 
-/// A filter that matches nothing stops at the driver's bound, and the model is told to go on; a page the size limit cuts
-/// gives no token that would skip rows.
+/// A filter that matches nothing stops at the driver's bound, and the model is told to go on.
 #[test]
 #[ignore = "needs a DynamoDB Local of your own (see the top of the file)"]
 fn a_bounded_read_says_where_it_stopped() {
@@ -289,15 +289,6 @@ fn a_bounded_read_says_where_it_stopped() {
     assert_eq!((none["row_count"].clone(), none["read"]["stopped_early"].clone(), none["truncated"].clone()), (json!(0), json!(true), json!(true)), "{}", notes(&none));
     assert!(none["next_token"].is_string() && notes(&none).contains("stopped at its bound"), "{}", notes(&none));
     assert!(rig.read_all(&format!("SELECT * FROM \"{name}\" WHERE fill = 'no'"), 200, "sk").0.is_empty());
-
-    let small = rig_with_bytes(3_000);
-    let statement = format!("SELECT * FROM \"{name}\"");
-    let cut = small.query(&statement, json!({"row_limit": 10}));
-    let rows = cut["row_count"].as_u64().expect("rows");
-    assert!(rows < 10 && cut["truncation"] == "byte_limit" && cut.get("next_token").is_none(), "{}", notes(&cut));
-    assert!(notes(&cut).contains(&format!("row_limit={rows}")), "{}", notes(&cut));
-    let whole = small.query(&statement, json!({"row_limit": rows}));
-    assert!(whole["row_count"] == rows && whole["next_token"].is_string(), "{}", notes(&whole));
 }
 
 fn rig_with_bytes(max_result_bytes: usize) -> Rig {
@@ -350,4 +341,89 @@ fn an_approved_agent_write_reaches_the_real_driver() {
         let entry: Value = serde_json::from_str(line).expect("a line");
         assert!(entry["rows"].is_null(), "an unknown count is logged as a number: {line}");
     }
+}
+
+/// A projection none of a page's items has is a column of `MISSING` cells, which carries the token; a token goes with its
+/// statement; a page the size limit cuts is read again from the same token.
+#[test]
+#[ignore = "needs a DynamoDB Local of your own (see the top of the file)"]
+fn pages_lose_no_row_and_no_token() {
+    let table = Table::new("pages");
+    let name = &table.0;
+    let filler = "y".repeat(1_500);
+    for n in 0..30 {
+        let mut item = json!({"pk": {"S": "a"}, "sk": {"N": n.to_string()}, "fill": {"S": filler}});
+        if n >= 20 {
+            item["rare"] = json!({"S": "here"});
+        }
+        table.put(item);
+    }
+    let rig = rig(AgentAccess::Read, Limits::default(), None);
+    let statement = format!("SELECT rare FROM \"{name}\"");
+    let first = rig.query(&statement, json!({"row_limit": 10}));
+    assert_eq!((first["row_count"].clone(), cell(&first, 0, "rare"), first["columns"].as_array().map(Vec::len)), (json!(10), "MISSING", Some(1)), "{first}");
+    assert!(first["next_token"].is_string() && notes(&first).contains("NULL type"), "{first}");
+    let (found, pages) = rig.read_all(&statement, 10, "rare");
+    assert_eq!((found.len(), found.iter().filter(|value| *value == "here").count(), pages), (30, 10, 3), "{found:?}");
+
+    let token = first["next_token"].clone();
+    let other = format!("SELECT sk FROM \"{name}\"");
+    let failed = rig.call("execute_query", json!({"statement": other, "next_token": token}));
+    let ToolOutcome::Failure(error) = failed else { panic!("a token of another statement was taken") };
+    assert!(error.message.contains("statement that gave it"), "{}", error.message);
+
+    // The second page, cut by the size limit: the note says to keep the token, and doing so goes on without a gap.
+    let small = rig_with_bytes(6_000);
+    let whole = format!("SELECT sk, fill FROM \"{name}\"");
+    let one = small.query(&whole, json!({"row_limit": 3}));
+    let token = one["next_token"].as_str().unwrap_or_else(|| panic!("no token: {}", notes(&one))).to_owned();
+    let cut = small.query(&whole, json!({"row_limit": 10, "next_token": token}));
+    let rows = cut["row_count"].as_u64().expect("rows");
+    assert!(rows < 10 && cut.get("next_token").is_none() && notes(&cut).contains("the next_token this call had"), "{rows} {}", notes(&cut));
+    let again = small.query(&whole, json!({"row_limit": rows, "next_token": token}));
+    assert_eq!((again["row_count"].clone(), cell(&again, 0, "sk")), (json!(rows), "3"), "{}", notes(&again));
+    assert!(again["next_token"].is_string(), "{}", notes(&again));
+}
+
+/// Large items: a page stops at a few times the result limit instead of reading on to its rows, and the token goes on.
+#[test]
+#[ignore = "needs a DynamoDB Local of your own (see the top of the file)"]
+fn a_page_of_large_items_is_bounded_in_bytes() {
+    let table = Table::new("large");
+    let name = &table.0;
+    let filler = "z".repeat(380_000);
+    for n in 0..12 {
+        table.put(json!({"pk": {"S": "a"}, "sk": {"N": n.to_string()}, "fill": {"S": filler}}));
+    }
+    let rig = rig(AgentAccess::Read, Limits::default(), None);
+    let every: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+    for statement in [format!("SELECT * FROM \"{name}\""), format!("SELECT sk, fill FROM \"{name}\"")] {
+        let first = rig.query(&statement, json!({}));
+        // 1 MiB of items of 380 KB: two.
+        assert_eq!((first["row_count"].clone(), first["truncated"].clone()), (json!(2), json!(true)), "{statement}: {}", notes(&first));
+        assert!(first["next_token"].is_string() && notes(&first).contains("stopped at its bound"), "{}", notes(&first));
+        assert_eq!(rig.read_all(&statement, 200, "sk").0, every, "{statement}");
+    }
+}
+
+/// `RETURNING` gives back the item changed: counted, alone and in a script.
+#[test]
+#[ignore = "needs a DynamoDB Local of your own (see the top of the file)"]
+fn a_returning_write_counts_what_it_returns() {
+    let table = Table::new("returning");
+    let name = &table.0;
+    for n in 0..3 {
+        table.put(json!({"pk": {"S": "a"}, "sk": {"N": n.to_string()}}));
+    }
+    let rig = rig(AgentAccess::ReadWrite, Limits::default(), None);
+    let updated = rig.query(&format!("UPDATE \"{name}\" SET note='x' WHERE pk='a' AND sk=0 RETURNING ALL NEW *"), json!({}));
+    assert_eq!((updated["affected_rows"].clone(), updated["row_count"].clone()), (json!(1), json!(1)), "{updated}");
+    let batch = rig.ok(
+        "execute_batch",
+        json!({"script": format!("UPDATE \"{name}\" SET note='y' WHERE pk='a' AND sk=1 RETURNING ALL NEW *; UPDATE \"{name}\" SET note='z' WHERE pk='a' AND sk=2 RETURNING ALL OLD *")}),
+    );
+    assert_eq!((batch["changes"].clone(), batch["affected_rows"].clone()), (json!(2), json!(2)), "{batch}");
+    let deleted = rig.query(&format!("DELETE FROM \"{name}\" WHERE pk='a' AND sk=0 RETURNING ALL OLD *"), json!({"dangerous": true}));
+    assert_eq!(deleted["affected_rows"], 1, "{deleted}");
+    assert_eq!(table.count(), 2);
 }

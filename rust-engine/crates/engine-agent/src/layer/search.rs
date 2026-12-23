@@ -586,9 +586,9 @@ impl ToolLayer {
                     schema: schema.map(str::to_owned),
                     name: name.clone(),
                 };
-                match slot.session.describe_table(&table) {
-                    Ok(mut description) => {
-                        crate::dynamodb::keep_allowed(kind, info.effective_access(), &mut description);
+                // A search reads no item: on DynamoDB it matches the key and index attributes.
+                match slot.session.describe_declared(&table) {
+                    Ok(description) => {
                         search.tables_searched += 1;
                         for column in &description.columns {
                             search.add(schema, &name, Some((&column.name, &column.data_type)), column.comment.as_deref());
@@ -607,11 +607,9 @@ impl ToolLayer {
             search.notes.push("topics have no declared columns: only their names were searched".into());
         }
         if kind == ConnectionKind::Dynamodb {
-            search.notes.push(if info.effective_access() >= AgentAccess::Read {
-                "attributes that are no key come from a sample of up to 100 items of each table: one that only some items have can be missing".into()
-            } else {
-                "only the key attributes were searched: the others are read from items, which needs access `read`".to_owned()
-            });
+            search.notes.push(
+                "only table names and the key attributes of tables and indexes were searched: describe_table shows the other attributes of one table, sampled from its items".into(),
+            );
         }
         if skipped > 0 {
             search.unsearched(format!(

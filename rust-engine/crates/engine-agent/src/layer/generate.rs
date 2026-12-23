@@ -37,8 +37,8 @@ impl ToolLayer {
         let schema = schema.filter(|_| slot.info.supports_schemas);
         trace.statement = Some(format!("{} as {}", clean_name(&request.table, MAX_NAME_CHARS), request.language.id()));
         let comment = self.table_comment(&slot, &database, &schema, &request.table);
-        let mut description = slot.session.describe_table(&TableRef { database: database.clone(), schema: schema.clone(), name: request.table.clone() })?;
-        crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
+        let table = TableRef { database: database.clone(), schema: schema.clone(), name: request.table.clone() };
+        let mut description = Self::describe(&slot, &table, access >= AgentAccess::Read)?;
         description.sanitize_with(&slot.masks);
         if description.columns.is_empty() {
             return Err(AgentError::Unsupported(format!(

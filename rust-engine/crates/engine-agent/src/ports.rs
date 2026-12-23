@@ -572,6 +572,11 @@ pub trait Session: Send + Sync {
 
     fn describe_table(&self, table: &TableRef) -> Result<TableDescription, AgentError>;
 
+    /// [`describe_table`](Self::describe_table) reading no row or item: what the database declares. The same for every
+    /// engine that has a schema; on DynamoDB, which declares the key attributes only, `describe_table` samples items
+    /// for the rest and this does not. No default: a wrapper that forwarded `describe_table` instead would read.
+    fn describe_declared(&self, table: &TableRef) -> Result<TableDescription, AgentError>;
+
     /// The driver's own description of a table or view as the app reads it: keys, indexes, foreign
     /// keys in and out, triggers and DDL (`agent.unsupported` by default, and for a driver that
     /// describes only columns). `object_dependencies` reads the foreign keys that point at the table

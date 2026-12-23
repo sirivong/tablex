@@ -615,6 +615,12 @@ impl Session for HangingDisconnect {
     ) -> Result<engine_agent::table::TableDescription, AgentError> {
         self.inner.describe_table(table)
     }
+    fn describe_declared(
+        &self,
+        table: &TableRef,
+    ) -> Result<engine_agent::table::TableDescription, AgentError> {
+        self.inner.describe_declared(table)
+    }
     fn run(
         &self,
         request: &RunRequest<'_>,

@@ -9,6 +9,7 @@ use crate::ports::ConnectionKind;
 use crate::result::{Paging, QueryResult, ReadSummary, Truncation};
 use crate::table::TableDescription;
 use engine_driver_kit::partiql::{self, Statement};
+use std::time::Duration;
 
 /// The cell of an attribute an item does not have (PartiQL's own word for it), which is not `NULL`.
 pub(crate) const MISSING: &str = "MISSING";
@@ -20,10 +21,10 @@ pub(crate) const NO_DEPENDENCIES: &str = "object_dependencies is not applicable 
 pub(crate) const NO_PROCESSES: &str = "DynamoDB is a service with no sessions or running statements to list or end: a request ends with its reply (CloudWatch and CloudTrail have the account's request history)";
 pub(crate) const NO_STATS: &str = "DynamoDB reports capacity, throttling and latency in CloudWatch, not through the database API: describe_table and get_ddl give a table's item count, size, billing and capacity";
 
-/// Columns that come from a sample, and what a schema digest says about them.
+/// What a column that comes from a sample says.
 const SAMPLED: &str = "sampled: seen in up to 100 items, an item may lack it";
-const SAMPLED_NOTE: &str = "-- DynamoDB declares the key attributes only; the others are from a sample of up to 100 items of each table: an item may lack them, and the table may have more\n";
-const HIDDEN_NOTE: &str = "-- DynamoDB declares the key attributes only; the others are read from items, which needs access `read`\n";
+/// The most tables one `get_schema_context` reads items of.
+pub(crate) const MAX_SAMPLED_TABLES: usize = 10;
 
 /// The class of the one statement in `text`; `statements` is what a script splitter counts in a text the parser refuses. A
 /// text the parser does not read is judged a write that needs approval (the driver refuses it, and [`check`] says why).
@@ -73,21 +74,23 @@ pub(crate) fn check(text: &str, classified: &Classified) -> Result<(), AgentErro
     }
 }
 
+/// A write the call gave up waiting for after it was sent (`timeout`: the statement timeout ended the wait). The driver
+/// says of it that it may have been applied, so neither "cancelled" alone nor "give it longer" will do.
+pub(crate) fn unknown_outcome(timeout: Option<Duration>) -> AgentError {
+    const UNKNOWN: &str = "its outcome is unknown, it may have been applied. Read the item (or list_tables, after DROP TABLE) before you send it again";
+    match timeout {
+        Some(timeout) => AgentError::Limit(format!(
+            "the {} s statement timeout ended the wait after the write was sent: {UNKNOWN}",
+            timeout.as_secs()
+        )),
+        None => AgentError::driver("query.cancelled", format!("the write was cancelled after it was sent: {UNKNOWN}"), false),
+    }
+}
+
 /// An attribute that is a key of the table or of an index: DynamoDB declares those, and nothing else.
 fn declared(description: &TableDescription, column: &str) -> bool {
     description.primary_key.iter().any(|key| key == column)
         || description.indexes.iter().any(|index| index.columns.iter().any(|key| key == column))
-}
-
-/// The columns of a description as an agent with `access` gets them: below `read` only the declared ones, since the others
-/// are read from the items (as the fields of a MongoDB collection are). Nothing for another kind.
-pub(crate) fn keep_allowed(kind: ConnectionKind, access: AgentAccess, description: &mut TableDescription) {
-    if kind != ConnectionKind::Dynamodb || access >= AgentAccess::Read {
-        return;
-    }
-    let mut columns = std::mem::take(&mut description.columns);
-    columns.retain(|column| declared(description, &column.name));
-    description.columns = columns;
 }
 
 /// Says of every column that is not declared that it comes from a sample.
@@ -104,13 +107,26 @@ pub(crate) fn mark_sampled(kind: ConnectionKind, description: &mut TableDescript
     description.columns = columns;
 }
 
-/// The line a schema digest or a search of an agent with `access` starts with.
-pub(crate) fn schema_note(access: AgentAccess) -> &'static str {
-    if access >= AgentAccess::Read {
-        SAMPLED_NOTE
-    } else {
-        HIDDEN_NOTE
+/// The lines a schema digest starts with: which of its attributes were sampled, for a call that named `named` tables
+/// (`None`: all of them) and ran out of time before `late` of them.
+pub(crate) fn schema_note(access: AgentAccess, named: Option<usize>, late: usize) -> String {
+    let mut note = "-- DynamoDB declares the key attributes of tables and indexes only. ".to_owned();
+    note.push_str(&match named {
+        _ if access < AgentAccess::Read => "Only those are listed: the others are read from items, which needs access `read`".to_owned(),
+        None => format!("Only those are listed: name up to {MAX_SAMPLED_TABLES} tables in `tables` to see the attributes sampled from their items (or use describe_table)"),
+        Some(named) => {
+            let mut text = "The others are from a sample of up to 100 items: an item may lack them, and the table may have more".to_owned();
+            if named > MAX_SAMPLED_TABLES {
+                text.push_str(&format!(". Only the first {MAX_SAMPLED_TABLES} named tables were sampled"));
+            }
+            text
+        }
+    });
+    note.push('\n');
+    if late > 0 {
+        note.push_str(&format!("-- {late} table(s) were not described within the statement timeout: ask for them by name\n"));
     }
+    note
 }
 
 /// What the driver says about a page beside its cells.
@@ -136,24 +152,31 @@ pub(crate) fn bitmap(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).filter_map(|at| u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()).collect()
 }
 
-/// Adds to `result`, the first rows of a page of `page_rows` rows read by `text`, what the model has to know: where to read
-/// on, whether the items were scanned, whether the read stopped early, and what a missing attribute looks like.
-pub(crate) fn annotate(result: &mut QueryResult, text: &str, marks: PageMarks, page_rows: u64) {
+/// Adds to `result`, the first rows of a page of `page_rows` rows read by `text` (`resumed`: from a `next_token`), what the
+/// model has to know: where to read on, whether the items were scanned, whether the read stopped early, and what a missing
+/// attribute looks like.
+pub(crate) fn annotate(result: &mut QueryResult, text: &str, resumed: bool, marks: PageMarks, page_rows: u64) {
     let mut notes = Vec::new();
     let rows = result.row_count as u64;
     let cut = rows < page_rows;
     let mut next_token = None;
     if cut {
         // The token goes on after the last row of the driver's page: rows nobody saw would be skipped.
+        let again = if resumed { ", and the next_token this call had," } else { "" };
         notes.push(format!(
-            "the size limit cut this page after {rows} rows, so it has no next_token: send the statement again with row_limit={rows} (or select fewer attributes) to get one that goes on without a gap"
+            "the size limit cut this page after {rows} rows, so it has no next_token: send the statement again with execute_query and row_limit={rows}{again} (or select fewer attributes) to get one that goes on without a gap"
         ));
     } else {
-        next_token = marks.next_token;
+        next_token = marks.next_token.clone();
     }
     let statement = partiql::parse(text).ok().map(|parsed| parsed.statement);
-    if matches!(statement, Some(Statement::Delete)) && result.affected_rows.is_none() && result.columns.is_empty() {
-        notes.push("DynamoDB does not say whether there was an item to delete, so how many were removed is unknown (there is no affected_rows)".to_owned());
+    if matches!(statement, Some(Statement::Insert | Statement::Update | Statement::Delete)) {
+        if !result.columns.is_empty() {
+            // `RETURNING`: the items returned are the ones changed.
+            result.affected_rows = Some(page_rows);
+        } else if result.affected_rows.is_none() {
+            notes.push("DynamoDB does not say whether there was an item to delete, so how many were removed is unknown (there is no affected_rows)".to_owned());
+        }
     }
     let select = match statement {
         Some(Statement::Select(select)) => Some(select),
@@ -182,11 +205,12 @@ pub(crate) fn annotate(result: &mut QueryResult, text: &str, marks: PageMarks, p
         |read| read.stopped_early,
     );
     if stopped {
-        notes.push("the read stopped at its bound before the page was full: few or no rows do not mean there are no more matches. Go on with next_token".to_owned());
+        notes.push("the read stopped at its bound before the page was full: few or no rows do not mean there are no more matches. Go on with execute_query and next_token".to_owned());
     } else if next_token.is_some() {
-        notes.push("there may be more rows: send the same statement with next_token to read on".to_owned());
+        notes.push("there may be more rows: send the same statement to execute_query with next_token to read on".to_owned());
     }
-    if result.rows.iter().any(|row| row.iter().any(|cell| cell == MISSING)) {
+    // By the driver's marks, not by the text: an attribute may hold the word itself.
+    if (0..rows).any(|row| (0..marks.missing.len()).any(|column| marks.is_missing(row, column))) {
         notes.push("MISSING marks an attribute the item does not have; NULL is an attribute of DynamoDB's NULL type".to_owned());
     }
     if cut {
@@ -253,18 +277,13 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_declared_is_sampled_and_needs_read() {
+    fn what_is_not_declared_is_marked_as_sampled() {
         let mut shown = table();
         mark_sampled(ConnectionKind::Dynamodb, &mut shown);
         assert_eq!(shown.columns.iter().map(|column| column.comment.is_some()).collect::<Vec<_>>(), [false, false, true]);
-        let mut schema_only = table();
-        keep_allowed(ConnectionKind::Dynamodb, AgentAccess::SchemaOnly, &mut schema_only);
-        assert_eq!(schema_only.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["pk", "city"]);
-        for (kind, access) in [(ConnectionKind::Dynamodb, AgentAccess::Read), (ConnectionKind::Cassandra, AgentAccess::SchemaOnly)] {
-            let mut kept = table();
-            keep_allowed(kind, access, &mut kept);
-            assert_eq!(kept.columns.len(), 3);
-        }
+        let mut other = table();
+        mark_sampled(ConnectionKind::Cassandra, &mut other);
+        assert!(other.columns.iter().all(|column| column.comment.is_none()));
     }
 
     fn result(rows: &[&str], row_limit: usize, truncated: bool) -> QueryResult {
@@ -305,25 +324,34 @@ mod tests {
     #[test]
     fn a_result_says_that_it_scanned_and_that_it_stopped() {
         let mut scanned = result(&["a"], 10, true);
-        annotate(&mut scanned, "SELECT * FROM t WHERE n = 1", marks(Some(("scan", true, true))), 1);
+        annotate(&mut scanned, "SELECT * FROM t WHERE n = 1", false, marks(Some(("scan", true, true))), 1);
         assert!(noted(&scanned, "Scan") && noted(&scanned, "700") && noted(&scanned, "stopped at its bound"), "{:?}", scanned.paging);
         assert_eq!(scanned.paging.next_token.as_deref(), Some("tok"));
         let mut query = result(&["a"], 1, true);
-        annotate(&mut query, "SELECT * FROM t WHERE pk = 'a'", marks(Some(("query", false, false))), 1);
+        annotate(&mut query, "SELECT * FROM t WHERE pk = 'a'", false, marks(Some(("query", false, false))), 1);
         assert!(!noted(&query, "Scan") && !noted(&query, "stopped") && noted(&query, "next_token"), "{:?}", query.paging);
         // A statement the driver only passes on reports nothing of its read.
         let mut passed = result(&[MISSING], 10, true);
-        annotate(&mut passed, "SELECT a FROM t WHERE n = 1 OR n = 2", marks(None), 1);
+        let mut absent = marks(None);
+        absent.missing = vec![bitmap("01")];
+        annotate(&mut passed, "SELECT a FROM t WHERE n = 1 OR n = 2", false, absent, 1);
         assert!(noted(&passed, "ExecuteStatement") && noted(&passed, "stopped") && noted(&passed, "MISSING"), "{:?}", passed.paging);
+        // The word as a value is no missing attribute.
+        let mut worded = result(&[MISSING], 10, false);
+        annotate(&mut worded, "SELECT a FROM t", false, marks(None), 1);
+        assert!(!noted(&worded, "NULL type"), "{:?}", worded.paging);
     }
 
     /// The token goes on after the driver's last row: with rows the model did not get, there is none.
     #[test]
     fn a_page_cut_by_the_size_limit_gives_no_token() {
         let mut cut = result(&["a", "b"], 10, false);
-        annotate(&mut cut, "SELECT * FROM t", marks(Some(("scan", false, false))), 5);
+        annotate(&mut cut, "SELECT * FROM t", false, marks(Some(("scan", false, false))), 5);
         assert_eq!((cut.paging.next_token.as_deref(), cut.truncation), (None, Some(Truncation::ByteLimit)));
-        assert!(cut.truncated && noted(&cut, "row_limit=2"), "{:?}", cut.paging);
+        assert!(cut.truncated && noted(&cut, "row_limit=2") && !noted(&cut, "this call had"), "{:?}", cut.paging);
+        let mut later = result(&["a", "b"], 10, false);
+        annotate(&mut later, "SELECT * FROM t", true, marks(None), 5);
+        assert!(noted(&later, "row_limit=2, and the next_token this call had"), "{:?}", later.paging);
     }
 
     #[test]

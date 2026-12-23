@@ -2080,6 +2080,7 @@ impl ToolLayer {
         Self::check_not_cancelled(cancel)?;
         let (info, _) = self.authorize(ToolName::ListNamespaces, &request.connection_id)?;
         let slot = self.open_slot(&info, trace)?;
+        self.check_region(&slot, request.database.as_deref())?;
         let level = if request.database.is_some() {
             NodeLevel::Schemas
         } else {
@@ -2391,16 +2392,26 @@ impl ToolLayer {
         }
         Self::require_sql(&slot, ToolName::DescribeTable)?;
         let (database, schema) = self.resolve_namespace(&slot, request.database, request.schema)?;
-        let mut description = slot.session.describe_table(&TableRef {
+        let table = TableRef {
             database,
             schema,
             name: request.table,
-        })?;
-        crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
+        };
+        // Below `read` nothing of the data is read: see `Session::describe_declared`.
+        let mut description = Self::describe(&slot, &table, access >= AgentAccess::Read)?;
         crate::dynamodb::mark_sampled(slot.info.kind, &mut description);
         description.sanitize_with(&slot.masks);
         description.cap_ddl(self.limits.max_ddl_bytes);
         Ok(description)
+    }
+
+    /// The description of `table`: with `sample`, items are read where the database declares too little (DynamoDB).
+    fn describe(slot: &OpenSession, table: &TableRef, sample: bool) -> Result<crate::table::TableDescription, AgentError> {
+        if sample {
+            slot.session.describe_table(table)
+        } else {
+            slot.session.describe_declared(table)
+        }
     }
 
     fn get_schema_context(
@@ -2489,21 +2500,30 @@ impl ToolLayer {
         }
         let mut described = Vec::new();
         let mut undescribed = Vec::new();
+        // DynamoDB reads items to tell the attributes that are no key: only at `read`, only of tables the caller named,
+        // and of few of them. A description costs a request or two each, so the statement timeout bounds them all.
+        let dynamodb = slot.info.kind == ConnectionKind::Dynamodb;
+        let (started, time) = (Instant::now(), info.statement_timeout(&self.limits));
+        let mut late = 0;
         for (index, name) in names.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            if index >= table_cap {
+            let out_of_time = dynamodb && started.elapsed() >= time;
+            late += usize::from(out_of_time && index < table_cap);
+            if index >= table_cap || out_of_time {
                 undescribed.push(name);
                 continue;
             }
-            match slot.session.describe_table(&TableRef {
+            let table = TableRef {
                 database: database.clone(),
                 schema: schema.clone(),
                 name: name.clone(),
-            }) {
+            };
+            let sample = !dynamodb || (access >= AgentAccess::Read && selected.is_some() && index < crate::dynamodb::MAX_SAMPLED_TABLES);
+            match Self::describe(&slot, &table, sample) {
                 Ok(mut description) => {
-                    crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
+                    crate::dynamodb::mark_sampled(slot.info.kind, &mut description);
                     description.sanitize_with(&slot.masks);
                     description.cap_ddl(self.limits.max_ddl_bytes);
                     described.push(description);
@@ -2517,8 +2537,8 @@ impl ToolLayer {
             }
         }
         // DynamoDB's digest starts with what of it comes from a sample; that line is part of the budget.
-        let note = if slot.info.kind == ConnectionKind::Dynamodb { crate::dynamodb::schema_note(access) } else { "" };
-        let cost = if note.is_empty() { 0 } else { self.estimator.estimate(note) };
+        let note = if dynamodb { crate::dynamodb::schema_note(access, selected.as_ref().map(Vec::len), late) } else { String::new() };
+        let cost = if note.is_empty() { 0 } else { self.estimator.estimate(&note) };
         let mut context = build_schema_context(
             &ContextInput {
                 label: &label,
@@ -2529,7 +2549,7 @@ impl ToolLayer {
             },
             self.estimator.as_ref(),
         );
-        context.text.insert_str(0, note);
+        context.text.insert_str(0, &note);
         context.estimated_tokens += cost;
         context.budget = budget;
         Ok(context)
@@ -2989,6 +3009,15 @@ impl ToolLayer {
                 Err(AgentError::Cancelled) => {
                     self.end_script_transaction(own.as_ref(), trace);
                     return Err(AgentError::Cancelled);
+                }
+                // The whole call was cancelled while a DynamoDB write was on its way (there is no transaction to roll
+                // back): the answer says so, and what had already been applied.
+                Err(AgentError::Driver { code, message, .. }) if cancel.is_cancelled() && *is_write && slot.info.kind == ConnectionKind::Dynamodb => {
+                    return Err(AgentError::driver(
+                        code,
+                        format!("statement {} of the script: {message}. The {changes} change(s) before it were applied and nothing after it ran", at + 1),
+                        false,
+                    ));
                 }
                 Err(error) => {
                     failed += 1;
@@ -4205,6 +4234,8 @@ impl ToolLayer {
                 cancel,
             )
         };
+        // A cancel that is already in sends nothing; one that arrives later finds the statement on its way.
+        let sent = !cancel.is_cancelled();
         // The lock timeout is put on the session just before the statement and taken off again
         // right after it, on every path, still inside this statement's busy window.
         let outcome = match lock_timeout {
@@ -4252,6 +4283,9 @@ impl ToolLayer {
             }
             Err(error) => {
                 let error = match error {
+                    AgentError::Cancelled if is_write && sent && slot.info.kind == ConnectionKind::Dynamodb => {
+                        crate::dynamodb::unknown_outcome(cancel.timed_out().then_some(timeout))
+                    }
                     AgentError::Cancelled if cancel.timed_out() => AgentError::Limit(format!(
                         "the statement was cancelled after the {} s statement timeout{}",
                         timeout.as_secs(),
@@ -4714,6 +4748,10 @@ impl ToolLayer {
     ) -> Result<ExecuteAndShowResult, AgentError> {
         let (info, access) = self.authorize(ToolName::ExecuteAndShow, &request.connection_id)?;
         Self::check_database(request.database.as_deref())?;
+        // As `check_region`, without a session: a DynamoDB address names its region where a host would be.
+        if info.kind == ConnectionKind::Dynamodb && request.database.as_deref().is_some_and(|database| info.endpoint.as_deref() != Some(database)) {
+            return Err(AgentError::invalid("a DynamoDB connection has one database, its region: leave `database` out"));
+        }
         self.check_length(&request.query)?;
         if request.query.trim().is_empty() {
             return Err(AgentError::invalid("the query is empty"));
@@ -5752,6 +5790,13 @@ mod tests {
             table: &TableRef,
         ) -> Result<crate::table::TableDescription, AgentError> {
             self.inner.describe_table(table)
+        }
+
+        fn describe_declared(
+            &self,
+            table: &TableRef,
+        ) -> Result<crate::table::TableDescription, AgentError> {
+            self.inner.describe_declared(table)
         }
 
         fn run(
