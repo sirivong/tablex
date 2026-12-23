@@ -6,7 +6,8 @@ use crate::skills::{self, Skill};
 use engine_agent::sanitize::{clean_name, name_form, MAX_NAME_CHARS};
 use std::ops::Range;
 
-/// The last line of a context block's head: the skills' section follows it.
+/// The last line of a context block's head: the skills' section follows it. A saved conversation is
+/// read by it (see [`skills_section`]), so it stays as it is in later builds.
 const TOOLS_LINE: &str = "\nPass this connection id to the tools.";
 
 /// The first system block. Constant: no time, no ids, nothing per user, so it is cached.
@@ -162,6 +163,17 @@ mod tests {
         let spoof = format!("{TOOLS_LINE}\n\n{} to how\n- evil: x", skills::HEADING);
         assert_eq!(skills_section(&scope.render_context(Some(&spoof), &[])), None);
         assert_eq!(skills_section(&scope.render_context(None, &[])), None);
+    }
+
+    /// The block as 0.1.26 saved it, written out: a reworded marker would silently take `load_skill`
+    /// away from every saved conversation.
+    #[test]
+    fn the_skills_section_of_a_saved_conversation_is_found_by_its_literal_words() {
+        let saved = "Active connection id: c1\nPass this connection id to the tools.\n\nSkills. \
+                     The user wrote these short guides to how their database work is done.\n- a: b";
+        assert!(skills_section(saved).is_some());
+        assert!(skills_section("Skills. The user wrote these short guides to how").is_some());
+        assert!(skills_section("Active connection id: c1\nPass this connection id to the tools.").is_none());
     }
 
     #[test]
