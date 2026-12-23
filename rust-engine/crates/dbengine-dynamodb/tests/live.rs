@@ -14,7 +14,7 @@
 use engine_driver_api::sql::TableProperties;
 use engine_driver_api::{
     MutationRequest, MutationResult, NavigatorPage, QueryPage, MISSING_CELLS_METADATA, NEXT_TOKEN_METADATA,
-    READ_SUMMARY_METADATA,
+    READ_ONLY_CELLS_METADATA, READ_SUMMARY_METADATA,
 };
 use engine_driver_conformance::fixtures::DynamoDbFixture;
 use engine_driver_conformance::harness::{Conn, Ctx, Failure};
@@ -785,4 +785,28 @@ fn number_keys_are_compared_by_value() {
     let twice = json!({"changes": [{"op": "delete", "key": {"pk": "1"}}, {"op": "delete", "key": {"pk": "10e-1"}}]});
     let (code, _, message) = rejected(mutate(&mut conn, &table.0, "batch", twice));
     assert_eq!(code, "mutation.bad_request", "{message}");
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn maps_and_lists_that_hold_a_set_or_binary_are_marked_read_only() {
+    let ctx = load();
+    let table = Table::new("marks", &[("pk", "S"), ("sk", "N")], json!({}));
+    table.put(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "m": {"M": {"x": {"N": "1"}}}, "l": {"L": [{"S": "a"}]}}));
+    table.put(json!({"pk": {"S": "a"}, "sk": {"N": "2"}, "m": {"M": {"deep": {"L": [{"M": {"tags": {"SS": ["a"]}}}]}}}, "l": {"L": [{"B": "Cv8="}]}}));
+    table.put(json!({"pk": {"S": "a"}, "sk": {"N": "3"}}));
+    let mut conn = ok(ctx.connect());
+    let page = read(&mut conn, &format!("SELECT * FROM \"{}\"", table.0), 0, 100).page;
+    let lease = conn.session.acquire_arrow_page(page.page_id, 0, page.row_count).expect("lease");
+    // SAFETY: the lease was just returned by the driver's Arrow export.
+    let imported = unsafe { lease.into_record_batch() }.expect("import");
+    let marked: Vec<_> = imported
+        .batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.metadata().get(READ_ONLY_CELLS_METADATA).cloned()))
+        .collect();
+    let expected = [("pk", None), ("sk", None), ("l", Some("02")), ("m", Some("02"))];
+    assert_eq!(marked, expected.map(|(name, bits)| (name.to_owned(), bits.map(str::to_owned))));
 }

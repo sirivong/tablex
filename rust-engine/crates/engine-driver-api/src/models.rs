@@ -222,6 +222,11 @@ pub struct PageColumn {
 /// `row / 8` set for a missing row. A host that does not look shows NULL.
 pub const MISSING_CELLS_METADATA: &str = "tablex.missing";
 
+/// Arrow field metadata of a page column some rows of which cannot be edited as text (DynamoDB: a map or a list that holds
+/// a set or binary at any depth, whose type JSON text cannot say): the bitmap of those rows, written as the one of
+/// [`MISSING_CELLS_METADATA`]. Absent when every cell of the column can be edited.
+pub const READ_ONLY_CELLS_METADATA: &str = "tablex.read_only";
+
 /// Arrow field metadata of the first column of a page: how its rows were read, a JSON object (DynamoDB: `operation`
 /// `query` or `scan`, `index`, `filtered`, `scanned`, `returned`, `stopped_early`).
 pub const READ_SUMMARY_METADATA: &str = "tablex.read";
