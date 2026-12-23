@@ -466,7 +466,7 @@ impl AppRoot {
     /// File ▸ New Project…: asks for the folder (its name is the project's), makes the layout in it.
     pub(super) fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let start = crate::platform::save_dialog_dir();
-        let prompt = cx.prompt_for_new_path(&start, Some("project"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &start, "project");
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = prompt.await else { return };
             let _ = this.update(cx, |this, cx| this.create_project_at(path, cx));

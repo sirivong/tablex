@@ -210,19 +210,7 @@ pub(in crate::app) fn safe_file_name(name: &str) -> String {
 
 /// `dir/name`, or `dir/name (2).ext` and on while `taken` says the path is in use: a folder download never overwrites.
 pub(in crate::app) fn unique_destination(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let name = safe_file_name(name);
-    let first = dir.join(&name);
-    if !taken(&first) {
-        return first;
-    }
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem.to_owned(), format!(".{extension}")),
-        _ => (name.clone(), String::new()),
-    };
-    (2u32..)
-        .map(|n| dir.join(format!("{stem} ({n}){extension}")))
-        .find(|candidate| !taken(candidate))
-        .expect("an unbounded count finds a free name")
+    crate::platform::free_path(dir.join(safe_file_name(name)), taken)
 }
 
 /// The selection after a click on `row`: a plain click selects it alone, a toggle click (⌘ or Ctrl) adds or removes it, a shift click

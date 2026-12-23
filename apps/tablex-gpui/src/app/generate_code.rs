@@ -158,7 +158,7 @@ impl GenerateCodeDialog {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = self.text().map(str::to_owned) else { return };
         let suggested = format!("{}.{}", crate::codegen::type_name_of(self.language, &self.table.name), self.language.extension());
-        let prompt = cx.prompt_for_new_path(&crate::platform::save_dialog_dir(), Some(&suggested));
+        let prompt = crate::platform::prompt_for_new_path(cx, &crate::platform::save_dialog_dir(), &suggested);
         cx.spawn_in(window, async move |this, cx| {
             let path: PathBuf = match prompt.await {
                 Ok(Ok(Some(path))) => path,

@@ -2127,9 +2127,10 @@ impl ConnectionDialogInputs {
                         .tooltip(t!("connection_dialog.create_a_new_database_file"))
                         .on_click(move |_, window, cx| {
                             let new_file = new_file.clone();
-                            let picked = cx.prompt_for_new_path(
+                            let picked = crate::platform::prompt_for_new_path(
+                                cx,
                                 &crate::platform::save_dialog_dir(),
-                                Some(new_file_name(kind)),
+                                new_file_name(kind),
                             );
                             window
                                 .spawn(cx, async move |cx| {

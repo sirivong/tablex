@@ -633,7 +633,7 @@ impl GridFsView {
         }
         let directory = crate::platform::save_dialog_dir();
         if let [file] = files.as_slice() {
-            let prompt = cx.prompt_for_new_path(&directory, Some(&safe_file_name(&file.filename)));
+            let prompt = crate::platform::prompt_for_new_path(cx, &directory, &safe_file_name(&file.filename));
             let file = file.clone();
             cx.spawn_in(window, async move |this, cx| {
                 if let Ok(Ok(Some(path))) = prompt.await {

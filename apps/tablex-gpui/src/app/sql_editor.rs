@@ -485,7 +485,7 @@ impl AppRoot {
             ),
             None => (crate::platform::save_dialog_dir(), suggested_file_name(&tab.title)),
         };
-        let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &suggested);
         cx.spawn_in(window, async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

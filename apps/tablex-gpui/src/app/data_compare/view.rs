@@ -988,7 +988,7 @@ impl DataCompareView {
         }
         let Some(compared) = self.compared.clone() else { return };
         let directory = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
-        let prompt = cx.prompt_for_new_path(&directory, Some("data-compare.sql"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "data-compare.sql");
         let included = self.included(cx);
         let header = Self::header(&compared, &self.source_label);
         let options = self.options(self.guard_updates);

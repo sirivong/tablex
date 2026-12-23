@@ -623,7 +623,7 @@ impl DataCompareView {
         if self.running() {
             return;
         }
-        let prompt = cx.prompt_for_new_path(&directory, Some("data-compare.sql"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "data-compare.sql");
         let script = match self.many_script(cx) {
             Ok(script) => script,
             Err(message) => {
@@ -874,7 +874,7 @@ impl DataCompareView {
         let Some(compared) = self.compared.clone() else { return };
         let shown = self.table.read(cx).delegate().shown.clone();
         let directory = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
-        let prompt = cx.prompt_for_new_path(&directory, Some("data-compare-diff.csv"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "data-compare-diff.csv");
         self.tasks.push(cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

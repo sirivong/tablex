@@ -15,6 +15,66 @@ pub fn save_dialog_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+/// `App::prompt_for_new_path`, for every "save as". With Explorer hiding known file extensions (its
+/// default) the Windows dialog returns `chart` for the suggested `chart.png`: the extension is put
+/// back ([`with_suggested_extension`]). The dialog asked about replacing only the name it returned, so
+/// a file that has the completed name is left alone and a numbered name beside it is taken.
+#[cfg(feature = "ui")]
+pub fn prompt_for_new_path(
+    cx: &gpui::App,
+    directory: &Path,
+    suggested: &str,
+) -> impl std::future::Future<Output = Result<gpui::Result<Option<PathBuf>>, impl std::fmt::Debug>> {
+    let prompt = cx.prompt_for_new_path(directory, Some(suggested));
+    let background = cx.background_executor().clone();
+    let suggested = suggested.to_owned();
+    async move {
+        let mut answer = prompt.await;
+        if cfg!(windows) {
+            if let Ok(Ok(Some(path))) = &mut answer {
+                if let Some(completed) = with_suggested_extension(path, &suggested) {
+                    *path = background.spawn(async move { free_path(completed, Path::exists) }).await;
+                }
+            }
+        }
+        answer
+    }
+}
+
+/// `picked` with the extension of `suggested` added, when it has lost it: it is the suggested name
+/// without its extension (`sales.2026` of `sales.2026.png`), or it has no extension at all. `None`
+/// keeps `picked`: it has an extension the user chose, or the suggestion has none.
+#[cfg(feature = "ui")]
+fn with_suggested_extension(picked: &Path, suggested: &str) -> Option<PathBuf> {
+    let suggested = Path::new(suggested);
+    let extension = suggested.extension()?;
+    let name = picked.file_name()?;
+    if picked.extension().is_some() && !suggested.file_stem().is_some_and(|stem| name.eq_ignore_ascii_case(stem)) {
+        return None;
+    }
+    let mut completed = picked.as_os_str().to_owned();
+    completed.push(".");
+    completed.push(extension);
+    Some(completed.into())
+}
+
+/// `path`, or `name (2).ext` and on beside it while `taken` says the path is in use.
+#[cfg(feature = "ui")]
+pub fn free_path(path: PathBuf, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(&path) {
+        return path;
+    }
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name.as_str(), String::new()),
+    };
+    (2u32..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){extension}")))
+        .find(|candidate| !taken(candidate))
+        .expect("an unbounded count finds a free name")
+}
+
 /// DBeaver's workspace folder holding `data-sources.json`:
 /// `~/Library/DBeaverData/…` on macOS, `~/.local/share/DBeaverData/…` on Linux,
 /// `%APPDATA%\DBeaverData\…` on Windows. Only a hint for the importer; the
@@ -245,6 +305,36 @@ mod tests {
             assert_eq!(primary_label(true, "L"), "Ctrl+Shift+L");
             assert_eq!(primary_label(false, "Enter"), "Ctrl+Enter");
         }
+    }
+
+    #[test]
+    fn a_save_dialog_name_gets_back_the_extension_the_dialog_hid() {
+        let completed = |picked: &str, suggested: &str| {
+            with_suggested_extension(&Path::new("out").join(picked), suggested)
+        };
+        let to = |name: &str| Some(Path::new("out").join(name));
+        assert_eq!(completed("chart", "chart.png"), to("chart.png"));
+        assert_eq!(completed("sales.2026", "sales.2026.png"), to("sales.2026.png"));
+        assert_eq!(completed("Sales.2026", "sales.2026.png"), to("Sales.2026.png"));
+        assert_eq!(completed("shop.archive", "shop.archive.gz"), to("shop.archive.gz"));
+        assert_eq!(completed("mine", "chart.png"), to("mine.png"), "another name, typed without one");
+        assert_eq!(completed("chart.png", "chart.png"), None);
+        assert_eq!(completed("chart.PNG", "chart.png"), None);
+        assert_eq!(completed("chart.jpg", "chart.png"), None, "the user's extension stays");
+        assert_eq!(completed("project", "project"), None);
+        assert_eq!(completed("notes.txt", "README"), None);
+        assert_eq!(completed("env", ".env"), None, "a leading dot is not an extension");
+    }
+
+    #[test]
+    fn a_completed_name_that_is_in_use_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart.png");
+        assert_eq!(free_path(path.clone(), Path::exists), path);
+        std::fs::write(&path, b"first").unwrap();
+        assert_eq!(free_path(path.clone(), Path::exists), dir.path().join("chart (2).png"));
+        std::fs::write(dir.path().join("chart (2).png"), b"second").unwrap();
+        assert_eq!(free_path(path.clone(), Path::exists), dir.path().join("chart (3).png"));
     }
 
     #[test]

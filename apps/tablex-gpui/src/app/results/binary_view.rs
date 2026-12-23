@@ -604,7 +604,7 @@ impl AppRoot {
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some(&name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &name);
         cx.spawn(async move |this, cx| {
             let outcome = match prompt.await {
                 Ok(Ok(Some(path))) => {

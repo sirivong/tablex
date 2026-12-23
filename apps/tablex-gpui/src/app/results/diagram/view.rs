@@ -2777,7 +2777,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         let directory = crate::platform::save_dialog_dir();
-        let prompt = cx.prompt_for_new_path(&directory, Some(&file_name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &file_name);
         let connection = self.workspace.tab(tab_id).map(|tab| tab.connection_id.clone());
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {

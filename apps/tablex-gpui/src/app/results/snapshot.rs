@@ -322,7 +322,7 @@ impl super::super::AppRoot {
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some("selected-cells.png"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "selected-cells.png");
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,
@@ -510,7 +510,7 @@ impl super::super::AppRoot {
     /// Error Log, and to the tab's status line when the picture is of a result tab's cells.
     pub(in crate::app) fn save_png_with_prompt(&mut self, png: Arc<Vec<u8>>, file_name: &str, tab: Option<u64>, cx: &mut gpui::Context<Self>) {
         let directory = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some(file_name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, file_name);
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = prompt.await else { return };
             let result = cx
@@ -590,7 +590,7 @@ impl super::super::AppRoot {
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some("selected-cells.png"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "selected-cells.png");
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

@@ -835,7 +835,7 @@ impl AppRoot {
 
     fn export_error_log(&mut self, cx: &mut Context<Self>) {
         let directory = crate::platform::save_dialog_dir();
-        let prompt = cx.prompt_for_new_path(&directory, Some("tablex-error-log.txt"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "tablex-error-log.txt");
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

@@ -768,7 +768,7 @@ impl AppRoot {
             .take(60)
             .collect();
         let directory = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some(&format!("{}-db{db}.{}", if stem.is_empty() { "key" } else { &stem }, format.extension())));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &format!("{}-db{db}.{}", if stem.is_empty() { "key" } else { &stem }, format.extension()));
         window.push_notification(t!("redis.download_started").into_owned(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = prompt.await else { return };

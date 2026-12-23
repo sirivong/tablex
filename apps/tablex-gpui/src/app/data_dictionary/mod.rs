@@ -442,7 +442,7 @@ impl DataDictionaryDialog {
             return cx.notify();
         }
         let name = format!("{}.{}", file_stem(&self.label()), self.format.extension());
-        let prompt = cx.prompt_for_new_path(&crate::platform::save_dialog_dir(), Some(&name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &crate::platform::save_dialog_dir(), &name);
         let extension = self.format.extension();
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
             let path = match prompt.await {

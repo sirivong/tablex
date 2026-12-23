@@ -614,7 +614,7 @@ impl AppRoot {
             Action::Download => {
                 let Some(object) = selected("name", cx) else { return };
                 let directory = crate::platform::save_dialog_dir();
-                let prompt = cx.prompt_for_new_path(&directory, Some(&safe_name(&object)));
+                let prompt = crate::platform::prompt_for_new_path(cx, &directory, &safe_name(&object));
                 let view = view.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     let Ok(Ok(Some(path))) = prompt.await else { return };
@@ -746,7 +746,7 @@ impl AppRoot {
             let view = view.read(cx);
             safe_name(if view.target().name().is_empty() { "nats" } else { view.target().name() })
         };
-        let prompt = cx.prompt_for_new_path(&directory, Some(&format!("{stem}.csv")));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &format!("{stem}.csv"));
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(path))) = prompt.await else { return };
             view.update(cx, |view, cx| view.export_to(path, cx));

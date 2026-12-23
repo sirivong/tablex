@@ -646,7 +646,7 @@ impl AppRoot {
         let style = svg_style();
         let directory = crate::platform::save_dialog_dir();
         let name = format!("{}.{}", file_stem(&model.title), format.extension());
-        let prompt = cx.prompt_for_new_path(&directory, Some(&name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &name);
         let connection = self.workspace.tab(tab_id).map(|tab| tab.connection_id.clone());
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {

@@ -674,7 +674,7 @@ impl UserDashboardView {
         let (title, subtitle) = (self.dashboard.name.clone(), self.filters_line());
         let style = super::super::results::chart::svg_style();
         let name = format!("{}.{}", self.slug, if png { "png" } else { "svg" });
-        let prompt = cx.prompt_for_new_path(&crate::platform::save_dialog_dir(), Some(&name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &crate::platform::save_dialog_dir(), &name);
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

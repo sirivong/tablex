@@ -604,7 +604,7 @@ impl AppRoot {
                 if base.is_empty() { "script.js".to_string() } else { format!("{base}.js") }
             })
             .unwrap_or_else(|| "script.js".into());
-        let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &suggested);
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

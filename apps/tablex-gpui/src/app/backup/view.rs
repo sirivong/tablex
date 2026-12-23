@@ -724,7 +724,7 @@ impl BackupView {
             let folder = self.root.read_with(cx, |root, _| root.settings.results.export.folder.trim().to_owned()).unwrap_or_default();
             Some(folder).filter(|folder| !folder.is_empty()).map(PathBuf::from).filter(|folder| folder.is_dir()).unwrap_or_else(crate::platform::save_dialog_dir)
         });
-        let prompt = cx.prompt_for_new_path(&directory, Some(&name));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, &name);
         cx.spawn_in(window, async move |this, cx| match prompt.await {
             Ok(Ok(Some(path))) => {
                 let _ = this.update(cx, |this, cx| {

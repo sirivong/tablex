@@ -649,7 +649,7 @@ impl SchemaCompareView {
     fn save_script(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.script_text(cx) else { return };
         let directory = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
-        let prompt = cx.prompt_for_new_path(&directory, Some("schema-compare.sql"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "schema-compare.sql");
         cx.spawn(async move |this, cx| {
             let path = match prompt.await {
                 Ok(Ok(Some(path))) => path,

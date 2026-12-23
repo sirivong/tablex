@@ -696,7 +696,7 @@ fn save(
 ) {
     let style = svg_style();
     let name = format!("{}.{}", file_stem(&model.title), format.extension());
-    let prompt = cx.prompt_for_new_path(&crate::platform::save_dialog_dir(), Some(&name));
+    let prompt = crate::platform::prompt_for_new_path(cx, &crate::platform::save_dialog_dir(), &name);
     window
         .spawn(cx, async move |cx| {
             let path = match prompt.await {

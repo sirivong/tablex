@@ -344,7 +344,7 @@ impl AppRoot {
 
     fn choose_sidebar_config_export(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let directory = crate::platform::save_dialog_dir();
-        let prompt = cx.prompt_for_new_path(&directory, Some("tablex-connections.json"));
+        let prompt = crate::platform::prompt_for_new_path(cx, &directory, "tablex-connections.json");
         cx.spawn(async move |this, cx| {
             let selection = prompt.await;
             let path = match selection {
