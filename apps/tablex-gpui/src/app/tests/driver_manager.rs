@@ -219,8 +219,12 @@ impl<'a> DmRig<'a> {
 
     fn install_current(&mut self) {
         self.click("driver-action-sqlite");
+        // The catalog is read again after an install: until it is, the row is not installed (no `⋯` menu) and
+        // "Check for updates" takes no click.
         self.wait("the install", |this| {
-            this.driver_ui.queue.job("sqlite").is_none() && this.driver_ui.handles.contains_key("sqlite")
+            this.driver_ui.queue.job("sqlite").is_none()
+                && this.driver_ui.handles.contains_key("sqlite")
+                && this.driver_ui.catalog_task.is_none()
         });
     }
 
@@ -526,6 +530,7 @@ fn roll_back_makes_the_previous_version_current_and_loads_it(cx: &mut TestAppCon
     rig.wait("the update", |this| {
         this.driver_ui.queue.job("sqlite").is_none()
             && this.driver_ui.records.get("sqlite").is_some_and(|record| record.version == "2.0.0")
+            && this.driver_ui.catalog_task.is_none()
     });
 
     // Menu: Disable(0), Uninstall(1), Reinstall(2), Roll back(3).
