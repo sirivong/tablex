@@ -69,11 +69,14 @@ fn new_attribute(name: &str, data_type: &str) -> crate::catalog::CatalogColumn {
     }
 }
 
+/// The values of a new row, and the DynamoDB type of each that was given one.
+type TypedValues = (Vec<(String, MutationValue)>, Vec<(String, String)>);
+
 /// The values of a DynamoDB item written as JSON, and the type of each: the JSON's own, whatever the column of the other
 /// items holds. A string stays a string (but `0x..` in a column of binary values, which JSON has no other way to say), and an
 /// array in a column of sets is a set. Keys are read by their declared types. Any attribute is taken: one without a column is
 /// added to `columns`.
-fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>) -> Result<(Vec<(String, MutationValue)>, Vec<(String, String)>), String> {
+fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>) -> Result<TypedValues, String> {
     use crate::json_text::Member;
     let members = crate::json_text::object_members(text).map_err(|error| String::from(InsertValuesError::Json(error)))?;
     let (mut values, mut types) = (Vec::with_capacity(members.len()), Vec::new());
