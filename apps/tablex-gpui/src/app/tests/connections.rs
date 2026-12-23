@@ -859,6 +859,44 @@ fn save_wallet_form(
 }
 
 #[test]
+fn a_dynamodb_session_token_is_saved_as_a_secret_and_never_in_the_saved_connection() {
+    use crate::credentials::{CredentialStore as _, SecretKind};
+    let keys = std::sync::Arc::new(connection_ui::MemoryCredentials::default());
+    let mut form = ConnectionFormState::new(ConnectionKind::Dynamodb);
+    (form.name, form.host, form.username, form.password) = ("shop".into(), "eu-west-1".into(), "ASIAEXAMPLE".into(), "secret-key".into());
+    (form.aws_temporary, form.aws_session_token) = (true, "the-token".into());
+    let stored = save_wallet_form(&mut form, None, &keys, true);
+    for secret in ["secret-key", "the-token"] {
+        assert!(!stored.uri.contains(secret), "{secret} in the saved address {}", stored.uri);
+    }
+    assert_eq!(keys.load(SecretKind::SessionToken, &stored.id).unwrap().as_deref(), Some("the-token"));
+    assert_eq!(keys.load(SecretKind::Database, &stored.id).unwrap().as_deref(), Some("secret-key"));
+
+    // Edited again without typing it: the saved one stays, and the Test button signs with it.
+    let mut again = ConnectionFormState::from_saved(&SavedConnection::from_record(&stored));
+    assert_eq!(again.session_token_from_uri(), None);
+    let session = engine_connect::session_passwords::SessionPasswords::default();
+    let test_uri = |form: &ConnectionFormState, record: &engine_storage::connection::SavedConnectionRecord| {
+        let uri = engine_connect::records::RuntimeUri::new(form.runtime_uri().unwrap());
+        connection_ui::with_form_session_token(uri, form, Some(record), &session, || std::sync::Arc::clone(&keys)).expose_for_test().to_owned()
+    };
+    assert!(test_uri(&again, &stored).contains("session_token=the-token"), "{}", test_uri(&again, &stored));
+    // The keys of another region are other keys: the saved token is not sent with them.
+    again.host = "us-east-1".into();
+    assert!(!test_uri(&again, &stored).contains("the-token"));
+    again.host = "eu-west-1".into();
+    let stored = save_wallet_form(&mut again, Some(&stored), &keys, true);
+    assert_eq!(keys.load(SecretKind::SessionToken, &stored.id).unwrap().as_deref(), Some("the-token"));
+
+    // Long-lived keys now: the token goes with the switch.
+    let mut lasting = ConnectionFormState::from_saved(&SavedConnection::from_record(&stored));
+    (lasting.aws_temporary, lasting.password) = (false, "secret-key".into());
+    let stored = save_wallet_form(&mut lasting, Some(&stored), &keys, true);
+    assert!(!stored.uri.contains("session_token"), "{}", stored.uri);
+    assert_eq!(keys.load(SecretKind::SessionToken, &stored.id).unwrap(), None);
+}
+
+#[test]
 fn an_oracle_wallet_password_is_saved_as_a_secret_and_never_in_the_saved_connection() {
     use crate::credentials::{CredentialStore as _, SecretKind};
     for use_uri in [true, false] {

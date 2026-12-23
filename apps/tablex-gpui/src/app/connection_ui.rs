@@ -228,7 +228,38 @@ pub(super) fn runtime_uri_for_form(
 ) -> Result<RuntimeUri, String> {
     let uri = password_uri_for_form(form, original_record, session)?;
     let uri = with_saved_wallet_password(uri, form, original_record, engine_connect::credentials::default_store);
-    Ok(with_saved_sentinel_password(uri, form, original_record, engine_connect::credentials::default_store))
+    let uri = with_saved_sentinel_password(uri, form, original_record, engine_connect::credentials::default_store);
+    Ok(with_form_session_token(uri, form, original_record, session, engine_connect::credentials::default_store))
+}
+
+/// The session token of a DynamoDB connection with temporary keys: the one the form types, else the one typed for this run,
+/// else the saved one of the connection `original_record` when the form is that connection (the same address).
+pub(super) fn with_form_session_token<S: CredentialStore>(
+    uri: RuntimeUri,
+    form: &ConnectionFormState,
+    original_record: Option<&engine_storage::connection::SavedConnectionRecord>,
+    session: &SessionPasswords,
+    store: impl FnOnce() -> S,
+) -> RuntimeUri {
+    if form.kind != ConnectionKind::Dynamodb {
+        return uri;
+    }
+    if let Some(typed) = form.session_token_from_uri() {
+        return uri.with_session_token(&typed);
+    }
+    let Some(record) = original_record.filter(|record| {
+        crate::connections::uri_has_session_token(&record.uri)
+            && form.persisted_uri().is_ok_and(|persisted| ConnectionFormState::is_saved_address(form.kind, &record.uri, &persisted))
+    }) else {
+        return uri;
+    };
+    if let Some(typed) = session.get(&engine_connect::session_passwords::token_key(&record.id)) {
+        return uri.with_session_token(typed.expose());
+    }
+    match crate::connections::saved_session_token(&SavedConnection::from_record(record), &store()) {
+        Ok(Some(token)) => uri.with_session_token(&token),
+        _ => uri,
+    }
 }
 
 /// [`with_saved_wallet_password`] for the password of the Sentinels of a Redis connection (`mode=sentinel`): the saved one
@@ -470,6 +501,21 @@ pub(super) fn save_connection_secrets(
                 .delete(SecretKind::SentinelPassword, &record.id)
                 .map_err(|error| format!("Could not clear Sentinel password: {error}"))?,
             None => {}
+        }
+    }
+    // A DynamoDB session token is a secret of its own, the same way: typed, it is moved into the store here and the saved URI
+    // never has it; not typed, the saved one stays for as long as the connection has temporary keys at the same address. Keys
+    // not saved, or keys of another address, take the old token with them.
+    if form.kind == ConnectionKind::Dynamodb {
+        let moved = original_record.is_some_and(|original| !ConnectionFormState::is_saved_address(form.kind, &original.uri, &record.uri));
+        match form.session_token_from_uri() {
+            Some(token) if saving && form.save_password => store
+                .save(SecretKind::SessionToken, &record.id, &token)
+                .map_err(|error| format!("Could not save the session token: {error}"))?,
+            typed if (saving && !form.save_password) || moved || (typed.is_none() && !crate::connections::uri_has_session_token(&record.uri)) => store
+                .delete(SecretKind::SessionToken, &record.id)
+                .map_err(|error| format!("Could not clear the session token: {error}"))?,
+            _ => {}
         }
     }
     if let Some(ssh) = form.ssh.as_ref().filter(|ssh| ssh.profile_id.is_none()) {
@@ -1663,6 +1709,9 @@ impl AppRoot {
                 self.connection_ui
                     .session_passwords
                     .clear(&engine_connect::session_passwords::wallet_key(&old.id.to_string()));
+                self.connection_ui
+                    .session_passwords
+                    .clear(&engine_connect::session_passwords::token_key(&old.id.to_string()));
             }
         }
         *self.saved_connections = saved;
@@ -2230,7 +2279,7 @@ impl AppRoot {
                         // What the sessions of its tabs connect with changed: they reconnect.
                         let reconnect = original_record.as_ref().and_then(|original| {
                             let saved = form.clone().to_record(current_time(), Some(original)).ok()?;
-                            let typed = !form.password.is_empty() || form.wallet_password_from_uri().is_some() || form.sentinel_password_from_uri().is_some() || !form.ssh_secrets.secrets(&form.ssh.clone().unwrap_or_default()).is_empty();
+                            let typed = !form.password.is_empty() || form.wallet_password_from_uri().is_some() || form.sentinel_password_from_uri().is_some() || form.session_token_from_uri().is_some() || !form.ssh_secrets.secrets(&form.ssh.clone().unwrap_or_default()).is_empty();
                             (typed
                                 || saved.uri != original.uri
                                 || saved.db_type != original.db_type
@@ -2264,6 +2313,14 @@ impl AppRoot {
                                     this.connection_ui.session_passwords.clear(&key);
                                 } else {
                                     this.connection_ui.session_passwords.set(&key, &wallet);
+                                }
+                            }
+                            if let (Some(id), Some(token)) = (form.id, form.session_token_from_uri()) {
+                                let key = engine_connect::session_passwords::token_key(&id.to_string());
+                                if form.save_password && engine_connect::key_home::passwords_saved() {
+                                    this.connection_ui.session_passwords.clear(&key);
+                                } else {
+                                    this.connection_ui.session_passwords.set(&key, &token);
                                 }
                             }
                             if let (Some(id), Some(())) = (form.id, reconnect) {

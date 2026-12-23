@@ -96,7 +96,8 @@ impl ConfigTab {
 
     /// Tabs shown for `kind`; file databases have no network layers.
     pub fn for_kind(kind: ConnectionKind) -> Vec<Self> {
-        if kind.is_file_database() {
+        // DynamoDB is HTTPS unless its endpoint says `http://`, and a signed request goes through no tunnel.
+        if kind.is_file_database() || kind == ConnectionKind::Dynamodb {
             vec![Self::Connection, Self::Advanced, Self::Overrides]
         } else if matches!(kind, ConnectionKind::Clickhouse | ConnectionKind::Redis | ConnectionKind::Trino | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats) {
             // TLS lives on the Connection tab (Secure toggle, ClickHouse and Trino: + CA certificate): none of
@@ -206,6 +207,12 @@ pub struct ConnectionDialogInputs {
     nats_client_cert: Entity<InputState>,
     nats_client_key: Entity<InputState>,
     pub nats_skip_verify: Rc<Cell<bool>>,
+    /// DynamoDB: the profile, the endpoint and, for temporary keys, the session token. The region is the host field, the access key
+    /// id the user field, the secret access key the password field.
+    aws_profile: Entity<InputState>,
+    aws_endpoint: Entity<InputState>,
+    aws_session_token: Entity<InputState>,
+    pub aws_temporary: Rc<Cell<bool>>,
     /// DuckDB: open the file read-only (`?mode=ro`).
     pub read_only: Rc<Cell<bool>>,
     /// The TLS/SSL tab (PostgreSQL, MySQL / MariaDB, MongoDB).
@@ -597,6 +604,9 @@ impl ConnectionDialogInputs {
         let nats_servers = redis_input(window, cx, &form.nats_servers, t!("connection_dialog.nats_servers_placeholder").into_owned(), false);
         let nats_client_cert = redis_input(window, cx, &form.nats_client_cert, t!("connection_dialog.optional_pem_file").into_owned(), false);
         let nats_client_key = redis_input(window, cx, &form.nats_client_key, t!("connection_dialog.optional_pem_file").into_owned(), false);
+        let aws_profile = redis_input(window, cx, &form.aws_profile, t!("connection_dialog.dynamodb_profile_placeholder").into_owned(), false);
+        let aws_endpoint = redis_input(window, cx, &form.aws_endpoint, t!("connection_dialog.dynamodb_endpoint_placeholder").into_owned(), false);
+        let aws_session_token = redis_input(window, cx, &form.aws_session_token, t!("connection_dialog.dynamodb_session_token_placeholder").into_owned(), true);
         let mut this = Self {
             nats_auth: Rc::new(Cell::new(form.nats_auth)),
             nats_auth_select,
@@ -605,6 +615,10 @@ impl ConnectionDialogInputs {
             nats_client_cert,
             nats_client_key,
             nats_skip_verify: Rc::new(Cell::new(form.nats_skip_verify)),
+            aws_profile,
+            aws_endpoint,
+            aws_session_token,
+            aws_temporary: Rc::new(Cell::new(form.aws_temporary)),
             cassandra_datacenter,
             cassandra_request_timeout,
             cassandra_consistency: Rc::new(Cell::new(form.cassandra_consistency)),
@@ -978,6 +992,10 @@ impl ConnectionDialogInputs {
         form.nats_client_cert = self.nats_client_cert.read(cx).value().trim().to_string();
         form.nats_client_key = self.nats_client_key.read(cx).value().trim().to_string();
         form.nats_skip_verify = self.nats_skip_verify.get();
+        form.aws_profile = self.aws_profile.read(cx).value().trim().to_string();
+        form.aws_endpoint = self.aws_endpoint.read(cx).value().trim().to_string();
+        form.aws_session_token = self.aws_session_token.read(cx).value().trim().to_string();
+        form.aws_temporary = self.aws_temporary.get();
         form.read_only = self.read_only.get();
         form.tls = self.tls.read(cx);
         form.color_hex = self.color.borrow().clone();
@@ -990,6 +1008,8 @@ impl ConnectionDialogInputs {
         let mut ssh = self.ssh.read(cx);
         // Files have no network layer; a stale switch must not survive a change of kind.
         let networked = !form.kind.is_file_database();
+        // A DynamoDB request is signed for the service's own host name: it goes through no tunnel and no proxy.
+        let networked = networked && form.kind != ConnectionKind::Dynamodb;
         ssh.enabled &= networked;
         ssh.proxy.enabled &= networked;
         form.ssh = Some(ssh);
@@ -1191,6 +1211,12 @@ impl ConnectionDialogInputs {
                 t!("connection_dialog.nats_database_placeholder"),
                 "4222",
                 "localhost",
+            ),
+            ConnectionKind::Dynamodb => (
+                "dynamodb://access_key_id:secret_access_key@us-east-1",
+                t!("connection_dialog.optional"),
+                "",
+                "us-east-1",
             ),
             ConnectionKind::Redis => (
                 "redis://user:password@host:6379/0",
@@ -1451,6 +1477,10 @@ impl ConnectionDialogInputs {
     }
 
     fn network_rows(&self, kind: ConnectionKind) -> AnyElement {
+        // A region instead of a host and port, one database, and no URL params the driver would take.
+        if kind == ConnectionKind::Dynamodb {
+            return self.dynamodb_rows();
+        }
         let mut fields = div().flex().flex_col().gap(px(14.0));
         let host_and_port = div()
             .flex()
@@ -1955,6 +1985,8 @@ impl ConnectionDialogInputs {
                     t!("connection_dialog.search_api_key")
                 } else if self.kind.get() == ConnectionKind::Nats && self.nats_auth.get() == NatsAuth::Token {
                     t!("connection_dialog.nats_token")
+                } else if self.kind.get() == ConnectionKind::Dynamodb {
+                    t!("connection_dialog.dynamodb_secret_key")
                 } else if self.kind.get() == ConnectionKind::Nats && self.nats_auth.get() == NatsAuth::NKey {
                     t!("connection_dialog.nats_seed")
                 } else {
@@ -2731,6 +2763,9 @@ impl ConnectionDialogInputs {
             &self.nats_servers,
             &self.nats_client_cert,
             &self.nats_client_key,
+            &self.aws_profile,
+            &self.aws_endpoint,
+            &self.aws_session_token,
         ] {
             let field_handler = handler.clone();
             subscriptions.push(cx.subscribe(input, move |_, event: &InputEvent, cx| {
@@ -2959,6 +2994,61 @@ impl ConnectionDialogInputs {
         replace_input(&self.cassandra_request_timeout, &form.cassandra_request_timeout, window, cx);
     }
 
+    /// The DynamoDB options of a URL that was read. A URL that names no session token leaves the one typed (the box never
+    /// shows it).
+    fn set_dynamodb_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
+        if form.kind != ConnectionKind::Dynamodb {
+            return;
+        }
+        self.aws_temporary.set(form.aws_temporary);
+        replace_input(&self.aws_profile, &form.aws_profile, window, cx);
+        replace_input(&self.aws_endpoint, &form.aws_endpoint, window, cx);
+        if !form.aws_session_token.is_empty() {
+            replace_input(&self.aws_session_token, &form.aws_session_token, window, cx);
+        }
+    }
+
+    /// DynamoDB: the region, the access key (and its session token for temporary ones) or a profile, and the endpoint.
+    fn dynamodb_rows(&self) -> AnyElement {
+        let temporary = Checkbox::new("dynamodb-temporary")
+            .label(ts!("connection_dialog.dynamodb_temporary_keys"))
+            .checked(self.aws_temporary.get())
+            .on_click({
+                let inputs = self.clone();
+                move |checked, window, cx| {
+                    inputs.aws_temporary.set(*checked);
+                    inputs.sync_url_from_fields(window, cx);
+                    cx.refresh_windows();
+                }
+            });
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(config_row(t!("connection_dialog.dynamodb_region"), "connection-config-host", Input::new(&self.host).appearance(true)))
+            .child(config_row(t!("connection_dialog.dynamodb_access_key_id"), "connection-config-username", Input::new(&self.username).appearance(true)))
+            .child(self.password_rows())
+            .child(config_row(t!("connection_dialog.dynamodb_temporary"), "connection-config-dynamodb-temporary", temporary));
+        if self.aws_temporary.get() {
+            rows = rows.child(config_row(
+                t!("connection_dialog.dynamodb_session_token"),
+                "connection-config-dynamodb-session-token",
+                Input::new(&self.aws_session_token).mask_toggle().appearance(true),
+            ));
+        }
+        rows.child(config_row(t!("connection_dialog.dynamodb_profile"), "connection-config-dynamodb-profile", Input::new(&self.aws_profile).appearance(true)))
+            .child(
+                div()
+                    .debug_selector(|| "connection-config-dynamodb-hint".into())
+                    .pl(px(LABEL_WIDTH + 12.0))
+                    .text_size(px(11.0))
+                    .text_color(theme::text_muted())
+                    .child(t!("connection_dialog.dynamodb_profile_hint")),
+            )
+            .child(config_row(t!("connection_dialog.dynamodb_endpoint"), "connection-config-dynamodb-endpoint", Input::new(&self.aws_endpoint).appearance(true)))
+            .into_any_element()
+    }
+
     /// The NATS options of a URL that was read: the login, the credentials file, the other servers, the certificate check and the client
     /// certificate.
     fn set_nats_options(&self, form: &ConnectionFormState, window: &mut Window, cx: &mut App) {
@@ -3027,6 +3117,10 @@ impl ConnectionDialogInputs {
             nats_client_cert: self.nats_client_cert.read(cx).value().trim().to_string(),
             nats_client_key: self.nats_client_key.read(cx).value().trim().to_string(),
             nats_skip_verify: self.nats_skip_verify.get(),
+            aws_profile: self.aws_profile.read(cx).value().trim().to_string(),
+            aws_endpoint: self.aws_endpoint.read(cx).value().trim().to_string(),
+            // Not the session token: the URL box is read by anyone looking at the screen.
+            aws_temporary: self.aws_temporary.get(),
             tls: self.tls.read(cx),
             tls_secure_default: self.tls_secure_default,
             ssh: Some(crate::ssh_tunnel::SshSettings { enabled: self.ssh.enabled.get(), ..Default::default() }),
@@ -3258,6 +3352,7 @@ impl ConnectionDialogInputs {
                 self.search_skip_verify.set(form.search_skip_verify);
                 self.search_system_indices.set(form.search_system_indices);
                 self.set_nats_options(&form, window, cx);
+                self.set_dynamodb_options(&form, window, cx);
                 self.read_only.set(form.read_only);
                 self.tls.fill(&form.tls, window, cx);
                 replace_input(&self.file_path, &form.file_path, window, cx);
@@ -3623,6 +3718,7 @@ pub(crate) fn kind_named_by(uri: &str) -> Option<ConnectionKind> {
         "elasticsearch" | "opensearch" => ConnectionKind::Elasticsearch,
         "kafka" => ConnectionKind::Kafka,
         "nats" => ConnectionKind::Nats,
+        "dynamodb" => ConnectionKind::Dynamodb,
         _ => return None,
     })
 }
@@ -4254,8 +4350,7 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
         ConnectionKind::Kafka => Some("icons/kafka.svg"),
         ConnectionKind::Nats => Some("icons/nats.svg"),
-        // No mark yet: its monogram.
-        ConnectionKind::Dynamodb => None,
+        ConnectionKind::Dynamodb => Some("icons/dynamodb.svg"),
     }
 }
 
@@ -6390,6 +6485,37 @@ mod tests {
         paste_in(cx, &inputs.uri, "postgresql://alice@db.example.com/shop?sslmode=disable");
         type_in(cx, &inputs.database, "orders");
         assert_eq!(text_of(cx, &inputs.uri), "postgresql://alice@db.example.com/orders?sslmode=disable");
+    }
+
+    /// The DynamoDB tile's form: a region instead of a host and port, the access key and secret, the session token only for
+    /// temporary keys, the profile and the endpoint; no TLS or Tunnel tab; and the URL box spells the fields without the token.
+    #[gpui::test]
+    fn the_dynamodb_form_asks_for_a_region_keys_and_an_endpoint_and_offers_no_tunnel(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        assert_eq!(ConfigTab::for_kind(ConnectionKind::Dynamodb), [ConfigTab::Connection, ConfigTab::Advanced, ConfigTab::Overrides]);
+        let (cx, inputs) = open_form(cx, ConnectionFormState::new(ConnectionKind::Dynamodb));
+        settle_dialog(cx);
+        for shown in ["connection-config-host", "connection-config-username", "connection-config-password", "connection-config-dynamodb-temporary", "connection-config-dynamodb-profile", "connection-config-dynamodb-endpoint"] {
+            assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        }
+        for hidden in ["connection-config-port", "connection-config-database", "connection-config-uri-options", "connection-config-tab-tunnel", "connection-config-tab-tls", "connection-config-dynamodb-session-token"] {
+            assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
+        }
+        type_in(cx, &inputs.host, "eu-west-1");
+        type_in(cx, &inputs.username, "AKIDEXAMPLE");
+        type_in(cx, &inputs.password, "s3cret");
+        type_in(cx, &inputs.aws_endpoint, "http://localhost:8000");
+        let shown = text_of(cx, &inputs.uri);
+        assert!(shown.starts_with("dynamodb://AKIDEXAMPLE:") && shown.ends_with("@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000") && !shown.contains("s3cret"), "{shown}");
+
+        // A pasted URL with temporary keys shows the token's field, and the box never spells the token again.
+        paste_in(cx, &inputs.uri, "dynamodb://ASIAEXAMPLE:k@us-east-1?session_token=TOKEN123");
+        assert!(cx.debug_bounds("connection-config-dynamodb-session-token").is_some());
+        let form = cx.read(|app| inputs.read_form(app, ConnectionFormState::new(ConnectionKind::Dynamodb)));
+        assert_eq!((form.host.as_str(), form.aws_session_token.as_str(), form.aws_temporary), ("us-east-1", "TOKEN123", true));
+        assert_eq!(form.ssh.as_ref().map(|ssh| ssh.enabled), Some(false));
+        type_in(cx, &inputs.host, "eu-west-1");
+        assert!(!text_of(cx, &inputs.uri).contains("TOKEN123"), "{}", text_of(cx, &inputs.uri));
     }
 
     #[gpui::test]

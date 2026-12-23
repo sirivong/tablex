@@ -51,7 +51,7 @@ mod tests {
     fn every_logo_is_rasterized_at_the_size_it_is_drawn() {
         let renderer = gpui::SvgRenderer::new(Arc::new(crate::assets::Assets));
         // Logos that declare 200px, 64px, 24px and an 10.8px view box alike.
-        for asset in ["icons/postgres.svg", "icons/redis.svg", "icons/duckdb.svg", "icons/mysql-mark.svg", "icons/keydb.svg", "icons/dragonfly.svg", "icons/polardb.svg"] {
+        for asset in ["icons/postgres.svg", "icons/redis.svg", "icons/duckdb.svg", "icons/mysql-mark.svg", "icons/keydb.svg", "icons/dragonfly.svg", "icons/polardb.svg", "icons/dynamodb.svg"] {
             for (size, scale) in [(14.0, 2.0), (14.0, 1.0), (28.0, 2.0)] {
                 let width = device_width(size, scale);
                 let image = rasterize(asset, width, &renderer).unwrap_or_else(|| panic!("{asset} renders"));

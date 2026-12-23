@@ -192,3 +192,27 @@ connection_form:
     en: "`%{server}` is not a server address (host or host:port)"
     vi: "`%{server}` không phải địa chỉ máy chủ (host hoặc host:port)"
     zh-CN: "`%{server}` 不是服务器地址（host 或 host:port）"
+  dynamodb_region_invalid:
+    en: "A region is a name such as eu-west-1"
+    vi: "Region là tên như eu-west-1"
+    zh-CN: "区域应为 eu-west-1 这样的名称"
+  dynamodb_profile_or_key:
+    en: "Use either an access key or a profile, not both"
+    vi: "Chỉ dùng access key hoặc profile, không dùng cả hai"
+    zh-CN: "访问密钥和 profile 只能二选一"
+  dynamodb_region_needed:
+    en: "Enter the region of the access key"
+    vi: "Nhập region cho access key"
+    zh-CN: "请填写访问密钥对应的区域"
+  dynamodb_secret_needs_key_id:
+    en: "A secret access key needs its access key ID"
+    vi: "Secret access key cần đi kèm access key ID"
+    zh-CN: "秘密访问密钥需要对应的访问密钥 ID"
+  dynamodb_token_needs_key:
+    en: "A session token goes with an access key ID and a secret access key"
+    vi: "Session token đi cùng access key ID và secret access key"
+    zh-CN: "会话令牌须与访问密钥 ID 和秘密访问密钥一起使用"
+  dynamodb_endpoint_invalid:
+    en: "The endpoint is http(s)://host[:port], with no user or password"
+    vi: "Endpoint có dạng http(s)://host[:port], không kèm tên người dùng hay mật khẩu"
+    zh-CN: "终端节点格式为 http(s)://host[:port]，不能包含用户名或密码"

@@ -366,6 +366,13 @@ pub struct ConnectionFormState {
     pub nats_skip_verify: bool,
     pub nats_client_cert: String,
     pub nats_client_key: String,
+    /// DynamoDB: the host is the region, the user the access key id, the password the secret access key. A profile of the AWS
+    /// files (`profile=`) signs in instead of them; `endpoint=` is DynamoDB Local or a VPC endpoint; temporary keys also have a
+    /// session token (`session_token=`, kept in the credential store).
+    pub aws_profile: String,
+    pub aws_endpoint: String,
+    pub aws_temporary: bool,
+    pub aws_session_token: String,
 }
 
 impl Default for ConnectionFormState {
@@ -422,6 +429,10 @@ impl Default for ConnectionFormState {
             nats_skip_verify: false,
             nats_client_cert: String::new(),
             nats_client_key: String::new(),
+            aws_profile: String::new(),
+            aws_endpoint: String::new(),
+            aws_temporary: false,
+            aws_session_token: String::new(),
         }
     }
 }
@@ -567,6 +578,7 @@ impl ConnectionFormState {
         self.validate_kafka()?;
         self.validate_search(&uri)?;
         self.validate_nats()?;
+        self.validate_dynamodb()?;
         if self.kind == ConnectionKind::Mongodb && connections::has_unencoded_mongodb_password(&uri) {
             return Err(t!("connection_form.mongo_password_encoding").into_owned());
         }
@@ -598,7 +610,9 @@ impl ConnectionFormState {
             || self
                 .password_from_uri()
                 .is_some_and(|password| !password.trim().is_empty());
-        if !self.kind.is_file_database() && !has_password {
+        // A DynamoDB connection that signs in with a profile or the environment has no secret of its own.
+        let signs_in_elsewhere = self.kind == ConnectionKind::Dynamodb && self.username.trim().is_empty();
+        if !self.kind.is_file_database() && !signs_in_elsewhere && !has_password {
             return Err(t!("connection_form.password_required").into_owned());
         }
         Ok(())
@@ -624,8 +638,9 @@ impl ConnectionFormState {
     pub fn runtime_uri(&self) -> Result<String, String> {
         self.validate()?;
         let uri = self.effective_uri()?;
-        // A NATS login with no secret (none, a credentials file) keeps what was typed in the password field to itself.
-        if self.kind.is_file_database() || self.password.is_empty() || self.nats_hides_secret() {
+        // A NATS login with no secret (none, a credentials file) keeps what was typed in the password field to itself, and so
+        // does a DynamoDB one with no access key id.
+        if self.kind.is_file_database() || self.password.is_empty() || self.nats_hides_secret() || self.dynamodb_hides_secret() {
             return Ok(connections::with_default_postgres_database(uri));
         }
         connections::runtime_uri(&uri, &self.password)
@@ -651,7 +666,7 @@ impl ConnectionFormState {
     /// The URL the fields spell, for the URL box of the dialog: `None` while the fields cannot
     /// make one (a file database, a URL used as entered, no host, a port that is not a number).
     pub fn fields_uri(&self) -> Option<String> {
-        if self.use_uri || self.kind.is_file_database() || self.host.trim().is_empty() {
+        if self.use_uri || self.kind.is_file_database() || !self.has_address() {
             return None;
         }
         self.effective_uri().ok()
@@ -679,6 +694,10 @@ impl ConnectionFormState {
             if let Some(password) = self.password_from_uri() {
                 self.password = password;
             }
+        }
+        // With a profile or the environment there is no secret to save, whatever the field was left with.
+        if self.dynamodb_hides_secret() {
+            self.password.clear();
         }
         let id = match self.id {
             Some(id) => id,
@@ -797,6 +816,10 @@ impl ConnectionFormState {
 
         if self.kind == ConnectionKind::Cassandra {
             self.parse_cassandra_uri();
+            return;
+        }
+        if self.kind == ConnectionKind::Dynamodb {
+            self.parse_dynamodb_uri();
             return;
         }
         if self.kind == ConnectionKind::Kafka {
@@ -1681,10 +1704,136 @@ impl ConnectionFormState {
         connections::sentinel_password_option_of_uri(&self.effective_uri().ok()?)
     }
 
+    /// Whether the fields name somewhere to connect to: the host, and for DynamoDB (whose region a profile, the environment or
+    /// an endpoint can stand for) any of its address fields.
+    fn has_address(&self) -> bool {
+        !self.host.trim().is_empty()
+            || (self.kind == ConnectionKind::Dynamodb
+                && [&self.username, &self.aws_profile, &self.aws_endpoint].iter().any(|field| !field.trim().is_empty()))
+    }
+
+    /// A DynamoDB form with no access key id signs in with a profile or the environment: what is in the password field is not sent.
+    fn dynamodb_hides_secret(&self) -> bool {
+        self.kind == ConnectionKind::Dynamodb && !self.use_uri && self.username.trim().is_empty()
+    }
+
+    /// `dynamodb://[access_key_id[:secret]@]region[?profile=&endpoint=&session_token=]`, each part percent-encoded (the driver
+    /// reads the options as a form, where a bare `+` is a space).
+    fn dynamodb_uri(&self) -> Result<String, String> {
+        let mut uri = String::from("dynamodb://");
+        let user = self.username.trim();
+        if !user.is_empty() {
+            uri.push_str(&cassandra_escape(user));
+            if !self.password.is_empty() {
+                uri.push(':');
+                uri.push_str(&cassandra_escape(&self.password));
+            }
+            uri.push('@');
+        }
+        let region = self.host.trim().to_ascii_lowercase();
+        if !region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(t!("connection_form.dynamodb_region_invalid").into_owned());
+        }
+        uri.push_str(&region);
+        let mut options = Vec::new();
+        if !self.aws_profile.trim().is_empty() {
+            options.push(format!("profile={}", cassandra_escape(self.aws_profile.trim())));
+        }
+        if !self.aws_endpoint.trim().is_empty() {
+            options.push(format!("endpoint={}", cassandra_escape(self.aws_endpoint.trim())));
+        }
+        if self.aws_temporary {
+            options.push(format!("session_token={}", cassandra_escape(self.aws_session_token.trim())));
+        }
+        if !self.uri_options.trim().is_empty() {
+            options.push(self.uri_options.trim().to_owned());
+        }
+        if !options.is_empty() {
+            uri.push('?');
+            uri.push_str(&options.join("&"));
+        }
+        Ok(uri)
+    }
+
+    /// Reads a `dynamodb://` URI into the fields. The token of a saved URI is empty (`session_token=`): the store holds it.
+    fn parse_dynamodb_uri(&mut self) {
+        let Ok(url) = url::Url::parse(self.uri.trim()) else {
+            return;
+        };
+        if url.scheme() != "dynamodb" {
+            return;
+        }
+        self.host = url.host_str().unwrap_or_default().to_owned();
+        self.port.clear();
+        self.database.clear();
+        self.username = decode_uri_component(url.username());
+        self.password = url.password().map(decode_uri_component).unwrap_or_default();
+        self.aws_profile.clear();
+        self.aws_endpoint.clear();
+        self.aws_temporary = false;
+        self.aws_session_token.clear();
+        let mut kept = Vec::new();
+        for part in url.query().unwrap_or_default().split('&').filter(|part| !part.is_empty()) {
+            let (key, value) = url::form_urlencoded::parse(part.as_bytes())
+                .next()
+                .map_or((String::new(), String::new()), |(key, value)| (key.into_owned(), value.into_owned()));
+            match key.as_str() {
+                "profile" => self.aws_profile = value,
+                "endpoint" => self.aws_endpoint = value,
+                "session_token" => {
+                    self.aws_temporary = true;
+                    self.aws_session_token = value;
+                }
+                _ => kept.push(part),
+            }
+        }
+        self.uri_options = kept.join("&");
+        self.use_uri = false;
+    }
+
+    /// What the driver refuses, said before the connection is saved: an access key needs its region, a secret its access key id,
+    /// a profile and an access key exclude each other, and a session token goes with an access key.
+    fn validate_dynamodb(&self) -> Result<(), String> {
+        if self.kind != ConnectionKind::Dynamodb || self.use_uri || !self.has_address() {
+            return Ok(());
+        }
+        let user = !self.username.trim().is_empty();
+        let key = if user && !self.aws_profile.trim().is_empty() {
+            Some("connection_form.dynamodb_profile_or_key")
+        } else if user && self.host.trim().is_empty() {
+            Some("connection_form.dynamodb_region_needed")
+        } else if !user && !self.password.is_empty() && self.aws_profile.trim().is_empty() {
+            Some("connection_form.dynamodb_secret_needs_key_id")
+        } else if !user && self.aws_temporary {
+            Some("connection_form.dynamodb_token_needs_key")
+        } else if self.aws_endpoint.contains('@') {
+            // It is kept in the saved address as it is written: no user or password may be in it.
+            Some("connection_form.dynamodb_endpoint_invalid")
+        } else {
+            None
+        };
+        match key {
+            Some(key) => Err(t!(key).into_owned()),
+            None => Ok(()),
+        }
+    }
+
+    /// DynamoDB: the session token the form carries. Like the password it goes to the credential store when the connection is
+    /// saved, and stays out of the saved URI.
+    pub(crate) fn session_token_from_uri(&self) -> Option<String> {
+        if self.kind != ConnectionKind::Dynamodb {
+            return None;
+        }
+        connections::session_token_option_of_uri(&self.effective_uri().ok()?)
+    }
+
     fn effective_uri(&self) -> Result<String, String> {
         if self.use_uri {
             let uri = self.uri.trim();
             return Ok(connections::normalize_uri_scheme(uri));
+        }
+        if self.kind == ConnectionKind::Dynamodb {
+            return if self.has_address() { self.dynamodb_uri() } else { Ok(connections::normalize_uri_scheme(self.uri.trim())) };
         }
         if self.kind.is_file_database() {
             let uri = self.uri.trim();
@@ -3453,6 +3602,71 @@ mod tests {
         form.username = "app".into();
         form.database = "shop".into();
         form
+    }
+
+    /// The DynamoDB form: the region, access key, secret and (for temporary keys) session token, or a profile, and an endpoint.
+    /// Neither secret stays in the saved address, and what the driver refuses is said before the connection is saved.
+    #[test]
+    fn a_dynamodb_form_writes_region_keys_profile_and_endpoint_and_keeps_secrets_out() {
+        let mut form = ConnectionFormState::new(ConnectionKind::Dynamodb);
+        form.name = "shop".into();
+        form.host = "EU-West-1".into();
+        form.username = "ASIAEXAMPLE".into();
+        form.password = "a/b+c?#".into();
+        form.aws_temporary = true;
+        form.aws_session_token = "to/k+en=".into();
+        form.aws_endpoint = "http://localhost:8000".into();
+        let uri = form.generated_uri().unwrap();
+        assert_eq!(uri, "dynamodb://ASIAEXAMPLE:a%2Fb%2Bc%3F%23@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&session_token=to%2Fk%2Ben%3D");
+        assert_eq!(form.password_from_uri().as_deref(), Some("a/b+c?#"));
+        assert_eq!(form.session_token_from_uri().as_deref(), Some("to/k+en="));
+        let saved = form.persisted_uri().unwrap();
+        assert_eq!(saved, "dynamodb://ASIAEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&session_token=");
+        let record = form.to_record_saving(1.0, None, true).unwrap();
+        assert_eq!((record.db_type.as_str(), record.uri.as_str(), record.save_password), ("dynamodb", saved.as_str(), true));
+
+        // Reopened: the saved address says the keys are temporary, without the token.
+        let reopened = ConnectionFormState::from_saved(&SavedConnection::from_record(&record));
+        assert_eq!((reopened.host.as_str(), reopened.username.as_str(), reopened.aws_temporary, reopened.aws_session_token.as_str()), ("eu-west-1", "ASIAEXAMPLE", true, ""));
+        assert_eq!(reopened.aws_endpoint, "http://localhost:8000");
+        assert!(!reopened.use_uri);
+        assert_eq!(reopened.persisted_uri().unwrap(), saved);
+        assert!(ConnectionFormState::is_saved_address(ConnectionKind::Dynamodb, &saved, &saved));
+
+        // A profile: no key, no secret, whatever was left in the password field, and no region is needed.
+        let mut profile = ConnectionFormState::new(ConnectionKind::Dynamodb);
+        profile.aws_profile = "work".into();
+        profile.password = "left over".into();
+        assert_eq!(profile.runtime_uri().unwrap(), "dynamodb://?profile=work");
+        assert!(profile.validate_recovery().is_ok(), "there is no secret to enter again");
+        let record = profile.to_record_saving(1.0, None, true).unwrap();
+        assert_eq!((record.uri.as_str(), record.save_password), ("dynamodb://?profile=work", false));
+        assert!(record.name.starts_with("dynamodb-"), "{}", record.name);
+        let reopened = ConnectionFormState::from_saved(&SavedConnection::from_record(&record));
+        assert_eq!((reopened.aws_profile.as_str(), reopened.host.as_str()), ("work", ""));
+
+        let refused = |change: fn(&mut ConnectionFormState), key: &str| {
+            let mut form = ConnectionFormState::new(ConnectionKind::Dynamodb);
+            form.host = "eu-west-1".into();
+            form.username = "AKID".into();
+            change(&mut form);
+            assert_eq!(form.validate().unwrap_err(), t!(key), "{key}");
+        };
+        refused(|bad| bad.aws_profile = "work".into(), "connection_form.dynamodb_profile_or_key");
+        refused(|bad| bad.host.clear(), "connection_form.dynamodb_region_needed");
+        refused(|bad| bad.host = "eu west".into(), "connection_form.dynamodb_region_invalid");
+        refused(|bad| { bad.username.clear(); bad.password = "s".into(); }, "connection_form.dynamodb_secret_needs_key_id");
+        refused(|bad| { bad.username.clear(); bad.aws_temporary = true; }, "connection_form.dynamodb_token_needs_key");
+        refused(|bad| bad.aws_endpoint = "http://u:p@localhost:8000".into(), "connection_form.dynamodb_endpoint_invalid");
+        assert_eq!(ConnectionFormState::new(ConnectionKind::Dynamodb).validate().unwrap_err(), t!("connection_form.uri_required"));
+
+        // A pasted URL fills the fields, temporary keys included.
+        let mut pasted = ConnectionFormState::new(ConnectionKind::Dynamodb);
+        pasted.uri = "dynamodb://AKID:s%2B1@cn-north-1?session_token=abc&profile=".into();
+        pasted.parse_uri_fields();
+        assert_eq!((pasted.host.as_str(), pasted.username.as_str(), pasted.password.as_str(), pasted.aws_temporary, pasted.aws_session_token.as_str()), ("cn-north-1", "AKID", "s+1", true, "abc"));
+        assert!(crate::connection_tls::TlsFamily::of(ConnectionKind::Dynamodb).is_none());
+        assert!(ConnectionKind::Dynamodb.applies_batches_atomically());
     }
 
     /// The NATS form: the login (none, user and password, token, NKey seed, credentials file) decides what the URL names, the extra servers and

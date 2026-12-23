@@ -35,6 +35,8 @@ has a licence of its own: `dragonfly.svg` is the mark of DragonflyDB Ltd. from i
 [documentation](https://github.com/dragonflydb/documentation), cropped and recoloured, under
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
+The picture of Amazon DynamoDB (`dynamodb.svg`) is tablex's own drawing, under the app's licence: no AWS artwork is used.
+
 ## Vendored code
 
 | Crate | Where | Licence | Change |

@@ -77,6 +77,9 @@ of its own site (`#5A3EE0`), `#7159EA`. Dragonfly's file is cropped to the mark 
 tablex, not the vendors' logos: AWS offers its service icons for architecture diagrams, openGauss asks for a written
 consent, and no logo file with a licence was found for PolarDB.
 
+`dynamodb.svg` is an original picture drawn for tablex (a database with rows of key and value; not AWS's logo or
+service icon).
+
 `status-dot.svg` is an original filled circle drawn for this app: the connecting dot of a sidebar row,
 painted in the status color and faded by the window's own animation clock.
 

@@ -154,7 +154,7 @@ impl PickerEntry {
     }
 }
 
-const CATALOG: [PickerEntry; 53] = [
+const CATALOG: [PickerEntry; 54] = [
     PickerEntry {
         id: "mysql",
         label: "MySQL",
@@ -464,6 +464,13 @@ const CATALOG: [PickerEntry; 53] = [
         monogram: "SC",
     },
     PickerEntry {
+        id: "dynamodb",
+        label: "Amazon DynamoDB",
+        category: PickerCategory::DocsCacheSearch,
+        kind: Some(ConnectionKind::Dynamodb),
+        monogram: "DY",
+    },
+    PickerEntry {
         id: "elasticsearch",
         label: "Elasticsearch",
         category: PickerCategory::DocsCacheSearch,
@@ -559,6 +566,7 @@ pub(crate) fn logo_asset(id: &str) -> Option<&'static str> {
         "trino" => Some("icons/trino.svg"),
         "cassandra" => Some("icons/cassandra.svg"),
         "scylladb" => Some("icons/scylladb.svg"),
+        "dynamodb" => Some("icons/dynamodb.svg"),
         "elasticsearch" => Some("icons/elasticsearch.svg"),
         "opensearch" => Some("icons/opensearch.svg"),
         "nats" => Some("icons/nats.svg"),
@@ -695,6 +703,7 @@ mod tests {
             ("scylladb", PickerCategory::DocsCacheSearch),
             ("cassandra", PickerCategory::DocsCacheSearch),
             ("elasticsearch", PickerCategory::DocsCacheSearch),
+            ("dynamodb", PickerCategory::DocsCacheSearch),
             ("kafka", PickerCategory::MessageQueues),
             ("opensearch", PickerCategory::DocsCacheSearch),
             ("nats", PickerCategory::MessageQueues),

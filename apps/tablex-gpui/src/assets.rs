@@ -106,6 +106,7 @@ impl AssetSource for Assets {
                 "trino.svg",
                 "cassandra.svg",
                 "scylladb.svg",
+                "dynamodb.svg",
                 "elasticsearch.svg",
                 "kafka.svg",
                 "opensearch.svg",
@@ -271,6 +272,7 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
         "icons/trino.svg" => Some(include_bytes!("../assets/icons/trino.svg")),
         "icons/cassandra.svg" => Some(include_bytes!("../assets/icons/cassandra.svg")),
         "icons/scylladb.svg" => Some(include_bytes!("../assets/icons/scylladb.svg")),
+        "icons/dynamodb.svg" => Some(include_bytes!("../assets/icons/dynamodb.svg")),
         "icons/elasticsearch.svg" => Some(include_bytes!("../assets/icons/elasticsearch.svg")),
         "icons/kafka.svg" => Some(include_bytes!("../assets/icons/kafka.svg")),
         "icons/opensearch.svg" => Some(include_bytes!("../assets/icons/opensearch.svg")),
@@ -499,6 +501,7 @@ mod tests {
         assert!(super::asset("icons/trino.svg").is_some());
         assert!(super::asset("icons/cassandra.svg").is_some());
         assert!(super::asset("icons/scylladb.svg").is_some());
+        assert!(super::asset("icons/dynamodb.svg").is_some());
         assert!(super::asset("icons/elasticsearch.svg").is_some());
         assert!(super::asset("icons/kafka.svg").is_some());
         // The icons of a Kafka cluster's topics, consumer groups and brokers come from the Lucide set.
@@ -693,6 +696,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "trino.svg"));
         assert!(names.iter().any(|name| name == "cassandra.svg"));
         assert!(names.iter().any(|name| name == "scylladb.svg"));
+        assert!(names.iter().any(|name| name == "dynamodb.svg"));
         assert!(names.iter().any(|name| name == "elasticsearch.svg"));
         assert!(names.iter().any(|name| name == "kafka.svg"));
         assert!(names.iter().any(|name| name == "opensearch.svg"));

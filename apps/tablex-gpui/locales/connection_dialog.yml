@@ -928,3 +928,51 @@ connection_dialog:
     en: "A NATS server has no database"
     vi: "Máy chủ NATS không có cơ sở dữ liệu"
     zh-CN: "NATS 服务器没有数据库"
+  dynamodb_region:
+    en: "Region"
+    vi: "Region"
+    zh-CN: "区域"
+  dynamodb_access_key_id:
+    en: "Access key ID"
+    vi: "Access key ID"
+    zh-CN: "访问密钥 ID"
+  dynamodb_secret_key:
+    en: "Secret access key"
+    vi: "Secret access key"
+    zh-CN: "秘密访问密钥"
+  dynamodb_temporary:
+    en: "Key type"
+    vi: "Loại khoá"
+    zh-CN: "密钥类型"
+  dynamodb_temporary_keys:
+    en: "Temporary keys with a session token"
+    vi: "Khoá tạm thời kèm session token"
+    zh-CN: "带会话令牌的临时密钥"
+  dynamodb_session_token:
+    en: "Session token"
+    vi: "Session token"
+    zh-CN: "会话令牌"
+  dynamodb_session_token_placeholder:
+    en: "Left empty, the saved one is kept"
+    vi: "Để trống thì giữ token đã lưu"
+    zh-CN: "留空则保留已保存的令牌"
+  dynamodb_profile:
+    en: "Profile"
+    vi: "Profile"
+    zh-CN: "配置文件"
+  dynamodb_profile_placeholder:
+    en: "A profile of the AWS files"
+    vi: "Một profile trong tệp cấu hình AWS"
+    zh-CN: "AWS 配置文件中的某个 profile"
+  dynamodb_profile_hint:
+    en: "Without an access key, tablex signs in with this profile, or with the AWS environment variables."
+    vi: "Không có access key thì tablex đăng nhập bằng profile này, hoặc bằng biến môi trường AWS."
+    zh-CN: "未填访问密钥时，tablex 使用此 profile 或 AWS 环境变量登录。"
+  dynamodb_endpoint:
+    en: "Endpoint"
+    vi: "Endpoint"
+    zh-CN: "终端节点"
+  dynamodb_endpoint_placeholder:
+    en: "Optional: DynamoDB Local or a VPC endpoint (http://localhost:8000)"
+    vi: "Không bắt buộc: DynamoDB Local hoặc VPC endpoint (http://localhost:8000)"
+    zh-CN: "可选：DynamoDB Local 或 VPC 终端节点（http://localhost:8000）"
