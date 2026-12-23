@@ -901,6 +901,17 @@ pub fn build_where_with(
             ));
         }
     }
+    // DynamoDB's PartiQL has no binary literal: the driver sends a binary value only for a `WHERE` it reads itself, which is
+    // conditions joined by `AND`, none of them negated.
+    let mut active = rules.iter().filter(|rule| rule.is_active());
+    let all_and = rules.iter().filter(|rule| rule.is_active()).skip(1).all(|rule| rule.conjunction == SqlFilterConjunction::And);
+    let negated = |mode| matches!(mode, SqlFilterMode::NotIn | SqlFilterMode::NotBetween | SqlFilterMode::NotLike);
+    if cast == TextCast::PartiQl
+        && (!all_and || rules.iter().any(|rule| rule.is_active() && negated(rule.mode)))
+        && active.any(|rule| kind_of(&rule.column) == SqlFilterColumnKind::Other && rule.value.split(',').chain([rule.end_value.as_str()]).any(is_hex_bytes))
+    {
+        return Err("DynamoDB's PartiQL has no binary literal: a binary value filters only in conditions joined by AND, none of them negated".to_owned());
+    }
     let conditions: Vec<(SqlFilterConjunction, String)> = rules
         .iter()
         .filter_map(|rule| {
@@ -913,7 +924,8 @@ pub fn build_where_with(
     let mut last: Option<SqlFilterConjunction> = None;
     for (index, (conjunction, condition)) in conditions.into_iter().enumerate() {
         // `x BETWEEN a AND b AND y` reads badly; fence it when combined (CQL has none: its range is two comparisons, which need no fence).
-        let condition = if multiple && condition.contains(" BETWEEN ") {
+        // DynamoDB's driver reads an `AND` chain itself and takes no parentheses in one.
+        let condition = if multiple && condition.contains(" BETWEEN ") && !(cast == TextCast::PartiQl && all_and) {
             format!("({condition})")
         } else {
             condition
@@ -1041,6 +1053,18 @@ mod tests {
         }
         let ends = SqlFilterRule { column: "a".into(), mode: EndsWith, value: "x".into(), ..SqlFilterRule::default() };
         assert!(build_where_with(dialect, TextCast::PartiQl, &[ends], |_| Kind::Text).unwrap_err().contains("ends with"));
+        // A binary value has no literal there: only the driver's own reading of an `AND` chain can send it.
+        let rule = |column: &str, mode, value: &str, end: &str, conjunction| SqlFilterRule { column: column.into(), mode, value: value.into(), end_value: end.into(), conjunction, ..SqlFilterRule::default() };
+        let kinds = |column: &str| if column == "raw" { Kind::Other } else { Kind::Number };
+        let and = SqlFilterConjunction::And;
+        let chain = [rule("raw", SqlFilterMode::Equals, "0x0aff", "", and), rule("n", SqlFilterMode::Between, "1", "2", and)];
+        assert_eq!(build_where_with(dialect, TextCast::PartiQl, &chain, kinds).unwrap(), "\"raw\" = 0x0aff AND \"n\" BETWEEN 1 AND 2");
+        for rules in [
+            vec![rule("n", SqlFilterMode::Equals, "1", "", and), rule("raw", SqlFilterMode::Equals, "0x0aff", "", SqlFilterConjunction::Or)],
+            vec![rule("raw", SqlFilterMode::NotIn, "0x0a, 0x0b", "", and)],
+        ] {
+            assert!(build_where_with(dialect, TextCast::PartiQl, &rules, kinds).unwrap_err().contains("binary"), "{rules:?}");
+        }
     }
 
     #[test]

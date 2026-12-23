@@ -361,6 +361,11 @@ impl CopyCell {
         form_literal(&self.form, &self.raw, target)
     }
 
+    /// DynamoDB's PartiQL has no binary literal; see [`NO_PARTIQL_BINARY`].
+    fn is_binary(&self) -> bool {
+        matches!(self.form, SqlForm::Binary)
+    }
+
     /// `name = literal`, or `name IS NULL`.
     fn condition(&self, target: SqlTarget, name: &str) -> Result<String, String> {
         let name = target.quote(name)?;
@@ -373,6 +378,9 @@ impl CopyCell {
         })
     }
 }
+
+/// Why a statement DynamoDB would have to read a binary literal from is not copied.
+const NO_PARTIQL_BINARY: &str = "DynamoDB's PartiQL has no binary literal, so this statement would not run: copy the rows as JSON instead";
 
 /// Whether CQL cannot write a value of the table's own type `data_type` back from text: a collection, tuple, vector, `frozen`,
 /// `counter` or `duration` column. The driver labels such a column `(read-only)` in a query result; the catalog type of a table
@@ -691,6 +699,12 @@ impl CopyData {
     }
 
     fn where_clause(&self) -> Result<String, String> {
+        // DynamoDB: one row's conditions are a plain `AND` chain, which its driver reads itself (a binary value included);
+        // more rows need `OR`, where a binary value has no literal.
+        let partiql = self.target.dialect.partiql;
+        if partiql && self.rows.len() > 1 && self.rows.iter().flatten().any(CopyCell::is_binary) {
+            return Err(NO_PARTIQL_BINARY.to_owned());
+        }
         let mut clauses = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             let terms = self
@@ -699,7 +713,8 @@ impl CopyData {
                 .zip(row)
                 .map(|(column, cell)| cell.condition(self.target, column))
                 .collect::<Result<Vec<_>, _>>()?;
-            clauses.push(format!("({})", terms.join(" AND ")));
+            let terms = terms.join(" AND ");
+            clauses.push(if partiql && self.rows.len() == 1 { terms } else { format!("({terms})") });
         }
         Ok(clauses.join(" OR "))
     }
@@ -876,6 +891,10 @@ impl CopyData {
                     .iter()
                     .zip(&self.keys)
                     .map(|(row, key_value)| {
+                        let written = |(name, cell): (&String, &CopyCell)| name.as_str() != key && !cell.missing && cell.is_binary();
+                        if target.dialect.partiql && (key_value.is_binary() || self.columns.iter().zip(row).any(written)) {
+                            return Err(NO_PARTIQL_BINARY.to_owned());
+                        }
                         let assignments = self
                             .columns
                             .iter()
@@ -1877,12 +1896,35 @@ mod tests {
             target: SqlTarget { dialect: SqlDialect::DYNAMODB, binary: crate::sql_table::BinaryLiteral::Hex0x },
         };
         assert_eq!(data.format(CopyFormat::Json).unwrap().replace([' ', '\n'], ""), r#"[{"pk":"a","note":null}]"#);
-        assert_eq!(data.format(CopyFormat::SqlWhere).unwrap(), r#"("pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING)"#);
-        assert_eq!(data.format(CopyFormat::SqlSelect).unwrap(), r#"SELECT * FROM "t" WHERE ("pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING);"#);
+        // One row is a plain `AND` chain, which the driver reads itself.
+        assert_eq!(data.format(CopyFormat::SqlWhere).unwrap(), r#""pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING"#);
+        assert_eq!(data.format(CopyFormat::SqlSelect).unwrap(), r#"SELECT * FROM "t" WHERE "pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING;"#);
         // The attribute the item does not have is not set.
         assert_eq!(data.format(CopyFormat::SqlUpdate).unwrap(), r#"UPDATE "t" SET "note" = NULL WHERE "pk" = 'a';"#);
         for format in [CopyFormat::SqlInsert, CopyFormat::SqlInsertNoPk] {
             assert!(data.format(format).unwrap_err().contains("PartiQL"));
+        }
+    }
+
+    #[test]
+    fn dynamodb_copies_no_statement_it_would_have_to_read_a_binary_literal_from() {
+        let row = |pk: &str| vec![CopyCell::new(pk, "string", false), CopyCell::new("0x0aff", "binary", false)];
+        let mut data = CopyData {
+            columns: vec!["pk".into(), "raw".into()],
+            rows: vec![row("a")],
+            table: "t".into(),
+            schema: Some("eu-west-1".into()),
+            key_column: Some("pk".into()),
+            keys: vec![CopyCell::new("a", "string", false)],
+            target: SqlTarget { dialect: SqlDialect::DYNAMODB, binary: crate::sql_table::BinaryLiteral::Hex0x },
+        };
+        // A filter of one row is an `AND` chain: the driver sends the bytes itself.
+        assert_eq!(data.format(CopyFormat::SqlWhere).unwrap(), r#""pk" = 'a' AND "raw" = 0x0aff"#);
+        assert!(data.format(CopyFormat::SqlUpdate).unwrap_err().contains("binary"));
+        data.rows.push(row("b"));
+        data.keys.push(CopyCell::new("b", "string", false));
+        for format in [CopyFormat::SqlWhere, CopyFormat::SqlSelect, CopyFormat::SqlUpdate] {
+            assert!(data.format(format).unwrap_err().contains("binary"), "{format:?}");
         }
     }
 
