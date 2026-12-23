@@ -384,19 +384,43 @@ pub fn sentinel_password_option_of_uri(uri: &str) -> Option<String> {
 
 /// `uri` with `password` as its Sentinel password option, replacing the one it has.
 pub fn with_sentinel_password(uri: &str, password: &str) -> String {
+    with_option(uri, SENTINEL_PASSWORD_OPTION, password)
+}
+
+/// Whether the DynamoDB URI says its keys are temporary (`session_token=`, with or without a value: a saved URI keeps the
+/// option empty, the token is in the credential store).
+pub fn uri_has_session_token(uri: &str) -> bool {
+    uri.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("dynamodb://"))
+        && uri.split('#').next().and_then(|text| text.split_once('?')).is_some_and(|(_, query)| {
+            query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(key, _)| key).eq_ignore_ascii_case(SESSION_TOKEN_OPTION))
+        })
+}
+
+/// The session token a DynamoDB URI carries as the query option `session_token`, if any.
+pub fn session_token_option_of_uri(uri: &str) -> Option<String> {
+    uri_option(uri, SESSION_TOKEN_OPTION)
+}
+
+/// `uri` with `token` as its session token option, replacing the one it has.
+pub fn with_session_token(uri: &str, token: &str) -> String {
+    with_option(uri, SESSION_TOKEN_OPTION, token)
+}
+
+/// `uri` with the query option `name` set to `value` (form encoded), replacing every one it has.
+fn with_option(uri: &str, name: &str, value: &str) -> String {
     let (before_fragment, fragment) = uri.split_once('#').map_or((uri, None), |(a, b)| (a, Some(b)));
     let (base, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
     let mut out = base.to_owned();
     out.push('?');
     for pair in query.split('&').filter(|pair| {
-        !pair.is_empty() && !pair.split_once('=').map_or(*pair, |(key, _)| key).eq_ignore_ascii_case(SENTINEL_PASSWORD_OPTION)
+        !pair.is_empty() && !pair.split_once('=').map_or(*pair, |(key, _)| key).eq_ignore_ascii_case(name)
     }) {
         out.push_str(pair);
         out.push('&');
     }
-    out.push_str(SENTINEL_PASSWORD_OPTION);
+    out.push_str(name);
     out.push('=');
-    out.extend(url::form_urlencoded::byte_serialize(password.as_bytes()));
+    out.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
     if let Some(fragment) = fragment {
         out.push('#');
         out.push_str(fragment);
@@ -516,6 +540,14 @@ fn without_password_option(uri: &str) -> String {
             kept.push('&');
         }
         kept.push_str(API_KEY_OPTION);
+        kept.push('=');
+    }
+    // DynamoDB: the same for the session token of temporary keys, which the credential store holds too.
+    if uri_has_session_token(uri) {
+        if !kept.is_empty() {
+            kept.push('&');
+        }
+        kept.push_str(SESSION_TOKEN_OPTION);
         kept.push('=');
     }
     let any_option = query.split('&').any(|pair| {
@@ -1353,7 +1385,11 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
 /// A `dynamodb://` address is a region: a port or a path is the rest of a secret whose `/`, `?` or `#`
 /// ended the address early, and it must not be saved as part of the address.
 fn is_dynamodb_address(url: &url::Url) -> bool {
-    url.port().is_none() && matches!(url.path(), "" | "/") && url.fragment().is_none()
+    url.port().is_none()
+        && matches!(url.path(), "" | "/")
+        && url.fragment().is_none()
+        // The endpoint is kept as written: a user or password in it (which the driver refuses) would be saved with it.
+        && !url.query_pairs().any(|(key, value)| key == "endpoint" && value.contains('@'))
 }
 
 const DYNAMODB_URI_ENCODING: &str =
@@ -1574,6 +1610,12 @@ impl RuntimeUri {
         Self::new(with_sentinel_password(&self.0, password))
     }
 
+    /// This address with `token` as its DynamoDB session token (see [`with_session_token`]).
+    #[must_use]
+    pub fn with_session_token(&self, token: &str) -> Self {
+        Self::new(with_session_token(&self.0, token))
+    }
+
     /// The text, for tests only.
     #[cfg(any(test, feature = "testing"))]
     pub fn expose_for_test(&self) -> &str {
@@ -1650,10 +1692,38 @@ pub(crate) fn resolve_runtime_uri_with(
         Some(wallet) => with_wallet_password(&uri, &wallet),
         None => uri,
     };
-    Ok(match load_sentinel_password(conn, store)? {
+    let uri = match load_sentinel_password(conn, store)? {
         Some(sentinel) => with_sentinel_password(&uri, &sentinel),
         None => uri,
+    };
+    Ok(match load_session_token(conn, store)? {
+        Some(token) => with_session_token(&uri, &token),
+        None => uri,
     })
+}
+
+/// [`load_session_token`] for a front end (the dialog's Test button).
+pub fn saved_session_token(conn: &SavedConnection, store: &dyn CredentialStore) -> Result<Option<String>, String> {
+    load_session_token(conn, store).map_err(|error| error.to_string())
+}
+
+/// The session token saved for a DynamoDB connection with temporary keys (read the way the password is). Any other
+/// connection reads nothing.
+fn load_session_token(conn: &SavedConnection, store: &dyn CredentialStore) -> Result<Option<String>, RuntimeUriError> {
+    if conn.kind != ConnectionKind::Dynamodb || !uri_has_session_token(&conn.uri) {
+        return Ok(None);
+    }
+    let account = conn.id.to_string();
+    let load = |account: &str| match store.load(SecretKind::SessionToken, account) {
+        Ok(token) => Ok(token),
+        Err(credentials::CredentialError::NoKeyring) => Ok(None),
+        Err(error) => Err(RuntimeUriError::Store(error.to_string())),
+    };
+    let found = match load(&account.to_uppercase())? {
+        Some(token) => Some(token),
+        None => load(&account)?,
+    };
+    Ok(found.filter(|token| !token.is_empty()))
 }
 
 /// [`load_sentinel_password`] for a front end (the dialog's Test button).
@@ -3687,15 +3757,26 @@ mod tests {
     fn a_dynamodb_uri_loses_its_secret_and_session_token_and_keeps_its_routing() {
         let uri = "dynamodb://AKIDEXAMPLE:hunter2%2F@eu-west-1?session_token=hunter2token&endpoint=http%3A%2F%2Flocalhost%3A8000&profile=";
         let saved = sanitized_uri(uri).unwrap();
-        assert_eq!(saved, "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=");
-        assert_eq!(public_connection_uri(uri).unwrap(), saved);
+        // `session_token=` without a value says the keys are temporary; a shared URI does not even say that.
+        assert_eq!(saved, "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=&session_token=");
+        assert_eq!(sanitized_uri(&saved).unwrap(), saved);
+        assert!(uri_has_session_token(&saved) && !uri_has_session_token("dynamodb://AKID@eu-west-1"));
+        assert_eq!(public_connection_uri(uri).unwrap(), "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=");
+        let with_token = with_session_token(&saved, "a+b/c=");
+        assert_eq!(session_token_option_of_uri(&with_token).as_deref(), Some("a+b/c="));
+        assert!(!with_token.contains("a+b/c="), "{with_token}");
         assert_eq!(public_connection_uri("postgresql://u@h/db?endpoint=x&profile=y").unwrap(), "postgresql://u@h/db");
         assert!(validate_uri(ConnectionKind::Dynamodb, &saved).is_ok());
         assert!(validate_uri(ConnectionKind::Dynamodb, "dynamodb://?profile=work").is_ok());
         let runtime = runtime_uri("dynamodb://AKIDEXAMPLE@eu-west-1", "a/b+c").unwrap();
         assert!(runtime.starts_with("dynamodb://AKIDEXAMPLE:") && !runtime.contains("a/b"), "{runtime}");
         // The rest of a secret with a raw `/` is never saved as an address.
-        for broken in ["dynamodb://AKID:12/hunter2@eu-west-1", "dynamodb://AKID:/hunter2@eu-west-1", "dynamodb://AKID:12?hunter2@eu-west-1"] {
+        for broken in [
+            "dynamodb://AKID:12/hunter2@eu-west-1",
+            "dynamodb://AKID:/hunter2@eu-west-1",
+            "dynamodb://AKID:12?hunter2@eu-west-1",
+            "dynamodb://AKID@eu-west-1?endpoint=http%3A%2F%2Fu%3Ahunter2%40localhost%3A8000",
+        ] {
             assert!(sanitized_uri(broken).is_err() && validate_uri(ConnectionKind::Dynamodb, broken).is_err(), "{broken}");
         }
         assert!(!redact_secrets("failed dynamodb://AKID:hunter2@eu-west-1 now").contains("hunter2"));

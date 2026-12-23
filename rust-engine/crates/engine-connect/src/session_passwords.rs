@@ -17,6 +17,11 @@ pub fn wallet_key(connection: &str) -> String {
     format!("{}#wallet", connection.to_ascii_lowercase())
 }
 
+/// The id under which the session token typed for a DynamoDB connection is kept.
+pub fn token_key(connection: &str) -> String {
+    format!("{}#token", connection.to_ascii_lowercase())
+}
+
 /// Connection id to the password typed for it. Cheap to clone: clones share the passwords.
 #[derive(Clone, Default)]
 pub struct SessionPasswords(Arc<Mutex<HashMap<String, Secret>>>);

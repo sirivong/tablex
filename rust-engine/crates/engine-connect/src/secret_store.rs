@@ -525,8 +525,9 @@ impl EncryptedStore {
             let accounts = crate::connect::accounts_of(id);
             let jumps = crate::tunnel::ssh::SshSettings::parse(network)
                 .map_or(engine_net::MAX_JUMPS, |ssh| ssh.jumps.len().min(engine_net::MAX_JUMPS));
-            // The wallet and Sentinel passwords are newer than the items of the OS store this copies: none exists there.
-            for kind in SecretKind::ALL.into_iter().filter(|kind| !matches!(kind, SecretKind::WalletPassword | SecretKind::SentinelPassword)) {
+            // The wallet and Sentinel passwords and the session token are newer than the items of the OS store this copies:
+            // none exists there.
+            for kind in SecretKind::ALL.into_iter().filter(|kind| !matches!(kind, SecretKind::WalletPassword | SecretKind::SentinelPassword | SecretKind::SessionToken)) {
                 slots.push((kind, accounts.clone()));
             }
             for index in 0..jumps {

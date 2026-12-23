@@ -20,6 +20,7 @@ const SSH_PASSWORD_SERVICE: &str = "tablex.connection.ssh.password";
 const SSH_PASSPHRASE_SERVICE: &str = "tablex.connection.ssh.passphrase";
 const WALLET_PASSWORD_SERVICE: &str = "tablex.connection.wallet.password";
 const SENTINEL_PASSWORD_SERVICE: &str = "tablex.connection.sentinel.password";
+const SESSION_TOKEN_SERVICE: &str = "tablex.connection.session.token";
 /// The AI assistant's provider API key (the account is the provider id, not a connection id).
 const AI_API_KEY_SERVICE: &str = "tablex.ai.api_key";
 /// The accounts of [`SecretKind::AiApiKey`]: the provider ids of the assistant's settings. What
@@ -43,6 +44,9 @@ pub enum SecretKind {
     /// Redis: the password of the Sentinels of a connection that names them (`sentinel_password` in the URI
     /// the driver reads; never kept in the saved URI). The data nodes' password is [`SecretKind::Database`].
     SentinelPassword,
+    /// DynamoDB: the session token of temporary keys (`session_token` in the URI the driver reads; never kept in the
+    /// saved URI). The secret access key is [`SecretKind::Database`].
+    SessionToken,
     /// The AI assistant's API key; the account is the provider id (`anthropic`). Not a connection
     /// secret: it is not in [`SecretKind::ALL`], so deleting a connection never touches it.
     AiApiKey,
@@ -66,13 +70,14 @@ pub fn profile_account(id: &str) -> String {
 
 impl SecretKind {
     /// The secrets that belong to a connection (what `delete_all` clears).
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Database,
         Self::Proxy,
         Self::SshPassword,
         Self::SshPassphrase,
         Self::WalletPassword,
         Self::SentinelPassword,
+        Self::SessionToken,
     ];
 
     pub(crate) fn service(self) -> &'static str {
@@ -83,6 +88,7 @@ impl SecretKind {
             Self::SshPassphrase => SSH_PASSPHRASE_SERVICE,
             Self::WalletPassword => WALLET_PASSWORD_SERVICE,
             Self::SentinelPassword => SENTINEL_PASSWORD_SERVICE,
+            Self::SessionToken => SESSION_TOKEN_SERVICE,
             Self::AiApiKey => AI_API_KEY_SERVICE,
             Self::MasterKey => MASTER_KEY_SERVICE,
         }

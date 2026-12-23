@@ -340,15 +340,17 @@ pub struct SavedSecrets {
     wallet: Option<Secret>,
     /// Redis: the password of the Sentinels of a connection that names them.
     sentinel: Option<Secret>,
+    /// DynamoDB: the session token of temporary keys.
+    session_token: Option<Secret>,
     ssh: SshSecrets,
 }
 
 impl SavedSecrets {
     /// The exact texts to scrub from error messages and audit lines: the database password in the
-    /// forms its runtime URI carries, the wallet and Sentinel passwords likewise, then every SSH password and key
+    /// forms its runtime URI carries, the wallet and Sentinel passwords and the session token likewise, then every SSH password and key
     /// passphrase and the proxy password.
     pub fn mask_texts(&self) -> Vec<SecretText> {
-        let wallet = self.wallet.iter().chain(&self.sentinel).flat_map(|secret| {
+        let wallet = self.wallet.iter().chain(&self.sentinel).chain(&self.session_token).flat_map(|secret| {
             let text = secret.expose();
             let mut forms = Vec::new();
             if !text.is_empty() {
@@ -581,10 +583,24 @@ impl Connector {
             .filter(|secret| !secret.is_empty())
     }
 
-    /// `uri` with the wallet password typed for this run, which wins over a saved one.
+    /// The session token typed for this run for a DynamoDB connection with temporary keys.
+    fn session_token(&self, saved: &SavedConnection) -> Option<Secret> {
+        if saved.kind != ConnectionKind::Dynamodb || !crate::records::uri_has_session_token(&saved.uri) {
+            return None;
+        }
+        self.session_passwords
+            .get(&crate::session_passwords::token_key(&saved.id.to_string()))
+            .filter(|secret| !secret.is_empty())
+    }
+
+    /// `uri` with the wallet password or session token typed for this run, which win over saved ones.
     fn with_session_wallet(&self, saved: &SavedConnection, uri: String) -> String {
-        match self.session_wallet(saved) {
+        let uri = match self.session_wallet(saved) {
             Some(wallet) => crate::records::with_wallet_password(&uri, wallet.expose()),
+            None => uri,
+        };
+        match self.session_token(saved) {
+            Some(token) => crate::records::with_session_token(&uri, token.expose()),
             None => uri,
         }
     }
@@ -726,6 +742,9 @@ impl Connector {
         if let Some(sentinel) = &preread.sentinel {
             uri = crate::records::with_sentinel_password(&uri, sentinel.expose());
         }
+        if let Some(token) = &preread.session_token {
+            uri = crate::records::with_session_token(&uri, token.expose());
+        }
         let uri = RuntimeUri::new(uri);
         let mut request =
             OpenRequest::saved(saved, Some(uri), connect_timeout_secs, preread.ssh).with_stored_ssh(route);
@@ -787,7 +806,18 @@ impl Connector {
                 &accounts,
             )?
             .filter(|secret| !secret.is_empty());
-        Ok(SavedSecrets { database, wallet, sentinel, ssh })
+        // Only a DynamoDB connection with temporary keys has a session token; one typed for this run wins.
+        let session_token = match self.session_token(&saved) {
+            Some(typed) => Some(typed),
+            None => self
+                .load_saved(
+                    saved.kind == ConnectionKind::Dynamodb && crate::records::uri_has_session_token(&saved.uri),
+                    SecretKind::SessionToken,
+                    &accounts,
+                )?
+                .filter(|secret| !secret.is_empty()),
+        };
+        Ok(SavedSecrets { database, wallet, sentinel, session_token, ssh })
     }
 
     /// The first spelling of the id the store has `kind` under; asks nothing when not `wanted`.
@@ -2065,14 +2095,14 @@ mod tests {
         let mut ssh = SshSecrets::default();
         ssh.set(SecretHop::Jump(1), SecretNeed::Password, Secret::new("jump-needle"));
         ssh.set(SecretHop::Proxy, SecretNeed::Password, Secret::new("proxy-needle"));
-        let saved = SavedSecrets { database: None, wallet: None, sentinel: None, ssh };
+        let saved = SavedSecrets { database: None, wallet: None, sentinel: None, session_token: None, ssh };
         let masks = saved.mask_texts();
         assert_eq!(masks.len(), 2);
     }
 
     #[test]
     fn the_wallet_password_is_scrubbed_in_every_form_a_uri_or_a_message_carries_it() {
-        let saved = SavedSecrets { database: None, wallet: Some(Secret::new("w@l let")), sentinel: None, ssh: SshSecrets::default() };
+        let saved = SavedSecrets { database: None, wallet: Some(Secret::new("w@l let")), sentinel: None, session_token: None, ssh: SshSecrets::default() };
         // The forms a password has in a URI, then the form encoding of a wallet password, then the text itself.
         let forms = crate::records::encoded_password_forms("w@l let").len();
         assert_eq!(saved.mask_texts().len(), forms + 2);
