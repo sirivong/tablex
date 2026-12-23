@@ -17,7 +17,7 @@ pub const MAX_COMMENT_CHARS: usize = 200;
 /// Bidirectional-formatting and zero-width characters (text can be reordered
 /// or hidden by them). This is the set [`clean`] has always dropped from text (cell values,
 /// comments, types, error texts); names are not cleaned with it (see [`clean_name`]).
-fn is_invisible(ch: char) -> bool {
+pub fn is_invisible(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'

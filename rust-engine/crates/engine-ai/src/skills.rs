@@ -6,7 +6,7 @@
 //! the form uses), so no YAML parser is linked for it.
 
 use crate::conversation::Attached;
-use engine_agent::sanitize::{clean, clean_multiline};
+use engine_agent::sanitize::{clean, is_invisible, is_shapeless};
 use engine_agent::{ConnectionKind, ToolSpec};
 use serde_json::json;
 use std::fs::File;
@@ -349,13 +349,29 @@ pub fn parse(text: &str, folder: &str) -> Result<Skill, Reason> {
 }
 
 /// A skill's text has the standing of a request of the user: what the user cannot see in it goes.
-/// Besides what [`clean_multiline`] drops, that is the tag block, which can spell whole sentences
-/// that only a model reads. Line ends, tabs and the text of every language stay.
+/// Besides invisible and control characters, that is the tag block and the supplementary variation
+/// selectors, either of which can spell whole sentences that only a model reads. Line ends and tabs
+/// stay, and so does one joiner between two characters that can need it (Persian, Indic scripts,
+/// joined emoji).
 fn visible(text: &str) -> String {
-    clean_multiline(text)
-        .chars()
-        .filter(|ch| !matches!(ch, '\u{E0000}'..='\u{E007F}'))
-        .collect()
+    let joins = |ch: char| !ch.is_ascii() && (!is_shapeless(ch) || ch == '\u{FE0F}');
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let keep = match ch {
+            '\u{200C}' | '\u{200D}' => {
+                out.chars().next_back().is_some_and(joins)
+                    && chars.peek().is_some_and(|next| joins(*next))
+            }
+            '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}' => false,
+            '\n' | '\t' => true,
+            ch => !is_invisible(ch) && !ch.is_control(),
+        };
+        if keep {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// A kind by its driver id, or by the other name it goes by in a connection string.

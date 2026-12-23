@@ -316,6 +316,15 @@ fn a_body_loses_its_invisible_characters_and_nothing_else() {
     );
 }
 
+/// A joiner spells a Persian word and joins an emoji; anywhere else, or more than one of them, it only hides something.
+#[test]
+fn a_joiner_stays_where_a_word_or_an_emoji_needs_it() {
+    let kept = "می\u{200C}خواهم 👨\u{200D}👩 ❤\u{FE0F}\u{200D}🔥";
+    assert_eq!(visible(kept), kept);
+    assert_eq!(visible("a\u{200D}b \u{200C}é 👨\u{200D}\u{200C}\u{200D}👩\u{200D}"), "ab é 👨\u{200D}👩");
+    assert_eq!(visible("葛\u{E0100}é\u{E01EF}\u{E0041}x"), "葛éx");
+}
+
 /// What is opened is what is checked: whatever took the file's place after it was looked at is
 /// refused, and a pipe nobody writes to does not hold the read.
 #[cfg(unix)]
