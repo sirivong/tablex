@@ -316,12 +316,16 @@ impl Render for QuickPreviewCard {
                         .child(div().w(px(54.0)).flex_shrink_0().text_size(px(10.0)).text_color(theme::text_faint()).child(if column.nullable { "NULL" } else { "NOT NULL" }))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(theme::text_faint()).child(column.comment.clone().unwrap_or_default()))
                 });
+                let keys_only = self.root.read_with(&*cx, |root, _| root.keys_only_preview(&self.id)).unwrap_or_default();
                 div()
                     .debug_selector(|| "quick-preview-columns".into())
                     .flex()
                     .flex_col()
                     .text_size(px(11.5))
                     .children(rows)
+                    .when(keys_only, |this| {
+                        this.child(div().debug_selector(|| "quick-preview-keys-only".into()).text_size(px(11.0)).text_color(theme::text_faint()).child(t!("quick_preview.keys_only")))
+                    })
                     .when(properties.columns.len() > shown, |this| {
                         this.child(div().text_size(px(11.0)).text_color(theme::text_faint()).child(t!("quick_preview.more_columns", count = properties.columns.len() - shown)))
                     })
@@ -511,7 +515,10 @@ impl AppRoot {
         };
         // The estimates of the table's namespace (read once for all its tables) are asked for with the card.
         self.ensure_table_stats(&id, cx);
-        if let Some(properties) = self.loaded_properties(&key).or_else(|| self.quick_preview.cached(&key)) {
+        // A hover must not scan a table DynamoDB bills by the item: its card lists the keys and index attributes only, and so
+        // not what a table tab's Properties read from a sample.
+        let read_items = !self.keys_only_preview(&id);
+        if let Some(properties) = read_items.then(|| self.loaded_properties(&key)).flatten().or_else(|| self.quick_preview.cached(&key)) {
             return Some(Started::Ready(properties));
         }
         if let Some(service) = self.scenario_ui.service.as_ref() {
@@ -520,8 +527,6 @@ impl AppRoot {
                 Err(error) => Started::Failed(error),
             });
         }
-        // A hover must not scan a table DynamoDB bills by the item.
-        let read_items = !self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == crate::connections::ConnectionKind::Dynamodb);
         let work = match self.spawn_describe_reading(&key, read_items, cx) {
             Ok(work) => work,
             Err(error) => return Some(Started::Failed(error.to_string())),
@@ -539,6 +544,12 @@ impl AppRoot {
                 let _ = card.update(cx, |card, cx| card.finish(result, cx));
             });
         })))
+    }
+
+    /// Whether the card of `id` is read without the table's items (DynamoDB).
+    fn keys_only_preview(&self, id: &NavigatorNodeId) -> bool {
+        let NavigatorNodeId::Object { connection, .. } = id else { return false };
+        self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == crate::connections::ConnectionKind::Dynamodb)
     }
 
     /// The columns of `key` as a table tab of this connection already read them (its Properties).

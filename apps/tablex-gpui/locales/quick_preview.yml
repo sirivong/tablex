@@ -12,6 +12,10 @@ quick_preview:
     en: The table has no columns.
     vi: Bảng không có cột nào.
     zh-CN: 该表没有列。
+  keys_only:
+    en: Only key and index attributes are listed.
+    vi: Chỉ liệt kê khóa và các thuộc tính của index.
+    zh-CN: 仅列出键和索引属性。
   loading_facts:
     en: Reading…
     vi: Đang đọc…
