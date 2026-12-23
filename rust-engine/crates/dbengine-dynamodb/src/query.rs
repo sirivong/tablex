@@ -3,11 +3,11 @@
 //! * A table tab's `SELECT` (see `statement::Browse`) is read with `Query` or `Scan` (`plan`); any
 //!   other `SELECT` with `ExecuteStatement`. Both are pageable.
 //! * **Paging is by key, not by offset.** Where a page ended (the key of its last item, or the
-//!   statement's token) is kept per connection, so the next page goes on from there. An offset with
-//!   no kept position is reached by reading and dropping the rows before it, only while it is still a
-//!   row number: after a page that held fewer rows than asked, or on a filtered read this connection
-//!   has not started, the position is lost and the call says so instead of skipping rows.
-//!   `payload.next_token` goes on from a token a page gave.
+//!   statement's token) is kept per connection, statement and page size, so the next page goes on
+//!   from there. An offset with no kept position is reached by reading and dropping the rows before
+//!   it, only while it is still a row number: once a page of the statement held fewer rows than
+//!   asked, or on a filtered read this connection keeps nothing of, the position is lost and the call
+//!   says so instead of skipping rows. `payload.next_token` goes on from a token a page gave.
 //! * **A call reads a bounded amount.** With a filter, at most [`FILTERED_REQUESTS`] requests (1 MiB
 //!   each) however few items matched; any page stops at [`PAGE_BYTES`] or [`MAX_REQUESTS`]. A page
 //!   that stopped there is `truncated` and may hold fewer rows than asked, even none.
@@ -71,20 +71,21 @@ impl Resume {
     }
 }
 
-/// Where the pages of one statement start.
+/// Where the pages of one statement start. Kept only for a result with a next page.
 #[derive(Default)]
 pub(crate) struct Reading {
     statement: String,
-    /// A page held fewer rows than were asked and had more behind it: from there on an offset counted
-    /// by page size is no row number.
-    stretched: bool,
-    /// `(offset, where it starts)`.
-    cursors: Vec<(u64, Resume)>,
+    /// A page of it, at some page size, held fewer rows than were asked and had more behind it: an
+    /// offset counted by page size may be no row number, for this page size or for a caller that came
+    /// from that one. It stays so: another tab running the statement does not clear it.
+    short: bool,
+    /// `(page size, offset, where it starts)`.
+    cursors: Vec<(usize, u64, Resume)>,
 }
 
-/// Where to read the row `offset` of `statement` from: `(offset of the position, position)`, or `None`
-/// when that cannot be told without skipping rows nobody saw.
-fn position(readings: &[Reading], statement: &str, offset: u64, filtered: bool) -> Option<(u64, Resume)> {
+/// Where to read the row `offset` of `statement` from, for pages of `take` rows: `(offset of the
+/// position, position)`, or `None` when that cannot be told without skipping rows nobody saw.
+fn position(readings: &[Reading], statement: &str, take: usize, offset: u64, filtered: bool) -> Option<(u64, Resume)> {
     let start = (0, Resume::default());
     if offset == 0 {
         return Some(start);
@@ -93,16 +94,15 @@ fn position(readings: &[Reading], statement: &str, offset: u64, filtered: bool) 
         // Nothing is known of earlier pages: a filtered read may have had short ones.
         return (!filtered).then_some(start);
     };
-    if let Some((at, resume)) = reading.cursors.iter().find(|(at, _)| *at == offset) {
+    let kept = || reading.cursors.iter().filter(|cursor| cursor.0 == take);
+    if let Some((_, at, resume)) = kept().find(|cursor| cursor.1 == offset) {
         return Some((*at, resume.clone()));
     }
-    (!reading.stretched).then(|| {
-        reading
-            .cursors
-            .iter()
-            .filter(|(at, _)| *at < offset)
-            .max_by_key(|(at, _)| *at)
-            .map_or(start, |(at, resume)| (*at, resume.clone()))
+    (!reading.short).then(|| {
+        kept()
+            .filter(|cursor| cursor.1 < offset)
+            .max_by_key(|cursor| cursor.1)
+            .map_or(start, |(_, at, resume)| (*at, resume.clone()))
     })
 }
 
@@ -122,12 +122,35 @@ fn reading<'a>(readings: &'a mut Vec<Reading>, statement: &str) -> &'a mut Readi
 }
 
 impl Reading {
-    fn keep(&mut self, offset: u64, resume: &Resume) {
-        self.cursors.retain(|(at, _)| *at != offset);
+    fn keep(&mut self, take: usize, offset: u64, resume: &Resume) {
+        self.cursors.retain(|cursor| (cursor.0, cursor.1) != (take, offset));
         if self.cursors.len() >= MAX_CURSORS {
             self.cursors.remove(0);
         }
-        self.cursors.push((offset, resume.clone()));
+        self.cursors.push((take, offset, resume.clone()));
+    }
+}
+
+/// Keeps what the calls after a page need: `returned` rows of `take` at `offset`, and `more`, where
+/// the row after them is.
+fn record(readings: &mut Vec<Reading>, statement: &str, take: usize, offset: u64, returned: usize, more: Option<&Resume>) {
+    // The first page starts over: positions of an earlier run at this page size are behind it.
+    if offset == 0 {
+        if let Some(reading) = readings.iter_mut().find(|reading| reading.statement == statement) {
+            reading.cursors.retain(|cursor| cursor.0 != take);
+        }
+    }
+    let Some(more) = more else {
+        return;
+    };
+    let reading = reading(readings, statement);
+    // A host asks for the next page by the page size, or by the rows it got.
+    reading.keep(take, offset + take as u64, more);
+    if returned < take {
+        reading.short = true;
+        if returned > 0 {
+            reading.keep(take, offset + returned as u64, more);
+        }
     }
 }
 
@@ -418,12 +441,7 @@ fn read(
     let (at, resume) = match token {
         Some(resume) => (offset, resume),
         None => {
-            let mut state = connection.state();
-            // The first page starts over: positions of an earlier run of the statement are behind it.
-            if offset == 0 {
-                state.readings.retain(|reading| reading.statement != text);
-            }
-            position(&state.readings, text, offset, filtered).ok_or_else(|| {
+            position(&connection.state().readings, text, take, offset, filtered).ok_or_else(|| {
                 refused(
                     "query.failed",
                     format!(
@@ -488,29 +506,17 @@ fn read(
     let mut metadata = HashMap::new();
     if numbered {
         let mut state = connection.state();
-        let kept = reading(&mut state.readings, text);
         match &window.more {
             // Not at the page yet: the position reached is a row number, and the next call goes on from it.
             Some(more) if window.unskipped > 0 => {
-                kept.keep(offset - window.unskipped, more);
+                reading(&mut state.readings, text).keep(take, offset - window.unskipped, more);
                 return Err(BackendError::with_code(
                     "query.failed",
                     format!("the read did not reach row {} in one call: run the page again to read on", offset + 1),
                 )
                 .retryable());
             }
-            Some(more) => {
-                // A host asks for the next page by the page size, or by the rows it got.
-                kept.keep(offset + take as u64, more);
-                let returned = window.items.len() as u64;
-                if returned < take as u64 {
-                    kept.stretched = true;
-                    if returned > 0 {
-                        kept.keep(offset + returned, more);
-                    }
-                }
-            }
-            None => {}
+            more => record(&mut state.readings, text, take, offset, window.items.len(), more.as_ref()),
         }
     }
     if let Some(more) = &window.more {
@@ -698,40 +704,75 @@ mod tests {
         assert_eq!((far.items.len(), far.unskipped, far.stopped), (0, 30, true));
     }
 
+    fn resume(skip: usize) -> Resume {
+        Resume { start: None, skip }
+    }
+
     #[test]
     fn an_offset_is_never_reached_by_skipping_rows_nobody_saw() {
         let mut readings = Vec::new();
-        let resume = |skip| Resume { start: None, skip };
         // Nothing known: the first page, and a jump only where rows can be counted.
-        assert_eq!(position(&readings, "a", 0, true), Some((0, resume(0))));
-        assert_eq!(position(&readings, "a", 20, true), None);
-        assert_eq!(position(&readings, "a", 20, false), Some((0, resume(0))));
+        assert_eq!(position(&readings, "a", 10, 0, true), Some((0, resume(0))));
+        assert_eq!(position(&readings, "a", 10, 20, true), None);
+        assert_eq!(position(&readings, "a", 10, 20, false), Some((0, resume(0))));
         // Full pages: offsets are row numbers, so the nearest position before counts the rest.
-        let kept = reading(&mut readings, "a");
-        kept.keep(10, &resume(1));
-        kept.keep(20, &resume(2));
-        kept.keep(10, &resume(4));
-        assert_eq!(kept.cursors.len(), 2);
-        assert_eq!(position(&readings, "a", 20, true), Some((20, resume(2))));
-        assert_eq!(position(&readings, "a", 25, true), Some((20, resume(2))));
-        assert_eq!(position(&readings, "a", 9, true), Some((0, resume(0))));
-        // After a short page only the kept positions are known.
-        reading(&mut readings, "a").stretched = true;
-        assert_eq!(position(&readings, "a", 20, true), Some((20, resume(2))));
-        for unknown in [9, 25, 30] {
-            assert_eq!(position(&readings, "a", unknown, true), None, "{unknown}");
-            assert_eq!(position(&readings, "a", unknown, false), None, "{unknown}");
+        record(&mut readings, "a", 10, 0, 10, Some(&resume(1)));
+        record(&mut readings, "a", 10, 10, 10, Some(&resume(2)));
+        assert_eq!(position(&readings, "a", 10, 20, true), Some((20, resume(2))));
+        assert_eq!(position(&readings, "a", 10, 25, true), Some((20, resume(2))));
+        assert_eq!(position(&readings, "a", 10, 9, true), Some((0, resume(0))));
+        // Another page size has no position of its own: its rows are counted from the start.
+        assert_eq!(position(&readings, "a", 5, 20, true), Some((0, resume(0))));
+        // After a short page only the kept positions are known, at any page size.
+        record(&mut readings, "a", 10, 20, 3, Some(&resume(3)));
+        assert_eq!(position(&readings, "a", 10, 30, true), Some((30, resume(3))));
+        assert_eq!(position(&readings, "a", 10, 23, true), Some((23, resume(3))));
+        for (take, unknown) in [(10, 9), (10, 25), (10, 40), (5, 20), (5, 30)] {
+            assert_eq!(position(&readings, "a", take, unknown, true), None, "{take} {unknown}");
+            assert_eq!(position(&readings, "a", take, unknown, false), None, "{take} {unknown}");
         }
-        for offset in 100..200 {
-            reading(&mut readings, "b").keep(offset, &resume(0));
+    }
+
+    #[test]
+    fn another_tab_does_not_forget_that_pages_were_short() {
+        let mut readings = Vec::new();
+        record(&mut readings, "a", 10, 0, 3, Some(&resume(1)));
+        // The same text in another tab, with another page size and then with this one, all pages full or the last.
+        for (take, returned, more) in [(5, 5, Some(resume(2))), (5, 5, None), (10, 10, Some(resume(3)))] {
+            record(&mut readings, "a", take, 0, returned, more.as_ref());
+            assert_eq!(position(&readings, "a", take, 30, true), None, "{take}");
+        }
+        assert_eq!(position(&readings, "a", 10, 10, true), Some((10, resume(3))));
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_result_with_no_next_page() {
+        let mut readings = Vec::new();
+        for offset in [0, 10] {
+            record(&mut readings, "a", 10, offset, 4, None);
+        }
+        assert!(readings.is_empty());
+        // Statements that fit a page do not push out the one being paged.
+        record(&mut readings, "paged", 10, 0, 10, Some(&resume(1)));
+        for other in 0..100 {
+            record(&mut readings, &other.to_string(), 10, 0, 1, None);
+        }
+        assert_eq!(position(&readings, "paged", 10, 10, true), Some((10, resume(1))));
+    }
+
+    #[test]
+    fn the_positions_kept_are_bounded() {
+        let mut readings = Vec::new();
+        for offset in 0..200 {
+            reading(&mut readings, "b").keep(1, offset, &resume(0));
         }
         assert_eq!(reading(&mut readings, "b").cursors.len(), MAX_CURSORS);
         // The statement unused longest is forgotten, and then is unknown.
         for other in 0..MAX_READINGS {
-            reading(&mut readings, &other.to_string());
+            record(&mut readings, &other.to_string(), 10, 0, 10, Some(&resume(0)));
         }
         assert_eq!(readings.len(), MAX_READINGS);
-        assert_eq!(position(&readings, "a", 20, true), None);
+        assert_eq!(position(&readings, "b", 1, 199, true), None);
     }
 
     #[test]
