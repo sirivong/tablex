@@ -306,6 +306,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("mongo-query-builder", "mongo-grid", "populated", sweep_mongo_query_builder),
     ("grid-hscroll-mongo", "mongo-grid", "populated", sweep_grid_hscroll),
     ("grid-hscroll-sql", "result-grid", "populated", sweep_grid_hscroll),
+    ("grid-null-share", "result-grid", "populated", sweep_null_share),
     ("grid-pinned-hscroll-resize", "result-grid", "populated", sweep_grid_pinned_resize),
     ("grid-copy-menu", "result-grid", "populated", |c| sweep_copy_menu(c, &[])),
     ("grid-copy-menu-as", "result-grid", "populated", |c| sweep_copy_menu(c, &[("down", 4), ("right", 1), ("down", 3)])),
@@ -1803,6 +1804,41 @@ fn sweep_grid_hscroll(c: &mut SweepCapture) -> Result<(), String> {
         c.shot(&format!("{name}-{tag}"), c.handle)?;
     }
     Ok(())
+}
+
+/// The NULL share in the header: none, `<1%`, a middling one, `99%`, `100%`, a narrow column, a long type and a pinned one.
+fn sweep_null_share(c: &mut SweepCapture) -> Result<(), String> {
+    let name = c.name.clone();
+    c.settle();
+    c.with_app(|this, _, cx| {
+        use arrow_array::{ArrayRef, StringArray};
+        const ROWS: usize = 200;
+        let column = |name: &str, nulls: usize| {
+            let values = (0..ROWS).map(|row| (row >= nulls).then_some("value")).collect::<Vec<_>>();
+            (name.to_string(), Arc::new(StringArray::from(values)) as ArrayRef, true)
+        };
+        let batch = arrow_array::RecordBatch::try_from_iter_with_nullable([
+            column("pinned", 24),
+            column("filled", 0),
+            column("rare", 1),
+            column("sparse", 24),
+            column("almost_all", 199),
+            column("all", ROWS),
+            column("narrow", 24),
+            column("very_narrow", 24),
+        ])
+        .expect("batch");
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(batch)]))));
+        let tab = this.active_id();
+        this.pin_column(tab, 0, cx);
+        let layout = &mut this.av_mut().grid_ui.layout;
+        for (column, width) in [150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 92.0, 60.0].into_iter().enumerate() {
+            layout.set_width(column, width);
+        }
+        cx.notify();
+    });
+    c.settle();
+    c.shot(&name, c.handle)
 }
 
 /// A pinned column and the grid scrolled so the next column sits partly under the sticky row-number and pinned block, as is
