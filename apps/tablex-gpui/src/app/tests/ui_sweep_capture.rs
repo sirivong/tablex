@@ -491,6 +491,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v025-kafka-sidebar", "connection-tree", "sample", sweep_v025_kafka_sidebar),
     ("v025-kafka-messages", "result-grid", "populated", sweep_v025_kafka_messages),
     ("v025-kafka-command", "result-grid", "populated", sweep_v025_kafka_command),
+    ("showcase-kafka", "result-grid", "populated", sweep_showcase_kafka),
     ("v025-nats-picker", "new-connection", "sample", |c| sweep_v025_nats_dialog(c, false)),
     ("v025-nats-form", "new-connection", "sample", |c| sweep_v025_nats_dialog(c, true)),
     ("v025-nats-sidebar", "connection-tree", "sample", sweep_v025_nats_sidebar),
@@ -6429,6 +6430,143 @@ fn sweep_v025_kafka_command(c: &mut SweepCapture) -> Result<(), String> {
     });
     let editor = sweep_v018_query_editor(c)?;
     c.with_app(|_, window, cx| editor.update(cx, |state, cx| state.set_value(text, window, cx)));
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+/// A workspace in daily use with a Kafka topic open: the picture of a release post (every name and value is made up).
+fn sweep_showcase_kafka(c: &mut SweepCapture) -> Result<(), String> {
+    use crate::connections::ConnectionKind;
+    use crate::navigator::{database_child, object_child, schema_child, KindOfObject, LoadedChild, NavigatorNodeId, NavigatorState};
+    use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    sweep_make_kafka(c);
+    c.with_app(|this, _, cx| {
+        for saved in this.saved_connections.iter_mut() {
+            saved.name = match saved.kind {
+                ConnectionKind::Kafka => "Events",
+                ConnectionKind::Mongodb => "Carts",
+                _ => "Local",
+            }
+            .into();
+        }
+        let id = uuid::Uuid::new_v4();
+        this.saved_connections.push(SavedConnection {
+            id,
+            name: "Edge bus".into(),
+            uri: "nats://ops@nats1.example.com:4222".into(),
+            kind: ConnectionKind::Nats,
+            save_password: false,
+            is_pinned: false,
+            disabled: false,
+            ssh_tunnel: false,
+            preset: None,
+        });
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.navigator.collapse_all();
+        this.sync_sidebar_connections(cx);
+        let load = |navigator: &mut NavigatorState, id: &NavigatorNodeId, children: Vec<LoadedChild>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.generation();
+                navigator.apply_load(&request, generation, Ok(children));
+            }
+        };
+        let mut tree = |connection: String, database: &str, schemas: &[(&str, &[&str])]| {
+            load(&mut this.navigator, &NavigatorNodeId::Connection { connection: connection.clone() }, vec![database_child(&connection, database)]);
+            let database_id = NavigatorNodeId::Database { connection: connection.clone(), database: database.into() };
+            load(&mut this.navigator, &database_id, schemas.iter().map(|(schema, _)| schema_child(&connection, database, schema)).collect());
+            for (schema, names) in schemas.iter().filter(|(_, names)| !names.is_empty()) {
+                let schema_id = NavigatorNodeId::Schema { connection: connection.clone(), database: database.into(), schema: (*schema).into() };
+                let objects = names.iter().map(|name| object_child(&connection, database, schema, name, KindOfObject::Table)).collect::<Vec<_>>();
+                load(&mut this.navigator, &schema_id, objects);
+            }
+        };
+        let events = crate::ui_fixture::POSTGRES_ID.to_string();
+        tree(
+            events.clone(),
+            "cluster",
+            &[
+                ("topics", &["inventory", "orders", "payments", "returns", "shipments"]),
+                ("groups", &["billing", "search-indexer", "warehouse"]),
+                ("brokers", &[]),
+            ],
+        );
+        let bus = id.to_string();
+        this.navigator.enable_provider(&bus);
+        let node = |id: String, kind: &str, label: &str, subtitle: &str, has_children: bool, payload: serde_json::Value| engine_driver_api::NavigatorNode {
+            id,
+            kind: kind.into(),
+            label: label.into(),
+            subtitle: Some(subtitle.to_owned()),
+            icon: None,
+            has_children,
+            payload,
+            actions: Vec::new(),
+        };
+        let provide = |navigator: &mut NavigatorState, id: &NavigatorNodeId, nodes: Vec<engine_driver_api::NavigatorNode>| {
+            if let Some(request) = navigator.toggle_expansion(id).request {
+                let generation = navigator.load_generation(&request).expect("the load has a generation");
+                navigator.apply_provider_page(&request, generation, Ok(engine_driver_api::NavigatorPage { nodes, next_cursor: None }));
+            }
+        };
+        let root = NavigatorNodeId::Connection { connection: bus };
+        let groups = [("streams", "Streams", "2"), ("kv", "Key-Value", "2"), ("objects", "Object Stores", "1")];
+        let nodes = groups.iter().map(|(group, label, count)| node(format!("group:{group}"), "nats_group", label, count, true, serde_json::json!({"group": group})));
+        provide(&mut this.navigator, &root, nodes.collect());
+        for (group, kind, names) in [
+            ("streams", "nats_stream", [("devices", "18,204 msgs, 3.1 MB"), ("telemetry", "96,310 msgs, 22.4 MB")]),
+            ("kv", "nats_kv", [("config", "14 values, 2.1 KB"), ("sessions", "320 values, 41.0 KB")]),
+        ] {
+            let nodes = names.iter().map(|(name, subtitle)| node(format!("{group}:{name}"), kind, name, subtitle, false, serde_json::json!({"group": group, "name": name})));
+            provide(&mut this.navigator, &crate::navigator::provider_child_id(&root, &format!("group:{group}")), nodes.collect());
+        }
+        let orders = NavigatorNodeId::Object { connection: events, database: "cluster".into(), schema: "topics".into(), object: "orders".into() };
+        this.navigator.select_visible(&orders, false, false);
+        this.navigator_ui.generation = this.navigator.generation();
+
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "cluster".into();
+            target.schema = Some("topics".into());
+            target.collection = "orders".into();
+            target.title = "orders".into();
+            target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
+            target.sql = "CONSUME orders".into();
+        }
+        const ROWS: i64 = 50;
+        let status = ["paid", "new", "shipped", "paid", "cancelled", "delivered"];
+        let country = ["DE", "FR", "BR", "JP", "US", "NL", "GB"];
+        let schema = Schema::new(vec![
+            Field::new("partition", DataType::Int32, true),
+            Field::new("offset", DataType::Int64, true),
+            Field::new("timestamp", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("key", DataType::Utf8, true),
+            Field::new("value", DataType::Utf8, true),
+            Field::new("headers", DataType::Utf8, true),
+        ]);
+        let value = |row: i64| {
+            let at = row as usize;
+            let total = 1_990 + (row * 7_919) % 48_000;
+            format!(r#"{{"id":{},"status":"{}","country":"{}","total":{}.{:02}}}"#, 88_410 - row, status[at * 5 % 6], country[at * 3 % 7], total / 100, total % 100)
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from_iter_values((0..ROWS).map(|row| ((row * 2 + row / 4) % 3) as i32))),
+            Arc::new(Int64Array::from_iter_values((0..ROWS).map(|row| 1_048_213 - row))),
+            Arc::new(TimestampMillisecondArray::from_iter_values((0..ROWS).map(|row| 1_797_934_512_418 - row * 1_373))),
+            Arc::new(StringArray::from_iter_values((0..ROWS).map(|row| format!("order-{}", 88_410 - row)))),
+            Arc::new(StringArray::from_iter_values((0..ROWS).map(value))),
+            Arc::new(StringArray::from_iter_values((0..ROWS).map(|row| format!(r#"{{"trace":"{:06x}"}}"#, 0xa1b2c3 ^ (row * 74_093))))),
+        ];
+        let batch = RecordBatch::try_new(Arc::new(schema), columns).expect("batch");
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(batch)]))));
+        this.reset_active_view();
+        let layout = &mut this.av_mut().grid_ui.layout;
+        for (column, width) in [90.0, 100.0, 190.0, 120.0, 420.0, 150.0].into_iter().enumerate() {
+            layout.set_width(column, width);
+        }
+        cx.notify();
+    });
     c.settle();
     let name = c.name.clone();
     c.shot(&name, c.handle)
