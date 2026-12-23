@@ -214,6 +214,9 @@ pub(in crate::app) fn column_comment_item(name: gpui::SharedString, comment: gpu
     .disabled(true)
 }
 
+/// The height of the header's second line (the column type at 10 px).
+const HEADER_TYPE_LINE: f32 = 16.0;
+
 /// The sort button at the right end of a header's name row; its menu is
 /// [`sort_menu_items`].
 fn header_sort_button(
@@ -1870,16 +1873,13 @@ impl AppRoot {
                                                 .child(format!("→ {}", mark.zone)),
                                         ),
                                 });
-                            // The NULL share takes only the room the type leaves (basis 0), so it
-                            // gives way first in a narrow column; the line stays one line high.
+                            // The NULL share shows whole or not at all (a clipped "12%" reads as 1%): where the
+                            // type leaves no room for it, it wraps below the one line that is drawn.
                             let type_line = match null_share {
                                 None => type_label,
-                                Some(share) => div().flex().min_w_0().overflow_hidden().whitespace_nowrap().child(type_label).child(
+                                Some(share) => div().flex().flex_wrap().h(px(HEADER_TYPE_LINE)).line_height(px(HEADER_TYPE_LINE)).min_w_0().overflow_hidden().whitespace_nowrap().child(type_label.max_w_full()).child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
+                                        .flex_none()
                                         .text_color(theme::text_faint())
                                         .debug_selector(move || format!("grid-header-null-{column}"))
                                         .child(share.label.clone()),

@@ -227,9 +227,18 @@ fn the_null_share_leaves_the_header_height_and_the_type_label_alone(cx: &mut Tes
     let (label, null) = (header_part(visual, "type", 1).unwrap(), header_part(visual, "null", 1).expect("the share"));
     assert!(label.size.width < plain[1].1.size.width && null.size.width > gpui::px(40.0), "{label:?} {null:?}");
     assert_eq!((null.left(), null.top()), (label.right(), label.top()));
-    // A type wider than its column: the share gives way, the type is laid out as without it.
+    // A type wider than its column: the type is laid out as without the share, which is below the drawn line.
     assert_eq!(header_part(visual, "type", 2), Some(plain[2].1));
-    assert_eq!(header_part(visual, "null", 2).map(|null| null.size.width), Some(gpui::px(0.0)));
+    assert!(header_part(visual, "null", 2).is_none_or(|null| null.top() >= plain[2].1.bottom()));
+    // Room for a part of the share only: it is not drawn cut (a clipped "13%" reads as 1%).
+    app.update(visual, |this, cx| {
+        this.av_mut().grid_ui.layout.set_width(1, 80.0);
+        this.notify_tab(this.active_id(), cx);
+    });
+    settle(visual);
+    let label = header_part(visual, "type", 1).expect("type");
+    assert_eq!((label.top(), label.size.height), (plain[1].1.top(), plain[1].1.size.height));
+    assert!(header_part(visual, "null", 1).is_none_or(|null| null.top() >= label.bottom()), "{label:?}");
 
     app.read_with(visual, |this, _| {
         let shares = this.av().grid_ui.null_shares.as_ref().expect("counted");

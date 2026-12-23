@@ -1832,7 +1832,7 @@ fn sweep_null_share(c: &mut SweepCapture) -> Result<(), String> {
         let tab = this.active_id();
         this.pin_column(tab, 0, cx);
         let layout = &mut this.av_mut().grid_ui.layout;
-        for (column, width) in [150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 92.0, 60.0].into_iter().enumerate() {
+        for (column, width) in [110.0, 110.0, 110.0, 110.0, 110.0, 110.0, 92.0, 60.0].into_iter().enumerate() {
             layout.set_width(column, width);
         }
         cx.notify();
