@@ -128,8 +128,8 @@ pub(in crate::app) fn column_kind_of(type_name: Option<&str>) -> SqlFilterColumn
     }
 }
 
-fn mode_labels() -> Vec<String> {
-    SqlFilterMode::ALL
+fn mode_labels(modes: &[SqlFilterMode]) -> Vec<String> {
+    modes
         .iter()
         .map(|mode| mode.label().to_string())
         .collect()
@@ -169,7 +169,26 @@ impl AppRoot {
                     .map(str::to_string)
             }),
         };
+        // DynamoDB's attributes: a set of numbers is matched by numbers, and an attribute of several types (or of NULLs) has no
+        // one way to be written.
+        if self.workspace.tab(tab_id).is_some_and(|tab| self.sql_table_dialect(tab).partiql) {
+            match resolved.as_deref() {
+                Some("set<decimal>") => return SqlFilterColumnKind::Array { numeric: true },
+                Some("mixed" | "null") => return SqlFilterColumnKind::Unknown,
+                _ => {}
+            }
+        }
         column_kind_of(resolved.as_deref())
+    }
+
+    /// The engine of `tab_id`'s connection as the builder writes conditions for it.
+    fn sql_filter_cast(&self, tab_id: u64) -> sql_filter::TextCast {
+        let Some(tab) = self.workspace.tab(tab_id) else { return sql_filter::TextCast::None };
+        let dialect = self.sql_table_dialect(tab);
+        self.saved_connections
+            .iter()
+            .find(|saved| saved.matches_id(&tab.connection_id))
+            .map_or_else(|| sql_filter::TextCast::of_flags(dialect), |saved| sql_filter::TextCast::for_connection(saved.kind, dialect))
     }
 
     pub(in crate::app) fn set_sql_filter_open(
@@ -313,14 +332,7 @@ impl AppRoot {
         }
         let dialect: SqlDialect = self.sql_table_dialect(&tab);
         // The engine's own cast of a non-text column to text, for "contains".
-        let cast = self
-            .saved_connections
-            .iter()
-            .find(|saved| saved.matches_id(&tab.connection_id))
-            .map_or_else(
-                || sql_filter::TextCast::of_flags(dialect),
-                |saved| sql_filter::TextCast::for_connection(saved.kind, dialect),
-            );
+        let cast = self.sql_filter_cast(tab_id);
         let generated = sql_filter::build_where_with(dialect, cast, &tab.table_filter.rules, |column| {
             self.sql_filter_column_kind(tab_id, column)
         })
@@ -395,10 +407,11 @@ impl AppRoot {
             }
         })
         .detach();
-        let mode_ix = SqlFilterMode::ALL.iter().position(|mode| *mode == rule.mode);
+        let modes = SqlFilterMode::offered(self.sql_filter_cast(tab_id));
+        let mode_ix = modes.iter().position(|mode| *mode == rule.mode);
         let mode = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(mode_labels()),
+                SearchableVec::new(mode_labels(&modes)),
                 mode_ix.map(|row| gpui_component::IndexPath::default().row(row)),
                 window,
                 cx,

@@ -510,6 +510,17 @@ fn keywords_follow_the_dialect() {
     assert_eq!(console.insert_of("GET index/_search"), "GET index/_search\n{\n  \"query\": {\"match_all\": {}}\n}", "the method keeps its case");
     assert!(run(&es, "dele|", &EmptyCatalog).has("DELETE index/_doc/id"));
     assert!(!run(&sql_editor(SqlFlavor::Postgres), "get|", &EmptyCatalog).has("GET index/_search"));
+    // DynamoDB: PartiQL's statements and functions and the table commands; no join, aggregate or `LIMIT`.
+    let ddb = sql_editor(SqlFlavor::Dynamodb);
+    assert!(run(&ddb, "sel|", &EmptyCatalog).has("SELECT"));
+    assert!(run(&ddb, "show t|", &EmptyCatalog).has("SHOW TABLES"));
+    assert!(run(&ddb, "desc|", &EmptyCatalog).has("DESCRIBE"));
+    assert!(run(&ddb, "drop t|", &EmptyCatalog).has("DROP TABLE"));
+    assert!(run(&ddb, "select * from t where begins|", &EmptyCatalog).has("begins_with"));
+    assert!(run(&ddb, "select * from t where a is mis|", &EmptyCatalog).has("IS MISSING"));
+    assert!(!run(&ddb, "select * from t j|", &EmptyCatalog).has("JOIN"));
+    assert!(!run(&ddb, "select * from t li|", &EmptyCatalog).has("LIMIT"));
+    assert!(!run(&ddb, "select cou|", &EmptyCatalog).has("COUNT"));
     // What DuckDB does not have is not offered from PostgreSQL's list, and none of it leaks the other way.
     assert!(!run(&duckdb, "create table t (a jsonb|", &EmptyCatalog).has("JSONB"));
     assert!(!run(&duckdb, "create table t (a bigser|", &EmptyCatalog).has("BIGSERIAL"));

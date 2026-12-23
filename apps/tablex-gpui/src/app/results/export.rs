@@ -468,7 +468,7 @@ fn script_workbook(view: &crate::script_run::ScriptView, with_sql: bool) -> (Vec
                 (0..columns.len())
                     .map(|column| {
                         let position = CellPosition { row, column };
-                        (!source.cell_is_null(position)).then(|| std::borrow::Cow::Owned(source.full_cell_text(position).or_else(|| source.cell_text(position).map(|text| text.to_string())).unwrap_or_default()))
+                        (source.cell_state(position) == crate::grid::CellState::Value).then(|| std::borrow::Cow::Owned(source.full_cell_text(position).or_else(|| source.cell_text(position).map(|text| text.to_string())).unwrap_or_default()))
                     })
                     .collect()
             })

@@ -57,6 +57,9 @@ pub struct SqlDialect {
     /// (`FROM OLDEST`, `PARTITION 2 FROM OFFSET 100`, ...), and the table tab of a topic runs a `CONSUME` command with them; a consumer
     /// group's runs `LAG` and a broker's `SHOW CONFIGS BROKER`. Set by a connection's own kind, like `search`.
     pub kafka: bool,
+    /// DynamoDB's PartiQL: there is no schema (a name with a dot is a table and its index), bytes are `0x` + hex, and a missing
+    /// attribute is not NULL. Set by a connection's own kind, like `cql`.
+    pub partiql: bool,
 }
 
 impl SqlDialect {
@@ -70,6 +73,7 @@ impl SqlDialect {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     pub const SQLITE: Self = Self {
         identifier_quote: '"',
@@ -81,6 +85,7 @@ impl SqlDialect {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     pub const MYSQL: Self = Self {
         identifier_quote: '`',
@@ -92,6 +97,7 @@ impl SqlDialect {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     /// What the SQL Server driver advertises: `"…"` and `[…]` both name things (the session sets
     /// `QUOTED_IDENTIFIER ON`), a backslash is an ordinary character. Statements the app writes for it
@@ -106,6 +112,7 @@ impl SqlDialect {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     /// What the Oracle driver advertises: `"…"` names, a backslash is an ordinary character, `LIKE` takes any operand.
     pub const ORACLE: Self = Self { like_requires_text_cast: false, ..Self::POSTGRES };
@@ -123,6 +130,8 @@ impl SqlDialect {
     pub const ELASTICSEARCH: Self = Self { search: true, ..Self::POSTGRES };
     /// What the Kafka driver advertises: `"…"` names, three schemas (topics, groups, brokers); the fragments of a table tab are not SQL.
     pub const KAFKA: Self = Self { search: true, kafka: true, ..Self::POSTGRES };
+    /// What the DynamoDB driver advertises: `"…"` names, `''` strings with no escapes, no schemas, no `LIKE`.
+    pub const DYNAMODB: Self = Self { like_requires_text_cast: false, partiql: true, ..Self::POSTGRES };
     /// What the ClickHouse driver advertises: backticks, `"…"` a name too, a backslash an escape.
     pub const CLICKHOUSE: Self = Self { double_quote_identifiers: true, ..Self::MYSQL };
 
@@ -140,6 +149,7 @@ impl SqlDialect {
             ConnectionKind::Cassandra => Self::CASSANDRA,
             ConnectionKind::Elasticsearch => Self::ELASTICSEARCH,
             ConnectionKind::Kafka => Self::KAFKA,
+            ConnectionKind::Dynamodb => Self::DYNAMODB,
             _ => Self::POSTGRES,
         }
     }
@@ -166,6 +176,7 @@ impl SqlDialect {
             cql: false,
             search: false,
             kafka: false,
+            partiql: false,
         }
     }
 
@@ -258,7 +269,8 @@ impl BinaryLiteral {
             ConnectionKind::Cassandra => Self::Cql,
             // `unhex('DEADBEEF')`: the same spelling as ClickHouse's.
             ConnectionKind::Clickhouse | ConnectionKind::Duckdb => Self::ClickHouse,
-            ConnectionKind::Mssql => Self::Hex0x,
+            // What the driver reads in a table tab's WHERE; PartiQL itself has no literal for bytes.
+            ConnectionKind::Mssql | ConnectionKind::Dynamodb => Self::Hex0x,
             ConnectionKind::Oracle => Self::HexToRaw,
             ConnectionKind::Db2 => Self::Blob,
             _ => Self::Postgres,
@@ -289,7 +301,8 @@ impl BinaryLiteral {
 /// dialect cannot quote unambiguously is refused.
 pub fn qualified_table(dialect: SqlDialect, schema: Option<&str>, table: &str) -> Result<String, AmbiguousName> {
     let table = dialect.checked_quote(table)?;
-    Ok(match schema.filter(|schema| !schema.is_empty()) {
+    // DynamoDB has no schema: `"a"."b"` is the index `b` of the table `a`. The navigator's one schema is the region.
+    Ok(match schema.filter(|schema| !schema.is_empty() && !dialect.partiql) {
         Some(schema) => format!("{}.{table}", dialect.checked_quote(schema)?),
         None => table,
     })
@@ -767,6 +780,34 @@ pub fn search_id_column() -> crate::catalog::CatalogColumn {
     }
 }
 
+/// Whether a PartiQL WHERE compares `name` with `=` (outside a string): DynamoDB orders only a `Query`, which needs that of
+/// its partition key.
+pub fn equates(where_clause: &str, name: &str) -> bool {
+    let mut rest = where_clause;
+    while let Some(first) = rest.chars().next() {
+        let taken = match first {
+            '\'' | '"' => {
+                // A doubled quote inside is read as the end of one quoted text and the start of the next.
+                let end = rest[1..].find(first).map_or(rest.len(), |at| at + 2);
+                if first == '"' && rest.get(1..end.saturating_sub(1)) == Some(name) && rest[end..].trim_start().starts_with('=') {
+                    return true;
+                }
+                end
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+                if &rest[..end] == name && rest[end..].trim_start().starts_with('=') {
+                    return true;
+                }
+                end
+            }
+            c => c.len_utf8(),
+        };
+        rest = &rest[taken..];
+    }
+    false
+}
+
 /// First sort term of an ORDER BY fragment: `(column, descending)`.
 pub fn primary_sort(order_by: &str) -> Option<(String, bool)> {
     let text = strip_order_by(order_by);
@@ -892,6 +933,25 @@ mod tests {
         assert!(check.error().is_some_and(|error| error.contains("unterminated")));
         check.refresh(SqlDialect::MYSQL, "a = 'x\\''", where_error);
         assert_eq!(check.error(), None);
+    }
+
+    #[test]
+    fn a_dynamodb_table_is_named_without_the_region_and_sorted_only_once_its_partition_key_is_fixed() {
+        let dialect = SqlDialect::for_kind(ConnectionKind::Dynamodb);
+        assert!(dialect.partiql && !dialect.cql && !dialect.like_requires_text_cast);
+        // `"a"."b"` is an index of a table there: the navigator's one schema (the region) is never written.
+        assert_eq!(build_table_sql(dialect, Some("eu-west-1"), "or\"ders", "\"pk\" = 'a'", "\"sk\" DESC").unwrap(), "SELECT * FROM \"or\"\"ders\"\nWHERE \"pk\" = 'a'\nORDER BY \"sk\" DESC");
+        assert_eq!(BinaryLiteral::for_kind(ConnectionKind::Dynamodb).literal("0AFF"), "0x0AFF");
+        assert!(validate_fragment(dialect, "WHERE", "a = 1; DROP TABLE t").is_err());
+        assert!(validate_fragment(dialect, "WHERE", "a = 1 -- x").is_err());
+        assert!(validate_fragment(dialect, "WHERE", "a = $$ ' $$").is_err(), "no dollar quotes");
+
+        for fixed in ["\"pk\" = 'a'", "pk='a' AND n > 1", "n > 1 and \"pk\" = 5"] {
+            assert!(equates(fixed, "pk"), "{fixed}");
+        }
+        for open in ["", "\"pk\" >= 'a'", "pk <> 'a'", "note = 'pk = 1'", "\"spk\" = 1", "pkx = 1", "\"note\" = 'it''s pk ='"] {
+            assert!(!equates(open, "pk"), "{open}");
+        }
     }
 
     #[test]

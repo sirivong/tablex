@@ -3,6 +3,9 @@
 //! alias, a new index template, and for an index its truncate (`_delete_by_query` of everything) and its removal. Running one is the
 //! editor's Run, which asks to confirm a request that writes (the driver refuses it otherwise), as it does for any such request.
 //! The `PUT` that creates an index like an existing one is its DDL in Properties.
+//!
+//! DynamoDB has one such action, on a table: its removal, `DROP TABLE` (PartiQL has no DDL; the driver takes it and asks to
+//! confirm it).
 
 use gpui::WeakEntity;
 use gpui_component::menu::PopupMenu;
@@ -20,6 +23,8 @@ pub(in crate::app) enum SearchAction {
     Truncate,
     Drop,
     DropAlias,
+    /// DynamoDB's `DROP TABLE`.
+    DropTable,
 }
 
 impl SearchAction {
@@ -31,6 +36,7 @@ impl SearchAction {
             Self::Truncate => "search-truncate-index",
             Self::Drop => "search-drop-index",
             Self::DropAlias => "search-drop-alias",
+            Self::DropTable => "dynamodb-drop-table",
         }
     }
 
@@ -42,6 +48,7 @@ impl SearchAction {
             Self::Truncate => t!("menu.search_truncate_index"),
             Self::Drop => t!("menu.search_drop_index"),
             Self::DropAlias => t!("menu.search_drop_alias"),
+            Self::DropTable => t!("menu.drop_table"),
         }
     }
 
@@ -49,13 +56,13 @@ impl SearchAction {
         let path = match self {
             Self::NewIndex | Self::NewIndexTemplate => "icons/circle-plus.svg",
             Self::NewAlias => "icons/eye.svg",
-            Self::Truncate | Self::Drop | Self::DropAlias => "icons/delete.svg",
+            Self::Truncate | Self::Drop | Self::DropAlias | Self::DropTable => "icons/delete.svg",
         };
         Icon::empty().path(path).size(px(12.0))
     }
 
     fn destructive(self) -> bool {
-        matches!(self, Self::Truncate | Self::Drop | Self::DropAlias)
+        matches!(self, Self::Truncate | Self::Drop | Self::DropAlias | Self::DropTable)
     }
 
     /// The request, and where its first placeholder is. `index` is the index or alias of the row (a placeholder for a namespace row).
@@ -67,13 +74,14 @@ impl SearchAction {
             Self::NewIndexTemplate => "# Name the template and the indices it applies to, then run the request.\nPUT _index_template/template_name\n{\n  \"index_patterns\": [\"pattern-*\"],\n  \"template\": {\n    \"settings\": {\"number_of_shards\": 1},\n    \"mappings\": {\"properties\": {\"field_name\": {\"type\": \"keyword\"}}}\n  }\n}".to_owned(),
             Self::Truncate => format!("# Deletes every document of the index (its mappings stay). Run the request to confirm it.\nPOST {name}/_delete_by_query?refresh=true\n{{\n  \"query\": {{\"match_all\": {{}}}}\n}}"),
             Self::Drop => format!("# Deletes the index and its documents for good. Run the request to confirm it.\nDELETE {name}"),
+            Self::DropTable => format!("-- Deletes the table and every item in it for good. Run the statement to confirm it.\nDROP TABLE \"{}\"", name.replace('"', "\"\"")),
             Self::DropAlias => format!("# Removes the alias; the index it points at stays. Run the request to confirm it.\nPOST _aliases\n{{\n  \"actions\": [{{\"remove\": {{\"index\": \"*\", \"alias\": \"{name}\"}}}}]\n}}"),
         };
         let placeholder = match self {
             Self::NewIndex => "index_name",
             Self::NewAlias => "alias_name",
             Self::NewIndexTemplate => "template_name",
-            Self::Truncate | Self::Drop | Self::DropAlias => name,
+            Self::Truncate | Self::Drop | Self::DropAlias | Self::DropTable => name,
         };
         // After the comment line: the first place the placeholder stands in the request itself.
         let from = text.find('\n').unwrap_or(0);
@@ -83,8 +91,8 @@ impl SearchAction {
 }
 
 impl AppRoot {
-    fn is_search_connection(&self, connection: &str) -> bool {
-        self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == ConnectionKind::Elasticsearch)
+    fn connection_is(&self, connection: &str, kind: ConnectionKind) -> bool {
+        self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == kind)
     }
 
     /// What a row of an Elasticsearch or OpenSearch connection offers: new objects on the cluster, the tables group and the
@@ -98,7 +106,11 @@ impl AppRoot {
             | NavigatorNodeId::Object { connection, .. } => connection,
             _ => return Vec::new(),
         };
-        if !self.is_search_connection(connection) {
+        if self.connection_is(connection, ConnectionKind::Dynamodb) {
+            let table = matches!(id, NavigatorNodeId::Object { .. }) && super::ObjectKind::of(self.navigator.object_kind(id)) == Some(super::ObjectKind::Table);
+            return table.then_some(SearchAction::DropTable).into_iter().collect();
+        }
+        if !self.connection_is(connection, ConnectionKind::Elasticsearch) {
             return Vec::new();
         }
         match id {
@@ -178,6 +190,10 @@ mod tests {
                 assert!(selected == index.unwrap_or("index_name") || selected.ends_with("_name"), "{action:?}: {selected}");
             }
         }
+        // DynamoDB's one: a PartiQL comment and the table command, the table quoted.
+        let drop = SearchAction::DropTable.template(Some("orders"));
+        assert!(drop.text.starts_with("-- ") && drop.text.ends_with("\nDROP TABLE \"orders\""), "{}", drop.text);
+        assert_eq!(&drop.text[drop.select], "orders");
         // The truncate and the drop name the row's index, and the drop of an index is a DELETE.
         assert!(SearchAction::Truncate.template(Some("orders")).text.contains("POST orders/_delete_by_query"));
         assert!(SearchAction::Drop.template(Some("orders")).text.ends_with("DELETE orders"));

@@ -468,7 +468,8 @@ impl AppRoot {
             column: self.source_column_for_display(tab_id, position.column)?,
         };
         let grid = self.grid(tab_id);
-        if grid.cell_is_null(source) {
+        // A NULL, or an attribute the item does not have (DynamoDB): the editor starts empty.
+        if grid.cell_state(source) != crate::grid::CellState::Value {
             return Some(gpui::SharedString::default());
         }
         grid.full_cell_text(source).map(gpui::SharedString::from)
@@ -841,8 +842,10 @@ impl AppRoot {
                 row,
                 column: source_column,
             };
+            let missing = grid.cell_state(source_position) == crate::grid::CellState::Missing;
             let Some(original_text) = grid
                 .full_cell_text(source_position)
+                .or_else(|| missing.then(String::new))
                 .map(gpui::SharedString::from)
             else {
                 return;
@@ -1395,6 +1398,18 @@ impl AppRoot {
         if self.sql_row_key(tab_id, position.row).as_ref() != Ok(key) {
             return Err(SqlEditError::StaleRow);
         }
+        // Nothing typed into an attribute the item does not have (DynamoDB): it stays missing, with nothing staged.
+        let missing = text.is_empty()
+            && self.source_column_for_display(tab_id, position.column).is_some_and(|column| {
+                self.grid(tab_id).cell_state(CellPosition { row: position.row, column }) == crate::grid::CellState::Missing
+            });
+        if missing {
+            if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
+                runtime.pending_edits.retain(|pending| pending.row != position.row || pending.column != position.column);
+                runtime.remove_pending_cell_text(position);
+            }
+            return Ok(());
+        }
         let original_is_null = self
             .source_column_for_display(tab_id, position.column)
             .is_some_and(|column| {
@@ -1626,6 +1641,11 @@ impl AppRoot {
                     }
                 }
             });
+        }
+        // DynamoDB takes one change of an item in a transaction: a row both edited and deleted is deleted.
+        if self.tab_connection_kind(tab.id) == Some(ConnectionKind::Dynamodb) {
+            let deleted: Vec<_> = changes.iter().filter(|change| change.op == SqlRowOp::Delete).map(|change| change.key.clone()).collect();
+            changes.retain(|change| change.op != SqlRowOp::Update || !deleted.contains(&change.key));
         }
         if let Some(op) = changes
             .iter()

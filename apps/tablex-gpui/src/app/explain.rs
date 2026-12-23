@@ -54,10 +54,10 @@ pub(super) fn is_pure_read(sql: &str, lex: &SqlLexOptions) -> bool {
 }
 
 /// Whether the editor of a connection of `kind` reads SQL (the scanners, the refresh after a DDL, the tab's database): every kind that
-/// has an explain dialect, CQL, which has none, and Elasticsearch and OpenSearch, whose editor also takes console requests
+/// has an explain dialect, CQL and DynamoDB's PartiQL, which have none, and Elasticsearch and OpenSearch, whose editor also takes console requests
 /// (`PUT idx`, `DELETE idx`: [`crate::ddl_refresh::search_ddl_targets`] says what they change in the navigator).
 pub(super) fn speaks_sql(kind: ConnectionKind) -> bool {
-    explain_dialect(kind).is_some() || matches!(kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka)
+    explain_dialect(kind).is_some() || matches!(kind, ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Dynamodb)
 }
 
 /// The explain dialect of a connection kind; `None` for MongoDB, Redis and SQL Server. It also says the connection speaks SQL
@@ -163,6 +163,8 @@ impl AppRoot {
                 None if saved.kind == ConnectionKind::Cassandra => SqlLexOptions::cassandra(),
                 // `"…"` and `` `…` `` names, `''` strings, no `\` escapes.
                 None if saved.kind == ConnectionKind::Elasticsearch => SqlLexOptions::elasticsearch(),
+                // PartiQL: `"…"` names, `''` strings, no escapes, as Trino reads them.
+                None if saved.kind == ConnectionKind::Dynamodb => SqlLexOptions::trino(),
                 None => SqlLexOptions::postgres(),
             })
     }

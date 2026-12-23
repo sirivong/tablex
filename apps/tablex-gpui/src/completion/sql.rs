@@ -665,6 +665,10 @@ impl<'a> Query<'a, '_> {
     }
 
     fn is_default_namespace(&self, namespace: Option<&str>) -> bool {
+        // DynamoDB's one namespace is the region, which no statement writes.
+        if self.editor.flavor == SqlFlavor::Dynamodb {
+            return true;
+        }
         match (namespace, self.catalog.default_namespace()) {
             (None, _) => true,
             (Some(namespace), Some(default)) => namespace.eq_ignore_ascii_case(default),

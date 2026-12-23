@@ -712,6 +712,10 @@ impl AppRoot {
             };
             let pending = display_column
                 .and_then(|column| self.pending_cell_text(tab.id, CellPosition { row, column }));
+            // An attribute the item does not have is left out of the row, as of a document.
+            if pending.is_none() && grid.cell_state(position) == crate::grid::CellState::Missing {
+                continue;
+            }
             let value = pending
                 .as_ref()
                 .map(|text| text.to_string())
@@ -890,6 +894,10 @@ impl AppRoot {
                     _ => {}
                 }
             }
+        } else if grid.cell_state(source_position) == crate::grid::CellState::Missing && self.pending_cell_text(tab.id, position).is_none() {
+            // A DynamoDB item without the attribute, shown as a document without the field: writing a value creates it.
+            type_name = "missing".into();
+            value = String::new();
         }
 
         // Server-text and ClickHouse composite columns, non-UTF-8 text and

@@ -1308,3 +1308,19 @@ grid:
     en: "%{action} (column menu) counts the whole table"
     vi: "%{action} (menu cột) đếm cả bảng"
     zh-CN: "“%{action}”（列菜单）统计整张表"
+  dynamodb_sorts_by_sort_key:
+    en: "DynamoDB orders only by the sort key of a query: filter the partition key with = in WHERE, then sort by the sort key."
+    vi: "DynamoDB chỉ sắp xếp theo sort key của một query: lọc partition key bằng = trong WHERE rồi sắp theo sort key."
+    zh-CN: "DynamoDB 只能按查询的排序键排序：在 WHERE 中用 = 过滤分区键，再按排序键排序。"
+  dynamodb_no_sql_insert:
+    en: "DynamoDB's PartiQL has another INSERT, which tablex does not write: copy the rows as JSON instead."
+    vi: "PartiQL của DynamoDB dùng cú pháp INSERT khác mà tablex không sinh: hãy sao chép dạng JSON."
+    zh-CN: "DynamoDB 的 PartiQL 使用另一种 INSERT 语法，tablex 不会生成：请改为复制为 JSON。"
+  dynamodb_read_scanned:
+    en: "scan read %{count} items"
+    vi: "quét đã đọc %{count} item"
+    zh-CN: "扫描读取了 %{count} 个项目"
+  dynamodb_read_stopped:
+    en: "stopped after reading %{count} items, Next reads on"
+    vi: "dừng sau khi đọc %{count} item, bấm Tiếp để đọc tiếp"
+    zh-CN: "读取 %{count} 个项目后停止，点“下一页”继续"

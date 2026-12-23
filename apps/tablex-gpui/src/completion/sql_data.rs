@@ -2,7 +2,7 @@
 //! dialects that accept them. Everything is `&'static` data filtered by a bit
 //! mask at query time, so a keystroke never allocates the catalog.
 
-use super::{sql_data_cassandra, sql_data_clickhouse, sql_data_duckdb, sql_data_elasticsearch, sql_data_firebird, sql_data_mssql, sql_data_trino, SqlFlavor};
+use super::{sql_data_cassandra, sql_data_clickhouse, sql_data_duckdb, sql_data_dynamodb, sql_data_elasticsearch, sql_data_firebird, sql_data_mssql, sql_data_trino, SqlFlavor};
 
 /// Dialect bits for [`Keyword::dialects`] / [`Function::dialects`].
 pub(super) const PG: u16 = 1;
@@ -26,10 +26,12 @@ pub(super) const CQL: u16 = 1024;
 /// Elasticsearch and OpenSearch SQL (and the console requests): read-only, no join, no subquery. Its own list, `sql_data_elasticsearch`;
 /// `ANY` leaves it out.
 pub(super) const ES: u16 = 2048;
+/// DynamoDB's PartiQL (and the table commands): its own list, `sql_data_dynamodb`; `ANY` leaves it out.
+pub(super) const DDB: u16 = 4096;
 const MY: u16 = MYSQL | MARIADB;
 /// Function takes no arguments: inserted as `NAME()`.
 pub(super) const NOARG: u16 = 16;
-const DIALECT_BITS: u16 = ANY | CQL | ES;
+const DIALECT_BITS: u16 = ANY | CQL | ES | DDB;
 
 impl SqlFlavor {
     pub(super) const fn bit(self) -> u16 {
@@ -45,6 +47,7 @@ impl SqlFlavor {
             Self::Trino => TR,
             Self::Cassandra => CQL,
             Self::Elasticsearch => ES,
+            Self::Dynamodb => DDB,
         }
     }
 }
@@ -694,6 +697,7 @@ pub(super) fn functions_for(flavor: SqlFlavor) -> impl Iterator<Item = &'static 
         SqlFlavor::Trino => sql_data_trino::FUNCTIONS,
         SqlFlavor::Cassandra => sql_data_cassandra::FUNCTIONS,
         SqlFlavor::Elasticsearch => sql_data_elasticsearch::FUNCTIONS,
+        SqlFlavor::Dynamodb => sql_data_dynamodb::FUNCTIONS,
         _ => &[],
     };
     FUNCTIONS
@@ -731,6 +735,7 @@ pub(super) fn keywords_for(
         SqlFlavor::Trino => sql_data_trino::KEYWORDS,
         SqlFlavor::Cassandra => sql_data_cassandra::KEYWORDS,
         SqlFlavor::Elasticsearch => sql_data_elasticsearch::KEYWORDS,
+        SqlFlavor::Dynamodb => sql_data_dynamodb::KEYWORDS,
         _ => &[],
     };
     KEYWORDS

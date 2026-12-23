@@ -1,4 +1,5 @@
-use crate::grid::{CellPosition, GridSearchScan, GridSearchStatus, GridSource, PreviewCache};
+use crate::grid::{CellPosition, CellState, GridSearchScan, GridSearchStatus, GridSource, PreviewCache};
+use engine_driver_api::MISSING_CELLS_METADATA;
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     Decimal256Array, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int16Array,
@@ -157,9 +158,25 @@ impl ArrowGridSource {
     pub fn null_counts(&self) -> Vec<usize> {
         (0..self.column_names.len())
             .map(|column| {
-                self.batches.iter().filter_map(|batch| batch.columns().get(column)).map(|array| array_null_count(array.as_ref())).sum()
+                self.batches
+                    .iter()
+                    .filter_map(|batch| {
+                        let array = batch.columns().get(column)?;
+                        // A missing value is NULL in the array and is no NULL.
+                        let missing = batch.schema_ref().fields()[column].metadata().get(MISSING_CELLS_METADATA);
+                        let missing = missing.map_or(0, |bitmap| (0..array.len()).filter(|row| bit(bitmap, *row)).count());
+                        Some(array_null_count(array.as_ref()).saturating_sub(missing))
+                    })
+                    .sum()
             })
             .collect()
+    }
+
+    /// Whether the row has no value at all for the column (a DynamoDB item without the attribute), which the array holds as a
+    /// NULL (see [`MISSING_CELLS_METADATA`]).
+    fn cell_is_missing(&self, location: RowLocation, column: usize) -> bool {
+        let field = self.batches.get(location.batch).and_then(|batch| batch.schema_ref().fields().get(column));
+        field.and_then(|field| field.metadata().get(MISSING_CELLS_METADATA)).is_some_and(|bitmap| bit(bitmap, location.row))
     }
 
     /// The typed record batches the page holds (shared, not copied): charts read the numbers from them.
@@ -362,7 +379,9 @@ impl GridSource for ArrowGridSource {
 
         let location = self.rows.locate(position.row)?;
         let array = self.batches[location.batch].column(position.column);
-        let value = if array_cell_is_null(array.as_ref(), location.row) {
+        let value = if self.cell_is_missing(location, position.column) {
+            SharedString::new_static(crate::grid_bson::MISSING_TEXT)
+        } else if array_cell_is_null(array.as_ref(), location.row) {
             SharedString::new_static("NULL")
         } else {
             let time = self.time.read().ok().and_then(|slot| slot.clone());
@@ -416,7 +435,10 @@ impl GridSource for ArrowGridSource {
         }
         let location = self.rows.locate(position.row)?;
         let array = self.batches[location.batch].column(position.column);
-        if array_cell_is_null(array.as_ref(), location.row) {
+        if self.cell_is_missing(location, position.column) {
+            // Nothing to copy or write back, as from a document without the field.
+            None
+        } else if array_cell_is_null(array.as_ref(), location.row) {
             Some("NULL".into())
         } else {
             let mut out = String::new();
@@ -426,13 +448,21 @@ impl GridSource for ArrowGridSource {
     }
 
     fn cell_is_null(&self, position: CellPosition) -> bool {
+        self.cell_state(position) == CellState::Null
+    }
+
+    fn cell_state(&self, position: CellPosition) -> CellState {
         let Some(location) = self.rows.locate(position.row) else {
-            return false;
+            return CellState::Value;
         };
-        self.batches
-            .get(location.batch)
-            .and_then(|batch| batch.columns().get(position.column))
-            .is_some_and(|array| array_cell_is_null(array.as_ref(), location.row))
+        let array = self.batches.get(location.batch).and_then(|batch| batch.columns().get(position.column));
+        if !array.is_some_and(|array| array_cell_is_null(array.as_ref(), location.row)) {
+            CellState::Value
+        } else if self.cell_is_missing(location, position.column) {
+            CellState::Missing
+        } else {
+            CellState::Null
+        }
     }
 
     fn cell_bytes(&self, position: CellPosition) -> Option<&[u8]> {
@@ -612,6 +642,12 @@ fn array_cell_is_null(array: &dyn Array, row: usize) -> bool {
         ),
         _ => array.is_null(row),
     }
+}
+
+/// Whether `row` is set in the hex bitmap of [`MISSING_CELLS_METADATA`].
+fn bit(bitmap: &str, row: usize) -> bool {
+    let byte = bitmap.get(row / 8 * 2..row / 8 * 2 + 2).and_then(|digits| u8::from_str_radix(digits, 16).ok());
+    byte.is_some_and(|byte| byte & (1 << (row % 8)) != 0)
 }
 
 /// How many cells of `array` [`array_cell_is_null`] says are NULL.
@@ -2526,5 +2562,31 @@ pub(crate) mod tests {
         assert_eq!(hits, vec![cell(3)]);
         let (hits, _) = search(&source, "null", &[0], 10);
         assert!(hits.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    use super::*;
+
+    /// A driver's bitmap (`MISSING_CELLS_METADATA`): the row has no value at all, which is neither a NULL nor the text `NULL`.
+    #[test]
+    fn a_missing_cell_a_null_and_the_text_null_are_three_different_cells() {
+        // Rows 0 and 9 are missing: a bitmap of two bytes, the lowest bit first.
+        let mut values: Vec<Option<&str>> = vec![Some("v"); 10];
+        (values[0], values[1], values[2], values[9]) = (None, None, Some("NULL"), None);
+        let metadata = std::collections::HashMap::from([(MISSING_CELLS_METADATA.to_owned(), "0102".to_owned())]);
+        let schema = Schema::new(vec![Field::new("note", DataType::Utf8, true).with_metadata(metadata)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(StringArray::from(values))]).unwrap();
+        let source = ArrowGridSource::new(vec![Arc::new(batch)]);
+        let at = |row| CellPosition { row, column: 0 };
+        assert_eq!([source.cell_state(at(0)), source.cell_state(at(1)), source.cell_state(at(2)), source.cell_state(at(9))], [CellState::Missing, CellState::Null, CellState::Value, CellState::Missing]);
+        assert!(source.cell_is_null(at(1)) && !source.cell_is_null(at(0)));
+        assert_eq!(source.cell_text(at(0)).unwrap(), crate::grid_bson::MISSING_TEXT);
+        assert_eq!(source.cell_text(at(1)).unwrap(), "NULL");
+        assert_eq!(source.full_cell_text(at(0)), None, "nothing to copy or write back");
+        assert_eq!(source.full_cell_text(at(2)).as_deref(), Some("NULL"));
+        // Only the NULL is counted as one.
+        assert_eq!(source.null_counts(), [1]);
     }
 }

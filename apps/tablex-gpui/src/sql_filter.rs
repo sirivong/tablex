@@ -77,6 +77,9 @@ pub enum TextCast {
     /// CQL: no cast and no `LIKE` over a column, no `OR`, no `NULL` test and no `BETWEEN`: the rules are limited to `=`, `<`, `<=`, `>`, `>=`
     /// and `IN`, joined by AND ([`cql_refusal`]). A `uuid` and a blob are bare (a quoted one is refused), a timestamp carries its zone.
     Cql,
+    /// DynamoDB's PartiQL: `contains` and `begins_with` instead of `LIKE` (and no `ends_with`), `NOT (…)` around a negated
+    /// `BETWEEN` or `IN`, `IS MISSING` for an attribute an item lacks, bytes bare as `0x` + hex.
+    PartiQl,
 }
 
 impl TextCast {
@@ -94,6 +97,7 @@ impl TextCast {
             ConnectionKind::Duckdb => Self::DuckDb,
             ConnectionKind::Trino => Self::Trino,
             ConnectionKind::Cassandra => Self::Cql,
+            ConnectionKind::Dynamodb => Self::PartiQl,
             _ => Self::of_flags(dialect),
         }
     }
@@ -101,7 +105,9 @@ impl TextCast {
     /// What the dialect flags say, for a dialect whose engine is not known: `LIKE` takes text only
     /// (PostgreSQL) or anything.
     pub fn of_flags(dialect: SqlDialect) -> Self {
-        if dialect.like_requires_text_cast {
+        if dialect.partiql {
+            Self::PartiQl
+        } else if dialect.like_requires_text_cast {
             Self::Postgres
         } else {
             Self::None
@@ -111,7 +117,7 @@ impl TextCast {
     /// `col` (of `kind`) as text.
     fn text(self, col: &str, kind: SqlFilterColumnKind) -> String {
         match self {
-            Self::None | Self::Cql => col.to_string(),
+            Self::None | Self::Cql | Self::PartiQl => col.to_string(),
             Self::Postgres => format!("{col}::text"),
             Self::Trino if kind == SqlFilterColumnKind::Json => format!("json_format({col})"),
             Self::DuckDb | Self::Trino => format!("CAST({col} AS VARCHAR)"),
@@ -177,6 +183,9 @@ pub enum SqlFilterMode {
     NotIn,
     Between,
     NotBetween,
+    /// DynamoDB only: the item has no such attribute, or has it (see [`Self::offered`]).
+    IsMissing,
+    IsNotMissing,
 }
 
 impl SqlFilterMode {
@@ -202,8 +211,21 @@ impl SqlFilterMode {
         Self::NotBetween,
     ];
 
+    /// The modes a connection is offered, in menu order.
+    pub fn offered(cast: TextCast) -> Vec<Self> {
+        let mut modes = Self::ALL.to_vec();
+        if cast == TextCast::PartiQl {
+            modes.retain(|mode| *mode != Self::EndsWith);
+            let after_null = modes.iter().position(|mode| *mode == Self::IsNotNull).map_or(0, |at| at + 1);
+            modes.splice(after_null..after_null, [Self::IsMissing, Self::IsNotMissing]);
+        }
+        modes
+    }
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::IsMissing => "Is missing",
+            Self::IsNotMissing => "Is not missing",
             Self::Equals => "Equals",
             Self::NotEquals => "Not equals",
             Self::IsNull => "Is NULL",
@@ -226,13 +248,13 @@ impl SqlFilterMode {
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.label() == label)
+        Self::offered(TextCast::PartiQl).into_iter().chain([Self::EndsWith]).find(|mode| mode.label() == label)
     }
 
     pub fn needs_value(self) -> bool {
         !matches!(
             self,
-            Self::IsNull | Self::IsNotNull | Self::IsBlank | Self::IsNotBlank
+            Self::IsNull | Self::IsNotNull | Self::IsBlank | Self::IsNotBlank | Self::IsMissing | Self::IsNotMissing
         )
     }
 
@@ -555,6 +577,7 @@ fn literal_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, r
 fn literal_of_for(dialect: SqlDialect, cast: TextCast, kind: SqlFilterColumnKind, text: &str) -> String {
     match (cast, kind) {
         (TextCast::Cql, SqlFilterColumnKind::Other) if is_uuid(text) || is_hex_bytes(text) => text.trim().to_owned(),
+        (TextCast::PartiQl, SqlFilterColumnKind::Other) if is_hex_bytes(text) => text.trim().to_owned(),
         (TextCast::Cql, SqlFilterColumnKind::Temporal) => cql_timestamp(text).unwrap_or_else(|| sql_string_literal(dialect, text)),
         (TextCast::Trino, SqlFilterColumnKind::Temporal) => trino_temporal(text).unwrap_or_else(|| sql_string_literal(dialect, text)),
         _ => literal_of(dialect, kind, text),
@@ -759,6 +782,20 @@ pub fn rule_condition_with(
     let value = || literal_for(dialect, cast, kind, &rule.value);
     let compare = |operator: &str| format!("{col} {operator} {}", value());
     Some(match rule.mode {
+        SqlFilterMode::IsMissing => format!("{col} IS MISSING"),
+        SqlFilterMode::IsNotMissing => format!("{col} IS NOT MISSING"),
+        SqlFilterMode::Like | SqlFilterMode::NotLike if cast == TextCast::PartiQl => {
+            // An element of a set is of the set's own type; everything else is matched as text.
+            let element = match kind {
+                SqlFilterColumnKind::Array { numeric: true } => literal(dialect, SqlFilterColumnKind::Number, &rule.value),
+                _ => sql_string_literal(dialect, &unwrap_quotes(&rule.value)),
+            };
+            let not = if rule.mode == SqlFilterMode::NotLike { "NOT " } else { "" };
+            format!("{not}contains({col}, {element})")
+        }
+        SqlFilterMode::BeginsWith if cast == TextCast::PartiQl => {
+            format!("begins_with({col}, {})", sql_string_literal(dialect, &unwrap_quotes(&rule.value)))
+        }
         SqlFilterMode::Equals => compare("="),
         SqlFilterMode::NotEquals => compare("<>"),
         SqlFilterMode::LessThan => compare("<"),
@@ -799,6 +836,8 @@ pub fn rule_condition_with(
             }
             let list = literals.join(", ");
             match (negated, literals.is_empty(), has_null) {
+                (true, false, false) if cast == TextCast::PartiQl => format!("NOT ({col} IN ({list}))"),
+                (true, false, true) if cast == TextCast::PartiQl => format!("({col} IS NOT NULL AND NOT ({col} IN ({list})))"),
                 (false, false, false) => format!("{col} IN ({list})"),
                 (false, false, true) => format!("({col} IS NULL OR {col} IN ({list}))"),
                 (false, true, _) => format!("{col} IS NULL"),
@@ -811,6 +850,9 @@ pub fn rule_condition_with(
         }
         SqlFilterMode::Between if cast == TextCast::Cql => {
             format!("{col} >= {} AND {col} <= {}", value(), literal_for(dialect, cast, kind, &rule.end_value))
+        }
+        SqlFilterMode::NotBetween if cast == TextCast::PartiQl => {
+            format!("NOT ({col} BETWEEN {} AND {})", value(), literal_for(dialect, cast, kind, &rule.end_value))
         }
         SqlFilterMode::Between | SqlFilterMode::NotBetween => format!(
             "{col} {}BETWEEN {} AND {}",
@@ -846,6 +888,9 @@ pub fn build_where_with(
         if let Some(refusal) = cql_refusal(rules) {
             return Err(refusal);
         }
+    }
+    if cast == TextCast::PartiQl && rules.iter().any(|rule| rule.is_active() && rule.mode == SqlFilterMode::EndsWith) {
+        return Err("DynamoDB has no \"ends with\": use \"Contains\" or \"Begins with\"".to_owned());
     }
     for rule in rules.iter().filter(|rule| rule.is_active()) {
         let has_nul = rule.value.contains('\0') || rule.end_value.contains('\0');
@@ -963,6 +1008,39 @@ mod tests {
         assert_eq!(unquote("O'Brien"), None);
         assert_eq!(unquote("'"), None);
         assert_eq!(unquote("''").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn dynamodb_filters_are_written_in_partiql() {
+        use SqlFilterMode::*;
+        let dialect = SqlDialect::DYNAMODB;
+        assert_eq!(TextCast::for_connection(ConnectionKind::Dynamodb, dialect), TextCast::PartiQl);
+        let say = |kind, mode, value: &str, end: &str| {
+            let rule = SqlFilterRule { column: "a".into(), mode, value: value.into(), end_value: end.into(), ..SqlFilterRule::default() };
+            rule_condition_with(dialect, TextCast::PartiQl, kind, &rule).unwrap()
+        };
+        assert_eq!(say(Kind::Text, Like, "it's 50%", ""), "contains(\"a\", 'it''s 50%')");
+        assert_eq!(say(Kind::Text, NotLike, "x", ""), "NOT contains(\"a\", 'x')");
+        assert_eq!(say(Kind::Array { numeric: true }, Like, "7", ""), "contains(\"a\", 7)");
+        assert_eq!(say(Kind::Other, Like, "7", ""), "contains(\"a\", '7')");
+        assert_eq!(say(Kind::Text, BeginsWith, "ab", ""), "begins_with(\"a\", 'ab')");
+        assert_eq!(say(Kind::Text, IsMissing, "", ""), "\"a\" IS MISSING");
+        assert_eq!(say(Kind::Text, IsNotMissing, "", ""), "\"a\" IS NOT MISSING");
+        assert_eq!(say(Kind::Text, IsNull, "", ""), "\"a\" IS NULL");
+        assert_eq!(say(Kind::Number, NotIn, "1, 2", ""), "NOT (\"a\" IN (1, 2))");
+        assert_eq!(say(Kind::Number, NotBetween, "1", "5"), "NOT (\"a\" BETWEEN 1 AND 5)");
+        assert_eq!(say(Kind::Other, Equals, "0x0aff", ""), "\"a\" = 0x0aff");
+        assert_eq!(say(Kind::Boolean, Equals, "true", ""), "\"a\" = TRUE");
+
+        // No `ends_with` there; the two modes of a missing attribute are offered to DynamoDB only.
+        let offered = SqlFilterMode::offered(TextCast::PartiQl);
+        assert!(offered.contains(&IsMissing) && offered.contains(&IsNotMissing) && !offered.contains(&EndsWith));
+        assert_eq!(SqlFilterMode::offered(TextCast::MySql), SqlFilterMode::ALL);
+        for mode in offered {
+            assert_eq!(SqlFilterMode::from_label(mode.label()), Some(mode));
+        }
+        let ends = SqlFilterRule { column: "a".into(), mode: EndsWith, value: "x".into(), ..SqlFilterRule::default() };
+        assert!(build_where_with(dialect, TextCast::PartiQl, &[ends], |_| Kind::Text).unwrap_err().contains("ends with"));
     }
 
     #[test]

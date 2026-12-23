@@ -386,6 +386,7 @@ pub(super) fn flavor_of(kind: Option<ConnectionKind>) -> SqlFlavor {
         Some(ConnectionKind::Trino) => SqlFlavor::Trino,
         Some(ConnectionKind::Cassandra) => SqlFlavor::Cassandra,
         Some(ConnectionKind::Elasticsearch) => SqlFlavor::Elasticsearch,
+        Some(ConnectionKind::Dynamodb) => SqlFlavor::Dynamodb,
         _ => SqlFlavor::Postgres,
     }
 }
@@ -1008,6 +1009,8 @@ fn default_namespace<'a>(kind: Option<ConnectionKind>, schema: Option<&'a str>, 
         Some(ConnectionKind::Mysql | ConnectionKind::Mariadb | ConnectionKind::Clickhouse | ConnectionKind::Cassandra) => {
             schema.or(database)
         }
+        // DynamoDB's one namespace is the region: the default, so no name is ever qualified by it.
+        Some(ConnectionKind::Dynamodb) => schema.or(database),
         Some(ConnectionKind::Mongodb | ConnectionKind::Redis) => None,
         // DuckDB's default schema, `main`, in the default catalog.
         Some(ConnectionKind::Duckdb) => schema.or(Some("main")),

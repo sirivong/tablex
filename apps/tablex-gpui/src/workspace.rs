@@ -317,6 +317,11 @@ pub struct TabRuntime {
     /// failed or cancelled run never replaces the statement on screen.
     pub pending_sql: Option<String>,
     pub context_sql_sort: Option<ContextSqlSort>,
+    /// DynamoDB pages by key, not by offset: the statement of the pages shown and, by the offset a later page is asked at, the
+    /// token it starts from (`NEXT_TOKEN_METADATA`).
+    pub page_tokens: (String, HashMap<i64, String>),
+    /// DynamoDB: how the page on screen was read, when a filter had to scan or the read stopped early.
+    pub read_note: Option<String>,
     /// `sqlTable` tabs: bar UI state (validation error, expand popovers).
     pub sql_table: SqlTableUi,
     /// Redis key tabs: what the key is (type, TTL, length) and its string value.
@@ -428,6 +433,8 @@ impl Default for TabRuntime {
             last_executed_query: None,
             pending_sql: None,
             context_sql_sort: None,
+            page_tokens: Default::default(),
+            read_note: None,
             sql_table: SqlTableUi::default(),
             redis: crate::redis::TabState::default(),
             plan: None,
@@ -452,6 +459,23 @@ impl TabRuntime {
         self.structure_columns = columns;
         self.structure_virtual_key = false;
         self.structure_generation += 1;
+    }
+
+    /// The token the page at `offset` of `sql` starts from, when an earlier page gave one.
+    pub fn page_token(&self, sql: &str, offset: i64) -> Option<&str> {
+        let (statement, tokens) = &self.page_tokens;
+        (statement == sql).then(|| tokens.get(&offset)).flatten().map(String::as_str)
+    }
+
+    /// A page of `sql` at `offset` landed with `next`, the token of the page asked at `next_offset`. The first page starts over.
+    pub fn keep_page_token(&mut self, sql: &str, offset: i64, next_offset: i64, next: Option<&str>) {
+        if offset == 0 || self.page_tokens.0 != sql {
+            self.page_tokens = (sql.to_owned(), HashMap::new());
+        }
+        match next {
+            Some(next) => self.page_tokens.1.insert(next_offset, next.to_owned()),
+            None => self.page_tokens.1.remove(&next_offset),
+        };
     }
 
     /// The in-flight SQL run's result is on screen: its statement is now the
@@ -4075,5 +4099,27 @@ mod tests {
         let _ = s1;
         assert!(stacked.pane_chip_row(top));
         assert!(!stacked.pane_chip_row(bottom), "column splits decide per pane");
+    }
+}
+
+#[cfg(test)]
+mod page_token_tests {
+    use super::TabRuntime;
+
+    /// DynamoDB's pages go on by token: a token belongs to its statement and offset, and the first page starts over.
+    #[test]
+    fn a_page_token_is_kept_for_its_statement_and_offset() {
+        let mut runtime = TabRuntime::new();
+        runtime.keep_page_token("q", 0, 100, Some("one"));
+        runtime.keep_page_token("q", 100, 200, Some("two"));
+        assert_eq!((runtime.page_token("q", 100), runtime.page_token("q", 200)), (Some("one"), Some("two")));
+        assert_eq!(runtime.page_token("other", 100), None);
+        // The last page has no next one.
+        runtime.keep_page_token("q", 100, 200, None);
+        assert_eq!(runtime.page_token("q", 200), None);
+        runtime.keep_page_token("q", 0, 100, Some("again"));
+        assert_eq!((runtime.page_token("q", 100), runtime.page_token("q", 200)), (Some("again"), None));
+        runtime.keep_page_token("other", 100, 200, Some("x"));
+        assert_eq!(runtime.page_token("q", 100), None);
     }
 }

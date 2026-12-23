@@ -379,6 +379,9 @@ impl AppRoot {
             // `null` is cloned as that string.
             let value = if let Some(pending) = pending {
                 pending.request.value.clone()
+            } else if grid.cell_state(position) == crate::grid::CellState::Missing {
+                // The clone of an item without the attribute has none either.
+                continue;
             } else if grid.cell_is_null(position) {
                 MutationValue::Null
             } else {

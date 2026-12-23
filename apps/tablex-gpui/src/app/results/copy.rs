@@ -364,7 +364,9 @@ impl CopyCell {
     /// `name = literal`, or `name IS NULL`.
     fn condition(&self, target: SqlTarget, name: &str) -> Result<String, String> {
         let name = target.quote(name)?;
-        Ok(if self.is_null() {
+        Ok(if self.missing && target.dialect.partiql {
+            format!("{name} IS MISSING")
+        } else if self.is_null() {
             format!("{name} IS NULL")
         } else {
             format!("{name} = {}", self.sql(target)?)
@@ -602,6 +604,10 @@ impl CopyData {
             .schema
             .as_deref()
             .ok_or("SQL table metadata is unavailable")?;
+        // DynamoDB has no schema (`"a"."b"` is the index `b` of the table `a`).
+        if self.target.dialect.partiql {
+            return self.target.quote(&self.table);
+        }
         Ok(format!(
             "{}.{}",
             self.target.quote(schema)?,
@@ -798,6 +804,10 @@ impl CopyData {
                         .join(", ")
                 )
             }
+            // PartiQL inserts one item as `VALUE {'name': value}`, and sets, maps and lists have no text of their own there.
+            CopyFormat::SqlInsert | CopyFormat::SqlInsertNoPk if target.dialect.partiql => {
+                return Err(t!("grid.dynamodb_no_sql_insert").into_owned())
+            }
             CopyFormat::SqlInsert | CopyFormat::SqlInsertNoPk => {
                 let selected = self
                     .columns
@@ -870,7 +880,8 @@ impl CopyData {
                             .columns
                             .iter()
                             .zip(row)
-                            .filter(|(name, _)| name.as_str() != key)
+                            // An attribute the item does not have is not set (DynamoDB).
+                            .filter(|(name, cell)| name.as_str() != key && !(cell.missing && target.dialect.partiql))
                             .map(|(name, cell)| {
                                 Ok(format!("{} = {}", target.quote(name)?, cell.sql(target)?))
                             })
@@ -1325,7 +1336,8 @@ impl AppRoot {
                         .map(|text| text.to_string())
                         .or_else(|| grid.full_cell_text(position))
                 };
-                let missing = !sql && found.is_none();
+                // A DynamoDB item without the attribute is missing it, as a document is.
+                let missing = found.is_none() && (!sql || grid.cell_state(position) == crate::grid::CellState::Missing);
                 let raw = found
                     .or_else(|| (missing || staged).then(String::new))
                     .ok_or("Full selected cell value unavailable")?;
@@ -1405,6 +1417,11 @@ impl AppRoot {
         type_name: &str,
         is_null: bool,
     ) -> CopyCell {
+        // DynamoDB: a map, a list or a set written as a text would replace it with a string.
+        let collection = matches!(type_name, "map" | "list" | "mixed") || type_name.starts_with("set<");
+        if sql && !is_null && collection && self.workspace.tab(tab_id).is_some_and(|tab| self.sql_table_dialect(tab).partiql) {
+            return CopyCell::unwritable(raw, type_name, "DynamoDB's maps, lists and sets are not written back from their text");
+        }
         if sql && !is_null {
             if let Some(reason) = self
                 .sql_cell_read_only_reason(tab_id, row, source_column)
@@ -1844,6 +1861,29 @@ mod tests {
             CopyCell::new("", "text", false).left_to_server(),
         ]]);
         assert!(nothing.format(CopyFormat::SqlInsert).is_err());
+    }
+
+    #[test]
+    fn dynamodb_copies_a_missing_attribute_as_nothing_and_writes_no_sql_insert() {
+        let mut absent = CopyCell::new("", "string", false);
+        absent.missing = true;
+        let data = CopyData {
+            columns: vec!["pk".into(), "note".into(), "gone".into()],
+            rows: vec![vec![CopyCell::new("a", "string", false), CopyCell::new("NULL", "string", true), absent]],
+            table: "t".into(),
+            schema: Some("eu-west-1".into()),
+            key_column: Some("pk".into()),
+            keys: vec![CopyCell::new("a", "string", false)],
+            target: SqlTarget { dialect: SqlDialect::DYNAMODB, binary: crate::sql_table::BinaryLiteral::Hex0x },
+        };
+        assert_eq!(data.format(CopyFormat::Json).unwrap().replace([' ', '\n'], ""), r#"[{"pk":"a","note":null}]"#);
+        assert_eq!(data.format(CopyFormat::SqlWhere).unwrap(), r#"("pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING)"#);
+        assert_eq!(data.format(CopyFormat::SqlSelect).unwrap(), r#"SELECT * FROM "t" WHERE ("pk" = 'a' AND "note" IS NULL AND "gone" IS MISSING);"#);
+        // The attribute the item does not have is not set.
+        assert_eq!(data.format(CopyFormat::SqlUpdate).unwrap(), r#"UPDATE "t" SET "note" = NULL WHERE "pk" = 'a';"#);
+        for format in [CopyFormat::SqlInsert, CopyFormat::SqlInsertNoPk] {
+            assert!(data.format(format).unwrap_err().contains("PartiQL"));
+        }
     }
 
     #[test]

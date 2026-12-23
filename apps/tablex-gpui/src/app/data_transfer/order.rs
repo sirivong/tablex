@@ -91,6 +91,7 @@ pub(in crate::app) fn lex_options(kind: ConnectionKind) -> SqlLexOptions {
         ConnectionKind::Trino => SqlLexOptions::trino(),
         ConnectionKind::Cassandra => SqlLexOptions::cassandra(),
         ConnectionKind::Elasticsearch => SqlLexOptions::elasticsearch(),
+        ConnectionKind::Dynamodb => SqlLexOptions::trino(),
         _ => SqlLexOptions::postgres(),
     }
 }

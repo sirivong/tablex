@@ -668,7 +668,10 @@ pub fn dialect_for(kind: ConnectionKind) -> Option<&'static dyn DdlDialect> {
         ConnectionKind::Trino => Some(&trino::Trino),
         ConnectionKind::Cassandra => Some(&cassandra::Cassandra),
         // No SQL DDL: an index is made by a request (`PUT idx {...}`), which the create templates write and Show DDL reads back.
-        // PartiQL has no DDL: a table is made by the API, and its properties show the request.
+        // PartiQL has no DDL: a table is made by the API, and its properties show the request. With no dialect, DynamoDB has no
+        // structure editor, Generate SQL, create templates, maintenance, import, transfer, export of whole tables, mock data,
+        // duplicate or table clipboard (each writes SQL a DynamoDB table does not take, or reads it in ways a billed scan cannot
+        // promise). Dropping a table is the request its menu opens (`app/object_actions/search.rs`).
         ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats | ConnectionKind::Dynamodb => None,
     }
 }

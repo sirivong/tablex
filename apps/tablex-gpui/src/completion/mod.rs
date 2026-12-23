@@ -23,6 +23,7 @@ mod sql_data_firebird;
 mod sql_data_mssql;
 mod sql_data_trino;
 mod sql_data_cassandra;
+mod sql_data_dynamodb;
 mod sql_data_elasticsearch;
 pub(crate) mod sql_lex;
 pub mod diagnose;
@@ -64,6 +65,8 @@ pub enum SqlFlavor {
     /// Elasticsearch and OpenSearch: a read-only `SELECT` over one index, `SHOW` and `DESCRIBE`, and console requests (`GET index/_search {...}`);
     /// names that keep their case.
     Elasticsearch,
+    /// DynamoDB's PartiQL: one table or index a statement, no join, aggregate or `LIMIT`; names keep their case and no schema.
+    Dynamodb,
 }
 
 /// What a candidate is, for the icon / ordering the menu shows.

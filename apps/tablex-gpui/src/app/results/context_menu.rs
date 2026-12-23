@@ -1013,6 +1013,25 @@ impl AppRoot {
         }
     }
 
+    /// The one column a database sort can order a DynamoDB table by: its sort key, once the WHERE fixes the partition key
+    /// with `=` (a `Query` is ordered, a `Scan` is not).
+    pub(in crate::app) fn partiql_sort_column(&self, tab_id: u64) -> Option<usize> {
+        let tab = self.workspace.tab(tab_id)?;
+        let runtime = self.workspace.runtime(tab_id)?;
+        let mut keys = runtime.structure_columns.iter().filter(|column| column.primary_key);
+        let (partition, sort) = (keys.next()?, keys.next()?);
+        if !crate::sql_table::equates(&tab.applied_where, &partition.name) {
+            return None;
+        }
+        (0..runtime.grid.column_count()).find(|column| runtime.grid.column_name(*column) == Some(sort.name.as_str()))
+    }
+
+    /// Whether a database sort of `tab_id` can order by the column at `display_column`: any on SQL, DynamoDB's sort key only.
+    fn database_sorts_column(&self, tab_id: u64, display_column: usize) -> bool {
+        let partiql = self.workspace.tab(tab_id).is_some_and(|tab| tab.query_mode.is_sql_table() && self.sql_table_dialect(tab).partiql);
+        !partiql || self.source_column_for_display(tab_id, display_column).is_some_and(|column| self.partiql_sort_column(tab_id) == Some(column))
+    }
+
     /// A SQL table result that a database sort can re-read. The connection may be closed or
     /// lost: the sorted query opens it again first, as Run does.
     pub(in crate::app) fn sql_table_sortable(&self, tab_id: u64) -> bool {
@@ -1592,11 +1611,14 @@ impl AppRoot {
         if !tab.query_mode.is_mongo_find() && !sql_table {
             return;
         }
-        if sql_table && !self.sql_table_sortable(tab_id) {
-            window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog
-                    .title(t!("grid.database_sort_unavailable"))
-                    .child(t!("grid.this_sql_connection_cannot_run_a_table_sort"))
+        if sql_table && (!self.sql_table_sortable(tab_id) || !self.database_sorts_column(tab_id, display_column)) {
+            let partiql = self.workspace.tab(tab_id).is_some_and(|tab| self.sql_table_dialect(tab).partiql);
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                dialog.title(t!("grid.database_sort_unavailable")).child(if partiql {
+                    t!("grid.dynamodb_sorts_by_sort_key")
+                } else {
+                    t!("grid.this_sql_connection_cannot_run_a_table_sort")
+                })
             });
             return;
         }
@@ -1857,6 +1879,7 @@ mod sql_sort_tests {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     /// MySQL with `sql_mode = ANSI_QUOTES`: `"` quotes identifiers, `\` still escapes.
     const MYSQL_ANSI: SqlDialect = SqlDialect {
@@ -1869,6 +1892,7 @@ mod sql_sort_tests {
         cql: false,
         search: false,
         kafka: false,
+        partiql: false,
     };
     /// MySQL with `sql_mode = NO_BACKSLASH_ESCAPES`.
     const MYSQL_NO_BACKSLASH: SqlDialect = SqlDialect {

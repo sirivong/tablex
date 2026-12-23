@@ -40,6 +40,7 @@ pub fn is_sql_kind(kind: ConnectionKind) -> bool {
             | ConnectionKind::Cassandra
             | ConnectionKind::Elasticsearch
             | ConnectionKind::Kafka
+            | ConnectionKind::Dynamodb
     )
 }
 

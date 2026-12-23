@@ -1608,7 +1608,10 @@ impl AppRoot {
         let layout = &view.grid_ui.layout;
         let content_width = layout.content_width();
         let can_sql_database_sort = self.sql_sort_available(tab_id);
-        let can_sql_sort = self.sql_table_sortable(tab_id);
+        // DynamoDB orders by the sort key of a query only: its header alone offers a database sort.
+        let partiql = self.workspace.tab(tab_id).is_some_and(|tab| tab.query_mode.is_sql_table() && self.sql_table_dialect(tab).partiql);
+        let sort_key = partiql.then(|| self.partiql_sort_column(tab_id)).flatten();
+        let can_sql_sort = self.sql_table_sortable(tab_id) && (!partiql || sort_key.is_some());
         let can_sql_clone = self.sql_clone_available(tab_id);
         let can_stage_row = self
             .workspace
@@ -1758,7 +1761,7 @@ impl AppRoot {
                             .page
                             .filter(|(sorted, _)| *sorted == source_column)
                             .map(|(_, descending)| descending),
-                        can_database_sort,
+                        can_database_sort: can_database_sort && (!partiql || sort_key == Some(source_column)),
                     };
                     // Picked by a header click: the header is tinted like the cells and the block's outline
                     // starts on it.

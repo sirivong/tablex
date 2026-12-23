@@ -3,8 +3,9 @@
 //! or for a document page in one walk of its documents, plus what the staged edits change. A page
 //! is counted once: a change of the staged edits reapplies only those on top of its counts.
 //!
-//! A NULL is what the grid draws as NULL. A MongoDB document without the column's field draws a
-//! dash, not NULL: it is not counted as NULL, but its row is one of the loaded rows. The SQL,
+//! A NULL is what the grid draws as NULL. A MongoDB document without the column's field, and a
+//! DynamoDB item without the attribute, draw a dash, not NULL: it is not counted as NULL, but its
+//! row is one of the loaded rows. The other SQL,
 //! Cassandra, Elasticsearch, Kafka, NATS, Redis and DuckDB-file drivers hand over Arrow nulls for
 //! what they have no value for (an Elasticsearch hit without the field and a Kafka record without
 //! a key included); a text `null` (a JSON value, say) is a value. Rows staged for insert are not

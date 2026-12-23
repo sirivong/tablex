@@ -264,6 +264,11 @@ impl AppRoot {
         if self.sql_table_dialect(tab).search {
             return None;
         }
+        // DynamoDB: a read of several keys is eventually consistent (it could show the values from before the Apply), and a
+        // page's columns are what its items hold, so the page is read again.
+        if self.sql_table_dialect(tab).partiql {
+            return None;
+        }
         let runtime = self.workspace.runtime(tab_id)?;
         // Only when nothing else is staged: the page is not changed under changes that stay.
         if runtime.pending_edits.len() != edits.len() || runtime.pending_sql_rows.len() != rows.len() {

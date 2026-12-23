@@ -258,6 +258,8 @@ impl ObjectGroup {
             Some(ConnectionKind::Cassandra) => &[Tables, MaterializedViews, Types, Functions],
             // The topics, the consumer groups and the brokers are the tables of three schemas: no views, no routines.
             Some(ConnectionKind::Kafka) => &[Tables],
+            // DynamoDB has tables, and nothing else to list.
+            Some(ConnectionKind::Dynamodb) => &[Tables],
             // DuckDB's navigator lists tables and views; it has no triggers or routines to browse.
             _ => &[Tables, Views],
         }
@@ -314,6 +316,8 @@ impl TableFolder {
             Some(ConnectionKind::Clickhouse) if !view => &[Columns, Indexes],
             // The secondary indexes; a primary key is in the columns (its flags), and CQL has no foreign key, constraint or trigger.
             Some(ConnectionKind::Cassandra) if !view => &[Columns, Indexes],
+            // The global and local secondary indexes.
+            Some(ConnectionKind::Dynamodb) if !view => &[Columns, Indexes],
             Some(
                 ConnectionKind::Postgres
                 | ConnectionKind::Mysql
@@ -328,7 +332,8 @@ impl TableFolder {
                 | ConnectionKind::Trino
                 | ConnectionKind::Cassandra
                 | ConnectionKind::Elasticsearch
-                | ConnectionKind::Kafka,
+                | ConnectionKind::Kafka
+                | ConnectionKind::Dynamodb,
             ) => &[Columns],
             _ => &[],
         }

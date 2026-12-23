@@ -302,6 +302,14 @@ impl AppRoot {
         let Ok((page, imported, page_guard)) = result else {
             return false;
         };
+        // What a DynamoDB page says about itself, on its first column: where to go on, and how it was read.
+        let (next_token, read_note) = imported.batch.schema_ref().fields().first().map_or((None, None), |field| {
+            let metadata = field.metadata();
+            (
+                metadata.get(engine_driver_api::NEXT_TOKEN_METADATA).cloned(),
+                metadata.get(engine_driver_api::READ_SUMMARY_METADATA).and_then(|summary| read_note(summary)),
+            )
+        });
         let source = ArrowGridSource::from_imported_page(imported)
             .with_driver_types(page.columns.iter().map(|column| column.data_type.clone()))
             .with_binary_display(self.binary_display(tab_id));
@@ -321,6 +329,12 @@ impl AppRoot {
             runtime.driver_page_id = None;
             // The driver decides whether another page exists.
             runtime.pagination.set_driver_page_for(kind, page.row_count as usize, page.total_count, page.total_is_exact, page.flags.truncated);
+            if let Some(sql) = landed_sql.as_deref() {
+                let shown = runtime.pagination.page();
+                let (offset, next_offset) = (runtime.pagination.offset_of(shown), runtime.pagination.offset_of(shown + 1));
+                runtime.keep_page_token(sql, offset, next_offset, next_token.as_deref());
+            }
+            runtime.read_note = read_note;
             runtime.commit_sql_run();
             runtime.grid = grid;
             // New rows replace a plan on screen; the plan stays behind its rail button.
@@ -524,5 +538,38 @@ pub(in crate::app) fn explain_violation_message(mode: engine_plan::ExplainMode) 
         engine_plan::ExplainMode::Estimate => {
             "Explain refused: the statement writes (it ran read-only, nothing was changed)"
         }
+    }
+}
+
+/// The footer's words for a page's `READ_SUMMARY_METADATA`: nothing for a query that answered in full or an unfiltered scan,
+/// which read what they show.
+fn read_note(summary: &str) -> Option<String> {
+    let summary: serde_json::Value = serde_json::from_str(summary).ok()?;
+    let scanned = summary["scanned"].as_u64().unwrap_or(0);
+    let flag = |name: &str| summary[name].as_bool() == Some(true);
+    if flag("stopped_early") {
+        Some(t!("grid.dynamodb_read_stopped", count = scanned).into_owned())
+    } else if flag("filtered") && summary["operation"] == "scan" {
+        Some(t!("grid.dynamodb_read_scanned", count = scanned).into_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod read_note_tests {
+    use super::read_note;
+
+    #[test]
+    fn only_a_filtered_scan_or_a_read_that_stopped_is_noted() {
+        let note = |operation: &str, filtered: bool, stopped: bool| {
+            read_note(&serde_json::json!({"operation": operation, "filtered": filtered, "scanned": 1200, "stopped_early": stopped}).to_string())
+        };
+        assert_eq!(note("query", false, false), None);
+        assert_eq!(note("query", true, false), None);
+        assert_eq!(note("scan", false, false), None);
+        assert!(note("scan", true, false).unwrap().contains("1200"));
+        assert!(note("query", true, true).unwrap().contains("1200"));
+        assert_eq!(read_note("not json"), None);
     }
 }

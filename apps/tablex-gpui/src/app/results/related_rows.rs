@@ -422,7 +422,7 @@ impl AppRoot {
         let state = self.tab_cell_detail(tab_id)?;
         let connection = &tab.connection_id;
         // The counts run on Find Data's sessions, so the kinds it does not support have no section: MongoDB, Redis and NATS
-        // have no tables of this sort, and Cassandra, Elasticsearch and Kafka no foreign keys. ClickHouse and Trino have none
+        // have no tables of this sort, and Cassandra, Elasticsearch, Kafka and DynamoDB no foreign keys. ClickHouse and Trino have none
         // of their own either (their drivers report empty lists): they show a section for virtual keys only.
         let open = state.open && state.tab == CellDetailTab::Row && self.find_data_connected(connection) && self.sessions.is_connected(connection);
         if !(open && self.find_data_supported(connection)) {

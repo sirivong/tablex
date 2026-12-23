@@ -734,6 +734,13 @@ impl AppRoot {
         let run_started = self.query_tasks.started_at.get(&tab_id).filter(|(started, _)| *started == run).map(|(_, at)| *at);
         let stages = Arc::new(std::sync::Mutex::new(crate::query_timing::QueryStages::default()));
         let worker_stages = Arc::clone(&stages);
+        let mut payload = request.payload();
+        // DynamoDB: a later page goes on from the token the page before it gave, not by counting rows.
+        if request.kind == RunKind::Sql && request.offset > 0 {
+            if let Some(token) = self.workspace.runtime(tab_id).and_then(|runtime| runtime.page_token(&request.sql, request.offset)) {
+                payload["next_token"] = token.into();
+            }
+        }
         let request_json = serde_json::to_string(&engine_driver_api::QueryRequest {
             kind: request.kind.query_kind().0.into(),
             operation_id,
@@ -741,7 +748,7 @@ impl AppRoot {
             object: None,
             offset: request.offset.max(0) as u64,
             limit: request.limit.max(0) as u64,
-            payload: request.payload(),
+            payload,
         })
         .expect("SQL driver query request serializes");
         // `smol::unblock`: a statement may run for minutes, which must not pin

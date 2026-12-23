@@ -661,6 +661,11 @@ impl AppRoot {
         } else {
             fetched_text(self.grid(tab_id).loaded_row_count(), pagination.has_next(), last_query_ms)
         };
+        // DynamoDB: a filter that had to scan is said quietly beside the count.
+        let summary = match self.workspace.runtime(tab_id).and_then(|runtime| runtime.read_note.as_deref()) {
+            Some(note) => format!("{summary} \u{b7} {note}"),
+            None => summary,
+        };
         // Where the time went, for the tooltip of the summary: only when the run measured stages.
         let timing_tooltip = self
             .workspace
