@@ -716,3 +716,73 @@ fn every_kind_of_loaded_value_is_told_from_the_one_there_now() {
         assert_eq!(code, "mutation.no_rows_affected");
     }
 }
+
+/// A table whose `total` is a number where it is there, and whose `kind` has two types.
+fn untyped(name: &str) -> Table {
+    let table = Table::new(name, &[("pk", "S")], json!({}));
+    table.put(json!({"pk": {"S": "a"}, "total": {"N": "10"}, "kind": {"N": "1"}}));
+    table.put(json!({"pk": {"S": "b"}, "total": {"NULL": true}, "kind": {"S": "x"}}));
+    table.put(json!({"pk": {"S": "c"}}));
+    table
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn an_edit_in_a_column_of_no_type_takes_the_type_the_table_has() {
+    let ctx = load();
+    let table = untyped("untyped");
+    let mut conn = ok(ctx.connect());
+    // The grid of the NULLs: the column has no type to give.
+    let rows = read(&mut conn, &format!("SELECT * FROM \"{}\" WHERE total IS NULL", table.0), 0, 10);
+    let label = rows.columns.iter().find(|(name, _)| name == "total").unwrap().1.clone();
+    assert_eq!(label, "null");
+    let change = edit("b", json!({"total": "5"}), json!({"total": null}), &[], json!({"total": label}));
+    mutate(&mut conn, &table.0, "update", change).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "b"}}))["total"], json!({"N": "5"}));
+    // A text the type cannot hold is refused.
+    let change = edit("c", json!({"total": "many"}), json!({}), &["total"], json!({"total": "null"}));
+    assert_eq!(rejected(mutate(&mut conn, &table.0, "update", change)).0, "mutation.invalid_value");
+    // Two types in the table: only a text that can be nothing else is written.
+    for text in ["5", "true", "0x01", "{\"a\":1}", "[1]"] {
+        let change = edit("c", json!({"kind": text}), json!({}), &["kind"], json!({"kind": "mixed"}));
+        let (code, _, message) = rejected(mutate(&mut conn, &table.0, "update", change));
+        assert_eq!(code, "mutation.invalid_value", "{text}: {message}");
+        assert!(message.contains("`kind`") && message.contains("PartiQL"), "{message}");
+    }
+    let change = edit("c", json!({"kind": "plain"}), json!({}), &["kind"], json!({"kind": "mixed"}));
+    mutate(&mut conn, &table.0, "update", change).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "c"}}))["kind"], json!({"S": "plain"}));
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn an_insert_without_a_type_takes_the_type_the_table_has() {
+    let ctx = load();
+    let table = untyped("untypedinsert");
+    let mut conn = ok(ctx.connect());
+    let insert = |pk: &str, name: &str, value: &str| json!({"op": "insert", "values": {"pk": pk, name: value}});
+    mutate(&mut conn, &table.0, "insert", insert("d", "total", "7")).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "d"}}))["total"], json!({"N": "7"}));
+    for (name, value) in [("kind", "5"), ("fresh", "true")] {
+        let (code, _, message) = rejected(mutate(&mut conn, &table.0, "insert", insert("e", name, value)));
+        assert_eq!(code, "mutation.invalid_value", "{message}");
+    }
+    assert!(table.get(json!({"pk": {"S": "e"}})).is_null());
+    mutate(&mut conn, &table.0, "insert", insert("e", "fresh", "yes")).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "e"}}))["fresh"], json!({"S": "yes"}));
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn number_keys_are_compared_by_value() {
+    let ctx = load();
+    let table = Table::new("numberkeys", &[("pk", "N")], json!({}));
+    table.put(json!({"pk": {"N": "1"}, "s": {"S": "a"}}));
+    let mut conn = ok(ctx.connect());
+    let change = json!({"op": "update", "key": {"pk": "1.0"}, "values": {"s": "b"}, "original": {"s": "a"}});
+    mutate(&mut conn, &table.0, "update", change).unwrap();
+    assert_eq!(table.get(json!({"pk": {"N": "1"}}))["s"], json!({"S": "b"}));
+    let twice = json!({"changes": [{"op": "delete", "key": {"pk": "1"}}, {"op": "delete", "key": {"pk": "10e-1"}}]});
+    let (code, _, message) = rejected(mutate(&mut conn, &table.0, "batch", twice));
+    assert_eq!(code, "mutation.bad_request", "{message}");
+}
