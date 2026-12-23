@@ -1427,7 +1427,11 @@ impl AppRoot {
         let missing = self.source_column_for_display(tab_id, position.column).is_some_and(|column| {
             self.grid(tab_id).cell_state(CellPosition { row: position.row, column }) == crate::grid::CellState::Missing
         });
-        if missing && text.is_empty() && !empty_sets {
+        // Only white space is nothing too where the type has no such value: a number, a boolean.
+        let blank = text.is_empty()
+            || text.trim().is_empty()
+                && matches!(payload, InlineEditPayload::Sql { data_type, .. } if matches!(value_kind(data_type), ValueKind::Integer | ValueKind::Decimal | ValueKind::Float | ValueKind::Boolean));
+        if missing && blank && !empty_sets {
             let runtime = self.workspace.runtime_mut(tab_id).ok_or(SqlEditError::StructureUnavailable)?;
             // What an Apply in flight sends is not taken back under it.
             if runtime.sql_apply_running {
