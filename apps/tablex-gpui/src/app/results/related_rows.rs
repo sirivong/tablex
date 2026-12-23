@@ -285,7 +285,11 @@ pub(in crate::app) fn run_counts(
                 count.ok_or_else(|| CountFail::Failed(t!("grid.related_rows_no_count").into_owned()))
             }
             Err(SearchFail::Cancelled) => break,
-            Err(SearchFail::TimedOut) => Err(CountFail::Slow),
+            // A lost network ends in the same time-out as a slow table, so this counts as a failure below.
+            Err(SearchFail::TimedOut) => {
+                failed = true;
+                Err(CountFail::Slow)
+            }
             Err(SearchFail::Failed(message)) => {
                 failed = true;
                 Err(CountFail::Failed(message))
@@ -957,6 +961,11 @@ mod tests {
         collect(&slot, &["a"], key.clone(), &open, true);
         collect(&slot, &["a"], SessionKey { generation: 2, ..key.clone() }, &open, true);
         assert_eq!(opened.get(), 3);
+        // Only time-outs may be a lost network: the next row does not count on that session either.
+        let again = SessionKey { generation: 2, ..key.clone() };
+        collect(&slot, &["slow"], again.clone(), &open, true);
+        assert_eq!(collect(&slot, &["a"], again, &open, true), [("a".to_owned(), Ok(7))]);
+        assert_eq!(opened.get(), 4);
         // Cancelled before it starts: no session, no statement.
         let control = ApplyControl::default();
         control.cancel();
