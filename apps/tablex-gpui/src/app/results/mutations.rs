@@ -1,5 +1,6 @@
 use super::super::*;
-use super::editing::{is_hex_bytes, reads_as_json_container, InsertValuesError};
+use super::column_type::partiql_number_type;
+use super::editing::{is_hex_bytes, reads_as_json_container, InsertValuesError, MutationInputError};
 
 #[derive(Debug)]
 pub(in crate::app) enum CloneSqlRow {
@@ -57,6 +58,32 @@ fn check_clone_draft(
     Ok(request)
 }
 
+/// What confirming the insert editor's `text` stages: the values of the new row `empty`. `shown` is the row the text was
+/// written from (the item a clone copies, or the staged insert it replaces) and `new_keys` the keys a clone must be given.
+pub(in crate::app) fn insert_from_draft(
+    text: &str,
+    partiql: bool,
+    columns: &[crate::catalog::CatalogColumn],
+    empty: InsertRowRequest,
+    shown: Option<&InsertRowRequest>,
+    new_keys: Option<&[String]>,
+) -> Result<InsertRowRequest, String> {
+    let clone = shown.zip(new_keys);
+    if !partiql {
+        return match clone {
+            Some((template, missing)) => finish_sql_clone_draft(template.clone(), missing, text, columns),
+            None => insert_values_from_json(text, columns).map(|values| InsertRowRequest { values, ..empty }).map_err(String::from),
+        };
+    }
+    // DynamoDB takes any attribute.
+    let mut columns = columns.to_vec();
+    let (values, types) = partiql_insert_values(text, &mut columns, shown)?;
+    match clone {
+        Some((template, missing)) => check_clone_draft(template.clone(), missing, values, &columns).map(|request| InsertRowRequest { types, ..request }),
+        None => Ok(InsertRowRequest { values, types, ..empty }),
+    }
+}
+
 /// An attribute of a DynamoDB item as a column of a new row: `data_type` is what the page gives it (empty: nothing does).
 fn new_attribute(name: &str, data_type: &str) -> crate::catalog::CatalogColumn {
     crate::catalog::CatalogColumn {
@@ -72,11 +99,12 @@ fn new_attribute(name: &str, data_type: &str) -> crate::catalog::CatalogColumn {
 /// The values of a new row, and the DynamoDB type of each that was given one.
 type TypedValues = (Vec<(String, MutationValue)>, Vec<(String, String)>);
 
-/// The values of a DynamoDB item written as JSON, and the type of each: the JSON's own, whatever the column of the other
-/// items holds. A string stays a string (but `0x..` in a column of binary values, which JSON has no other way to say), and an
-/// array in a column of sets is a set. Keys are read by their declared types. Any attribute is taken: one without a column is
-/// added to `columns`.
-fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>) -> Result<TypedValues, String> {
+/// The values of a DynamoDB item written as JSON, and the type of each. A value left as the draft showed it keeps the value
+/// and the type `shown` has: the draft is a view of a row, never where an untouched value comes from. What was changed or
+/// added has the JSON's own type, whatever the column of the other items holds: a string stays a string, an array in a column
+/// of sets is a set, and a column of binary values takes `0x` and lowercase hex only, which JSON has no other way to say. Keys
+/// are read by their declared types. Any attribute is taken: one without a column is added to `columns`.
+fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>, shown: Option<&InsertRowRequest>) -> Result<TypedValues, String> {
     use crate::json_text::Member;
     let members = crate::json_text::object_members(text).map_err(|error| String::from(InsertValuesError::Json(error)))?;
     let (mut values, mut types) = (Vec::with_capacity(members.len()), Vec::new());
@@ -85,12 +113,17 @@ fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogCo
             columns.push(new_attribute(&name, ""));
         }
         let column = columns.iter().find(|column| column.name == name).expect("just added");
+        if let Some((value, kind)) = shown.and_then(|shown| left_as_shown(shown, columns, &name, &member)) {
+            types.extend(kind.map(|kind| (name.clone(), kind)));
+            values.push((name, value));
+            continue;
+        }
         if column.primary_key {
             let value = match member {
                 Member::Null => return Err(InsertValuesError::NullNotAllowed(name).into()),
                 Member::Bool(value) => MutationValue::Boolean(value),
                 Member::Number(literal) => MutationValue::Number(literal.to_string()),
-                Member::String(value) => mutation_value_from_cell(&value, &column.data_type).map_err(|error| String::from(InsertValuesError::InvalidValue { column: name.clone(), error }))?,
+                Member::String(value) => mutation_value_from_cell(&value, partiql_number_type(&column.data_type)).map_err(|error| String::from(InsertValuesError::InvalidValue { column: name.clone(), error }))?,
                 Member::Json(raw) => MutationValue::Text(raw.to_string()),
             };
             values.push((name, value));
@@ -100,10 +133,13 @@ fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogCo
             Member::Null => (MutationValue::Null, None),
             Member::Bool(value) => (MutationValue::Boolean(value), Some("boolean")),
             Member::Number(literal) => (MutationValue::Number(literal.to_string()), Some("decimal")),
-            Member::String(value) => {
-                let binary = column.data_type == "binary" && is_hex_bytes(value.trim());
-                (MutationValue::Text(value.to_string()), Some(if binary { "binary" } else { "string" }))
+            Member::String(value) if column.data_type == "binary" => {
+                if !is_hex_bytes(&value) || value.bytes().any(|byte| matches!(byte, b'A'..=b'F')) {
+                    return Err(InsertValuesError::InvalidValue { column: name, error: MutationInputError::Binary }.into());
+                }
+                (MutationValue::Text(value), Some("binary"))
             }
+            Member::String(value) => (MutationValue::Text(value), Some("string")),
             Member::Json(raw) => {
                 let kind = match raw.trim_start().starts_with('{') {
                     true => "map",
@@ -127,24 +163,60 @@ fn reads_as_another_type(text: &str) -> bool {
     trimmed.parse::<f64>().is_ok() || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") || trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with(['{', '['])
 }
 
-/// [`insert_request_json`] for DynamoDB, where the JSON is read back by its own types (see [`partiql_insert_values`]): a
-/// number stays a number, and a map, a list or a set stays one.
+/// The type the draft of `row` shows `name` as: the one the row gave it, else its column's.
+fn shown_kind<'a>(row: &'a InsertRowRequest, columns: &'a [crate::catalog::CatalogColumn], name: &str) -> Option<&'a str> {
+    let given = row.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.as_str());
+    given.or_else(|| columns.iter().find(|column| column.name == name).map(|column| column.data_type.as_str()))
+}
+
+/// `number` as JSON writes it, every digit kept: no `+` and no leading zeros, a digit on each side of a point (`.5` is `0.5`,
+/// `5.` is `5`, `007` is `7`). `None`: it is no number.
+fn json_number(number: &str) -> Option<String> {
+    let number = engine_driver_kit::partiql::number(number)?;
+    let (sign, unsigned) = number.strip_prefix('-').map_or(("", number), |unsigned| ("-", unsigned));
+    let (mantissa, exponent) = unsigned.split_at(unsigned.find(['e', 'E']).unwrap_or(unsigned.len()));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let whole = Some(whole.trim_start_matches('0')).filter(|whole| !whole.is_empty()).unwrap_or("0");
+    let point = if fraction.is_empty() { "" } else { "." };
+    Some(format!("{sign}{whole}{point}{fraction}{exponent}"))
+}
+
+/// How the draft writes `value`, of the type `kind`: as that type in JSON, where JSON has it.
+fn draft_literal(value: &MutationValue, kind: Option<&str>) -> Option<String> {
+    let nested = kind.is_some_and(|kind| matches!(kind, "map" | "list") || kind.starts_with("set<"));
+    Some(match value {
+        MutationValue::Null => "null".to_owned(),
+        MutationValue::Boolean(value) => value.to_string(),
+        MutationValue::Number(number) => match json_number(number) {
+            Some(number) => number,
+            None => serde_json::to_string(number).ok()?,
+        },
+        MutationValue::Text(text) if nested && reads_as_json_container(text) => text.clone(),
+        MutationValue::Text(text) => serde_json::to_string(text).ok()?,
+    })
+}
+
+/// The value and the type `shown` has for `name`, when `member` of the draft is still what it was written as (a map or a list
+/// re-indented is).
+fn left_as_shown(shown: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn], name: &str, member: &crate::json_text::Member<'_>) -> Option<(MutationValue, Option<String>)> {
+    use crate::json_text::Member;
+    let (_, value) = shown.values.iter().find(|(held, _)| held == name)?;
+    let written = format!("{{\"v\": {}}}", draft_literal(value, shown_kind(shown, columns, name))?);
+    let (_, written) = crate::json_text::object_members(&written).ok()?.pop()?;
+    let same = match (&written, member) {
+        (Member::Json(written), Member::Json(member)) => crate::json_text::pretty(written) == crate::json_text::pretty(member),
+        _ => written == *member,
+    };
+    same.then(|| (value.clone(), shown.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.clone())))
+}
+
+/// [`insert_request_json`] for DynamoDB: each value as its type in JSON. What the draft does not change is taken from
+/// `request`, not from this text (see [`partiql_insert_values`]).
 fn partiql_insert_json(request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
     let members = request
         .values
         .iter()
-        .map(|(name, value)| {
-            let kind = request.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.as_str()).or_else(|| columns.iter().find(|column| column.name == *name).map(|column| column.data_type.as_str()));
-            let nested = kind.is_some_and(|kind| matches!(kind, "map" | "list") || kind.starts_with("set<"));
-            let literal = match value {
-                MutationValue::Null => "null".to_owned(),
-                MutationValue::Boolean(value) => value.to_string(),
-                MutationValue::Number(number) if serde_json::from_str::<serde::de::IgnoredAny>(number).is_ok() => number.clone(),
-                MutationValue::Text(text) if nested && reads_as_json_container(text) => text.clone(),
-                MutationValue::Text(text) | MutationValue::Number(text) => serde_json::to_string(text).ok()?,
-            };
-            Some(format!("  {}: {literal}", serde_json::to_string(name).ok()?))
-        })
+        .map(|(name, value)| Some(format!("  {}: {}", serde_json::to_string(name).ok()?, draft_literal(value, shown_kind(request, columns, name))?)))
         .collect::<Option<Vec<_>>>()?;
     Some(format!("{{\n{}\n}}", members.join(",\n")))
 }
@@ -940,7 +1012,7 @@ impl AppRoot {
         self.stage_empty_sql_insert(tab_id, cx);
     }
 
-    fn insert_editor_json(&self, tab_id: u64, request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
+    pub(in crate::app) fn insert_editor_json(&self, tab_id: u64, request: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn]) -> Option<String> {
         match self.tab_is_partiql(tab_id) {
             true => partiql_insert_json(request, columns),
             false => insert_request_json(request),
@@ -966,7 +1038,8 @@ impl AppRoot {
             tab,
             columns,
             default_json,
-            Some((request, missing)),
+            Some(request),
+            Some(missing),
             None,
             window,
             cx,
@@ -989,10 +1062,10 @@ impl AppRoot {
             return;
         };
         let columns = self.sql_insert_columns(tab_id);
-        let Some(default_json) = runtime.staged_inserts().nth(index).and_then(|request| self.insert_editor_json(tab_id, request, &columns)) else {
+        let Some((shown, default_json)) = runtime.staged_inserts().nth(index).and_then(|request| Some((request.clone(), self.insert_editor_json(tab_id, request, &columns)?))) else {
             return;
         };
-        self.open_sql_insert_row_editor_with_default(tab, columns, default_json, None, Some(index), window, cx);
+        self.open_sql_insert_row_editor_with_default(tab, columns, default_json, Some(shown), None, Some(index), window, cx);
     }
 
     pub(in crate::app) fn replace_staged_sql_insert(&mut self, tab_id: u64, index: usize, mut request: InsertRowRequest, cx: &mut Context<Self>) {
@@ -1020,7 +1093,10 @@ impl AppRoot {
         tab: Tab,
         columns: Vec<crate::catalog::CatalogColumn>,
         default_json: String,
-        clone_draft: Option<(InsertRowRequest, Vec<String>)>,
+        // The row the JSON was written from: the item a clone copies, or the staged insert being edited.
+        shown: Option<InsertRowRequest>,
+        // A clone: the keys its copy must be given.
+        new_keys: Option<Vec<String>>,
         // The staged insert this editor replaces (its number among the staged inserts).
         replace: Option<usize>,
         window: &mut Window,
@@ -1043,19 +1119,19 @@ impl AppRoot {
             let columns = columns.clone();
             let tab = tab.clone();
             let schema = schema.clone();
-            let clone_draft = clone_draft.clone();
+            let (shown, new_keys) = (shown.clone(), new_keys.clone());
             let error = error.clone();
             let message = error.borrow().clone();
             dialog
                 .width((window.viewport_size().width - px(48.0)).min(px(640.0)))
-                .title(if clone_draft.is_some() {
+                .title(if new_keys.is_some() {
                     format!("Clone as new row in {}", tab.collection)
                 } else if replace.is_some() {
                     format!("Edit staged insert into {}", tab.collection)
                 } else {
                     format!("Stage insert into {}", tab.collection)
                 })
-                .when_some(clone_draft.as_ref(), |dialog, (_, missing)| {
+                .when_some(new_keys.as_ref(), |dialog, missing| {
                     dialog.child(format!("Enter a new primary key: {}", missing.join(", ")))
                 })
                 .child(
@@ -1075,17 +1151,8 @@ impl AppRoot {
                 .confirm()
                 .on_ok(move |_, window, cx| {
                     let text = input.read(cx).value().to_string();
-                    let mut columns = columns.clone();
-                    let new_row = |values, types| InsertRowRequest { database: tab.database.clone(), schema: schema.clone(), table: tab.collection.clone(), values, types };
-                    let result = match (clone_draft.as_ref(), partiql) {
-                        (Some((template, missing)), false) => finish_sql_clone_draft(template.clone(), missing, &text, &columns),
-                        (None, false) => insert_values_from_json(&text, &columns).map(|values| new_row(values, Vec::new())).map_err(String::from),
-                        // DynamoDB takes any attribute, each with the type the JSON gives it.
-                        (draft, true) => partiql_insert_values(&text, &mut columns).and_then(|(values, types)| match draft {
-                            Some((template, missing)) => check_clone_draft(template.clone(), missing, values, &columns).map(|request| InsertRowRequest { types, ..request }),
-                            None => Ok(new_row(values, types)),
-                        }),
-                    };
+                    let empty = InsertRowRequest { database: tab.database.clone(), schema: schema.clone(), table: tab.collection.clone(), values: Vec::new(), types: Vec::new() };
+                    let result = insert_from_draft(&text, partiql, &columns, empty, shown.as_ref(), new_keys.as_deref());
                     let request = match result {
                         Ok(request) => request,
                         Err(message) => {
