@@ -242,6 +242,8 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("grid-drag-rows-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, true)),
     ("grid-drag-footer", "result-grid", "populated", |c| sweep_grid_drag(c, false)),
     ("grid-drag-footer-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, false)),
+    ("related-rows", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Right)),
+    ("related-rows-bottom", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Bottom)),
     ("value-panel-right", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Right)),
     ("value-panel-bottom", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Bottom)),
     ("value-panel-popup", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Popup)),
@@ -566,6 +568,58 @@ fn sweep_value_panel(c: &mut SweepCapture, placement: CellDetailPlacement) -> Re
         let tab = this.active_id();
         this.select_grid_cell(tab, crate::grid::CellPosition { row: 1, column: 1 });
         this.open_cell_detail_tab(tab, CellDetailTab::Details, cx);
+        this.set_cell_detail_placement(tab, placement, cx);
+    });
+    c.settle();
+    let name = c.name.clone();
+    c.shot_all(&name)
+}
+
+/// Counts the rows of each referencing table of the sweep's `orders`: one is refused, one is past the cap.
+struct SweepRelated;
+
+impl crate::app::find_data::FindSession for SweepRelated {
+    fn tables(&mut self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn columns(&mut self, _table: &str) -> Result<Option<Vec<engine_driver_api::sql::TableColumn>>, String> {
+        Ok(None)
+    }
+
+    fn search(&mut self, _table: &str, sql: &str, _control: &crate::app::structure_edit::apply::ApplyControl, _timeout: Duration) -> Result<Vec<Vec<Option<String>>>, crate::app::find_data::SearchFail> {
+        if sql.contains("\"audit_log\"") {
+            return Err(crate::app::find_data::SearchFail::Failed("permission denied for table audit_log".into()));
+        }
+        let count = if sql.contains("order_items") { "3" } else if sql.contains("events") { "1001" } else { "1" };
+        Ok(vec![vec![Some(count.to_owned())]])
+    }
+}
+
+/// "Related rows" under the Row tab of `orders`: the referenced row, and counted, capped and refused referencing tables.
+fn sweep_related_rows(c: &mut SweepCapture, placement: CellDetailPlacement) -> Result<(), String> {
+    use engine_driver_api::sql::{TableForeignKey, TableProperties};
+    sweep_open_orders(c);
+    c.with_app(|this, _, cx| {
+        let tab = this.active_id();
+        let key = |table: &str, column: &str, referenced_table: &str, referenced_column: &str| TableForeignKey {
+            name: format!("{table}_{column}_fk"),
+            table: table.into(),
+            columns: vec![column.into()],
+            referenced_table: referenced_table.into(),
+            referenced_columns: vec![referenced_column.into()],
+            on_update: None,
+            on_delete: None,
+            definition: None,
+        };
+        let references = ["order_items", "payments", "events", "audit_log"].map(|table| key(&format!("public.{table}"), "order_id", "public.orders", "id"));
+        let props = TableProperties { foreign_keys: Some(vec![key("public.orders", "name", "public.customers", "name")]), references: Some(references.to_vec()), ..TableProperties::default() };
+        let panel = &mut this.workspace.runtime_mut(tab).expect("the orders tab").columns_panel;
+        let asked = panel.props.key.clone().expect("the keys were asked for");
+        assert!(panel.props.finish(&asked, Ok(props)));
+        this.find_data_injected = Some(Arc::new(|_: &crate::app::data_transfer::Namespace| -> Result<Box<dyn crate::app::find_data::FindSession>, String> { Ok(Box::new(SweepRelated)) }));
+        this.select_grid_cell(tab, crate::grid::CellPosition { row: 2, column: 0 });
+        this.open_cell_detail_tab(tab, CellDetailTab::Row, cx);
         this.set_cell_detail_placement(tab, placement, cx);
     });
     c.settle();

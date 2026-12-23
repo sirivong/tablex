@@ -13,6 +13,11 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use crate::app::accounts::DriverCatalog;
+    use crate::app::find_data::run::{DriverFinder, FindSession};
+    use crate::app::results::related_rows::{count_sql, run_counts, SessionKey, SessionSlot, COUNT_CAP};
+    use crate::app::structure_edit::apply::ApplyControl;
+    use crate::sql_ddl::compare::qualifier_of;
     use crate::sql_ddl::live::dylib;
     use crate::sql_filter::sql_string_literal;
     use crate::sql_table::base_select;
@@ -111,6 +116,7 @@ mod tests {
         assert_eq!((table.as_str(), rows), ("tags", 1), "a text key with a quote and a backslash");
         let (_, table, rows) = follow("tags", Direction::Referencing, "code", &[("code", tricky)]);
         assert_eq!((table.as_str(), rows), ("tagged", 2));
+        counts(&ctx, &mut conn, &guard.table("order_lines"), kind, &from);
         // The key that crosses schemas goes before the schema does.
         exec(
             &mut conn,
@@ -119,6 +125,38 @@ mod tests {
                 if postgres { format!("DROP SCHEMA {other} CASCADE") } else { format!("DROP DATABASE {other}") },
             ],
         );
+    }
+
+    /// "Related rows": its count statements, sent the way a tab sends them (a counting session as Find Data opens one), answer the
+    /// same rows the filters find, stop one past the cap, and a statement the server refuses is its own line.
+    fn counts(ctx: &Ctx<'_>, conn: &mut Conn<'_>, lines: &str, kind: ConnectionKind, from: &Namespace) {
+        let many: Vec<String> = (1..=1500).map(|line| format!("(12, {line})")).collect();
+        exec(conn, &[format!("INSERT INTO {lines} VALUES {}", many.join(", "))]);
+        let qualifier = qualifier_of(kind, &from.database, &from.schema);
+        let part = |column: &str, data_type: &str, value: &str| Part { column: column.into(), data_type: data_type.into(), value: Some(value.to_owned()) };
+        let count = |table: &str, parts: &[Part]| count_sql(kind, qualifier.as_deref(), table, parts).expect("a count");
+        let statements = vec![
+            count("orders", &[part("customer_id", "bigint", "1")]),
+            count("shipments", &[part("order_id", "bigint", "10"), part("line_no", "integer", "2")]),
+            count("tagged", &[part("tag", "varchar(20)", "it's a\\b")]),
+            count("order_lines", &[part("order_id", "bigint", "12")]),
+            count("order_lines", &[part("order_id", "bigint", "999")]),
+            count("absent", &[part("id", "bigint", "1")]),
+        ];
+        let open = || {
+            let session = ctx.handle.connect(&serde_json::json!({ "uri": ctx.uri }).to_string()).expect("a session of its own");
+            let finder = DriverFinder::from_catalog(DriverCatalog::of_session_on(session, std::sync::Arc::clone(&ctx.handle)), from.clone(), kind)?;
+            Ok(Box::new(finder) as Box<dyn FindSession>)
+        };
+        let answers = std::cell::RefCell::new(Vec::new());
+        let key = SessionKey { connection: "live".into(), generation: 1, database: from.database.clone() };
+        run_counts(&SessionSlot::default(), key, open, statements, &ApplyControl::default(), &|sql, answer| {
+            eprintln!("{sql} -> {answer:?}");
+            answers.borrow_mut().push(answer);
+        });
+        let answers = answers.into_inner();
+        assert_eq!(answers[..5], [Ok(2), Ok(2), Ok(2), Ok(COUNT_CAP + 1), Ok(0)]);
+        assert!(answers[5].as_ref().is_err_and(|message| message.contains("absent")), "{:?}", answers[5]);
     }
 
     fn uri(var: &str) -> Option<String> {
