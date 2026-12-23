@@ -407,6 +407,19 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
         target.query_mode = None;
         target.collection.clear();
     });
+    // The editor completes the region's tables and a table's attributes, neither qualified by the region.
+    settle(rig.visual);
+    let (_, editor) = query_editor(&rig.app, rig.visual);
+    for (typed, expected) in [("select * from cf_ddb".to_owned(), table.clone()), (format!("select * from {table} where na"), "name".to_owned())] {
+        type_in_editor(rig.visual, &typed);
+        let (editor, wanted) = (editor.clone(), expected.clone());
+        wait_until(rig.visual, "the completion menu", |visual| {
+            let (open, labels, _) = menu_state(&editor, visual);
+            open && labels.iter().any(|label| *label == wanted)
+        });
+        rig.visual.simulate_keystrokes("escape");
+        settle(rig.visual);
+    }
     run_confirmed(&mut rig, "SHOW TABLES");
     vl_ok(&mut rig, "SHOW TABLES");
     assert!(search_cells(&rig, "table_name").contains(&table));
