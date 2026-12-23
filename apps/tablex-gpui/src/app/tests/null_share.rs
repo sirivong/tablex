@@ -1,6 +1,13 @@
 // The share of NULLs beside each column's type in the grid header.
 
-use super::results::null_share::{loaded_null_counts, null_percent_text, NULL_SHARE_COUNTS};
+use super::results::null_share::{apply_staged_edits, null_percent_text, NULL_SHARE_COUNTS, NULL_SHARE_PAGE_WALKS};
+
+/// The page's counts with the staged edits applied, as the header makes them.
+fn loaded_null_counts(runtime: &crate::workspace::TabRuntime) -> Vec<usize> {
+    let mut counts = runtime.grid.source().null_counts();
+    apply_staged_edits(runtime, &mut counts);
+    counts
+}
 
 #[test]
 fn the_null_share_text_never_rounds_to_none_or_to_all() {
@@ -260,12 +267,13 @@ fn the_null_share_is_counted_again_only_when_rows_or_staged_edits_change(cx: &mu
     });
     settle(visual);
     let counts = || NULL_SHARE_COUNTS.with(std::cell::Cell::get);
+    let walks = || NULL_SHARE_PAGE_WALKS.with(std::cell::Cell::get);
     let label = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext, column: usize| {
         app.read_with(visual, |this, _| {
             this.av().grid_ui.null_shares.as_ref().and_then(|shares| shares.get(column)).map(|share| share.label.to_string())
         })
     };
-    let first = counts();
+    let (first, walked) = (counts(), walks());
     for _ in 0..3 {
         app.update(visual, |this, cx| this.notify_tab(this.active_id(), cx));
         settle(visual);
@@ -281,6 +289,7 @@ fn the_null_share_is_counted_again_only_when_rows_or_staged_edits_change(cx: &mu
     });
     settle(visual);
     assert_eq!(counts(), first + 1);
+    assert_eq!(walks(), walked, "a staged edit does not count the page's cells again");
     assert_eq!(label(&app, visual, 1).as_deref(), Some(" · 25% null"));
 
     // Pinned: the same header cell in the sticky block.
@@ -292,8 +301,17 @@ fn the_null_share_is_counted_again_only_when_rows_or_staged_edits_change(cx: &mu
     });
     settle(visual);
     assert_eq!(label(&app, visual, 1).as_deref(), Some(" · 13% null"));
+    assert_eq!(walks(), walked, "nor does taking it back");
     assert!(header_part(visual, "null", 0).is_some(), "the pinned column is first and shows its share");
     assert!(header_part(visual, "null", 1).is_none());
+
+    // Other rows are counted.
+    app.update(visual, |this, cx| {
+        this.set_active_grid(null_share_grid());
+        cx.notify();
+    });
+    settle(visual);
+    assert_eq!(walks(), walked + 1);
 }
 
 #[gpui::test]
