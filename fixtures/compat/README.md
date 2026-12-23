@@ -23,6 +23,7 @@ v0.1.10/
                                (+ `last-update-check-app`, v0.1.19 on: the app version that made the check)
     Projects/General/          saved SQL and scripts (+ .tablex/resource-metadata.json)
     logs/errors.log            error log
+    skills/                    (v0.1.26 on) the user's assistant skills, one `<folder>/SKILL.md` each
     key-home, master.key       (v0.1.11 on) the Linux choice to keep the key in a file, and that file
                                (the same fake master key)
     master.vault               (v0.1.16 on) the master password on: the 130-byte vault holding that same key,
@@ -144,6 +145,17 @@ servers on different ports with `tls_verify=ca` and `show_internal=true`, and a 
 drivers and SQL Server 0.1.3 (0.1.2 the way back), `tablex-mcp` 0.1.20 as the installed tool and `Drivers/v2/last-update-check-app`
 saying `0.1.25`. Nothing else is new: the `v0.1.24..v0.1.25` diff touches no setting, no sidebar field, no session field, no migration
 and no table (the schema is still 11, `min_reader_version` 5; a NATS tab is never saved).
+
+From v0.1.26 on: in `tablex.db` four DynamoDB connections (`db_type` `dynamodb`, the host of the URI a region): an access key, temporary
+keys (`session_token=` without a value in the saved URI, the token a sealed secret of the new kind `SecretKind::SessionToken`), a
+profile of the AWS files with no key, and an access key with another `endpoint=`; their four sealed secrets; a second assistant
+conversation with a mention (a table's definition, one not included), a text file, an image (its name only), a skill asked for by name and
+one left out, a `load_skill` call with its result, the section about skills in the context block and `form.images_left_out_before`; a
+DynamoDB table tab of the session with the filter modes `is-missing` and `is-not-missing`; in `settings.json` `ai.skills_off` (one name)
+and `results.show_null_share` (off); `skills/revenue-rules/SKILL.md` in the data dir; in the driver store the DynamoDB 0.1.0 driver,
+`tablex-mcp` 0.1.21 as the installed tool and the marker saying `0.1.26`. The schema did not change (still 11, `min_reader_version` 5),
+nor did the sidebar preferences. An older tablex does not read every new value: it lists a DynamoDB connection as disabled, cannot
+open the second conversation, and sets a session with one of the two filter modes aside.
 
 The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
 changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
@@ -370,6 +382,18 @@ stub). What the set checks: `the_v0_1_25_set_is_at_the_schema_of_v0_1_24_and_onl
 `assert_connections` and `assert_stream_secrets_of_0_1_25` (`engine-connect`), `the_kafka_and_nats_drivers_of_v0_1_25_...`
 (`engine-driver-host`), and in `tablex-gpui` `the_kafka_and_nats_connections_of_v0_1_25_open_in_the_edit_form_and_save_as_they_were`;
 everything else runs over it through `VERSIONS`.
+
+### v0.1.26 was generated from the 0.1.26 tree, before its tag
+
+The two generators (with the data added for 0.1.26, above) were run on the Linux box on the tree that became 0.1.26, so `tablex.db`,
+the settings, the sidebar preferences, the session, the audit log, `master.vault` and the documents are what that build writes. The
+conversation is the engine's own `Conversation` written by the app's store from a literal message list, and `SKILL.md` is a file a user
+would write. The vault has a random salt and nonce: do not generate the set a second time, edit the files that need it. By hand:
+`Drivers/v2/` is the v0.1.25 one with the DynamoDB 0.1.0 record added, the two markers moved on and `last-update-check-app` saying
+`0.1.26`; `tools/tablex-mcp/installed.json` is the v0.1.25 one at version 0.1.21. What the set checks:
+`the_v0_1_26_set_is_at_the_schema_of_v0_1_25_and_only_holds_more_rows` (`engine-storage`), `assert_connections` and
+`assert_dynamodb_secrets_of_0_1_26` (`engine-connect`), `the_dynamodb_driver_and_the_mcp_tool_of_v0_1_26_...` (`engine-driver-host`),
+and in `tablex-gpui` the settings, the skill, the conversation, the DynamoDB tab and the edit form (the `..._v0_1_26_...` tests).
 
 ### v0.1.22 was generated from the 0.1.22 tree, before its tag
 

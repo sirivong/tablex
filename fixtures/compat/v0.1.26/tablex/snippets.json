@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "snippets": [
+    {
+      "id": "snippet-0001",
+      "name": "Top rows",
+      "prefix": "toprows",
+      "body": "SELECT *\nFROM ${1:table_name}\nLIMIT ${2:100};$0"
+    },
+    {
+      "id": "snippet-0002",
+      "name": "Count rows",
+      "prefix": "cnt",
+      "body": "SELECT count(*) FROM $1 WHERE $2;\n$0"
+    },
+    {
+      "id": "snippet-0003",
+      "name": "Created today",
+      "prefix": "today",
+      "body": "WHERE created_at >= date_trunc('day', now())$0"
+    }
+  ]
+}

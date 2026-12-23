@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25", "v0.1.26"];
 
 /// Whether a set was written by `first` or later.
 fn since(version: &str, first: &str) -> bool {
@@ -805,4 +805,12 @@ fn connections_of(rows: &BTreeMap<String, Rows>, db_type: &str) -> usize {
 fn the_v0_1_25_set_is_at_the_schema_of_v0_1_24_and_only_holds_more_rows() {
     let rows = assert_only_more_rows("v0.1.24", "v0.1.25", &[("saved_connections", 11), ("secrets", 6)]);
     assert_eq!((connections_of(&rows, "kafka"), connections_of(&rows, "nats")), (5, 6));
+}
+
+/// 0.1.26: four more connections (DynamoDB), four more sealed secrets (three secret access keys and one session token, a new kind
+/// of item in the same table) and one more assistant conversation.
+#[test]
+fn the_v0_1_26_set_is_at_the_schema_of_v0_1_25_and_only_holds_more_rows() {
+    let rows = assert_only_more_rows("v0.1.25", "v0.1.26", &[("saved_connections", 4), ("secrets", 4), ("assistant_conversations", 1)]);
+    assert_eq!(connections_of(&rows, "dynamodb"), 4);
 }

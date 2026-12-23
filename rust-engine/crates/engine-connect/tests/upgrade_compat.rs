@@ -10,6 +10,7 @@
 
 use engine_connect::credentials::{jump_account, CredentialError, CredentialStore, SecretKind};
 use engine_connect::key_home::{self, Home, KeyHomeStore};
+use engine_connect::new_connection;
 use engine_connect::records::{self, ConnectionKind, SavedConnection};
 use engine_connect::secret_store::EncryptedStore;
 use engine_storage::aggregate::{self, SavedAggregate};
@@ -22,7 +23,7 @@ use std::sync::{Mutex, MutexGuard};
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
 /// The data of a release only grows: change no value below once a fixture set holds it, add new
 /// rows (the checks look each expected row up, so a later set may hold more).
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25", "v0.1.26"];
 
 /// The master key of the fixtures' secrets: made up, used only here (base64 of 32 bytes `0x24`).
 const FIXTURE_KEY: &str = "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=";
@@ -461,6 +462,35 @@ fn secrets_v0_1_25() -> Vec<(SecretKind, String, &'static str)> {
     ]
 }
 
+/// What v0.1.26 saves that the releases before did not. Expected in the sets from v0.1.26 on.
+const DYNAMODB_KEY: &str = "AAAAAAAA-0000-4000-8000-000000000036";
+const DYNAMODB_TEMPORARY: &str = "AAAAAAAA-0000-4000-8000-000000000037";
+const DYNAMODB_PROFILE: &str = "AAAAAAAA-0000-4000-8000-000000000038";
+const DYNAMODB_ENDPOINT: &str = "AAAAAAAA-0000-4000-8000-000000000039";
+
+/// Connections of v0.1.26, all DynamoDB ones (the host of the URI is a region): an access key, temporary keys (`session_token=`
+/// without a value in the saved URI, which says that there is a token in the credential store), a profile of the AWS files and no key,
+/// and an access key for another endpoint.
+fn connections_v0_1_26() -> Vec<SavedConnectionRecord> {
+    vec![
+        record(DYNAMODB_KEY, "Orders DynamoDB", "dynamodb://AKIDEXAMPLE@eu-west-1", "dynamodb", "#4053D6", false, "production", "", "{}"),
+        record(DYNAMODB_TEMPORARY, "Sessions DynamoDB (temporary)", "dynamodb://ASIAEXAMPLE@us-east-1?session_token=", "dynamodb", "", false, "test", "", "{}"),
+        record(DYNAMODB_PROFILE, "Analytics DynamoDB (profile)", "dynamodb://eu-central-1?profile=example-analytics", "dynamodb", "#C925D1", false, "", "", "{}"),
+        record(DYNAMODB_ENDPOINT, "Local DynamoDB", "dynamodb://AKIDEXAMPLE@us-east-1?endpoint=http%3A%2F%2Fdynamodb.example.com%3A8000", "dynamodb", "", false, "development", "", "{}"),
+    ]
+}
+
+/// The secret access keys of the three connections with a key (kind `SecretKind::Database`) and the session token of the temporary
+/// one (`SecretKind::SessionToken`, new in 0.1.26), each under the connection's own account.
+fn secrets_v0_1_26() -> Vec<(SecretKind, String, &'static str)> {
+    vec![
+        (SecretKind::Database, DYNAMODB_KEY.into(), "example/aws+secret=key"),
+        (SecretKind::Database, DYNAMODB_TEMPORARY.into(), "example/temporary+secret"),
+        (SecretKind::SessionToken, DYNAMODB_TEMPORARY.into(), "example+session/token=="),
+        (SecretKind::Database, DYNAMODB_ENDPOINT.into(), "example-endpoint-secret"),
+    ]
+}
+
 /// The secrets a set of `version` holds.
 fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     let mut all = secrets();
@@ -487,6 +517,9 @@ fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     }
     if since(version, "v0.1.25") {
         all.extend(secrets_v0_1_25());
+    }
+    if since(version, "v0.1.26") {
+        all.extend(secrets_v0_1_26());
     }
     all
 }
@@ -751,6 +784,8 @@ fn generate_fixture_set() {
     connection::upsert_connections_batch(&connections_v0_1_24()).unwrap();
     // Since v0.1.25: Kafka and NATS, one connection for each way to sign in.
     connection::upsert_connections_batch(&connections_v0_1_25()).unwrap();
+    // Since v0.1.26: DynamoDB with an access key, temporary keys, a profile and another endpoint.
+    connection::upsert_connections_batch(&connections_v0_1_26()).unwrap();
     for (conn, state) in VIEW_STATE {
         view_state::save_state(conn, state).unwrap();
     }
@@ -762,7 +797,7 @@ fn generate_fixture_set() {
         pinned_nodes::pin(&db, conn, node).unwrap();
     }
     let store = secret_store(&db);
-    for (kind, account, value) in secrets_of("v0.1.25") {
+    for (kind, account, value) in secrets_of("v0.1.26") {
         store.write(kind, &account, value).unwrap();
     }
     // Since v0.1.11 (Linux without a keyring): the key in a file of the data dir, chosen once.
@@ -999,6 +1034,28 @@ fn assert_connections(version: &str) {
         assert_eq!(endpoint(KAFKA_PLAIN).as_deref(), Some("kafka-1.example.com:9092,kafka-2.example.com:9092"), "{version}");
         assert_eq!(endpoint(KAFKA_SCRAM512).as_deref(), Some("kafka-a.example.com:9094,kafka-b.example.com:9095"), "{version}");
         assert_eq!(endpoint(NATS_PASSWORD).as_deref(), Some("nats.example.com:4222"), "{version}");
+    }
+    if since(version, "v0.1.26") {
+        for expected in connections_v0_1_26() {
+            let found = loaded.iter().find(|record| record.id == expected.id);
+            assert_eq!(found, Some(&expected), "{version}: saved connection {}", expected.name);
+            assert!(records::validate_uri(ConnectionKind::Dynamodb, &expected.uri).is_ok(), "{version}: {}", expected.uri);
+            assert_eq!(records::sanitized_uri(&expected.uri).unwrap(), expected.uri, "{version}: {}", expected.uri);
+            assert_eq!(records::public_connection_uri(&expected.uri).unwrap(), expected.uri, "{version}: a shared URL keeps the profile, the endpoint and that the keys are temporary");
+            let saved = &by_id[expected.id.as_str()];
+            assert_eq!((saved.kind, saved.disabled, saved.preset.is_none()), (ConnectionKind::Dynamodb, false, true), "{version}: {}", expected.name);
+            assert!(records::password_option_of_uri(&saved.uri).is_none() && records::session_token_option_of_uri(&saved.uri).is_none(), "{version}: {}", saved.uri);
+            assert!(secrets_v0_1_26().iter().all(|(_, _, secret)| !saved.uri.contains(secret)), "{version}: {}", saved.uri);
+            assert_eq!(records::uri_has_session_token(&saved.uri), expected.id == DYNAMODB_TEMPORARY, "{version}: {}", saved.uri);
+            assert_eq!(saved.save_password, expected.id != DYNAMODB_PROFILE, "{version}: {}", expected.name);
+            assert!(!saved.expects_password(), "{version}: {}", expected.name);
+        }
+        let user = |id: &str| records::user_of_uri(&by_id[id].uri);
+        assert_eq!((user(DYNAMODB_KEY).as_deref(), user(DYNAMODB_TEMPORARY).as_deref(), user(DYNAMODB_PROFILE)), (Some("AKIDEXAMPLE"), Some("ASIAEXAMPLE"), None), "{version}");
+        // The server is the service of the region, or the endpoint.
+        let servers = |id: &str| new_connection::servers_of(&by_id[id].uri);
+        assert_eq!(servers(DYNAMODB_KEY), [("dynamodb.eu-west-1.amazonaws.com".to_owned(), 443)], "{version}");
+        assert_eq!(servers(DYNAMODB_ENDPOINT), [("dynamodb.example.com".to_owned(), 8000)], "{version}");
     }
     // A connection of an earlier release states neither a level nor a production database: Default, and none.
     for older in loaded.iter().filter(|record| record.id != GUARDED) {
@@ -1547,6 +1604,40 @@ fn assert_stream_secrets_of_0_1_25(version: &str, db: &Path) {
     }
 }
 
+/// 0.1.26 (DynamoDB): a connection of an earlier release is none; the v0.1.26 set holds three secret access keys and one session
+/// token, the token a secret of its own kind under the connection's account. The driver is given both in the URI it builds from the
+/// saved one, and saving that URI again gives the saved one back. Only the connection with temporary keys reads a token.
+fn assert_dynamodb_secrets_of_0_1_26(version: &str, db: &Path) {
+    let store = secret_store(db);
+    if !since(version, "v0.1.26") {
+        for expected in connections_v0_1_26() {
+            assert!(connection::get_connection(&expected.id).unwrap().is_none(), "{version}: no connection {}", expected.name);
+            assert_eq!(store.load(SecretKind::Database, &expected.id).unwrap(), None, "{version}");
+            assert_eq!(store.load(SecretKind::SessionToken, &expected.id).unwrap(), None, "{version}");
+        }
+        return;
+    }
+    for (id, secret, token, runtime_expected) in [
+        (DYNAMODB_KEY, "example/aws+secret=key", None, "dynamodb://AKIDEXAMPLE:example%2Faws+secret%3Dkey@eu-west-1"),
+        (DYNAMODB_TEMPORARY, "example/temporary+secret", Some("example+session/token=="), "dynamodb://ASIAEXAMPLE:example%2Ftemporary+secret@us-east-1?session_token=example%2Bsession%2Ftoken%3D%3D"),
+        (DYNAMODB_ENDPOINT, "example-endpoint-secret", None, "dynamodb://AKIDEXAMPLE:example-endpoint-secret@us-east-1?endpoint=http%3A%2F%2Fdynamodb.example.com%3A8000"),
+    ] {
+        let saved = SavedConnection::from_record(&connection::get_connection(id).unwrap().unwrap());
+        assert_eq!(store.load(SecretKind::Database, id).unwrap().as_deref(), Some(secret), "{version}: {id}");
+        assert_eq!(records::saved_session_token(&saved, &store).unwrap().as_deref(), token, "{version}: {id}");
+        let mut runtime = records::runtime_uri(&saved.uri, secret).unwrap();
+        if let Some(token) = token {
+            runtime = records::with_session_token(&runtime, token);
+        }
+        assert_eq!(runtime, runtime_expected, "{version}: what the driver connects with");
+        assert_eq!(records::sanitized_uri(&runtime).unwrap(), saved.uri, "{version}: a save puts both secrets into the store, not the URI");
+        store.delete_all(id).unwrap();
+        assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+        assert_eq!(store.load(SecretKind::SessionToken, id).unwrap(), None, "{version}: the token goes with the connection");
+    }
+    assert_eq!(store.load(SecretKind::Database, DYNAMODB_PROFILE).unwrap(), None, "{version}: a profile has no secret of its own");
+}
+
 fn check_version(version: &str) {
     let _turn = serial();
     let (_dir, db) = use_fixture(version);
@@ -1596,4 +1687,5 @@ fn check_version(version: &str) {
     assert_passwords_of_0_1_23(version, &db);
     assert_search_secrets_of_0_1_24(version, &db);
     assert_stream_secrets_of_0_1_25(version, &db);
+    assert_dynamodb_secrets_of_0_1_26(version, &db);
 }
