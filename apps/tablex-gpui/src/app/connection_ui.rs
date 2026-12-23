@@ -960,9 +960,12 @@ impl AppRoot {
         let refresh = move |cx: &mut gpui::App| {
             let _ = window.update(cx, |_, window, _| window.refresh());
         };
-        // A password typed for an existing connection that does not save it is kept for this run.
+        // A password typed for an existing connection that does not save it is kept for this run. Not a DynamoDB secret key,
+        // which would win over the saved one (see `Connector::read_saved_secrets`): one typed only to Test goes with the
+        // dialog, and Save keeps it.
         if let Some(record) = original_record.as_ref().filter(|record| {
-            !(form.save_password && engine_connect::key_home::passwords_saved())
+            form.kind != ConnectionKind::Dynamodb
+                && !(form.save_password && engine_connect::key_home::passwords_saved())
                 && !form.password.is_empty()
                 && form.persisted_uri().is_ok_and(|uri| {
                     ConnectionFormState::is_saved_address(form.kind, &record.uri, &uri)

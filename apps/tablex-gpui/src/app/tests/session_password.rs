@@ -1028,6 +1028,7 @@ impl PasswordRig<'_> {
         }
         let record = form.to_record(1.0, None).unwrap();
         assert_eq!(record.save_password, save_password);
+        engine_storage::connection::upsert_connection(&record).unwrap();
         for (kind, secret) in saved {
             crate::credentials::CredentialStore::write(&*self.keys, *kind, &record.id, secret).unwrap();
         }
@@ -1103,4 +1104,51 @@ fn a_refused_dynamodb_session_token_is_asked_again_with_the_secret_key(cx: &mut 
     rig.answer(&["secret", "new-token"]);
     rig.wait_connected();
     assert_eq!(&asked(&rig)[before..], both);
+}
+
+/// A secret typed only to Test a DynamoDB connection does not stay for the run, where it would win over the saved one: not
+/// after a Test that fails or succeeds, not after Cancel. Saving the dialog keeps it, as for any password that is not saved.
+#[gpui::test]
+fn a_dynamodb_secret_typed_for_test_alone_does_not_stay_for_the_run(cx: &mut TestAppContext) {
+    use crate::credentials::SecretKind::{Database, SessionToken};
+    let endpoint = expiring_endpoint("old-token");
+    let mut rig = PasswordRig::new(cx, None);
+    rig.install_dynamodb();
+    for (saves, token, succeeds) in [(true, "new-token", true), (true, "old-token", false), (false, "new-token", true), (false, "old-token", false)] {
+        let secrets: &[(crate::credentials::SecretKind, &str)] = if saves { &[(Database, "secret"), (SessionToken, "new-token")] } else { &[] };
+        rig.add_temporary_keys(&endpoint, saves, secrets);
+        let key = rig.key.clone();
+        rig.app.update_in(rig.visual, |this, window, cx| {
+            let saved = this.saved_connections.iter().find(|saved| saved.matches_id(&key)).cloned().unwrap();
+            this.open_connection_dialog(Some(saved), window, cx);
+        });
+        settle(rig.visual);
+        if saves {
+            let row = rig.visual.debug_bounds("connection-config-save-password").unwrap();
+            rig.visual.simulate_click(gpui::point(row.left() + gpui::px(crate::connection_dialog::LABEL_WIDTH + 12.0 + 8.0), row.center().y), Default::default());
+            settle(rig.visual);
+        }
+        let inputs = rig.app.read_with(rig.visual, |this, _| this.connection_ui.last_inputs.clone().unwrap());
+        assert!(!inputs.save_password.get(), "the box is unticked");
+        tls_type(rig.visual, "connection-config-password", "typed-for-the-test");
+        tls_type(rig.visual, "connection-config-dynamodb-session-token", token);
+        rig.click("test-connection");
+        let status = inputs.test_status.clone();
+        wait_until(rig.visual, "the test to report", |_| matches!(*status.borrow(), crate::connection_dialog::TestStatus::Success { .. } | crate::connection_dialog::TestStatus::Failure(_)));
+        assert_eq!(matches!(*status.borrow(), crate::connection_dialog::TestStatus::Success { .. }), succeeds, "{:?}", status.borrow());
+        assert!(!rig.remembered(), "after a Test ({saves}, {token})");
+        rig.visual.simulate_keystrokes("escape");
+        settle(rig.visual);
+        assert!(!rig.remembered(), "after Cancel ({saves}, {token})");
+    }
+    // Saved with the box unticked, the typed secret is this run's.
+    let key = rig.key.clone();
+    rig.app.update_in(rig.visual, |this, window, cx| {
+        let saved = this.saved_connections.iter().find(|saved| saved.matches_id(&key)).cloned().unwrap();
+        this.open_connection_dialog(Some(saved), window, cx);
+    });
+    settle(rig.visual);
+    tls_type(rig.visual, "connection-config-password", "typed-and-saved");
+    rig.click("connection-save");
+    assert!(rig.remembered());
 }
