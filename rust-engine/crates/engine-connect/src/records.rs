@@ -738,6 +738,11 @@ pub fn public_connection_uri_keeping(uri: &str, keep: impl Fn(&str) -> bool) -> 
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let key_lower = key.to_ascii_lowercase();
         // Unknown driver options may carry credentials; only known routing options are shareable.
+        // DynamoDB: that the keys are temporary is kept, never the token.
+        if key_lower == SESSION_TOKEN_OPTION && uri_has_session_token(&sanitized) {
+            safe.append_pair(SESSION_TOKEN_OPTION, "");
+            continue;
+        }
         if !keep(&key_lower) {
             continue;
         }
@@ -762,10 +767,6 @@ pub fn duplicate_record(
     copy.id = id.to_ascii_uppercase();
     copy.name = format!("{} copy", source.name);
     copy.uri = public_connection_uri(&source.uri)?;
-    // Temporary DynamoDB keys stay temporary: the empty option (never the token) goes with the copy, which then asks for it.
-    if uri_has_session_token(&source.uri) {
-        copy.uri = with_session_token(&copy.uri, "");
-    }
     copy.save_password = false;
     copy.save_proxy_password = false;
     copy.network_settings_json = settings.to_string();
@@ -3761,11 +3762,11 @@ mod tests {
     fn a_dynamodb_uri_loses_its_secret_and_session_token_and_keeps_its_routing() {
         let uri = "dynamodb://AKIDEXAMPLE:hunter2%2F@eu-west-1?session_token=hunter2token&endpoint=http%3A%2F%2Flocalhost%3A8000&profile=";
         let saved = sanitized_uri(uri).unwrap();
-        // `session_token=` without a value says the keys are temporary; a shared URI does not even say that.
+        // `session_token=` without a value says the keys are temporary, and a shared URI says so too: never the token.
         assert_eq!(saved, "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=&session_token=");
         assert_eq!(sanitized_uri(&saved).unwrap(), saved);
         assert!(uri_has_session_token(&saved) && !uri_has_session_token("dynamodb://AKID@eu-west-1"));
-        assert_eq!(public_connection_uri(uri).unwrap(), "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=");
+        assert_eq!(public_connection_uri(uri).unwrap(), saved);
         let with_token = with_session_token(&saved, "a+b/c=");
         assert_eq!(session_token_option_of_uri(&with_token).as_deref(), Some("a+b/c="));
         assert!(!with_token.contains("a+b/c="), "{with_token}");
