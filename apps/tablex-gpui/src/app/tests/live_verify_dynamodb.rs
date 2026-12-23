@@ -183,6 +183,74 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
         assert!(described.contains(text), "{text}: {described}");
     }
 
+    // The detail panel tells the two apart, and the row as JSON leaves the missing attribute out, as of a document.
+    let (detail_null, detail_missing, row_json) = rig.app.read_with(rig.visual, |this, _| {
+        let target = this.workspace.tab(tab).unwrap();
+        let detail = |row| this.build_cell_detail(target, CellPosition { row, column: note }).expect("a detail");
+        let row = this.build_cell_detail_row(target, missing_row).expect("the row");
+        (detail(null_row), detail(missing_row), row.json.to_string())
+    });
+    assert!(detail_null.is_null, "{}", detail_null.type_name);
+    assert_eq!((detail_missing.is_null, detail_missing.type_name.as_str(), detail_missing.value.as_ref()), (false, "missing", ""));
+    assert!(!row_json.contains("\"note\"") && row_json.contains("\"name\""), "{row_json}");
+
+    // The Properties panel, the quick preview of the row in the tree and the data dictionary describe the table.
+    properties_open(rig.visual);
+    let app = rig.app.clone();
+    wait_until(rig.visual, "the properties", |visual| properties_snapshot(&app, visual).1 == crate::properties_model::LoadStatus::Loaded);
+    let shown = properties_snapshot(&rig.app, rig.visual).3;
+    assert!(shown.contains(&crate::columns_panel::PropertiesTab::Indexes) && shown.contains(&crate::columns_panel::PropertiesTab::Ddl), "{shown:?}");
+    let previewed = rig.app.update(rig.visual, |this, cx| {
+        this.navigator.select_visible(&node, false, false);
+        this.toggle_quick_preview(cx)
+    });
+    assert!(previewed, "Space previews the table");
+    let app = rig.app.clone();
+    wait_until(rig.visual, "the preview's columns", |visual| {
+        app.read_with(visual, |this, cx| {
+            this.quick_preview_pinned().and_then(|card| card.read(cx).columns_for_test()).is_some_and(|columns| columns.iter().any(|column| column == "pk"))
+        })
+    });
+    let connection = connection_node(&key);
+    rig.app.update_in(rig.visual, |this, window, cx| {
+        this.close_quick_preview(cx);
+        let scope = this.data_dictionary_scope_of(&connection).expect("a data dictionary of the region");
+        this.open_data_dictionary(scope, window, cx);
+    });
+    let dialog = crate::app::data_dictionary::last_dialog().expect("the dictionary's dialog");
+    wait_until(rig.visual, "the tables to be listed", |visual| dialog.read_with(visual, |dialog, cx| !dialog.snapshot(cx).loading));
+    let listed = dialog.read_with(rig.visual, |dialog, cx| dialog.snapshot(cx));
+    assert!(listed.error.is_none() && listed.names.iter().any(|(name, _)| *name == table), "{listed:?}");
+    rig.visual.simulate_keystrokes("escape");
+    settle(rig.visual);
+
+    // A user dashboard's widget reads it on a session of its own, read-only; a statement that writes is refused before it is sent.
+    {
+        use crate::app::user_dashboard::run;
+        let job = rig.app.update(rig.visual, |this, _| {
+            let saved = this.saved_connections.iter().find(|saved| saved.matches_id(&key)).cloned().unwrap();
+            let mut widget = engine_connect::dashboard::Widget::new("Rows");
+            widget.connection = key.clone();
+            run::Job {
+                widget,
+                connection: key.clone(),
+                kind: ConnectionKind::Dynamodb,
+                database: region.clone(),
+                statement: format!("SELECT \"sk\" FROM \"{table}\" WHERE \"pk\" = 'p'"),
+                spec: this.secondary_session_spec_needing(&saved, &key, engine_driver_api::Capability::QuerySql, "too old"),
+                read_only: true,
+                max_points: 1000,
+                cancelled: Default::default(),
+                cancel: Default::default(),
+                releases: 0,
+            }
+        });
+        assert_eq!(run::run_on_driver(&run::Pool::default(), job).map(|data| data.rows), Ok(7));
+        let language = run::Language::of(ConnectionKind::Dynamodb, engine_driver_kit::sql::SqlLexOptions::postgres());
+        assert!(run::refusal(&language, &format!("DELETE FROM \"{table}\" WHERE \"pk\" = 'p' AND \"sk\" = 1")).is_some());
+        assert!(run::refusal(&language, &format!("DROP TABLE \"{table}\"")).is_some());
+    }
+
     // 4. A Query once the partition key is fixed, ordered by the sort key; a filter that has to scan says so.
     rig.rerun_table("\"pk\" = 'a'", "\"sk\" DESC");
     vl_ok(&mut rig, "the query");

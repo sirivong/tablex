@@ -355,7 +355,8 @@ impl AppRoot {
     pub(in crate::app) fn quick_preview_row(&self, id: &NavigatorNodeId) -> bool {
         match id {
             NavigatorNodeId::Object { connection, .. } => {
-                ObjectKind::of(self.navigator.object_kind(id)).is_some() && self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some())
+                // DynamoDB has no DDL dialect, and its driver describes its tables.
+                ObjectKind::of(self.navigator.object_kind(id)).is_some() && self.saved_connections.iter().find(|saved| saved.matches_id(connection)).is_some_and(|saved| crate::sql_ddl::dialect_for(saved.kind).is_some() || saved.kind == ConnectionKind::Dynamodb)
             }
             NavigatorNodeId::Connection { connection } => self.saved_connections.iter().any(|saved| saved.matches_id(connection)),
             NavigatorNodeId::Provider { .. } => self.mongo_node_target(id).is_some_and(|target| target.collection.is_some()) || matches!(self.redis_node_target(id), Some(RedisTarget::Key { .. })),
