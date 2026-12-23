@@ -1519,6 +1519,7 @@ impl AppRoot {
         self.dashboard_connection_released(connection_id, cx);
         self.user_dashboard_connection_released(connection_id, cx);
         self.redis_panels_connection_released(connection_id, cx);
+        self.related_rows_connection_released(connection_id);
         self.navigator_ui.create_database_after_connect.remove(connection_id);
         if self.scenario_ui.service.is_some() {
             // No driver session to close: the fixture's session and tree go.

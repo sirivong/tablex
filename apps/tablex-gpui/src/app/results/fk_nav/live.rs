@@ -15,7 +15,7 @@ mod tests {
     use super::super::*;
     use crate::app::accounts::DriverCatalog;
     use crate::app::find_data::run::{DriverFinder, FindSession};
-    use crate::app::results::related_rows::{count_sql, run_counts, SessionKey, SessionSlot, COUNT_CAP};
+    use crate::app::results::related_rows::{count_sql, run_counts, CountFail, SessionKey, SessionSlot, COUNT_CAP};
     use crate::app::structure_edit::apply::ApplyControl;
     use crate::sql_ddl::compare::qualifier_of;
     use crate::sql_ddl::live::dylib;
@@ -117,6 +117,19 @@ mod tests {
         let (_, table, rows) = follow("tags", Direction::Referencing, "code", &[("code", tricky)]);
         assert_eq!((table.as_str(), rows), ("tagged", 2));
         counts(&ctx, &mut conn, &guard.table("order_lines"), kind, &from);
+        // A key to the table itself is among its own keys everywhere, and MySQL leaves it out of `references` (the section adds it).
+        exec(
+            &mut conn,
+            &[
+                format!("CREATE TABLE {} (id bigint PRIMARY KEY, boss_id bigint, CONSTRAINT fk_staff_boss FOREIGN KEY (boss_id) REFERENCES {} (id))", t("staff"), t("staff")),
+                format!("INSERT INTO {} VALUES (1, NULL), (2, 1), (3, 1)", t("staff")),
+            ],
+        );
+        let described = session.describe_object(&serde_json::json!({ "database": database, "schema": name, "object": "staff" })).expect("describe staff");
+        let props: TableProperties = serde_json::from_value(described).expect("the properties");
+        assert_eq!((props.foreign_keys.as_ref().map(Vec::len), props.references.as_ref().map(Vec::len)), (Some(1), Some(usize::from(postgres))), "{kind:?}");
+        let (target_name, _) = target(Direction::Referencing, &props.foreign_keys.as_ref().expect("its keys")[0]);
+        assert_eq!(split_qualified(target_name).1, "staff");
         // The key that crosses schemas goes before the schema does.
         exec(
             &mut conn,
@@ -153,10 +166,11 @@ mod tests {
         run_counts(&SessionSlot::default(), key, open, statements, &ApplyControl::default(), &|sql, answer| {
             eprintln!("{sql} -> {answer:?}");
             answers.borrow_mut().push(answer);
+            true
         });
         let answers = answers.into_inner();
         assert_eq!(answers[..5], [Ok(2), Ok(2), Ok(2), Ok(COUNT_CAP + 1), Ok(0)]);
-        assert!(answers[5].as_ref().is_err_and(|message| message.contains("absent")), "{:?}", answers[5]);
+        assert!(matches!(&answers[5], Err(CountFail::Failed(message)) if message.contains("absent")), "{:?}", answers[5]);
     }
 
     fn uri(var: &str) -> Option<String> {

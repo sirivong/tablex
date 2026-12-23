@@ -936,10 +936,22 @@ grid:
     en: Counting…
     vi: Đang đếm…
     zh-CN: 正在计数…
-  related_rows_timeout:
-    en: "Timed out after %{seconds} s"
-    vi: "Quá thời gian chờ %{seconds} giây"
-    zh-CN: "超过 %{seconds} 秒超时"
+  related_rows_slow:
+    en: "Took over %{seconds} s to count"
+    vi: "Đếm lâu hơn %{seconds} giây"
+    zh-CN: "计数超过 %{seconds} 秒"
+  related_rows_no_count:
+    en: The server answered no count
+    vi: Máy chủ không trả về số đếm
+    zh-CN: 服务器未返回计数
+  related_rows_count:
+    en: Count
+    vi: Đếm
+    zh-CN: 计数
+  related_rows_more:
+    en: "and %{count} more"
+    vi: "và %{count} bảng nữa"
+    zh-CN: "还有 %{count} 个"
   related_rows_unsaved:
     en: Apply the new row to see its related rows
     vi: Áp dụng dòng mới để xem các dòng liên quan
