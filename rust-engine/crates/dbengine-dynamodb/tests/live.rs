@@ -289,6 +289,12 @@ fn connect_navigator_and_properties() {
         assert!(ddl.contains(line), "{line}");
     }
     assert_eq!(rejected(conn.describe(&json!({"object": "no-such-table"}))).0, "describe.not_found");
+    // Without a sample: the keys and indexes only, the same description of the table otherwise.
+    let declared = conn.describe(&json!({"database": "us-east-1", "object": table.0, "sample": false})).unwrap();
+    let declared: TableProperties = serde_json::from_value(declared).unwrap();
+    let names: Vec<_> = declared.columns.iter().map(|column| column.name.as_str()).collect();
+    assert_eq!(names, ["pk", "sk", "city"]);
+    assert!(declared.ddl.is_some_and(|ddl| ddl.contains("-- time to live: attribute expires")));
 
     let shown = read(&mut conn, "SHOW TABLES", 0, 1000);
     assert_eq!(shown.names(), ["table_name"]);

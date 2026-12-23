@@ -1,8 +1,9 @@
 //! `describe_object`, and `DESCRIBE <table>` of the console.
 //!
-//! Request: a `SqlObjectRef` (`object` is the table). Response: `TableProperties`:
+//! Request: a `SqlObjectRef` (`object` is the table), and `"sample": false` to read no item. Response: `TableProperties`:
 //!
-//! * `columns`: the keys, then the attributes of a sample of the table (see `schema`).
+//! * `columns`: the keys, then the attributes of a sample of the table (see `schema`); without a sample, the keys of the
+//!   table and of its indexes, which is all DynamoDB declares.
 //! * `keys`: the primary key, partition key then sort key.
 //! * `indexes`: the global and local secondary indexes.
 //! * `ddl`: what the table is (status, approximate item count and size, billing, stream, TTL) as
@@ -206,7 +207,10 @@ pub(crate) fn describe_object(connection: &Connection, request: &Value) -> Resul
         }
     })?;
     // An account that may describe but not read still gets the keys.
-    let sample = schema::sample(client, &table.name, &closed).unwrap_or_default();
+    let sample = match request.get("sample").and_then(Value::as_bool) {
+        Some(false) => Vec::new(),
+        _ => schema::sample(client, &table.name, &closed).unwrap_or_default(),
+    };
     let ttl = time_to_live(client, &table.name, &closed);
     serde_json::to_value(properties(&table, schema::columns(&table, &sample), ttl.as_deref()))
         .map_err(|error| BackendError::new(error.to_string()))
@@ -216,6 +220,37 @@ pub(crate) fn describe_object(connection: &Connection, request: &Value) -> Resul
 mod tests {
     use super::*;
     use crate::schema::{columns, test_table};
+
+    #[test]
+    fn a_description_without_a_sample_reads_no_item() {
+        let described = json!({ "Table": test_table().description }).to_string();
+        let ttl = json!({"TimeToLiveDescription": {"TimeToLiveStatus": "ENABLED", "AttributeName": "expires"}}).to_string();
+        let items = json!({"Items": [{"pk": {"S": "a"}, "sk": {"N": "1"}, "note": {"S": "x"}}]}).to_string();
+        let run = |sample: Option<bool>, replies: Vec<&String>| {
+            let replies = replies.into_iter().map(|reply| (200, reply.clone())).collect();
+            let (address, server) = crate::http::test_server::serve(replies);
+            let connection = Connection::new(Client::new(crate::http::test_server::config(&address)));
+            let mut request = json!({"object": "orders"});
+            if let Some(sample) = sample {
+                request["sample"] = json!(sample);
+            }
+            let found = describe_object(&connection, &request).expect("described");
+            let found: TableProperties = serde_json::from_value(found).expect("properties");
+            let asked: Vec<String> = server.join().expect("the server").iter().map(|asked| asked.operation().to_owned()).collect();
+            (asked, found)
+        };
+        let (asked, found) = run(Some(false), vec![&described, &ttl]);
+        assert_eq!(asked, ["DescribeTable", "DescribeTimeToLive"]);
+        let names: Vec<_> = found.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["pk", "sk", "city", "at", "mail"]);
+        assert_eq!((found.indexes.expect("indexes").len(), found.ddl.expect("ddl").contains("-- time to live: attribute expires")), (3, true));
+        // Left out, the sample is read as before.
+        for sample in [None, Some(true)] {
+            let (asked, found) = run(sample, vec![&described, &items, &ttl]);
+            assert_eq!(asked, ["DescribeTable", "Scan", "DescribeTimeToLive"]);
+            assert!(found.columns.iter().any(|column| column.name == "note"));
+        }
+    }
 
     #[test]
     fn the_properties_carry_keys_indexes_and_what_the_table_is() {
