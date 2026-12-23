@@ -1383,6 +1383,43 @@ mod tests {
         }
     }
 
+    /// The fixture of a conversation with a skill block, as this build and later ones write it:
+    /// it loads, and one whose block cannot be read stays as it is, listed by its header.
+    #[test]
+    fn a_conversation_with_a_skill_block_loads_and_an_unreadable_one_is_left_alone() {
+        let (_dir, store) = temp_store();
+        let header = r#"{"format":1,"id":"skill","title":"/revenue-rules","created":1,"updated":10,"provider":"anthropic","model":"claude-test","access":"read","seq":2}"#;
+        let body = format!(
+            "{},\n\"conversation\":{}}}",
+            header.strip_suffix('}').unwrap(),
+            r#"{"scope":{"connection_id":"22222222-2222-4222-8222-222222222222"},"context":{"text":"Active connection id: c","has_schema":false,"skills":true},"messages":[{"role":"user","content":[{"type":"input","text":"/revenue-rules","attached":[{"kind":"skill","name":"revenue-rules","text":"Count paid orders."}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}],"pending_notes":[],"form":{},"effort":null,"drops_reported":false}"#
+        );
+        plant(&store, CONNECTION, "skill", header, &body);
+        let loaded = store.load(CONNECTION, "skill").unwrap();
+        assert!(loaded.conversation.context().unwrap().skills);
+        let engine_ai::Message::User { content } = &loaded.conversation.messages()[0] else {
+            panic!("a user message");
+        };
+        assert_eq!(
+            content[0],
+            engine_ai::UserBlock::Input {
+                text: "/revenue-rules".into(),
+                attached: vec![engine_ai::Attached::Skill {
+                    name: "revenue-rules".into(),
+                    text: "Count paid orders.".into(),
+                }],
+            }
+        );
+
+        // A kind of block this build does not know, as an older one meets a skill block.
+        let unreadable = body.replace("\"kind\":\"skill\"", "\"kind\":\"later\"");
+        plant(&store, CONNECTION, "skill", header, &unreadable);
+        assert!(matches!(store.load(CONNECTION, "skill"), Err(StoreError::Damaged(_))));
+        assert_eq!(store.list(CONNECTION).unwrap().entries.len(), 1);
+        put(&store, "other", 20);
+        assert_eq!(stored(&store, "skill"), unreadable);
+    }
+
     #[test]
     fn a_conversation_the_engine_refuses_or_another_connections_is_not_loaded() {
         let (_dir, store) = temp_store();

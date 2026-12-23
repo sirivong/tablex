@@ -244,6 +244,36 @@ impl AppRoot {
         self.assistant.scenario_folder = Some(folder);
     }
 
+    /// A temporary skills folder for a scenario: three skills and one file that cannot be used.
+    pub(in crate::app) fn seed_skills_for_scenario(&mut self) {
+        let root = std::env::temp_dir().join(format!(
+            "tablex-scenario-skills-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let files = [
+            (
+                "revenue-rules",
+                "---\nname: revenue-rules\ndescription: How revenue is counted here, and which orders are left out of it.\ndatabases: [postgres]\n---\nCount only paid orders. Refunds are subtracted in the month they were made.\n",
+            ),
+            (
+                "naming-rules",
+                "---\nname: naming-rules\ndescription: Names for tables, columns and indexes when the schema changes.\n---\nTables are plural snake_case. An index is named <table>_<columns>_idx.\n",
+            ),
+            (
+                "slow-query-checklist",
+                "---\nname: slow-query-checklist\ndescription: The steps to take before adding an index to make a query faster.\ndatabases: [postgres, mysql]\n---\n1. Read the plan. 2. Check the row estimate. 3. Only then add an index.\n",
+            ),
+            ("draft", "Notes without front matter.\n"),
+        ];
+        for (folder, text) in files {
+            let folder = root.join(folder);
+            let _ = std::fs::create_dir_all(&folder)
+                .and_then(|()| std::fs::write(folder.join(engine_ai::skills::FILE_NAME), text));
+        }
+        self.assistant.skills_dir = Some(root.clone());
+        self.assistant.scenario_skills = Some(ScenarioFolder(root));
+    }
+
     /// Opens the dock on the fixture's PostgreSQL connection in the state `kind` names.
     pub(in crate::app) fn seed_assistant_scenario(
         &mut self,
@@ -377,6 +407,17 @@ impl AppRoot {
                 "The chart shows revenue falling in March. The query in `revenue.sql` groups by \
                  day; group by month to compare it with the chart.",
             )],
+            ScenarioKind::AssistantSkillUsed => vec![
+                Step::Say {
+                    reasoning: Vec::new(),
+                    text: Vec::new(),
+                    tools: vec![("t1", "load_skill", json!({"name": "revenue-rules"}))],
+                },
+                say(
+                    "Following the revenue rules: paid orders only, refunds in the month they \
+                     were made. The new table's name, `order_refunds`, follows the naming rules.",
+                ),
+            ],
             ScenarioKind::AssistantChart => vec![say(CHART_ANSWER)],
             ScenarioKind::AssistantChartPie => vec![say(PIE_ANSWER)],
             _ => vec![
@@ -384,6 +425,12 @@ impl AppRoot {
                 say(ANSWER),
             ],
         };
+        if matches!(
+            kind,
+            ScenarioKind::AssistantSkills | ScenarioKind::AssistantSkillUsed
+        ) {
+            self.seed_skills_for_scenario();
+        }
         let provider =
             Scripted::new(steps).with_fallback("That is all I can say in this scenario.");
         self.assistant.provider_override = Some(provider);
@@ -412,6 +459,7 @@ impl AppRoot {
                     | ScenarioKind::AssistantMentionLoading
                     | ScenarioKind::AssistantMentionTokens
                     | ScenarioKind::AssistantAttachments
+                    | ScenarioKind::AssistantSkills
             )
             .then_some(kind);
         }
@@ -471,6 +519,13 @@ impl AppRoot {
                     "Draw the revenue share of my top customers."
                 }
                 .into(),
+                cx,
+            );
+            return;
+        }
+        if kind == ScenarioKind::AssistantSkillUsed {
+            self.assistant_send(
+                "/naming-rules Name a table for refunds, then total last month's revenue.".into(),
                 cx,
             );
             return;

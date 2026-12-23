@@ -28,6 +28,8 @@ pub enum ChatItem {
         left_out: Vec<String>,
         no_fields: Vec<String>,
     },
+    /// The skill the message before it asked for by name, whose body went with it.
+    Skill(String),
     /// The model's answer as Markdown source; it grows while the answer streams.
     Assistant(String),
     /// The reasoning summary; grows while it streams.
@@ -379,6 +381,8 @@ pub(super) enum Update {
         left_out: Vec<String>,
         no_fields: Vec<String>,
     },
+    /// The skill whose body goes with the run's message.
+    Skill(String),
     ToolStarted {
         id: String,
         name: String,
@@ -502,6 +506,7 @@ impl Transcript {
                                 transcript.items.push(ChatItem::User(text.clone()));
                                 let mut files = Vec::new();
                                 let mut tables = None;
+                                let mut skill = None;
                                 for added in attached {
                                     match added {
                                         Attached::Tables {
@@ -515,6 +520,9 @@ impl Transcript {
                                                 left_out: left_out.clone(),
                                                 no_fields: no_fields.clone(),
                                             })
+                                        }
+                                        Attached::Skill { name, .. } => {
+                                            skill = Some(ChatItem::Skill(name.clone()));
                                         }
                                         Attached::File { name, size, .. } => files.push(FileChip {
                                             name: name.clone(),
@@ -536,6 +544,7 @@ impl Transcript {
                                     transcript.items.push(ChatItem::Files(files));
                                 }
                                 transcript.items.extend(tables);
+                                transcript.items.extend(skill);
                             }
                             UserBlock::ToolResult { .. } => {}
                         }
@@ -848,6 +857,7 @@ impl Transcript {
                 left_out,
                 no_fields,
             }),
+            Update::Skill(name) => self.items.push(ChatItem::Skill(name)),
             Update::ToolStarted { id, name } => self.items.push(ChatItem::Tool(ToolStep {
                 id,
                 name,
@@ -1154,6 +1164,7 @@ mod tests {
                 ChatItem::User(_) => "user",
                 ChatItem::Tables { .. } => "tables",
                 ChatItem::Files(_) => "files",
+                ChatItem::Skill(_) => "skill",
                 ChatItem::Assistant(_) => "answer",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",

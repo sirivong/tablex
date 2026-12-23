@@ -62,6 +62,7 @@ One word for one idea, in every file. A new key follows this table; add a row wh
 | proxy | proxy | 代理 |
 | agent | agent | 智能体 |
 | assistant | trợ lý | 助手 |
+| skill (of the assistant) | kỹ năng | 技能 |
 | approval | duyệt | 审批 |
 | tab / pane / sidebar | tab / ngăn / thanh bên | 标签页 / 窗格 / 侧边栏 |
 | dialog | hộp thoại | 对话框 |

@@ -412,6 +412,7 @@ mod assistant_panel_tests {
             .map(|item| match item {
                 ChatItem::User(_) => "user",
                 ChatItem::Tables { .. } => "tables",
+                ChatItem::Skill(_) => "skill",
                 ChatItem::Files(_) => "files",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",
@@ -1425,6 +1426,9 @@ mod assistant_panel_tests {
         // conversations goes with the test's thread instead.
         if let Some(folder) = app.read_with(visual, |this, _| this.assistant.scenario_folder_path())
         {
+            SCENARIO_FOLDERS.with(|folders| folders.borrow_mut().push(RemoveOnDrop(folder)));
+        }
+        if let Some(folder) = app.read_with(visual, |this, _| this.assistant.skills_dir.clone()) {
             SCENARIO_FOLDERS.with(|folders| folders.borrow_mut().push(RemoveOnDrop(folder)));
         }
         (app, visual)
@@ -7787,4 +7791,5 @@ mod assistant_panel_tests {
 
     include!("assistant_context.rs");
     include!("assistant_charts.rs");
+    include!("assistant_skills.rs");
 }

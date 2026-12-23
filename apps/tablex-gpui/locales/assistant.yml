@@ -1128,3 +1128,15 @@ assistant:
     en: "Chart not drawn: a number is too large or too small."
     vi: "Không vẽ biểu đồ: có số quá lớn hoặc quá nhỏ."
     zh-CN: "未绘制图表：有数值过大或过小。"
+  kind_skill:
+    en: "skill"
+    vi: "kỹ năng"
+    zh-CN: "技能"
+  used_skill:
+    en: "Used skill %{name}"
+    vi: "Đã dùng kỹ năng %{name}"
+    zh-CN: "使用了技能 %{name}"
+  skill_not_loaded:
+    en: "Skill %{name} not loaded"
+    vi: "Không nạp được kỹ năng %{name}"
+    zh-CN: "未能加载技能 %{name}"

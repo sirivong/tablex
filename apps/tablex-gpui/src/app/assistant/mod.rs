@@ -31,6 +31,7 @@ mod scenario;
 #[cfg(any(test, feature = "ui-scenarios"))]
 pub(in crate::app) mod scripted;
 mod session;
+mod skills;
 pub(in crate::app) mod store;
 #[cfg(test)]
 pub(super) mod tests;
@@ -197,6 +198,8 @@ pub(super) struct AssistantUi {
     chat: Option<Entity<ChatSession>>,
     /// Where conversations are kept (`None`: nowhere; scenarios and tests start without one).
     pub(super) store: Option<Arc<ConversationStore>>,
+    /// Where the user's skills are (`None`: nowhere; scenarios and tests start without them).
+    pub(in crate::app) skills_dir: Option<std::path::PathBuf>,
     /// The History list of the chat's connection.
     pub(super) history: History,
     /// Settings: "Delete all conversations".
@@ -204,6 +207,9 @@ pub(super) struct AssistantUi {
     /// The temporary folder of a scenario's conversations, removed with it.
     #[cfg(any(test, feature = "ui-scenarios"))]
     pub(super) scenario_folder: Option<scenario::ScenarioFolder>,
+    /// The temporary folder of a scenario's skills.
+    #[cfg(any(test, feature = "ui-scenarios"))]
+    pub(super) scenario_skills: Option<scenario::ScenarioFolder>,
     /// How many `agent-revoke` threads were started (tests).
     #[cfg(test)]
     pub(super) revoke_threads: std::sync::atomic::AtomicUsize,
@@ -263,10 +269,13 @@ impl AssistantUi {
             model_requests: HashMap::new(),
             chat: None,
             store,
+            skills_dir: None,
             history: History::default(),
             delete_all: DeleteAll::default(),
             #[cfg(any(test, feature = "ui-scenarios"))]
             scenario_folder: None,
+            #[cfg(any(test, feature = "ui-scenarios"))]
+            scenario_skills: None,
             #[cfg(test)]
             revoke_threads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "ui-scenarios"))]
@@ -314,7 +323,7 @@ impl AssistantUi {
             Some(agent) => Arc::new(AgentSecrets(Arc::clone(agent))),
             None => Arc::new(NoAgent),
         };
-        Self::new(
+        let mut ui = Self::new(
             agent,
             engine_connect::platform::audit_log_path(),
             Arc::new(ApiKeyStore::system()),
@@ -324,7 +333,10 @@ impl AssistantUi {
             // rest); the old `assistant/conversations` folder beside it is moved in on first use.
             Some(Arc::new(ConversationStore::new(engine_storage::app_db::default_path()))),
             secrets,
-        )
+        );
+        ui.skills_dir =
+            engine_connect::platform::app_data_dir().map(|dir| dir.join(skills::FOLDER));
+        ui
     }
 
     /// Where a scenario's conversations are (tests).
@@ -510,6 +522,7 @@ impl AppRoot {
             #[cfg(any(test, feature = "ui-scenarios"))]
             {
                 this.assistant.scenario_folder = None;
+                this.assistant.scenario_skills = None;
             }
             if let Some(chat) = this.assistant.chat().cloned() {
                 chat.update(cx, |chat, _| chat.cancel_for_quit());
@@ -818,8 +831,10 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// What a run needs from Settings and the app, or why the assistant cannot be set up.
-    fn assistant_setup(&mut self) -> Result<RunSetup, LayerError> {
+    /// What a run of a chat on `connection` needs from Settings and the app, or why the
+    /// assistant cannot be set up.
+    fn assistant_setup(&mut self, connection: Option<&str>) -> Result<RunSetup, LayerError> {
+        let skills = self.assistant_skills_source(connection);
         let ai = &self.settings.ai;
         Ok(RunSetup {
             provider: self.assistant.provider(ai).map_err(LayerError::Config)?,
@@ -834,6 +849,7 @@ impl AppRoot {
                 .store
                 .clone()
                 .filter(|_| self.settings.ai.keep_conversations),
+            skills,
         })
     }
 
@@ -856,7 +872,8 @@ impl AppRoot {
         if readiness != Readiness::Ready {
             return SendOutcome::NotReady(readiness);
         }
-        match self.assistant_setup() {
+        let connection = chat.read(cx).scope().map(|scope| scope.connection_id.clone());
+        match self.assistant_setup(connection.as_deref()) {
             Ok(setup) => chat.update(cx, |chat, cx| chat.send(message, setup, cx)),
             Err(error) => {
                 chat.update(cx, |chat, cx| {
@@ -894,7 +911,8 @@ impl AppRoot {
         };
         let status = self.assistant_status(chat.read(cx).scope());
         chat.update(cx, |chat, cx| chat.set_status(status, cx));
-        match self.assistant_setup() {
+        let connection = chat.read(cx).scope().map(|scope| scope.connection_id.clone());
+        match self.assistant_setup(connection.as_deref()) {
             Ok(setup) => chat.update(cx, |chat, cx| retry(chat, setup, cx)),
             Err(error) => {
                 chat.update(cx, |chat, cx| {

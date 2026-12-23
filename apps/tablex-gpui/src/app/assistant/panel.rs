@@ -23,6 +23,7 @@
 //!   [`AssistantPanel::detach`] bracket the time it is shown.
 
 use super::approval::{Answer, Question};
+use engine_ai::skills::LOAD_SKILL;
 use super::attach::{size_text, DraftUi};
 use super::history::{when, HistoryRow};
 use super::markup::{self, Destination};
@@ -352,6 +353,45 @@ struct RowRef {
     /// block's text, of a reasoning that is open, the state and sizes of a tool step. A row whose
     /// `sig` did not change keeps its measured height. `None`: unknown, measure it again.
     sig: Option<u64>,
+}
+
+/// A small labelled chip beside a sent message: an attached file, or a skill.
+fn message_chip(icon: &'static str, label: SharedString, detail: Option<SharedString>) -> gpui::Div {
+    div()
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme::border())
+        .text_size(px(11.0))
+        .child(
+            Icon::default()
+                .path(icon)
+                .size(px(12.0))
+                .text_color(theme::text_faint()),
+        )
+        .child(div().min_w_0().truncate().text_color(theme::text()).child(label))
+        .when_some(detail, |this, detail| {
+            this.child(div().flex_shrink_0().text_color(theme::text_faint()).child(detail))
+        })
+}
+
+/// What a step's row is titled and shows beside the title: a skill the model loaded reads as
+/// "Used skill <name>" and has nothing else to show there.
+fn step_heading(step: &ToolStep) -> (std::borrow::Cow<'_, str>, String) {
+    if step.name != LOAD_SKILL {
+        return (tool_label(&step.name), step.args.clone());
+    }
+    let name = step.args.strip_prefix("name: ").unwrap_or(&step.args);
+    let title = match step.state {
+        StepState::Error => t!("assistant.skill_not_loaded", name = name),
+        StepState::Running | StepState::Ok => t!("assistant.used_skill", name = name),
+    };
+    (title, String::new())
 }
 
 /// The signature of a tool step's row.
@@ -1399,6 +1439,8 @@ impl AssistantPanel {
             /// The tables that went with a message, those that did not and those without fields.
             Tables(Vec<String>, Vec<String>, Vec<String>),
             Files(Vec<FileChip>),
+            /// The skill that went with a message.
+            Skill(SharedString),
             /// An answer's text, and whether nothing of the turn follows it (a text the model
             /// wrote before a tool call is not "the answer").
             Answer(SharedString, bool),
@@ -1418,6 +1460,7 @@ impl AssistantPanel {
                     None => Ok(self.shared_text(ix, 0, text, true)),
                 }),
                 Some(ChatItem::Files(files)) => Row::Files(files.clone()),
+                Some(ChatItem::Skill(name)) => Row::Skill(name.clone().into()),
                 Some(ChatItem::Tables {
                     names,
                     left_out,
@@ -1518,37 +1561,14 @@ impl AssistantPanel {
                     } else {
                         t!("assistant.image_not_kept").into_owned()
                     };
-                    div()
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_size(px(11.0))
-                        .child(
-                            Icon::default()
-                                .path(icon)
-                                .size(px(12.0))
-                                .text_color(theme::text_faint()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme::text())
-                                .child(SharedString::from(file.name)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme::text_faint())
-                                .child(SharedString::from(detail)),
-                        )
+                    message_chip(icon, file.name.into(), Some(detail.into()))
                 }))
+                .into_any_element(),
+            Row::Skill(name) => div()
+                .debug_selector(move || format!("assistant-skill-{ix}"))
+                .flex()
+                .justify_end()
+                .child(message_chip("icons/wand-sparkles.svg", name, None))
                 .into_any_element(),
             Row::Tables(names, left_out, no_fields) => div()
                 .debug_selector(move || format!("assistant-tables-{ix}"))
@@ -1719,12 +1739,13 @@ impl AssistantPanel {
                     StepState::Ok => "ok",
                     StepState::Error => "error",
                 };
+                let (title, args) = step_heading(&step);
                 let header = self.disclosure_header(
                     ("assistant-step-toggle", ix),
                     ix,
-                    &tool_label(&step.name),
+                    &title,
                     Some(SharedString::from(step.name.clone())),
-                    Some((icon, color, step.args.clone())),
+                    Some((icon, color, args)),
                     expanded,
                     cx,
                 );
@@ -3704,6 +3725,24 @@ pub(in crate::app) fn ask_before_opening(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loaded_skill_reads_as_used_and_a_refused_one_says_so() {
+        let step = |state| ToolStep {
+            id: "t1".into(),
+            name: LOAD_SKILL.into(),
+            args: "name: revenue-rules".into(),
+            state,
+            result: String::new(),
+            question: None,
+            connection: None,
+        };
+        let done = step(StepState::Ok);
+        let (title, args) = step_heading(&done);
+        assert_eq!((title.as_ref(), args.as_str()), ("Used skill revenue-rules", ""));
+        let failed = step(StepState::Error);
+        assert_eq!(step_heading(&failed).0, "Skill revenue-rules not loaded");
+    }
 
     #[test]
     fn the_history_menu_is_narrower_than_a_narrow_dock_so_it_stays_inside_it() {

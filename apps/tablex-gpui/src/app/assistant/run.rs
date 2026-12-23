@@ -15,8 +15,10 @@ use super::layers::LayerSource;
 use super::mention;
 use super::model::{summarize_args, ChatError, Update};
 use super::session::Outgoing;
+use super::skills::SkillsSource;
 use super::store::{self, ConversationStore};
 use engine_agent::CancelToken;
+use engine_ai::skills;
 use engine_ai::{
     Assistant, AssistantConfig, AssistantError, AssistantEvent, ChatProvider, Conversation, Effort,
     Message, RunSummary, UserInput,
@@ -41,6 +43,8 @@ pub struct RunSetup {
     /// Where the conversation is kept after the run; `None`: it is not kept ("Keep conversations
     /// on this computer" is off).
     pub persist: Option<Arc<ConversationStore>>,
+    /// The user's skills, read on the run's thread.
+    pub skills: SkillsSource,
 }
 
 /// What the run is asked to do.
@@ -276,7 +280,8 @@ pub(super) fn work(
         let Some(conversation) = report.conversation.as_mut() else {
             return Err(AssistantError::NothingToResume);
         };
-        let assistant = Assistant::new(
+        let offered = setup.skills.offered();
+        let mut assistant = Assistant::new(
             setup.provider.as_ref(),
             &layer,
             AssistantConfig {
@@ -285,9 +290,12 @@ pub(super) fn work(
                 ..AssistantConfig::default()
             },
         );
+        assistant.skills = &offered;
         let mut on_event = |event: AssistantEvent<'_>| shared.event(event);
         match kind {
             RunKind::Send(message) => {
+                // `/name` at the start asks for a skill by name: its body goes with the message.
+                let called = skills::called(&message.text, &offered);
                 let mut input = UserInput::from(message.text);
                 input.attached = message.files.iter().map(|file| file.attached()).collect();
                 // The definitions of the mentioned tables, read here through the tool layer. A
@@ -311,6 +319,10 @@ pub(super) fn work(
                         }
                         input.attached.push(tables);
                     }
+                }
+                if let Some(skill) = called {
+                    shared.update(Update::Skill(skill.name.clone()));
+                    input.attached.push(skill.attached());
                 }
                 assistant.run(conversation, input, &mut on_event, &cancel)
             }

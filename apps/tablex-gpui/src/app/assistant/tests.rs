@@ -77,6 +77,7 @@ impl Rig {
             provider_id: "anthropic",
             effort: engine_ai::Effort::Medium,
             persist: None,
+            skills: Default::default(),
         }
     }
 }
@@ -465,6 +466,7 @@ fn a_rejected_key_gives_the_open_settings_error_and_the_key_appears_nowhere(
         provider_id: "anthropic",
         effort: engine_ai::Effort::Medium,
         persist: None,
+        skills: Default::default(),
     };
     chat.update(cx, |chat, cx| chat.send("hi".into(), setup, cx));
     wait(cx, "the rejection", idle(&chat));
@@ -969,6 +971,7 @@ fn a_run_whose_tool_layer_cannot_be_built_ends_in_an_error_item_and_leaves_the_c
         provider_id: "anthropic",
         effort: engine_ai::Effort::Medium,
         persist: None,
+        skills: Default::default(),
     };
     chat.update(cx, |chat, cx| chat.send("hi".into(), broken, cx));
     wait(cx, "the failure", idle(&chat));
@@ -1402,6 +1405,7 @@ fn a_stop_after_the_last_turn_completed_offers_no_retry(cx: &mut TestAppContext)
         provider_id: "anthropic",
         effort: engine_ai::Effort::Medium,
         persist: None,
+        skills: Default::default(),
     };
     chat.update(cx, |chat, cx| {
         chat.send("question".into(), setup.clone(), cx)
@@ -3694,6 +3698,7 @@ fn attachments_name_the_conversation_and_an_image_is_not_written_to_disk(cx: &mu
     let provider = Scripted::new(vec![say("A picture.")]);
     let setup = RunSetup {
         persist: Some(Arc::clone(&store)),
+        skills: Default::default(),
         ..rig.setup(&provider)
     };
     let files = super::attach::scenario_files();

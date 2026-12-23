@@ -206,6 +206,8 @@ fn populated_settings() -> Settings {
     // Since v0.1.16: the idle lock of the master password (the zone, the pattern with an offset, the MongoDB tools and the
     // partitions switch are rows of the registry, set above).
     settings.security.auto_lock_minutes = 15;
+    // Since v0.1.26: the assistant's skills switched off (a key written only when one is).
+    settings.ai.skills_off = ["slow-query-checklist".to_owned()].into();
     settings.ai.mcp_tools = Some(json!(["list_connections", "list_tables", "execute_query"]));
     settings.ai.mcp_databases = Some(json!({"Orders DB": ["shop", "reports"], SHOP: ["analytics"]}));
     settings.connection_types.push(engine_connect::profile::ConnectionType {

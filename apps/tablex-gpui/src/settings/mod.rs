@@ -15,7 +15,7 @@ use crate::sidebar_preferences::{ConnectionSort, TabGroupBy};
 use engine_ai::Effort;
 use engine_connect::profile::{AgentLevel, ApprovalLevel, ApprovalRoute};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema version written by this build. Bump it together with a new
 /// migration in [`store`].
@@ -992,6 +992,10 @@ pub struct AiSettings {
     /// default was), so the 6 -> 7 migration can tell "was off" from "was on".
     #[serde(default = "switch_was_off")]
     pub mcp_writes: bool,
+    /// `ai.skills_off`: the names of the assistant's skills switched off in Settings. A skill
+    /// that is not named here is on.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub skills_off: BTreeSet<String>,
     /// "Default agent access": the level of every connection that sets none itself and is not of a
     /// production type, up to `read_write`. Off by default; `tablex-mcp` reads it from this file.
     pub agent_access: AgentLevel,
@@ -1054,6 +1058,7 @@ impl Default for AiSettings {
             fallback: true,
             keep_conversations: true,
             mcp_writes: true,
+            skills_off: BTreeSet::new(),
             agent_access: AgentLevel::Off,
             approve_in_app_only: false,
             ask_every_change: false,

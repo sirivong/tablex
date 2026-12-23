@@ -1,6 +1,9 @@
 //! `@table` in the composer: the list of the tables of the chat's connection, the inline token a
 //! picked one becomes, and the definitions that go to the model with the message.
 //!
+//! `/skill` at the start of the composer uses the same list, keys and token for the user's skills
+//! (`skills.rs` reads them); the run attaches the one a message starts with.
+//!
 //! The names are what the navigator has cached; what the chat's scope lacks is loaded through the
 //! navigator's own loads (off the UI thread, each one announcing its end, nothing polls). Nothing
 //! here runs while the list is closed, but for the one look a send with an `@` takes.
@@ -254,6 +257,44 @@ pub(in crate::app) fn candidates(
     found
 }
 
+/// The `/` that starts the composer's text, when what stands between it and the caret can be the
+/// beginning of a skill's name.
+pub fn skill_query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let query = text.get(..cursor)?.strip_prefix('/')?;
+    query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        .then_some((0, query))
+}
+
+/// The id of a skill's inline token starts with this; a table's is JSON.
+const SKILL_TOKEN: &str = "skill:";
+
+/// One skill the list can offer.
+#[derive(Debug, Clone)]
+pub struct SkillEntry {
+    name: SharedString,
+    description: SharedString,
+}
+
+/// What the open list offers.
+enum Items {
+    Tables(Vec<Candidate>),
+    Skills(Vec<SkillEntry>),
+}
+
+/// The skills the list shows for `query`: names that start with it before names that hold it.
+fn filter_skills(skills: &[SkillEntry], query: &str) -> Vec<usize> {
+    let query = query.to_ascii_lowercase();
+    let mut rows: Vec<usize> = (0..skills.len())
+        .filter(|&ix| skills[ix].name.contains(&query))
+        .collect();
+    // Stable: the folders' order within each half.
+    rows.sort_by_key(|&ix| !skills[ix].name.starts_with(&query));
+    rows.truncate(MAX_ROWS);
+    rows
+}
+
 /// The parts of a mention at the start of `text` (`schema.name`, quoted parts too), and how many
 /// bytes they take.
 fn parts_of(text: &str) -> (Vec<String>, usize) {
@@ -481,8 +522,9 @@ pub(super) fn token_element(
     context: &InlineTokenContext,
     connection: Option<&str>,
 ) -> gpui::AnyElement {
-    let own = serde_json::from_str::<Mention>(context.token().id())
-        .is_ok_and(|mention| Some(mention.connection.as_str()) == connection);
+    let own = context.token().id().starts_with(SKILL_TOKEN)
+        || serde_json::from_str::<Mention>(context.token().id())
+            .is_ok_and(|mention| Some(mention.connection.as_str()) == connection);
     if own {
         return InputToken::new(context).into_any_element();
     }
@@ -779,15 +821,34 @@ impl AppRoot {
 
 // ---- the panel's side: the list over the composer ----------------------------------------------
 
-/// The `@` the list is open for.
+/// The `@` or `/` the list is open for.
 struct Open {
-    /// Where the `@` is in the composer's text.
+    /// Where the `@` (or `/`) is in the composer's text.
     at: usize,
     query: String,
-    candidates: Vec<Candidate>,
-    /// The candidates shown, in order.
+    items: Items,
+    /// The items shown, in order.
     rows: Vec<usize>,
     status: SourceStatus,
+}
+
+impl Open {
+    fn is_skills(&self) -> bool {
+        matches!(self.items, Items::Skills(_))
+    }
+
+    fn filter(&mut self) {
+        self.rows = match &self.items {
+            Items::Tables(candidates) => filter(candidates, &self.query),
+            Items::Skills(skills) => filter_skills(skills, &self.query),
+        };
+    }
+
+    /// Whether the list is on screen: the skills' is not until it has a row, so a `/` that names
+    /// none is just typed.
+    fn shown(&self) -> bool {
+        !self.is_skills() || !self.rows.is_empty()
+    }
 }
 
 /// The composer's `@` state.
@@ -805,7 +866,8 @@ pub(super) struct MentionUi {
 struct Row {
     name: SharedString,
     place: SharedString,
-    kind: TableKind,
+    icon: &'static str,
+    label: std::borrow::Cow<'static, str>,
 }
 
 /// The rows of the list. Which one is chosen is the `List`'s own selection: it draws the
@@ -842,7 +904,7 @@ impl ListDelegate for Rows {
                         .text_size(px(12.0))
                         .child(
                             Icon::default()
-                                .path(row.kind.icon())
+                                .path(row.icon)
                                 .size(px(12.0))
                                 .text_color(theme::text_faint()),
                         )
@@ -867,7 +929,7 @@ impl ListDelegate for Rows {
                                 .flex_shrink_0()
                                 .text_size(px(10.0))
                                 .text_color(theme::text_faint())
-                                .child(row.kind.label()),
+                                .child(row.label.clone()),
                         ),
                 ),
         )
@@ -899,19 +961,24 @@ impl AssistantPanel {
             let composer = self.composer.read(cx);
             let text = composer.value();
             let previous = std::mem::replace(&mut self.mention.len, text.len());
-            let query = query_at(&text, composer.cursor())
+            let cursor = composer.cursor();
+            let query = query_at(&text, cursor)
+                .map(|found| (found, false))
+                .or_else(|| skill_query_at(&text, cursor).map(|found| (found, true)))
                 // A picked name is not a query.
-                .filter(|(at, _)| !composer.tokens().iter().any(|span| span.range().contains(at)))
-                .map(|(at, query)| (at, query.to_owned()));
+                .filter(|((at, _), _)| {
+                    !composer.tokens().iter().any(|span| span.range().contains(at))
+                })
+                .map(|((at, query), skills)| (at, query.to_owned(), skills));
             // A paste of several characters does not open the list; a typed `@` or one more
             // character does.
             let typed = changed
-                && query.as_ref().is_some_and(|(_, query)| {
+                && query.as_ref().is_some_and(|(_, query, _)| {
                     query.is_empty() || text.len() == previous + 1
                 });
             (query, typed)
         };
-        let Some((at, query)) = query else {
+        let Some((at, query, skills)) = query else {
             self.mention.dismissed = None;
             self.close_mention(cx);
             return;
@@ -919,9 +986,9 @@ impl AssistantPanel {
         if self.mention.dismissed == Some(at) {
             return;
         }
-        let opens = typed && self.mention_lists(cx);
+        let opens = typed && (skills || self.mention_lists(cx));
         match self.mention.open.as_mut() {
-            Some(open) if open.at == at => {
+            Some(open) if open.at == at && open.is_skills() == skills => {
                 if open.query != query {
                     open.query = query;
                     self.mention_rows(window, cx);
@@ -931,7 +998,11 @@ impl AssistantPanel {
                 self.mention.open = Some(Open {
                     at,
                     query,
-                    candidates: Vec::new(),
+                    items: if skills {
+                        Items::Skills(Vec::new())
+                    } else {
+                        Items::Tables(Vec::new())
+                    },
                     rows: Vec::new(),
                     status: SourceStatus::Loading,
                 });
@@ -939,7 +1010,13 @@ impl AssistantPanel {
                 self.mention_rows(window, cx);
                 let root = self.root.clone();
                 cx.defer(move |cx| {
-                    let _ = root.update(cx, |root, cx| root.assistant_mention_opened(cx));
+                    let _ = root.update(cx, |root, cx| {
+                        if skills {
+                            root.assistant_skills_list(cx);
+                        } else {
+                            root.assistant_mention_opened(cx);
+                        }
+                    });
                 });
             }
             _ => self.close_mention(cx),
@@ -1002,17 +1079,44 @@ impl AssistantPanel {
         status: SourceStatus,
         cx: &mut Context<Self>,
     ) {
-        let Some(open) = self.mention.open.as_mut() else {
+        if !self.mention.open.as_ref().is_some_and(|open| !open.is_skills()) {
             // Closed meanwhile.
             let root = self.root.clone();
             cx.defer(move |cx| {
                 let _ = root.update(cx, |root, _| root.assistant.mention_open = false);
             });
             return;
+        }
+        self.mention_items(Items::Tables(candidates), status, cx);
+    }
+
+    /// The app's answer to a `/`: the skills of this chat.
+    pub(super) fn skill_source(
+        &mut self,
+        skills: Vec<engine_ai::skills::Skill>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mention.open.as_ref().is_some_and(Open::is_skills) {
+            return;
+        }
+        let entries = skills
+            .into_iter()
+            .map(|skill| SkillEntry {
+                name: skill.name.into(),
+                description: skill.description.into(),
+            })
+            .collect();
+        self.mention_items(Items::Skills(entries), SourceStatus::Ready, cx);
+    }
+
+    /// Puts what arrived in the open list.
+    fn mention_items(&mut self, items: Items, status: SourceStatus, cx: &mut Context<Self>) {
+        let Some(open) = self.mention.open.as_mut() else {
+            return;
         };
-        open.candidates = candidates;
+        open.items = items;
         open.status = status;
-        open.rows = filter(&open.candidates, &open.query);
+        open.filter();
         let Some((_, _, window)) = self.mention.list else {
             return;
         };
@@ -1035,7 +1139,7 @@ impl AssistantPanel {
         let Some(open) = self.mention.open.as_mut() else {
             return;
         };
-        open.rows = filter(&open.candidates, &open.query);
+        open.filter();
         self.mention_show(0, window, cx);
         let Some((list, ..)) = &self.mention.list else {
             return;
@@ -1045,8 +1149,9 @@ impl AssistantPanel {
         });
     }
 
+    /// Whether the list is on screen and takes the composer's keys.
     pub(super) fn mention_is_open(&self) -> bool {
-        self.mention.open.is_some()
+        self.mention.open.as_ref().is_some_and(Open::shown)
     }
 
     pub(super) fn close_mention(&mut self, cx: &mut Context<Self>) {
@@ -1105,8 +1210,15 @@ impl AssistantPanel {
             return;
         };
         let Some((token, at)) = self.mention.open.as_ref().and_then(|open| {
-            let candidate = &open.candidates[*open.rows.get(row)?];
-            Some((candidate.token(), open.at))
+            let ix = *open.rows.get(row)?;
+            let token = match &open.items {
+                Items::Tables(candidates) => candidates[ix].token(),
+                Items::Skills(skills) => {
+                    let name = &skills[ix].name;
+                    InlineToken::new(format!("{SKILL_TOKEN}{name}"), format!("/{name}"))
+                }
+            };
+            Some((token, open.at))
         }) else {
             self.dismiss_mention(cx);
             return;
@@ -1132,7 +1244,7 @@ impl AssistantPanel {
 
     /// The popup above the composer, while the list is open.
     pub(super) fn mention_popup(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let open = self.mention.open.as_ref()?;
+        let open = self.mention.open.as_ref().filter(|open| open.shown())?;
         let (list, ..) = self.mention.list.as_ref()?;
         let area = self.transcript_bounds.get();
         let width = area.map_or(280.0, |bounds| (f32::from(bounds.size.width) - 24.0).max(200.0));
@@ -1269,6 +1381,11 @@ impl AssistantPanel {
                     .update(cx, |composer, cx| composer.set_value(content, window, cx));
             }
             ScenarioKind::AssistantAttachments => self.attach_for_scenario(window, cx),
+            ScenarioKind::AssistantSkills => {
+                self.composer
+                    .update(cx, |composer, cx| composer.insert("/", window, cx));
+                self.mention_sync(true, window, cx);
+            }
             _ => {}
         }
     }
@@ -1295,13 +1412,22 @@ impl AssistantPanel {
 fn rows_of(open: &Open) -> Vec<Row> {
     open.rows
         .iter()
-        .map(|&ix| {
-            let candidate = &open.candidates[ix];
-            Row {
-                name: candidate.mention.name.clone().into(),
-                place: candidate.qualifier.join(".").into(),
-                kind: candidate.kind,
+        .map(|&ix| match &open.items {
+            Items::Tables(candidates) => {
+                let candidate = &candidates[ix];
+                Row {
+                    name: candidate.mention.name.clone().into(),
+                    place: candidate.qualifier.join(".").into(),
+                    icon: candidate.kind.icon(),
+                    label: candidate.kind.label(),
+                }
             }
+            Items::Skills(skills) => Row {
+                name: skills[ix].name.clone(),
+                place: skills[ix].description.clone(),
+                icon: "icons/wand-sparkles.svg",
+                label: t!("assistant.kind_skill"),
+            },
         })
         .collect()
 }
@@ -1317,11 +1443,13 @@ fn replace_query(
 ) {
     let text = composer.value();
     let cursor = composer.cursor();
-    if at > cursor || !text.get(at..cursor).is_some_and(|query| query.starts_with('@')) {
+    if at > cursor || !text.get(at..cursor).is_some_and(|query| query.starts_with(['@', '/'])) {
         return;
     }
+    // A skill's name takes `-`.
+    let dash = text[at..].starts_with('/');
     let end = text[cursor..]
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || (dash && c == '-')))
         .map_or(text.len(), |len| cursor + len);
     let spaced = text[end..].starts_with(char::is_whitespace);
     if composer
@@ -1436,6 +1564,15 @@ mod tests {
         assert_eq!(texts(&shop, "\"order i"), ["@\"order items\""]);
         assert_eq!(texts(&shop, "zzz"), Vec::<String>::new());
         assert_eq!(filter(&shop, "").len(), shop.len());
+    }
+
+    #[test]
+    fn a_slash_opens_a_skill_query_at_the_start_of_the_text_only() {
+        assert_eq!(skill_query_at("/", 1), Some((0, "")));
+        assert_eq!(skill_query_at("/rev-1 x", 6), Some((0, "rev-1")));
+        for (text, cursor) in [("/", 0), ("a /b", 4), (" /b", 3), ("/a b", 4), ("/a/b", 4), ("/* x", 2)] {
+            assert_eq!(skill_query_at(text, cursor), None, "{text:?}");
+        }
     }
 
     #[test]

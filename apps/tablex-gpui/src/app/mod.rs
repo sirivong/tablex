@@ -1004,7 +1004,9 @@ impl AppRoot {
                 | crate::ui_scenario::ScenarioKind::AssistantAttachments
                 | crate::ui_scenario::ScenarioKind::AssistantAttachmentsSent
                 | crate::ui_scenario::ScenarioKind::AssistantChart
-                | crate::ui_scenario::ScenarioKind::AssistantChartPie),
+                | crate::ui_scenario::ScenarioKind::AssistantChartPie
+                | crate::ui_scenario::ScenarioKind::AssistantSkills
+                | crate::ui_scenario::ScenarioKind::AssistantSkillUsed),
             ) => app.seed_assistant_scenario(kind, cx),
             Some(crate::ui_scenario::ScenarioKind::SettingsShortcuts) => {
                 app.seed_settings_shortcuts_scenario();
