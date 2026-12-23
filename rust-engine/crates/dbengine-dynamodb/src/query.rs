@@ -11,6 +11,8 @@
 //! * **A call reads a bounded amount.** With a filter, at most [`FILTERED_REQUESTS`] requests (1 MiB
 //!   each) however few items matched; any page stops at [`PAGE_BYTES`] or [`MAX_REQUESTS`]. A page
 //!   that stopped there is `truncated` and may hold fewer rows than asked, even none.
+//! * **The marks of a page travel on its columns**, so a page with rows or more behind it has one: a projection none of the
+//!   page's items has is listed as columns that are `MISSING` in every row.
 //! * `INSERT`, `UPDATE` and `DELETE` run once, never retried. `DELETE` and `DROP TABLE` need
 //!   `payload.confirmed`; `payload.read_only` takes `SELECT`, `SHOW TABLES` and `DESCRIBE` only.
 
@@ -547,6 +549,15 @@ fn read(
     if !whole && !items.is_empty() {
         // Keys a projection does return still come first.
         names.sort_by_key(|name| keys.iter().position(|key| key == name).unwrap_or(keys.len()));
+    }
+    // No item of the page has any of what was asked for: the names asked for are the columns, all of them missing. And the
+    // page's marks travel on a column, so one with more behind it has one.
+    if names.is_empty() {
+        names = select.projection.clone();
+        names.dedup();
+    }
+    if names.is_empty() && window.more.is_some() {
+        names = vec!["item".to_owned()];
     }
     let declared = |name: &str| {
         table

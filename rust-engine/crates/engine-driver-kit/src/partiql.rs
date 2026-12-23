@@ -57,6 +57,8 @@ pub struct Select {
     /// `SELECT *` of the table itself: every row it returns is a whole item.
     pub whole: bool,
     pub filtered: bool,
+    /// The names a projection asks for (`SELECT a, b.c FROM`: `a`, `c`); empty for `SELECT *`.
+    pub projection: Vec<String>,
     pub browse: Option<Browse>,
 }
 
@@ -350,7 +352,18 @@ fn select(tokens: &[Token]) -> Select {
     let table = at.name();
     let index = at.symbol(".");
     let star = from == Some(2) && matches!(tokens.get(1).map(|token| &token.kind), Some(Kind::Symbol(star)) if star == "*");
+    let listed = tokens.get(1..from.unwrap_or(1)).unwrap_or_default();
+    let projection = listed
+        .split(|token| matches!(&token.kind, Kind::Symbol(comma) if comma == ","))
+        .filter_map(|item| {
+            item.iter().rev().find_map(|token| match &token.kind {
+                Kind::Name(name) | Kind::Word(name) => Some(name.clone()),
+                _ => None,
+            })
+        })
+        .collect();
     Select {
+        projection,
         whole: star && !index && table.is_some(),
         filtered: tokens.iter().any(|token| is(token, "where")),
         browse: browse(tokens),
@@ -544,5 +557,11 @@ mod tests {
         assert_eq!(select("SELECT * FROM t WHERE a = 1 OR b = 2"), (Some("t".into()), true, true));
         assert_eq!(select("SELECT a, b FROM \"t\""), (Some("t".into()), false, false));
         assert_eq!(select("SELECT * FROM t.i"), (Some("t".into()), false, false));
+        let projection = |sql: &str| match statement(sql) {
+            Statement::Select(select) => select.projection,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(projection("SELECT a, \"from\", b.c, d[0] FROM t WHERE e = 1"), ["a", "from", "c", "d"]);
+        assert!(projection("SELECT * FROM t").is_empty());
     }
 }
