@@ -1,5 +1,5 @@
 //! Ready-made fixtures for PostgreSQL, MySQL/MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, IBM Db2, Firebird, Trino,
-//! Cassandra, Elasticsearch and OpenSearch.
+//! Cassandra, Elasticsearch and OpenSearch, and DynamoDB.
 
 use crate::fixture::{MutationTarget, Scratch, SqlFixture};
 use engine_driver_api::sql::SqlObjectRef;
@@ -2049,3 +2049,120 @@ search_engine_fixture!(
     "OpenSearch (2.x), served by the same driver. The server keeps indices of its own (`top_queries-*`) that the navigator lists.",
     OPENSEARCH_SKIPPED
 );
+
+/// What of the suite DynamoDB cannot run: PartiQL has no `COUNT`, no `WITH`, no script and no unconditional `DELETE`, and no
+/// statement runs for a set time. The live tests of `dbengine-dynamodb` cover what it has instead.
+pub(crate) const DYNAMODB_SKIPPED: [(&str, &str); 6] = [
+    ("query_not_pageable", "PartiQL has no WITH and no COUNT(*); paging refusals of writes are covered by the driver's tests"),
+    ("query_script_last_result_set", "DynamoDB runs one statement per request"),
+    ("query_confirmation", "PartiQL deletes one item by its whole key: there is no unconditional DELETE to confirm and run"),
+    ("query_cancelled", "no statement runs for a set time; a cancel of a silent server is covered by the driver's unit tests"),
+    ("mutation_crud", "the scenario counts rows with COUNT(*), which PartiQL has not; covered by the live tests"),
+    ("mutation_batch", "the scenario counts with COUNT(*) and changes one row twice, which a transaction cannot; covered by the live tests"),
+];
+
+/// Amazon DynamoDB. Tables belong to the account, not to a namespace of their own, and no statement creates one: the test creates
+/// them before the run (`items(tenant N, id N)`, `refs(id N)`, `notes(owner S)`, `dups(k N)`, `cfone(k N)` with the item
+/// `{k: 1, a: 1, b: 'x', region: <region>}` and `cfnumbers(p N, n N)` holding `n` = 1..=100005 under `p` = 0).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DynamoDbFixture;
+
+/// The items of `items` a scenario leaves behind, removed with its scratch.
+const DYNAMODB_KEYS: [(u32, u32); 4] = [(0, 0), (4, 1), (4, 2), (4, 3)];
+
+impl SqlFixture for DynamoDbFixture {
+    fn label(&self) -> &str {
+        "dynamodb"
+    }
+    fn driver_id(&self) -> &str {
+        "dynamodb"
+    }
+    fn identifier_quote(&self) -> &str {
+        "\""
+    }
+    fn supports_schemas(&self) -> bool {
+        false
+    }
+    fn supports_create_database(&self) -> bool {
+        false
+    }
+    fn supports_transactions(&self) -> bool {
+        false
+    }
+    fn supports_foreign_keys(&self) -> bool {
+        false
+    }
+    fn supports_views(&self) -> bool {
+        false
+    }
+    fn supports_keyless_tables(&self) -> bool {
+        false
+    }
+    fn supports_external_interrupt(&self) -> bool {
+        false
+    }
+    fn skip_scenario(&self, scenario: &str) -> Option<&'static str> {
+        DYNAMODB_SKIPPED.iter().find(|(name, _)| *name == scenario).map(|(_, why)| *why)
+    }
+    fn current_database_query(&self) -> String {
+        // The navigator's one database is the region.
+        "SELECT region FROM \"cfone\" WHERE k = 1".into()
+    }
+    fn create_scratch(&self, _scratch: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn drop_scratch(&self, _scratch: &Scratch) -> Vec<String> {
+        DYNAMODB_KEYS.iter().map(|(tenant, id)| format!("DELETE FROM \"items\" WHERE tenant = {tenant} AND id = {id}")).collect()
+    }
+    fn create_tables(&self, scratch: &Scratch) -> Vec<String> {
+        // Attributes exist where an item has them: one item gives `items` its `name` and `qty`.
+        let mut statements = self.drop_scratch(scratch);
+        statements.push("INSERT INTO \"items\" VALUE {'tenant': 0, 'id': 0, 'name': 'sample', 'qty': 0}".into());
+        statements
+    }
+    fn table(&self, _scratch: &Scratch, table: &str) -> String {
+        format!("\"{table}\"")
+    }
+    fn select_row(&self, _columns: &str) -> String {
+        "SELECT a, b FROM \"cfone\" WHERE k = 1".into()
+    }
+    fn numbers(&self, n: u64) -> String {
+        format!("SELECT n FROM \"cfnumbers\" WHERE p = 0 AND n <= {n}")
+    }
+    fn slow_query(&self, _seconds: u32) -> String {
+        "SELECT a FROM \"cfone\" WHERE k = 1".into()
+    }
+    fn backend_id_query(&self) -> String {
+        self.slow_query(0)
+    }
+    fn interrupt_backend_statement(&self, _id: &str) -> String {
+        self.slow_query(0)
+    }
+    fn write_statements(&self, _scratch: &Scratch) -> Vec<String> {
+        (1..=3).map(|id| format!("INSERT INTO \"items\" VALUE {{'tenant': 9, 'id': {id}}}")).collect()
+    }
+    fn write_returning_statements(&self, _scratch: &Scratch) -> Vec<String> {
+        Vec::new()
+    }
+    fn grant_statement(&self, _scratch: &Scratch) -> String {
+        "GRANT SELECT ON items TO nobody".into()
+    }
+    fn navigator_tables_request(&self, scratch: &Scratch) -> Value {
+        json!({
+            "parent": null,
+            "database": scratch.database,
+            "payload": {"database": scratch.database},
+            "cursor": null,
+            "limit": 0
+        })
+    }
+    fn object_ref(&self, scratch: &Scratch, table: &str) -> SqlObjectRef {
+        SqlObjectRef { database: Some(scratch.database.clone()), schema: None, object: table.to_owned() }
+    }
+    fn mutation_target(&self, scratch: &Scratch, table: &str) -> MutationTarget {
+        MutationTarget { database: Some(scratch.database.clone()), object: table.to_owned(), identity: json!({}) }
+    }
+    fn drop_database(&self, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
+}

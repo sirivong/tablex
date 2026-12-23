@@ -205,7 +205,7 @@ mod tests {
         }
         // The names a fixture skips are the scenarios' own: a misspelt one would skip nothing.
         let known: Vec<_> = SCENARIOS.iter().map(|(name, _, _)| *name).collect();
-        for (name, why) in crate::fixtures::ES_SKIPPED.iter().chain(crate::fixtures::OPENSEARCH_SKIPPED) {
+        for (name, why) in crate::fixtures::ES_SKIPPED.iter().chain(crate::fixtures::OPENSEARCH_SKIPPED).chain(&crate::fixtures::DYNAMODB_SKIPPED) {
             assert!(known.contains(name), "{name}");
             assert!(!why.is_empty(), "{name}");
         }
