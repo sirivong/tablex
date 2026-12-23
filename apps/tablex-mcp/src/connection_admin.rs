@@ -1193,9 +1193,8 @@ impl ConnectionAdmin for ConnectionStore {
                         }
                     }
                 }
-                let missing = source.save_password && saves && password.is_none();
                 let dropped = source.save_password && !saves;
-                // Temporary DynamoDB keys: the session token goes with the secret key, neither signs in without the other.
+                // Temporary DynamoDB keys: the secret key and its session token are copied together or not at all.
                 let temporary = source.save_password && saves && records::uri_has_session_token(&source.uri);
                 let mut token = None;
                 if temporary {
@@ -1210,22 +1209,29 @@ impl ConnectionAdmin for ConnectionStore {
                         }
                     }
                 }
-                let record = self.store(*copy, password.as_deref())?;
-                let token_warning = match token {
-                    Some(token) => self
-                        .connector
-                        .credentials()
-                        .write(SecretKind::SessionToken, &record.id, &token)
-                        .err()
-                        .map(|_| "the session token could not be saved: set it on the copy in tablex".to_owned()),
-                    None => temporary.then(|| "the original's saved session token was not found, so the copy has none".to_owned()),
-                };
+                let missing = source.save_password && saves && (password.is_none() || temporary && token.is_none());
+                if missing {
+                    (password, token) = (None, None);
+                }
+                let mut record = self.store(*copy, password.as_deref())?;
+                let mut token_warning = None;
+                if let Some(token) = token {
+                    if self.connector.credentials().write(SecretKind::SessionToken, &record.id, &token).is_err() {
+                        let _ = self.connector.credentials().delete(SecretKind::Database, &record.id);
+                        record.save_password = false;
+                        connection::upsert_connection(&record).map_err(|error| store_error("the copy was added, but its secrets could not be saved: set them in tablex", error))?;
+                        token_warning = Some("the session token could not be saved, so the copy has neither it nor the secret key".to_owned());
+                    }
+                }
                 ConnectionChanged {
                     connection_id: records::display_connection_id(&record.id),
                     password_saved: record.save_password,
                     app_notified: false,
                     warning: missing
-                        .then(|| "the original's saved password was not found, so the copy has none".to_owned())
+                        .then(|| match temporary {
+                            true => "the original's saved secret key or session token was not found, so the copy has neither".to_owned(),
+                            false => "the original's saved password was not found, so the copy has none".to_owned(),
+                        })
                         .or_else(|| dropped.then(|| NOT_SAVED.to_owned()))
                         .or(token_warning)
                         .or_else(|| self.driver_missing(&record.db_type)),

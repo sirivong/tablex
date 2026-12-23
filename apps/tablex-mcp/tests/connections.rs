@@ -356,6 +356,30 @@ async fn a_copy_of_temporary_dynamodb_keys_takes_the_session_token_with_the_secr
     assert!(!all.contains(TOKEN) && !all.contains(PASSWORD), "{all}");
 }
 
+/// One temporary secret without the other signs in nowhere: a copy takes both or neither.
+#[tokio::test]
+async fn a_copy_of_temporary_dynamodb_keys_takes_both_secrets_or_neither() {
+    let rig = approving().await;
+    let keys = &rig.harness.fixture.keys;
+    for refused in [false, true] {
+        let original = saving(&unique("ddb-half-original"), "dynamodb://ASIAEXAMPLE@eu-central-1?session_token=", "dynamodb", "test", VISIBLE);
+        keys.write(SecretKind::Database, &original.id, PASSWORD).unwrap();
+        // The token is missing, or it is there and cannot be written for the copy.
+        if refused {
+            keys.write(SecretKind::SessionToken, &original.id, "token").unwrap();
+            keys.refused_writes.lock().unwrap().push("SessionToken".into());
+        }
+        let name = unique("ddb-half-copy");
+        let result = rig.harness.call("duplicate_connection", json!({"connection_id": shown_id(&original), "name": name})).await;
+        let body = structured(&result);
+        let copy = stored(&name).unwrap();
+        assert_eq!((body["password_saved"].clone(), copy.save_password), (json!(false), false), "{body}");
+        assert_eq!(keys.load(SecretKind::Database, &copy.id).unwrap(), None);
+        assert_eq!(keys.load(SecretKind::SessionToken, &copy.id).unwrap(), None);
+        assert!(body["warning"].as_str().is_some_and(|warning| warning.contains("neither")), "{body}");
+    }
+}
+
 /// A saved connection to `uri` of the connection type `connection_type` with `overrides`.
 fn save_connection(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
     let record = SavedConnectionRecord {
