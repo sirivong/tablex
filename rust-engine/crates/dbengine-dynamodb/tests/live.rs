@@ -816,3 +816,31 @@ fn maps_and_lists_that_hold_a_set_or_binary_are_marked_read_only() {
     let expected = [("pk", None), ("sk", None), ("l", Some("02")), ("m", Some("02"))];
     assert_eq!(marked, expected.map(|(name, bits)| (name.to_owned(), bits.map(str::to_owned))));
 }
+
+/// The columns a projection has when no item of the page holds what it names are those it has when one does.
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn a_projection_names_its_columns_the_same_with_and_without_a_value() {
+    let ctx = load();
+    let table = Table::new("names", &[("pk", "S")], json!({}));
+    let text = json!({"S": "v"});
+    let leaf = json!({"M": {"e": text, "f": {"L": [text, text]}}});
+    table.put(json!({
+        "pk": {"S": "full"},
+        "d": {"L": [leaf, leaf]},
+        "l": {"L": [{"L": [leaf, leaf]}]},
+        "a": {"M": {"b": text, "c": {"L": [leaf, leaf]}}}
+    }));
+    table.put(json!({"pk": {"S": "none"}}));
+    let mut conn = ok(ctx.connect());
+    for path in [
+        "d[0]", "d[1].e", "d[1].f[1]", "d[0].e", "a.b", "a['b']", "a.c[0]", "a.c[1].e", "a.c[0].e", "a.c[0].f[1]",
+        "a['c'][1]['e']", "l[0][0]", "l[0][1].e",
+    ] {
+        let mut names = |pk: &str| {
+            let sql = format!("SELECT {path} FROM \"{}\" WHERE pk = '{pk}'", table.0);
+            read(&mut conn, &sql, 0, 10).names().into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(names("none"), names("full"), "{path}");
+    }
+}
