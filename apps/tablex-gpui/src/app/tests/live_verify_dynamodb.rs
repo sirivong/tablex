@@ -75,6 +75,20 @@ fn ddb_item(uri: &str, table: &str, pk: &str, sk: u32) -> serde_json::Value {
     ddb_call(uri, "GetItem", &request)["Item"].take()
 }
 
+/// Expands the region's one schema. It may open by itself under its database, and a click on its chevron then closes it: a
+/// second click opens it again.
+fn ddb_expand_schema(rig: &mut SqlRig<'_>, region: &str, table: &str) {
+    let schema = schema_node(&rig.key.clone(), region, region);
+    for _ in 0..3 {
+        settle(rig.visual);
+        if rig.labels().iter().any(|label| label == table) {
+            break;
+        }
+        rig.expand(&schema);
+    }
+    assert!(rig.labels().iter().any(|label| label == table), "{:?}", rig.labels());
+}
+
 /// Turns the rig's tab into the table tab of `table` the way the sidebar does.
 fn ddb_open(rig: &mut SqlRig<'_>, region: &str, table: &str) {
     let tab = rig.tab;
@@ -83,8 +97,10 @@ fn ddb_open(rig: &mut SqlRig<'_>, region: &str, table: &str) {
         let target = this.workspace.tab_mut(tab).unwrap();
         target.database = region.clone();
         target.schema = Some(region);
-        target.collection = table;
+        target.collection = table.clone();
         target.query_mode = Some(QueryMode::SqlTable);
+        // What the sidebar's open gives the tab.
+        target.sql = crate::sql_table::base_select(crate::sql_table::SqlDialect::DYNAMODB, Some(&target.database), &table).unwrap();
         target.applied_where.clear();
         target.applied_order_by.clear();
         this.workspace.runtime_mut(tab).unwrap().structure_columns.clear();
@@ -157,7 +173,7 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     let region = regions[0].clone();
     rig.expand(&database_node(&key, &region));
     let schema = schema_node(&key, &region, &region);
-    rig.expand(&schema);
+    ddb_expand_schema(&mut rig, &region, &table);
     // Tables are all there is to list, so no group stands between the region and them.
     assert!(rig.tree_children(&schema).contains(&table), "{:?}", rig.tree_children(&schema));
     let tables = group_node(&key, &region, &region, ObjectGroup::Tables);
@@ -186,6 +202,17 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     assert_eq!(nulls, 1);
     assert_eq!(ddb_note(&rig), None, "an unfiltered scan reads what it shows");
     assert!(rig.app.read_with(rig.visual, |this, _| this.partiql_sort_column(tab)).is_none(), "a scan has no order");
+    rig.wait_rendered("grid-header-sort-1-unavailable");
+    // Once the query fixes the partition key, only the sort key looks sortable.
+    rig.rerun_table("\"pk\" = 'a'", "");
+    rig.wait_rendered("grid-header-sort-1-none");
+    let shown = |rig: &mut SqlRig<'_>, column: usize| {
+        ["none", "unavailable"].into_iter().filter(|state| rig.visual.debug_bounds(Box::leak(format!("grid-header-sort-{column}-{state}").into_boxed_str())).is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!((shown(&mut rig, 0), shown(&mut rig, 2)), (vec!["unavailable"], vec!["unavailable"]));
+    rig.rerun_table("", "");
+    let hint = rig.app.read_with(rig.visual, |this, _| this.dynamodb_order_hint(tab).into_owned());
+    assert!(hint.starts_with("\"sk\" DESC") && hint.contains("\"pk\""), "{hint}");
 
     // 3. Properties: keys, the index, billing and the CreateTable request.
     let properties = engine_driver_api::sql::SqlObjectRef { database: Some(region.clone()), schema: None, object: table.clone() };
@@ -268,6 +295,7 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     vl_ok(&mut rig, "the query");
     assert_eq!(search_cells(&rig, "sk"), ["3", "2", "1"]);
     assert_eq!(rig.app.read_with(rig.visual, |this, _| this.partiql_sort_column(tab)), Some(ca_column(&mut rig, "sk")));
+    assert!(rig.visual.debug_bounds("grid-header-sort-1-unavailable").is_none());
     assert_eq!(ddb_note(&rig), None);
     rig.rerun_table("\"n\" >= 20", "");
     assert_eq!(rig.rows(), 2);
@@ -398,21 +426,9 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     assert_eq!(ddb_item(&uri, &table, "a", 4)["any"], json!({"NULL": true}));
     ddb_discard(&mut rig);
 
-    // 9. A map that holds a set cannot be written from its text: refused with the reason, and still staged.
-    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "d"}, "sk": {"N": "1"}, "deep": {"M": {"s": {"SS": ["q"]}}}}}));
-    rig.rerun_table("\"pk\" = 'd'", "");
-    let deep = ca_column(&mut rig, "deep");
-    rig.edit_cell(0, deep, "{\"s\":[\"r\"]}");
-    assert_eq!(rig.staged().0, 1, "{:?}", rig.detail_error());
-    ddb_apply(&mut rig);
-    let error = rig.detail_error().unwrap_or_default();
-    assert!(error.contains("sets"), "the reason is said: {error}; {:?}", rig.log_text());
-    assert_eq!(rig.staged().0, 1, "still staged");
-    assert_eq!(ddb_item(&uri, &table, "d", 1)["deep"], json!({"M": {"s": {"SS": ["q"]}}}));
-    ddb_discard(&mut rig);
     rig.rerun_table("", "");
 
-    // 10. The console: the table commands, and Drop table asks first and removes it from the tree.
+    // 9. The console: the table commands, and Drop table asks first and removes it from the tree.
     ddb_wait(&mut rig, "the reload");
     rig.app.update(rig.visual, |this, _| {
         let target = this.workspace.tab_mut(tab).unwrap();
@@ -576,4 +592,268 @@ fn live_verify_dynamodb_pages_a_filter_that_stops_early(cx: &mut TestAppContext)
         vl_ok(&mut rig, "the page before");
     }
     assert_eq!(search_cells(&rig, "sk"), ["2"]);
+}
+
+/// Selects all in the insert editor's JSON, lets `change` rewrite it the way a user would, and confirms the dialog. Whether it closed.
+fn ddb_retype(rig: &mut SqlRig<'_>, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> bool {
+    settle(rig.visual);
+    let editor = rig.visual.debug_bounds("document-editor").expect("the insert editor is open");
+    rig.visual.simulate_click(editor.center(), Default::default());
+    rig.visual.simulate_keystrokes("secondary-a secondary-c");
+    let text = rig.visual.read_from_clipboard().and_then(|item| item.text()).expect("the editor's text");
+    let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+    change(&mut object);
+    rig.visual.write_to_clipboard(gpui::ClipboardItem::new_string(serde_json::to_string_pretty(&object).unwrap()));
+    rig.visual.simulate_keystrokes("secondary-a secondary-v");
+    settle(rig.visual);
+    // Enter in the editor is a new line: the dialog's own button, under the editor's right end, confirms.
+    let editor = rig.visual.debug_bounds("document-editor").expect("the insert editor is open");
+    for below in [28.0, 36.0, 44.0] {
+        if rig.visual.debug_bounds("document-editor").is_some() {
+            rig.visual.simulate_click(gpui::point(editor.origin.x + editor.size.width - px(40.0), editor.origin.y + editor.size.height + px(below)), Default::default());
+            settle(rig.visual);
+        }
+    }
+    rig.visual.debug_bounds("document-editor").is_none()
+}
+
+fn ddb_clone(rig: &mut SqlRig<'_>, row: usize) {
+    let tab = rig.tab;
+    let refused = rig.app.read_with(rig.visual, |this, _| this.prepare_sql_clone(tab, row).err());
+    assert_eq!(refused, None, "Clone Row");
+    rig.app.update_in(rig.visual, |this, window, cx| this.clone_context_sql_row(tab, row, window, cx));
+    settle(rig.visual);
+}
+
+/// A new value takes the type the ITEM holds, never the one a sample of other items had: a clone, a new row, an edit and an
+/// emptied cell. What the text of a cell cannot say is not written at all.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_writes_the_items_own_types(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let tab = rig.tab;
+    // The structure, a sample of the table, is read now.
+    ddb_open(&mut rig, "us-east-1", &table);
+    let put = |pk: &str, sk: u32, mut item: serde_json::Value| {
+        item["pk"] = json!({ "S": pk });
+        item["sk"] = json!({ "N": sk.to_string() });
+        ddb_call(&uri, "PutItem", &json!({ "TableName": table, "Item": item }));
+    };
+    // Written after it: the sample knows neither `later` and `count`, nor that `flag` (a boolean there) is a string here.
+    put("c", 1, json!({"flag": {"S": "0"}, "later": {"S": "here"}, "count": {"N": "5"}, "gone": {"NULL": true}}));
+    put("c", 2, json!({"deep": {"M": {"s": {"SS": ["q"]}}}}));
+    put("c", 3, json!({"deep": {"L": [{"B": "AQ=="}]}}));
+    put("m", 1, json!({"any": {"N": "10"}}));
+    put("m", 2, json!({"any": {"S": "10"}}));
+
+    // Clone: every attribute of the item with its own type, none it does not have, and no NULL (an insert leaves it out).
+    rig.rerun_table("\"pk\" = 'c'", "");
+    let row = ddb_row(&rig, "c", "1");
+    ddb_clone(&mut rig, row);
+    assert!(ddb_retype(&mut rig, |values| {
+        assert!(!values.contains_key("gone") && values.contains_key("later"), "{values:?}");
+        values.insert("pk".into(), json!("c"));
+        values.insert("sk".into(), json!("9"));
+    }));
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(ddb_item(&uri, &table, "c", 9), json!({"pk": {"S": "c"}, "sk": {"N": "9"}, "flag": {"S": "0"}, "later": {"S": "here"}, "count": {"N": "5"}}));
+
+    // An edit and an emptied cell keep the string a string.
+    rig.rerun_table("\"pk\" = 'c'", "");
+    let flag = ca_column(&mut rig, "flag");
+    for (typed, stored) in [("1", "1"), ("", "")] {
+        rig.edit_cell(ddb_row(&rig, "c", "1"), flag, typed);
+        ddb_apply(&mut rig);
+        assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+        assert_eq!(ddb_item(&uri, &table, "c", 1)["flag"], json!({ "S": stored }));
+        rig.rerun_table("\"pk\" = 'c'", "");
+    }
+
+    // A map or a list that holds a set or binary: its text does not say so. It is not cloned, and opens read-only.
+    for sk in ["2", "3"] {
+        let row = ddb_row(&rig, "c", sk);
+        let refused = rig.app.read_with(rig.visual, |this, _| this.prepare_sql_clone(tab, row).map(|_| ()));
+        assert!(refused.as_ref().is_err_and(|reason| reason.contains("deep") && reason.contains("binary")), "c/{sk}: {refused:?}");
+        let deep = ca_column(&mut rig, "deep");
+        rig.double_click_cell(row, deep);
+        assert!(rig.editing().is_none(), "c/{sk}");
+        assert!(rig.detail_error().is_some_and(|reason| reason.contains("binary")), "c/{sk}: {:?}", rig.detail_error());
+        rig.app.update(rig.visual, |this, _| this.view_mut(tab).detail_ui.error = None);
+    }
+
+    // Compared, an attribute the item does not have is nothing, not the dash the grid draws for it.
+    let (second, later) = (ddb_row(&rig, "c", "2"), ca_column(&mut rig, "later"));
+    rig.edit_cell(second, later, "compared");
+    rig.app.update(rig.visual, |this, cx| {
+        this.view(tab).grid_ui.selection.borrow_mut().select(CellPosition { row: second, column: later });
+        this.compare_grid_with_original(tab, cx);
+    });
+    settle(rig.visual);
+    let compared = rig.app.read_with(rig.visual, |this, _| this.panel_compares.get(&tab).and_then(|panel| panel.state.values.as_ref()).map(|values| (values.left.shown().to_string(), values.right.shown().to_string())));
+    assert_eq!(compared, Some((String::new(), "compared".to_owned())), "{:?}", rig.detail_error());
+    ddb_discard(&mut rig);
+    ddb_use(&mut rig, tab);
+
+    // "Empty string" on an attribute the item does not have makes it, as a string, whatever the others hold.
+    let second = ddb_row(&rig, "c", "2");
+    let (later, count) = (ca_column(&mut rig, "later"), ca_column(&mut rig, "count"));
+    for column in [later, count] {
+        let outcome = rig.app.update(rig.visual, |this, cx| {
+            this.view(tab).grid_ui.selection.borrow_mut().select(CellPosition { row: second, column });
+            this.generate_context_selection(tab, crate::app::results::context_menu::GenerateKind::EmptyString, cx)
+        });
+        assert_eq!(outcome, Ok((1, 0)));
+    }
+    assert_eq!(rig.staged(), (2, 0), "{:?}", rig.detail_error());
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    let item = ddb_item(&uri, &table, "c", 2);
+    assert_eq!((&item["later"], &item["count"]), (&json!({"S": ""}), &json!({"S": ""})), "{item}");
+
+    // A new row: an attribute the sample does not have is filled in the grid, and Set NULL leaves it out again.
+    rig.rerun_table("\"pk\" = 'c'", "");
+    rig.app.update(rig.visual, |this, cx| this.stage_empty_sql_insert(tab, cx));
+    settle(rig.visual);
+    let staged = rig.app.read_with(rig.visual, |this, _| this.active_grid().staged_rows()[0]);
+    let (pk, sk, later, count) = (ca_column(&mut rig, "pk"), ca_column(&mut rig, "sk"), ca_column(&mut rig, "later"), ca_column(&mut rig, "count"));
+    for (column, text) in [(pk, "c"), (sk, "20"), (later, "typed"), (count, "7")] {
+        rig.edit_cell(staged, column, text);
+    }
+    rig.app.update_in(rig.visual, |this, window, cx| {
+        this.view(tab).grid_ui.selection.borrow_mut().select(CellPosition { row: staged, column: count });
+        this.set_context_selection_null(tab, window, cx);
+    });
+    settle(rig.visual);
+    assert_eq!(rig.app.read_with(rig.visual, |this, _| this.staged_insert_source_text(tab, staged, count)), None, "a NULL a new item cannot have is not shown");
+    // From JSON any name is taken, with its own type.
+    rig.app.update_in(rig.visual, |this, window, cx| this.open_staged_sql_insert_editor(tab, 0, window, cx));
+    assert!(ddb_retype(&mut rig, |values| {
+        values.insert("brand_new".into(), json!(1.5));
+        values.insert("its_map".into(), json!({"a": 1}));
+        values.insert("its_text".into(), json!("123"));
+        values.insert("nothing".into(), json!(null));
+    }));
+    // Opened and confirmed again, nothing changes its type.
+    rig.app.update_in(rig.visual, |this, window, cx| this.open_staged_sql_insert_editor(tab, 0, window, cx));
+    assert!(ddb_retype(&mut rig, |_| {}));
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(
+        ddb_item(&uri, &table, "c", 20),
+        json!({"pk": {"S": "c"}, "sk": {"N": "20"}, "later": {"S": "typed"}, "brand_new": {"N": "1.5"}, "its_map": {"M": {"a": {"N": "1"}}}, "its_text": {"S": "123"}})
+    );
+
+    // One attribute of several types: an edit keeps the item's own; a clone, which cannot know it, is refused.
+    rig.rerun_table("\"pk\" = 'm'", "");
+    let any = ca_column(&mut rig, "any");
+    for sk in ["1", "2"] {
+        let row = ddb_row(&rig, "m", sk);
+        let refused = rig.app.read_with(rig.visual, |this, _| this.prepare_sql_clone(tab, row).map(|_| ()));
+        assert!(refused.as_ref().is_err_and(|reason| reason.contains("any")), "m/{sk}: {refused:?}");
+        rig.edit_cell(row, any, "11");
+    }
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!((&ddb_item(&uri, &table, "m", 1)["any"], &ddb_item(&uri, &table, "m", 2)["any"]), (&json!({"N": "11"}), &json!({"S": "11"})));
+}
+
+/// Forwards to DynamoDB Local and keeps the operations asked, in order: the address to use instead, and the record.
+fn ddb_recording(uri: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+    let mut address = url::Url::parse(uri).unwrap();
+    let endpoint = address.query_pairs().find(|(name, _)| name == "endpoint").unwrap().1.into_owned();
+    let server = endpoint.strip_prefix("http://").unwrap().trim_end_matches('/').to_owned();
+    assert!(server.starts_with("127.0.0.1:") || server.starts_with("localhost:"), "a local server only: {server}");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    address.query_pairs_mut().clear().append_pair("endpoint", &format!("http://127.0.0.1:{port}"));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = asked.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(backend) = std::net::TcpStream::connect(&server) else { return };
+            let (mut from_client, mut to_client) = (client.try_clone().unwrap(), client);
+            let (mut to_server, mut from_server) = (backend.try_clone().unwrap(), backend);
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let mut bytes = [0; 16 * 1024];
+                while let Ok(read @ 1..) = from_client.read(&mut bytes) {
+                    let text = String::from_utf8_lossy(&bytes[..read]);
+                    for (_, after) in text.match_indices("DynamoDB_20120810.").map(|(at, found)| (at, &text[at + found.len()..])) {
+                        record.lock().unwrap().push(after.chars().take_while(char::is_ascii_alphabetic).collect());
+                    }
+                    if to_server.write_all(&bytes[..read]).is_err() {
+                        break;
+                    }
+                }
+                let _ = to_server.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_server, &mut to_client);
+            });
+        }
+    });
+    (address.into(), asked)
+}
+
+/// The quick preview (what a hover shows) and the data dictionary describe a table without reading a single item, which
+/// DynamoDB would bill.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_previews_and_documents_without_reading_items(cx: &mut TestAppContext) {
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    let (recorded, asked) = ddb_recording(&uri);
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &recorded);
+    let key = rig.key.clone();
+    let (region, connection) = ("us-east-1".to_owned(), connection_node(&key));
+    rig.expand(&connection);
+    rig.expand(&database_node(&key, &region));
+    let node = object_node(&key, &region, &region, &table);
+    ddb_expand_schema(&mut rig, &region, &table);
+    settle(rig.visual);
+    asked.lock().unwrap().clear();
+
+    let previewed = rig.app.update(rig.visual, |this, cx| {
+        this.navigator.select_visible(&node, false, false);
+        this.toggle_quick_preview(cx)
+    });
+    assert!(previewed);
+    let app = rig.app.clone();
+    wait_until(rig.visual, "the preview's columns", |visual| {
+        app.read_with(visual, |this, cx| this.quick_preview_pinned().and_then(|card| card.read(cx).columns_for_test()).is_some_and(|columns| columns.iter().any(|column| column == "city")))
+    });
+    let preview = asked.lock().unwrap().clone();
+    assert!(preview.iter().any(|operation| operation == "DescribeTable"), "{preview:?}");
+    assert!(!preview.iter().any(|operation| operation == "Scan" || operation == "Query"), "{preview:?}");
+
+    rig.app.update_in(rig.visual, |this, window, cx| {
+        this.close_quick_preview(cx);
+        let scope = this.data_dictionary_scope_of(&connection).expect("a data dictionary of the region");
+        this.open_data_dictionary(scope, window, cx);
+    });
+    let dialog = crate::app::data_dictionary::last_dialog().expect("the dictionary's dialog");
+    wait_until(rig.visual, "the tables to be listed", |visual| dialog.read_with(visual, |dialog, cx| !dialog.snapshot(cx).loading));
+    asked.lock().unwrap().clear();
+    let path = std::env::temp_dir().join(format!("{table}.md"));
+    oa_click(rig.visual, "dd-export");
+    let chosen = path.clone();
+    rig.visual.simulate_new_path_selection(move |_| Some(chosen.clone()));
+    settle(rig.visual);
+    let run = rig.app.read_with(rig.visual, |this, _| this.data_dictionaries.values().next().cloned()).expect("the export runs in a tab");
+    wait_until(rig.visual, "the file", |visual| run.read_with(visual, |run, _| run.snapshot().phase == "Done"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(text.contains(&table) && text.contains("city") && text.contains("Only the keys and index attributes are listed"), "{text}");
+    assert!(!text.contains("`note`"), "{text}");
+    let dictionary = asked.lock().unwrap().clone();
+    assert!(!dictionary.iter().any(|operation| operation == "Scan" || operation == "Query"), "{dictionary:?}");
 }
