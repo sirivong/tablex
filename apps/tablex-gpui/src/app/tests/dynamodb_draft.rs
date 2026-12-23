@@ -39,9 +39,9 @@ fn draft_rows() -> Vec<Vec<DraftCell>> {
     second[4] = Missing;
     second[6] = Is("7");
     let mut rows = vec![base.clone(), second];
-    for at in 0..DRAFT_STRINGS.len() {
+    for (at, string) in DRAFT_STRINGS.into_iter().enumerate() {
         let mut row = base.clone();
-        row[2] = Is(DRAFT_STRINGS[at]);
+        row[2] = Is(string);
         row[3] = Is(DRAFT_NUMBERS.get(at).copied().unwrap_or("-0.5e-7"));
         rows.push(row);
     }
