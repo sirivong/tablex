@@ -33,19 +33,28 @@ fn dt_open(rig: &mut SqlRig<'_>, id: &NavigatorNodeId, selector: &'static str) {
     dt_wait(rig, "the list of tables", |s| s.listing == "ready");
 }
 
-/// Next on the current step; on Mapping, once every table is read.
+/// Next on the current step; on Mapping, once every table is read (Next is refused before).
 fn dt_next(rig: &mut SqlRig<'_>) {
     rig.wait_rendered("transfer-next");
+    if dt_snapshot(&rig.app, rig.visual).step == "mapping" {
+        dt_wait(rig, "the columns of every table", |s| s.jobs.iter().all(|job| job.columns.is_some() || job.columns_error.is_some()));
+    }
     rig.click("transfer-next");
 }
 
-/// Source -> Target -> Mapping, waiting for the columns of every table.
+/// Source -> Target -> Mapping, waiting for the columns of every table and for the tables they go to to be looked
+/// for: an answer that arrives later builds the job's inputs again, under what a test types in them. A job starts
+/// as "create", so its action does not say that its table was looked for.
 fn dt_to_mapping(rig: &mut SqlRig<'_>) {
     dt_next(rig);
     assert_eq!(dt_snapshot(&rig.app, rig.visual).step, "target");
     dt_next(rig);
     assert_eq!(dt_snapshot(&rig.app, rig.visual).step, "mapping");
-    dt_wait(rig, "the columns of every table", |s| s.jobs.iter().all(|job| job.columns.is_some() || job.columns_error.is_some()) && s.jobs.iter().all(|job| job.action == "leave" || job.target_ready || job.action == "create" || job.target_error.is_some()));
+    dt_wait(rig, "the columns of every table", |s| {
+        s.jobs.iter().all(|job| {
+            job.columns_error.is_some() || job.columns.is_some() && (job.action == "leave" || job.target_ready || job.exists == Some(false) || job.target_error.is_some())
+        })
+    });
 }
 
 /// Start (creating the tables first when there are some, through their review), then waits for the report.
