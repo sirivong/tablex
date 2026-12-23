@@ -257,6 +257,44 @@ pub(crate) fn number(text: &str) -> Option<&str> {
     valid.then_some(text)
 }
 
+/// A number's value: whether it is negative, its significant digits and the power of ten of the last one.
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let text = number(text)?;
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(unsigned) => (true, unsigned),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0').trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let zeros = digits.len() - digits.trim_end_matches('0').len();
+    let power = exponent.checked_sub(fraction.len() as i64)?.checked_add(zeros as i64)?;
+    Some((negative, significant.to_owned(), power))
+}
+
+/// Whether two attribute values are one: numbers by their value (`1.0` is `1`), the rest as they are.
+fn same(a: &Value, b: &Value) -> bool {
+    match (parts(a), parts(b)) {
+        (Some((Tag::N, x)), Some((Tag::N, y))) => match (x.as_str().and_then(decimal), y.as_str().and_then(decimal)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
+        _ => a == b,
+    }
+}
+
+/// Whether `item` is the one of `key`.
+pub(crate) fn has_key(item: &Item, key: &Item) -> bool {
+    key.iter().all(|(name, value)| item.get(name).is_some_and(|held| same(held, value)))
+}
+
 /// The type a JSON value stands for when nothing else says one.
 fn infer(value: &Value, depth: usize) -> Result<Value, String> {
     if depth > MAX_DEPTH {
@@ -436,6 +474,20 @@ mod tests {
         let other = json!({"M": {"a": {"NS": ["10", "2"]}, "b": {"SS": ["x", "y"]}}});
         assert_eq!(text(&one), text(&other));
         assert_eq!(text(&one).unwrap(), r#"{"a":[10,2],"b":["x","y"]}"#);
+    }
+
+    #[test]
+    fn number_keys_are_one_by_value() {
+        let key = |text: &str| Item::from_iter([("n".to_owned(), json!({ "N": text }))]);
+        for (a, b) in [("1", "1.0"), ("10", "1e1"), ("0.10", ".1"), ("-0", "0"), ("120", "1.2E+2"), ("001", "1")] {
+            assert!(has_key(&key(a), &key(b)), "{a} {b}");
+        }
+        for (a, b) in [("1", "-1"), ("1", "10"), ("1.5", "15"), ("12345678901234567890123456789012345678", "12345678901234567890123456789012345679")] {
+            assert!(!has_key(&key(a), &key(b)), "{a} {b}");
+        }
+        // Text is text.
+        let text = |text: &str| Item::from_iter([("n".to_owned(), json!({ "S": text }))]);
+        assert!(!has_key(&text("1"), &text("1.0")));
     }
 
     #[test]

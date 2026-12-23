@@ -15,8 +15,11 @@
 //!   attribute that no longer shows what was loaded, refuses the whole request. The write is then
 //!   conditional on the exact typed values that were read, so a change in between fails it too.
 //! * The new value takes the type of the value there is now (a number stays a number, a set a set);
-//!   for a NULL or missing one, the key or index declaration, else the column type in `types`. A key
-//!   attribute cannot be changed.
+//!   for a NULL or missing one, and for an insert, the key or index declaration, else the column type
+//!   in `types`. A text with neither (a `null` or `mixed` column, or no `types`) takes the one type a
+//!   sample of the table has the attribute in; without one it is a string only when it can be nothing
+//!   else (not a number, `true`/`false`, `0x..` or JSON), and is refused otherwise. No type is
+//!   guessed. A key attribute cannot be changed.
 //! * One change is one `PutItem`, `UpdateItem` or `DeleteItem`. A `batch` of several is one
 //!   `TransactWriteItems`: all of it or none, at most [`MAX_TRANSACTION`] changes, one per item.
 //!   More is refused before anything is sent.
@@ -25,12 +28,13 @@
 use crate::http::{self, random, Area, Client, DdbError, Retry};
 use crate::plan::Expression;
 use crate::schema::{self, items_of_value, Table};
-use crate::value::{self, base64_of_hex, from_json, nests_typed, parts, Item, Tag};
+use crate::value::{self, base64_of_hex, from_json, has_key, nests_typed, parts, Item, Tag};
 use crate::Connection;
 use engine_driver_kit::api::sql::{codes, SqlBatch, SqlRowChange, SqlRowOp};
 use engine_driver_kit::api::MutationRequest;
 use engine_driver_kit::{BackendError, MutationOutcome, OperationGuard};
 use serde_json::{json, Map, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// The most one `TransactWriteItems` takes.
@@ -185,26 +189,80 @@ fn key_of_change(change: &SqlRowChange, table: &Table) -> Result<Item, BackendEr
     key_item(table, &key)
 }
 
-/// The value to write to `name`, in the type of the value there is now; for a NULL or missing one, the
-/// type its declaration or its column says.
-fn typed(table: &Table, change: &SqlRowChange, name: &str, value: &Value, held: Option<&Value>) -> Result<Value, BackendError> {
+/// Items of the table, read the first time a value of no known type needs them, once for a request.
+pub(crate) struct Sample<'a> {
+    read: &'a dyn Fn() -> Result<Vec<Item>, BackendError>,
+    items: OnceCell<Vec<Item>>,
+}
+
+impl<'a> Sample<'a> {
+    pub(crate) fn new(read: &'a dyn Fn() -> Result<Vec<Item>, BackendError>) -> Self {
+        Self { read, items: OnceCell::new() }
+    }
+
+    /// The one type the sampled items have `name` in; NULLs tell none.
+    fn tag(&self, name: &str) -> Result<Option<Tag>, BackendError> {
+        let items = match self.items.get() {
+            Some(items) => items,
+            None => {
+                let read = (self.read)()?;
+                self.items.get_or_init(|| read)
+            }
+        };
+        let mut found = None;
+        for (tag, _) in items.iter().filter_map(|item| parts(item.get(name)?)) {
+            if tag != Tag::Null && found.replace(tag).is_some_and(|seen| seen != tag) {
+                return Ok(None);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Whether `text` could be meant as something else than a string.
+fn may_be_typed(text: &str) -> bool {
+    let text = text.trim();
+    value::number(text).is_some()
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("false")
+        || text.starts_with("0x")
+        || text.starts_with("0X")
+        || text.starts_with(['{', '['])
+}
+
+/// The value to write to `name`, in the type of the value there is now; for a NULL or missing one, and
+/// for a new item, the type its declaration or its column says, else the one the table has it in.
+fn typed(
+    table: &Table,
+    change: &SqlRowChange,
+    name: &str,
+    value: &Value,
+    held: Option<&Value>,
+    sample: &Sample<'_>,
+) -> Result<Value, BackendError> {
     if value.is_null() {
         return Ok(json!({"NULL": true}));
     }
     let held = held.and_then(parts).map(|(tag, _)| tag).filter(|tag| *tag != Tag::Null);
-    let tag = match held.or_else(|| table.declared(name)) {
-        Some(tag) => Some(tag),
-        None => match change.types.get(name) {
-            // `null` and `mixed` columns have no one type: the value says its own.
-            Some(label) => Tag::of_label(label).ok_or_else(|| bad_request(format!("`{name}`: `{label}` is no column type")))?,
-            None if change.op == SqlRowOp::Update && value.is_string() => {
-                return Err(bad_request(format!(
-                    "`{name}` is NULL or missing now: give the type of its column in `types`, so that the value is not stored as a string by guess"
+    let mut tag = held.or_else(|| table.declared(name));
+    if tag.is_none() {
+        if let Some(label) = change.types.get(name) {
+            // `null` and `mixed` columns have no one type.
+            tag = Tag::of_label(label).ok_or_else(|| bad_request(format!("`{name}`: `{label}` is no column type")))?;
+        }
+    }
+    // A number, a boolean, a list or an object says its own type; a text is never stored by guess.
+    if let (None, Some(text)) = (tag, value.as_str()) {
+        tag = match sample.tag(name)? {
+            Some(tag) => Some(tag),
+            None if may_be_typed(text) => {
+                return Err(invalid(format!(
+                    "the type of `{name}` cannot be told (its column has none, and the items sampled have none or several) and the text could be more than a string: write it with PartiQL, where the type is explicit"
                 )))
             }
-            None => None,
-        },
-    };
+            None => Some(Tag::S),
+        };
+    }
     from_json(value, tag).map_err(|error| invalid(format!("`{name}`: {error}")))
 }
 
@@ -234,7 +292,12 @@ fn gone(key: &Item) -> BackendError {
 
 /// Validates one change against the table and, for an update, `current`: the item as it is now.
 /// Nothing is sent.
-pub(crate) fn prepare(change: &SqlRowChange, table: &Table, current: Option<&Item>) -> Result<Write, BackendError> {
+pub(crate) fn prepare(
+    change: &SqlRowChange,
+    table: &Table,
+    current: Option<&Item>,
+    sample: &Sample<'_>,
+) -> Result<Write, BackendError> {
     let mut expression = Expression::default();
     let mut body = Map::new();
     body.insert("TableName".into(), json!(table.name));
@@ -245,7 +308,7 @@ pub(crate) fn prepare(change: &SqlRowChange, table: &Table, current: Option<&Ite
                 .values
                 .iter()
                 .filter(|(_, value)| !value.is_null())
-                .map(|(name, value)| Ok((name.clone(), typed(table, change, name, value, None)?)))
+                .map(|(name, value)| Ok((name.clone(), typed(table, change, name, value, None, sample)?)))
                 .collect::<Result<Item, BackendError>>()?;
             let name = expression.name(&table.keys.partition.name);
             body.insert("ConditionExpression".into(), json!(format!("attribute_not_exists({name})")));
@@ -289,7 +352,7 @@ pub(crate) fn prepare(change: &SqlRowChange, table: &Table, current: Option<&Ite
                         format!("`{name}` holds binary values or sets, which JSON text cannot write back: change it with PartiQL"),
                     ));
                 }
-                let new = typed(table, change, name, value, held)?;
+                let new = typed(table, change, name, value, held, sample)?;
                 let attribute = expression.name(name);
                 sets.push(format!("{attribute} = {}", expression.value(new)));
                 conditions.push(match held {
@@ -448,7 +511,7 @@ pub(crate) fn mutate(
         .map(|(index, change)| key_of_change(change, &table).map_err(|error| refused(index, count, error)))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, key) in keys.iter().enumerate() {
-        if let Some(other) = keys[..index].iter().position(|other| other == key) {
+        if let Some(other) = keys[..index].iter().position(|other| has_key(other, key)) {
             return Err(bad_request(format!(
                 "changes {other} and {index} address the same item: a transaction takes one change per item; nothing was sent"
             )));
@@ -465,14 +528,21 @@ pub(crate) fn mutate(
             .collect();
         read_current(client, &table, &edited, &attributes, &cancelled).map_err(|error| error.into_backend(Area::Mutation))?
     };
+    let read_sample = || match schema::sample(client, &table.name, &cancelled) {
+        Ok(items) => Ok(items),
+        // An account may write items it may not scan: nothing is learned, and nothing guessed.
+        Err(error) if error.code() == "AccessDeniedException" => Ok(Vec::new()),
+        Err(error) => Err(error.into_backend(Area::Mutation)),
+    };
+    let sample = Sample::new(&read_sample);
     let writes = plan
         .changes
         .iter()
         .zip(&keys)
         .enumerate()
         .map(|(index, (change, key))| {
-            let item = current.iter().find(|item| key.iter().all(|(name, value)| item.get(name) == Some(value)));
-            prepare(change, &table, item).map_err(|error| refused(index, count, error))
+            let item = current.iter().find(|item| has_key(item, key));
+            prepare(change, &table, item, &sample).map_err(|error| refused(index, count, error))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let result = match writes.as_slice() {
@@ -516,16 +586,22 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// `prepare` with a table whose sample is `sampled`.
+    fn with_sample(change: &SqlRowChange, current: Option<&Item>, sampled: Value) -> Result<Write, BackendError> {
+        let read = || Ok(items(sampled.clone()));
+        prepare(change, &test_table(), current, &Sample::new(&read))
+    }
+
     fn update(values: Value, original: Value, original_missing: Value, types: Value) -> Result<Write, BackendError> {
         let change = change(json!({
             "op": "update", "key": {"pk": "a", "sk": "1"}, "values": values,
             "original": original, "original_missing": original_missing, "types": types
         }));
-        prepare(&change, &test_table(), Some(&current()))
+        with_sample(&change, Some(&current()), json!([]))
     }
 
     fn prepared(value: Value) -> Result<Write, BackendError> {
-        prepare(&change(value), &test_table(), Some(&current()))
+        with_sample(&change(value), Some(&current()), json!([]))
     }
 
     fn code(result: Result<Write, BackendError>) -> String {
@@ -576,10 +652,10 @@ mod tests {
         refused(json!({"note": "x"}), json!([]));
         refused(json!({"gone": "NULL"}), json!([]));
         refused(json!({}), json!(["gone"]));
-        let gone = prepare(
+        let gone = with_sample(
             &change(json!({"op": "update", "key": {"pk": "a", "sk": "1"}, "values": {"total": "1"}, "original": {"total": "5"}})),
-            &test_table(),
             None,
+            json!([]),
         )
         .unwrap_err();
         assert!(gone.message.contains("was deleted"), "{}", gone.message);
@@ -594,14 +670,71 @@ mod tests {
         assert_eq!(written(json!("0x01"), json!({"gone": "binary"})).unwrap(), json!({"B": "AQ=="}));
         assert_eq!(written(json!("true"), json!({"gone": "boolean"})).unwrap(), json!({"BOOL": true}));
         assert_eq!(written(json!("[\"a\"]"), json!({"gone": "set<string>"})).unwrap(), json!({"SS": ["a"]}));
-        // A column of no one type: the value says its own.
-        assert_eq!(written(json!("7"), json!({"gone": "mixed"})).unwrap(), json!({"S": "7"}));
+        // A number, a boolean or an object says its own type.
         assert_eq!(written(json!(7), json!({})).unwrap(), json!({"N": "7"}));
+        assert_eq!(written(json!(true), json!({"gone": "mixed"})).unwrap(), json!({"BOOL": true}));
         assert_eq!(written(Value::Null, json!({})).unwrap(), json!({"NULL": true}));
-        // A text with no type is not guessed to be a string.
-        assert_eq!(written(json!("7"), json!({})).unwrap_err().code.as_deref(), Some(codes::MUTATION_BAD_REQUEST));
         assert_eq!(written(json!("7"), json!({"gone": "number"})).unwrap_err().code.as_deref(), Some(codes::MUTATION_BAD_REQUEST));
         assert_eq!(written(json!("x"), json!({"gone": "decimal"})).unwrap_err().code.as_deref(), Some(codes::MUTATION_INVALID_VALUE));
+    }
+
+    #[test]
+    fn a_text_of_no_type_takes_the_table_s_type_or_is_a_string_only_when_it_can_be_nothing_else() {
+        let written = |text: &str, types: Value, sampled: Value| {
+            let edit = change(json!({
+                "op": "update", "key": {"pk": "a", "sk": "1"}, "values": {"gone": text}, "original": {"gone": null}, "types": types
+            }));
+            with_sample(&edit, Some(&current()), sampled).map(|write| write.body["ExpressionAttributeValues"][":v0"].clone())
+        };
+        let numbers = json!([{"gone": {"N": "1"}}, {"gone": {"NULL": true}}, {}]);
+        let several = json!([{"gone": {"N": "1"}}, {"gone": {"S": "x"}}]);
+        for label in [json!({}), json!({"gone": "null"}), json!({"gone": "mixed"})] {
+            assert_eq!(written("5", label.clone(), numbers.clone()).unwrap(), json!({"N": "5"}));
+            assert_eq!(written("many", label.clone(), numbers.clone()).unwrap_err().code.as_deref(), Some(codes::MUTATION_INVALID_VALUE));
+            for sampled in [json!([]), several.clone(), json!([{"gone": {"NULL": true}}])] {
+                for text in ["5", " -1.5e3 ", "true", "FALSE", "0x0a", "0X", "{\"a\":1}", " [1]"] {
+                    let error = written(text, label.clone(), sampled.clone()).unwrap_err();
+                    assert_eq!(error.code.as_deref(), Some(codes::MUTATION_INVALID_VALUE), "{text}");
+                    assert!(error.message.contains("`gone`") && error.message.contains("PartiQL"), "{}", error.message);
+                }
+                for text in ["many", "", "yes", "5 apples", "nil", "x0"] {
+                    assert_eq!(written(text, label.clone(), sampled.clone()).unwrap(), json!({ "S": text }), "{text}");
+                }
+            }
+        }
+        // A column type needs no sample.
+        assert_eq!(written("5", json!({"gone": "decimal"}), json!([{"gone": {"S": "x"}}])).unwrap(), json!({"N": "5"}));
+    }
+
+    #[test]
+    fn an_insert_without_types_goes_the_same_way_and_the_table_is_sampled_once() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(items(json!([{"total": {"N": "1"}, "note": {"S": "x"}}])))
+        };
+        let sample = Sample::new(&read);
+        let insert = |values: Value| prepare(&change(json!({"op": "insert", "values": values})), &test_table(), None, &sample);
+        let write = insert(json!({"pk": "n", "sk": "3", "total": "7", "note": "8", "other": "text", "city": "9"})).unwrap();
+        assert_eq!(
+            write.body["Item"],
+            json!({"pk": {"S": "n"}, "sk": {"N": "3"}, "total": {"N": "7"}, "note": {"S": "8"}, "other": {"S": "text"}, "city": {"S": "9"}})
+        );
+        assert_eq!(code(insert(json!({"pk": "n", "sk": "4", "other": "7"}))), "mutation.invalid_value");
+        assert_eq!(reads.get(), 1);
+        // Keys and index keys are declared: nothing to sample.
+        let unread = || -> Result<Vec<Item>, BackendError> { panic!("not needed") };
+        let declared = json!({"op": "insert", "values": {"pk": "n", "sk": "5", "at": "1"}});
+        assert!(prepare(&change(declared), &test_table(), None, &Sample::new(&unread)).is_ok());
+    }
+
+    #[test]
+    fn a_number_key_written_another_way_finds_its_item() {
+        let change = change(json!({
+            "op": "update", "key": {"pk": "a", "sk": "1.0"}, "values": {"total": "7"}, "original": {"total": "5"}
+        }));
+        let key = key_of_change(&change, &test_table()).unwrap();
+        assert!(has_key(&current(), &key));
     }
 
     #[test]
