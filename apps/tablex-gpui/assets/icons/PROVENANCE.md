@@ -37,6 +37,8 @@ geometry; there are no scripts, stylesheets, images, or remote references.
 | NATS | `nats.svg` | [simple-icons/icons/natsdotio.svg](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/icons/natsdotio.svg) | [CC0 1.0](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/LICENSE.md) |
 | OpenSearch | `opensearch.svg` | [simple-icons/icons/opensearch.svg](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/icons/opensearch.svg) | [CC0 1.0](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/LICENSE.md) |
 | ScyllaDB | `scylladb.svg` | [simple-icons/icons/scylladb.svg](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/icons/scylladb.svg) | [CC0 1.0](https://github.com/simple-icons/simple-icons/blob/680495cdc898850080601b3d2231e9b08cf2ccd9/LICENSE.md) |
+| KeyDB | `keydb.svg` | [gilbarbara/logos logos/keydb-icon.svg](https://github.com/gilbarbara/logos/blob/6d9b106e6d52df37db27fc5fe38af56b7bcfb96a/logos/keydb-icon.svg) | [CC0 1.0](https://github.com/gilbarbara/logos/blob/6d9b106e6d52df37db27fc5fe38af56b7bcfb96a/LICENSE.txt) |
+| Dragonfly | `dragonfly.svg` | [dragonflydb/documentation static/website/logo.svg](https://github.com/dragonflydb/documentation/blob/323a9d9c5524aa889a67261af1876588be454939/static/website/logo.svg), by DragonflyDB Ltd. | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); this changed file is under the same licence |
 
 `sql-server.svg` (devicon, MIT, above) is the icon of the SQL Server connection kind everywhere:
 the picker tile, the connection rows of the sidebar, the connection form and the command palette.
@@ -67,9 +69,13 @@ OceanBase's color from Simple Icons' own data (`#0181FD`); geometry is unmodifie
 read on the Light surface, so its mark is a neutral grey `#8B8B8B`; geometry is unmodified. Each name and logo remains
 the trademark of its owner, shown only to name the database.
 
-Amazon Redshift, ElastiCache and MemoryDB keep their monograms: AWS's service icons are offered for
-architecture diagrams, not as product marks in an app. Dragonfly (no brand page; its repository's
-license is source-available) and KeyDB (no logo file published) keep theirs too.
+KeyDB's black lines do not read on the dark surface, so they are a neutral grey `#8B8B8B`, and its yellow is
+darkened to `#F2C200`. Dragonfly's white does not read on the light one: it is filled with a lighter tone of the violet
+of its own site (`#5A3EE0`), `#7159EA`. Dragonfly's file is cropped to the mark (`0 0 88 88`), without the name beside it, and KeyDB's view box is made square.
+
+`redshift.svg`, `elasticache.svg`, `memorydb.svg`, `polardb.svg` and `opengauss.svg` are original pictures drawn for
+tablex, not the vendors' logos: AWS offers its service icons for architecture diagrams, openGauss asks for a written
+consent, and no logo file with a licence was found for PolarDB.
 
 `status-dot.svg` is an original filled circle drawn for this app: the connecting dot of a sidebar row,
 painted in the status color and faded by the window's own animation clock.

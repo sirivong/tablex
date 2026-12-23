@@ -4611,12 +4611,25 @@ mod tests {
             ("databend", "icons/databend.svg"),
             ("pglite", "icons/pglite.svg"),
             ("valkey", "icons/valkey.svg"),
+            ("redshift", "icons/redshift.svg"),
+            ("elasticache", "icons/elasticache.svg"),
+            ("memorydb", "icons/memorydb.svg"),
+            ("opengauss", "icons/opengauss.svg"),
+            ("dragonfly", "icons/dragonfly.svg"),
+            ("keydb", "icons/keydb.svg"),
+            ("polardbmysql", "icons/polardb.svg"),
+            ("polardbpostgres", "icons/polardb.svg"),
         ] {
             let entry = connection_picker_catalog::all_entries()
                 .iter()
                 .find(|entry| entry.id == id)
                 .expect("catalog entry should exist");
             assert_eq!(picker_logo_asset(*entry), Some(asset));
+            assert!(crate::assets::asset(asset).is_some(), "{asset} is not in the asset source");
+        }
+        // Every database the app can open has a picture; the letters are left for the ones it cannot.
+        for entry in connection_picker_catalog::all_entries().iter().filter(|entry| entry.is_supported()) {
+            let asset = picker_logo_asset(*entry).unwrap_or_else(|| panic!("{} has no picture", entry.label));
             assert!(crate::assets::asset(asset).is_some(), "{asset} is not in the asset source");
         }
         // JDBCX's logo embeds a raster image, which the SVG renderer here

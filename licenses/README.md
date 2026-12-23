@@ -27,6 +27,13 @@ with the client library of its database, which keeps its own licence:
 | Kafka | `kafka-protocol` (the codecs of Kafka's wire protocol, generated from its schemas; pure Rust; vendored in `rust-engine/vendor/kafka-protocol`, changed), and what it brings in (`crc` MIT OR Apache-2.0, `crc32c` Apache-2.0 OR MIT, `crc-catalog` MIT OR Apache-2.0, `uuid`, `indexmap`, `bytes`, `anyhow`, `flate2`, `snap` BSD-3-Clause); `lz4_flex` (MIT, the LZ4 frames of messages), `ruzstd` (MIT, the Zstandard frames), `hmac` and `sha2` (SCRAM), `rustls` on `ring` (TLS) | MIT OR Apache-2.0 (`snap` BSD-3-Clause, `lz4_flex` and `ruzstd` MIT) |
 | NATS | `async-nats` (the official NATS client, Apache-2.0, on `tokio-rustls` with `ring`), and what it brings in (`nkeys` and `nuid` Apache-2.0, `ed25519-dalek` and `curve25519-dalek` BSD-3-Clause, `signatory` Apache-2.0 OR MIT, `fiat-crypto` MIT OR Apache-2.0 OR BSD-1-Clause, `tryhard` and `serde_nanos` MIT OR Apache-2.0, `tokio-stream` MIT, and from the same crypto stack `ed25519`, `signature`, `der`, `pkcs8`, `spki`, `const-oid` and `pem-rfc7468`, Apache-2.0 OR MIT) | Apache-2.0 |
 
+## Pictures
+
+The logos of the databases and where each one comes from are listed in `apps/tablex-gpui/assets/icons/PROVENANCE.md`. One of them
+has a licence of its own: `dragonfly.svg` is the mark of DragonflyDB Ltd. from its
+[documentation](https://github.com/dragonflydb/documentation), cropped and recoloured, under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
 ## Vendored code
 
 | Crate | Where | Licence | Change |

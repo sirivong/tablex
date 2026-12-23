@@ -586,6 +586,13 @@ pub(crate) fn logo_asset(id: &str) -> Option<&'static str> {
         "databend" => Some("icons/databend.svg"),
         "pglite" => Some("icons/pglite.svg"),
         "valkey" => Some("icons/valkey.svg"),
+        "redshift" => Some("icons/redshift.svg"),
+        "elasticache" => Some("icons/elasticache.svg"),
+        "memorydb" => Some("icons/memorydb.svg"),
+        "opengauss" => Some("icons/opengauss.svg"),
+        "dragonfly" => Some("icons/dragonfly.svg"),
+        "keydb" => Some("icons/keydb.svg"),
+        "polardbmysql" | "polardbpostgres" => Some("icons/polardb.svg"),
         _ => None,
     }
 }

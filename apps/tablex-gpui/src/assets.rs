@@ -300,6 +300,13 @@ pub fn asset(path: &str) -> Option<&'static [u8]> {
         "icons/databend.svg" => Some(include_bytes!("../assets/icons/databend.svg")),
         "icons/pglite.svg" => Some(include_bytes!("../assets/icons/pglite.svg")),
         "icons/valkey.svg" => Some(include_bytes!("../assets/icons/valkey.svg")),
+        "icons/redshift.svg" => Some(include_bytes!("../assets/icons/redshift.svg")),
+        "icons/elasticache.svg" => Some(include_bytes!("../assets/icons/elasticache.svg")),
+        "icons/memorydb.svg" => Some(include_bytes!("../assets/icons/memorydb.svg")),
+        "icons/polardb.svg" => Some(include_bytes!("../assets/icons/polardb.svg")),
+        "icons/opengauss.svg" => Some(include_bytes!("../assets/icons/opengauss.svg")),
+        "icons/dragonfly.svg" => Some(include_bytes!("../assets/icons/dragonfly.svg")),
+        "icons/keydb.svg" => Some(include_bytes!("../assets/icons/keydb.svg")),
         "icons/iris.svg" => Some(include_bytes!("../assets/icons/iris.svg")),
         "icons/informix.svg" => Some(include_bytes!("../assets/icons/informix.svg")),
         "icons/db2.svg" => Some(include_bytes!("../assets/icons/db2.svg")),
@@ -548,16 +555,16 @@ mod tests {
         assert!(super::asset("icons/network.svg").is_some());
     }
 
-    /// WCAG contrast of an asset's fill against an opaque `surface` (0..=255 RGB).
+    /// WCAG contrast of an asset's first fill color (its stroke, when it is an outline) against an opaque `surface` (0..=255 RGB).
     fn fill_contrast(path: &str, surface: [f32; 3]) -> f32 {
         let svg = std::str::from_utf8(super::asset(path).expect("asset should be embedded"))
             .expect("SVG asset should be UTF-8");
-        let fill = svg
-            .split("fill=\"")
-            .nth(1)
-            .and_then(|value| value.get(..7))
-            .expect("brand asset should define a fill color");
-        let rgb = u32::from_str_radix(&fill[1..], 16).expect("fill should be a hex color");
+        let color = ["fill=\"#", "stroke=\"#"]
+            .into_iter()
+            .find_map(|attribute| svg.split(attribute).nth(1))
+            .and_then(|value| value.get(..6))
+            .expect("brand asset should define a fill or a stroke color");
+        let rgb = u32::from_str_radix(color, 16).expect("the color should be a hex color");
         let luminance = |channel: f32| {
             let channel = channel / 255.0;
             if channel <= 0.03928 {
@@ -600,6 +607,12 @@ mod tests {
             "icons/valkey.svg",
             "icons/materialize.svg",
             "icons/oceanbase.svg",
+            "icons/dragonfly.svg",
+            "icons/redshift.svg",
+            "icons/elasticache.svg",
+            "icons/memorydb.svg",
+            "icons/polardb.svg",
+            "icons/opengauss.svg",
         ] {
             assert!(
                 fill_contrast(path, [31.0, 32.0, 35.0]) >= 3.0,
@@ -624,6 +637,12 @@ mod tests {
             "icons/valkey.svg",
             "icons/materialize.svg",
             "icons/oceanbase.svg",
+            "icons/dragonfly.svg",
+            "icons/redshift.svg",
+            "icons/elasticache.svg",
+            "icons/memorydb.svg",
+            "icons/polardb.svg",
+            "icons/opengauss.svg",
         ] {
             assert!(
                 fill_contrast(path, [244.0, 245.0, 247.0]) >= 3.0,
