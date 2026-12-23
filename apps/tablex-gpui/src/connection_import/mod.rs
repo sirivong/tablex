@@ -172,6 +172,7 @@ pub fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
         ConnectionKind::Nats => "NATS",
+        ConnectionKind::Dynamodb => "DynamoDB",
     }
 }
 
@@ -523,7 +524,8 @@ impl ImportedConnection {
                         }
                         ConnectionKind::Oracle | ConnectionKind::Db2 => form.uri_options = "tls=true".into(),
                         // Firebird has no TLS: a source that asks for it asks for something there is not.
-                        ConnectionKind::Firebird | ConnectionKind::Sqlite | ConnectionKind::Duckdb => {}
+                        // No source imports a DynamoDB connection.
+                        ConnectionKind::Firebird | ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Dynamodb => {}
                     }
                 }
                 if kind == &ConnectionKind::Firebird {

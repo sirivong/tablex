@@ -572,6 +572,7 @@ fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
         ConnectionKind::Nats => "NATS",
+        ConnectionKind::Dynamodb => "DynamoDB",
     }
 }
 

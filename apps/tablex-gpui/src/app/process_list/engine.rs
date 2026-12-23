@@ -310,7 +310,8 @@ impl ProcessEngine {
             // connections, not statements), and no statement that stops one.
             // N/A: Elasticsearch and OpenSearch list their running tasks as nested JSON (`GET _tasks`), not as rows of sessions, and a task
             // is stopped by a request of its own (`POST _tasks/<id>/_cancel`).
-            ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats => None,
+            // N/A: DynamoDB is a service with no sessions of clients.
+            ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats | ConnectionKind::Dynamodb => None,
         }
     }
 

@@ -4254,6 +4254,8 @@ fn database_asset(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
         ConnectionKind::Kafka => Some("icons/kafka.svg"),
         ConnectionKind::Nats => Some("icons/nats.svg"),
+        // No mark yet: its monogram.
+        ConnectionKind::Dynamodb => None,
     }
 }
 
@@ -4340,7 +4342,7 @@ fn category_for_kind(kind: ConnectionKind) -> PickerCategory {
         | ConnectionKind::Firebird => PickerCategory::Relational,
         ConnectionKind::Clickhouse | ConnectionKind::Duckdb | ConnectionKind::Trino => PickerCategory::Analytics,
         ConnectionKind::Sqlite => PickerCategory::Lightweight,
-        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch => PickerCategory::DocsCacheSearch,
+        ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Dynamodb => PickerCategory::DocsCacheSearch,
         ConnectionKind::Kafka => PickerCategory::MessageQueues,
         ConnectionKind::Nats => PickerCategory::MessageQueues,
     }
@@ -4386,6 +4388,7 @@ pub(crate) fn kind_label(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Apache Kafka",
         ConnectionKind::Nats => "NATS",
+        ConnectionKind::Dynamodb => "DynamoDB",
     }
 }
 

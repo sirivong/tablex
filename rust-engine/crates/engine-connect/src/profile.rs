@@ -2957,10 +2957,13 @@ mod tests {
     }
 
     /// The kinds of connection the app has that the agent tools do not serve, each with the reason.
-    /// Empty today: a kind added to `records::ConnectionKind` must be added to
+    /// A kind added to `records::ConnectionKind` must be added to
     /// `engine_agent::ConnectionKind` (classification, read-only scope, explain, transactions,
     /// blocked functions), or listed here so that leaving it out is a decision, not an oversight.
-    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[];
+    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[(
+        ConnectionKind::Dynamodb,
+        "the agent tools do not judge PartiQL or the table commands yet: they come with the DynamoDB screens of the app",
+    )];
 
     #[test]
     fn every_connection_kind_of_the_app_is_served_by_the_agent_tools_or_listed_as_unsupported() {
@@ -2982,12 +2985,13 @@ mod tests {
                 | ConnectionKind::Trino
                 | ConnectionKind::Cassandra
                 | ConnectionKind::Elasticsearch
-                | ConnectionKind::Kafka => engine_agent::Language::Sql,
+                | ConnectionKind::Kafka
+                | ConnectionKind::Dynamodb => engine_agent::Language::Sql,
                 ConnectionKind::Nats => engine_agent::Language::Other,
             }
         }
         let settings = ProfileSettings::default();
-        assert_eq!(ConnectionKind::ALL.len(), 17);
+        assert_eq!(ConnectionKind::ALL.len(), 18);
         for kind in ConnectionKind::ALL {
             let unsupported = NOT_SERVED_BY_AGENTS.iter().find(|(listed, _)| *listed == kind);
             let mapped = engine_agent::ConnectionKind::from_driver_id(kind.driver_id());

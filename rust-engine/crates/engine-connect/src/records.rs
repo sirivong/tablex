@@ -26,6 +26,7 @@ pub const DB_TYPE_CASSANDRA: &str = "cassandra";
 pub const DB_TYPE_ELASTICSEARCH: &str = "elasticsearch";
 pub const DB_TYPE_KAFKA: &str = "kafka";
 pub const DB_TYPE_NATS: &str = "nats";
+pub const DB_TYPE_DYNAMODB: &str = "dynamodb";
 
 pub fn missing_password_error() -> String {
     format!(
@@ -71,12 +72,13 @@ pub enum ConnectionKind {
     Elasticsearch,
     Kafka,
     Nats,
+    Dynamodb,
 }
 
 impl ConnectionKind {
     /// Every kind. The test of the agent tools walks it (a `match` there with no `_` arm fails to
     /// compile when a kind is added and left out).
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Postgres,
         Self::Sqlite,
         Self::Mongodb,
@@ -94,6 +96,7 @@ impl ConnectionKind {
         Self::Elasticsearch,
         Self::Kafka,
         Self::Nats,
+        Self::Dynamodb,
     ];
 
     pub fn from_persisted(db_type: &str) -> Option<Self> {
@@ -115,6 +118,7 @@ impl ConnectionKind {
             DB_TYPE_ELASTICSEARCH => Some(Self::Elasticsearch),
             DB_TYPE_KAFKA => Some(Self::Kafka),
             DB_TYPE_NATS => Some(Self::Nats),
+            DB_TYPE_DYNAMODB => Some(Self::Dynamodb),
             _ => None,
         }
     }
@@ -139,6 +143,7 @@ impl ConnectionKind {
             Self::Elasticsearch => "elasticsearch",
             Self::Kafka => "kafka",
             Self::Nats => "nats",
+            Self::Dynamodb => "dynamodb",
         }
     }
 
@@ -164,6 +169,7 @@ impl ConnectionKind {
             Self::Elasticsearch => DB_TYPE_ELASTICSEARCH,
             Self::Kafka => DB_TYPE_KAFKA,
             Self::Nats => DB_TYPE_NATS,
+            Self::Dynamodb => DB_TYPE_DYNAMODB,
         }
     }
 
@@ -187,6 +193,7 @@ impl ConnectionKind {
                 | Self::Elasticsearch
                 | Self::Kafka
                 | Self::Nats
+                | Self::Dynamodb
         )
     }
 
@@ -341,10 +348,13 @@ fn is_wallet_password_key(key: &str) -> bool {
 /// (`mode=sentinel`), which is not the one of the data nodes.
 const SENTINEL_PASSWORD_OPTION: &str = "sentinel_password";
 
-/// Whether `key` is the query option of a password of its own (an Oracle wallet's, the Sentinels'): the
-/// form moves it into the credential store and a saved URI never keeps it.
+/// The query option of the session token of temporary DynamoDB keys.
+const SESSION_TOKEN_OPTION: &str = "session_token";
+
+/// Whether `key` is the query option of a secret of its own (an Oracle wallet's password, the Sentinels',
+/// a DynamoDB session token): a saved URI never keeps it.
 fn is_extra_password_key(key: &str) -> bool {
-    is_wallet_password_key(key) || key.eq_ignore_ascii_case(SENTINEL_PASSWORD_OPTION)
+    is_wallet_password_key(key) || key.eq_ignore_ascii_case(SENTINEL_PASSWORD_OPTION) || key.eq_ignore_ascii_case(SESSION_TOKEN_OPTION)
 }
 
 /// The query option `name` of the URI, decoded (`None` when it is absent or empty).
@@ -559,6 +569,9 @@ pub fn sanitized_uri(uri: &str) -> Result<String, String> {
         return Ok(without_password_option(&sanitized));
     }
     let mut url = url::Url::parse(&uri).map_err(|_| "Invalid connection URI".to_string())?;
+    if url.scheme() == "dynamodb" && !is_dynamodb_address(&url) {
+        return Err(DYNAMODB_URI_ENCODING.to_string());
+    }
     if url.password().is_some() {
         url.set_password(None)
             .map_err(|_| "Invalid connection URI".to_string())?;
@@ -649,9 +662,16 @@ pub const SHAREABLE_OPTIONS: [&str; 40] = [
 /// how the server is reached. Without them a copy would sign in another way or not at all.
 pub const NATS_SHAREABLE_OPTIONS: [&str; 8] = ["auth", "creds", "credentials", "servers", "tls_first", "tls_server_name", "discover", "name"];
 
+/// The options of a `dynamodb://` URI kept beside [`SHAREABLE_OPTIONS`]: the name of the AWS profile and the endpoint, never a
+/// credential.
+const DYNAMODB_SHAREABLE_OPTIONS: [&str; 2] = ["profile", "endpoint"];
+
 /// Whether the option `key` (lowercase) of `uri` is a routing or TLS choice that a shared URI keeps.
 pub fn is_shareable_option(uri: &str, key: &str) -> bool {
-    SHAREABLE_OPTIONS.contains(&key) || (uri.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("nats://")) && NATS_SHAREABLE_OPTIONS.contains(&key))
+    let is = |scheme: &str| uri.get(..scheme.len()).is_some_and(|written| written.eq_ignore_ascii_case(scheme));
+    SHAREABLE_OPTIONS.contains(&key)
+        || (is("nats://") && NATS_SHAREABLE_OPTIONS.contains(&key))
+        || (is("dynamodb://") && DYNAMODB_SHAREABLE_OPTIONS.contains(&key))
 }
 
 /// A shareable URI: no userinfo password, secret-valued query option, or fragment.
@@ -1231,6 +1251,9 @@ pub fn sign_in_refusal(kind: ConnectionKind, uri: &str, new_user: bool) -> Optio
             Some("none") => return Some("its address says it signs in with nothing (auth=none)"),
             _ => {}
         },
+        ConnectionKind::Dynamodb if option("profile").is_some() => {
+            return Some("it signs in with an AWS profile, not an access key and secret given here")
+        }
         ConnectionKind::Elasticsearch if uri_uses_api_key(uri) || option("api_key").is_some() => {
             return Some("it signs in with an API key, not a user name and password")
         }
@@ -1309,14 +1332,27 @@ pub fn validate_uri(kind: ConnectionKind, uri: &str) -> Result<(), String> {
         ConnectionKind::Elasticsearch => matches!(scheme, "elasticsearch" | "opensearch"),
         ConnectionKind::Kafka => scheme == "kafka",
         ConnectionKind::Nats => scheme == "nats",
+        ConnectionKind::Dynamodb => scheme == "dynamodb",
     };
     if !scheme_ok {
         return Err(format!(
             "URI scheme '{scheme}' does not match connection type (expected '{expected}')"
         ));
     }
+    if kind == ConnectionKind::Dynamodb && !is_dynamodb_address(&url) {
+        return Err(DYNAMODB_URI_ENCODING.to_string());
+    }
     Ok(())
 }
+
+/// A `dynamodb://` address is a region: a port or a path is the rest of a secret whose `/`, `?` or `#`
+/// ended the address early, and it must not be saved as part of the address.
+fn is_dynamodb_address(url: &url::Url) -> bool {
+    url.port().is_none() && matches!(url.path(), "" | "/") && url.fragment().is_none()
+}
+
+const DYNAMODB_URI_ENCODING: &str =
+    "a DynamoDB URI is dynamodb://ACCESS_KEY_ID@region: percent-encode `/`, `+`, `?` and `#` in a secret";
 
 /// The scheme of a file database kind's URIs.
 fn kind_file_scheme(kind: ConnectionKind) -> &'static str {
@@ -1704,7 +1740,7 @@ pub fn with_default_postgres_database(uri: String) -> String {
 }
 
 /// The URI schemes [`redact_secrets`] treats as the start of a connection string (lowercase).
-const URI_MARKERS: [&str; 24] = [
+const URI_MARKERS: [&str; 25] = [
     "postgres://",
     "postgresql://",
     "sqlite://",
@@ -1727,6 +1763,7 @@ const URI_MARKERS: [&str; 24] = [
     "opensearch://",
     "kafka://",
     "nats://",
+    "dynamodb://",
     "http://",
     "https://",
 ];
@@ -3639,6 +3676,27 @@ mod tests {
         let mut proxied = profile("Prod");
         proxied.settings.proxy.enabled = true;
         assert_eq!(stage(&[proxied]).profile_id, None);
+    }
+
+    #[test]
+    fn a_dynamodb_uri_loses_its_secret_and_session_token_and_keeps_its_routing() {
+        let uri = "dynamodb://AKIDEXAMPLE:hunter2%2F@eu-west-1?session_token=hunter2token&endpoint=http%3A%2F%2Flocalhost%3A8000&profile=";
+        let saved = sanitized_uri(uri).unwrap();
+        assert_eq!(saved, "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Flocalhost%3A8000&profile=");
+        assert_eq!(public_connection_uri(uri).unwrap(), saved);
+        assert_eq!(public_connection_uri("postgresql://u@h/db?endpoint=x&profile=y").unwrap(), "postgresql://u@h/db");
+        assert!(validate_uri(ConnectionKind::Dynamodb, &saved).is_ok());
+        assert!(validate_uri(ConnectionKind::Dynamodb, "dynamodb://?profile=work").is_ok());
+        let runtime = runtime_uri("dynamodb://AKIDEXAMPLE@eu-west-1", "a/b+c").unwrap();
+        assert!(runtime.starts_with("dynamodb://AKIDEXAMPLE:") && !runtime.contains("a/b"), "{runtime}");
+        // The rest of a secret with a raw `/` is never saved as an address.
+        for broken in ["dynamodb://AKID:12/hunter2@eu-west-1", "dynamodb://AKID:/hunter2@eu-west-1", "dynamodb://AKID:12?hunter2@eu-west-1"] {
+            assert!(sanitized_uri(broken).is_err() && validate_uri(ConnectionKind::Dynamodb, broken).is_err(), "{broken}");
+        }
+        assert!(!redact_secrets("failed dynamodb://AKID:hunter2@eu-west-1 now").contains("hunter2"));
+        assert!(sign_in_refusal(ConnectionKind::Dynamodb, "dynamodb://eu-west-1?profile=work", true).is_some());
+        assert_eq!(ConnectionKind::from_persisted("dynamodb"), Some(ConnectionKind::Dynamodb));
+        assert!(ConnectionKind::Dynamodb.applies_batches_atomically());
     }
 }
 

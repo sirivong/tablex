@@ -154,6 +154,7 @@ pub fn default_port(uri: &str) -> u16 {
         "elasticsearch" | "opensearch" => 9200,
         "kafka" => 9092,
         "nats" => 4222,
+        "dynamodb" => 443,
         _ => 0,
     }
 }
@@ -190,12 +191,37 @@ fn is_postgres(uri: &str) -> bool {
     uri.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("postgresql") || scheme.eq_ignore_ascii_case("postgres"))
 }
 
+/// Where a `dynamodb://` URI goes: its `endpoint`, else the service of its region (the authority names a
+/// region, not a host). `None` for another scheme, or when neither is written.
+fn dynamodb_endpoint(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("dynamodb") {
+        return None;
+    }
+    let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let endpoint = url::form_urlencoded::parse(query.split('#').next().unwrap_or_default().as_bytes())
+        .find(|(key, value)| key == "endpoint" && !value.is_empty())
+        .map(|(_, value)| value.into_owned());
+    match endpoint {
+        Some(endpoint) if endpoint.contains("://") => Some(endpoint),
+        Some(endpoint) => Some(format!("https://{endpoint}")),
+        None => {
+            let authority = authority.trim_end_matches('/');
+            let region = authority.rsplit_once('@').map_or(authority, |(_, region)| region).to_ascii_lowercase();
+            let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+            (!region.is_empty()).then(|| format!("https://dynamodb.{region}.{domain}"))
+        }
+    }
+}
+
 /// Every server a saved URI reaches, with its port: the hosts of the authority (a replica set, a
 /// cluster's contact points) and of the options that list more (`servers` of NATS, `nodes` of
 /// Redis). PostgreSQL is read as its driver reads it (`host`, `port` and `hostaddr` options, the address
 /// of `hostaddr` being the one reached); for an address the driver refuses, everything it writes. Empty for
 /// a database file.
 pub fn servers_of(uri: &str) -> Vec<(String, u16)> {
+    let endpoint = dynamodb_endpoint(uri);
+    let uri = endpoint.as_deref().unwrap_or(uri);
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Vec::new();
     };
@@ -305,6 +331,8 @@ fn server_keys(uri: &str) -> BTreeSet<String> {
 /// database is **not** part of it: the credentials that reach one database of a server reach the
 /// others, so a new connection to the same server is the same address as an old one.
 fn address_key(uri: &str) -> String {
+    let endpoint = dynamodb_endpoint(uri);
+    let uri = endpoint.as_deref().unwrap_or(uri);
     let lower = uri.to_ascii_lowercase();
     for scheme in ["sqlite://", "duckdb://"] {
         if lower.starts_with(scheme) {
@@ -476,6 +504,9 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
     if new.path.is_some() {
         return Err("`path` is for SQLite and DuckDB; give `host` for this kind".into());
     }
+    if new.kind == ConnectionKind::Dynamodb {
+        return Err("a DynamoDB connection has a region, not a host and port: give `uri` instead, such as dynamodb://ACCESS_KEY_ID@eu-west-1, and the secret access key as `password`".into());
+    }
     let host = check_text("host", new.host.as_deref().unwrap_or_default(), HOST_MAX_CHARS)?;
     if !host
         .chars()
@@ -542,6 +573,7 @@ fn from_fields(new: &NewConnection) -> Result<String, String> {
             // `verify_full` is HTTPS checked against the web roots (and `ca_cert`); `require` is HTTPS that accepts any certificate (the
             // driver's `tls_verify=false`). A password or an API key is sent only over either.
             (ConnectionKind::Elasticsearch, Tls::Disable) => None,
+            (ConnectionKind::Dynamodb, _) => None,
             (ConnectionKind::Elasticsearch, Tls::VerifyFull) => Some(("secure", "true")),
             (ConnectionKind::Elasticsearch, Tls::Require) => {
                 url.query_pairs_mut().append_pair("secure", "true");
@@ -635,7 +667,10 @@ fn from_uri(kind: ConnectionKind, uri: &str) -> Result<String, String> {
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             let lower = key.to_ascii_lowercase();
             // A NATS credentials file or client key is a sign-in read from this machine: chosen in the app, like a CA.
-            let file = lower == "ca_cert" || (kind == ConnectionKind::Nats && matches!(lower.as_str(), "creds" | "credentials" | "client_cert" | "client_key"));
+            // An AWS profile is a sign-in read from this machine too, and an endpoint says where that sign-in is sent.
+            let file = lower == "ca_cert"
+                || (kind == ConnectionKind::Nats && matches!(lower.as_str(), "creds" | "credentials" | "client_cert" | "client_key"))
+                || (kind == ConnectionKind::Dynamodb && matches!(lower.as_str(), "profile" | "endpoint"));
             if file || !records::is_shareable_option(&uri, &lower) {
                 let shown: String = key.chars().take(40).collect();
                 return Err(format!(
@@ -1003,6 +1038,12 @@ mod tests {
         assert_eq!(address_key("elasticsearch://u@es.example.com/search"), address_key("elasticsearch://v@ES.example.com:9200?secure=true"));
         assert_ne!(address_key("elasticsearch://u@es.example.com"), address_key("elasticsearch://u@es.example.com:9201"));
         assert_eq!(address_key("opensearch://u@es.example.com"), "es.example.com:9200");
+        // DynamoDB: the authority is a region; the server is its service, or the endpoint.
+        assert_eq!(address_key("dynamodb://AKID@eu-west-1"), "dynamodb.eu-west-1.amazonaws.com:443");
+        assert_eq!(address_key("dynamodb://eu-west-1?profile=a"), address_key("dynamodb://AKID@EU-WEST-1"));
+        assert_ne!(address_key("dynamodb://AKID@eu-west-1"), address_key("dynamodb://AKID@cn-north-1"));
+        assert_eq!(address_key("dynamodb://AKID@us-east-1?endpoint=http%3A%2F%2Flocalhost%3A8000"), "localhost:8000");
+        assert_eq!(servers_of("dynamodb://AKID@us-east-1?endpoint=http://127.0.0.1:8000"), [("localhost".to_owned(), 8000)]);
         // Kafka: 9092; the bootstrap servers as a list.
         assert_eq!(address_key("kafka://u@b1.example.com"), address_key("kafka://v@B1.example.com:9092?sasl=plain"));
         assert_eq!(address_key("kafka://u@b1:9092,b2.?tls=true"), "b1:9092,b2:9092");
@@ -1042,6 +1083,23 @@ mod tests {
         })
         .unwrap();
         assert!(uri.starts_with("postgresql://a%2541@db.local:5432/d%2542"), "{uri}");
+    }
+
+    #[test]
+    fn a_dynamodb_connection_takes_a_uri_without_secrets_or_sign_ins_of_this_machine() {
+        let add = |uri: &str| build_record(&NewConnection { uri: Some(uri.into()), ..new(ConnectionKind::Dynamodb) }, ID, 0.0).map(|record| record.uri);
+        assert_eq!(add("dynamodb://AKIDEXAMPLE@eu-west-1").unwrap(), "dynamodb://AKIDEXAMPLE@eu-west-1");
+        for uri in [
+            "dynamodb://AKID:hunter2@eu-west-1",
+            "dynamodb://AKID@eu-west-1?session_token=hunter2",
+            "dynamodb://eu-west-1?profile=work",
+            "dynamodb://AKID@eu-west-1?endpoint=https://example.com",
+            "dynamodb://AKID:12/hunter2@eu-west-1",
+        ] {
+            let error = add(uri).unwrap_err();
+            assert!(!error.contains("hunter2"), "{uri}: {error}");
+        }
+        assert!(build_record(&fields(ConnectionKind::Dynamodb), ID, 0.0).unwrap_err().contains("region"));
     }
 }
 

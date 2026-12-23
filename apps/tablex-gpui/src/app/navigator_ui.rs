@@ -294,6 +294,7 @@ pub(super) fn connection_brand_asset(
         crate::connections::ConnectionKind::Elasticsearch => Some("icons/elasticsearch.svg"),
         crate::connections::ConnectionKind::Kafka => Some("icons/kafka.svg"),
         crate::connections::ConnectionKind::Nats => Some("icons/nats.svg"),
+        crate::connections::ConnectionKind::Dynamodb => None,
     }
 }
 

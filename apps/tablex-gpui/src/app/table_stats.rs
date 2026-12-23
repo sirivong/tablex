@@ -282,7 +282,8 @@ pub(super) fn stats_sql(kind: ConnectionKind, database: &str, schema: &str) -> O
         // N/A: CQL cannot select a literal or cast, and keeps no row count or size in a table's catalog row (the estimates are per node, in
         // `system.size_estimates`).
         // N/A: an index's size and document count are the driver's `_cat/indices`, not a catalog query of ours.
-        ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats => return None,
+        // N/A: DynamoDB's approximate counts are in each table's properties.
+        ConnectionKind::Sqlite | ConnectionKind::Duckdb | ConnectionKind::Mongodb | ConnectionKind::Redis | ConnectionKind::Cassandra | ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Nats | ConnectionKind::Dynamodb => return None,
     })
 }
 

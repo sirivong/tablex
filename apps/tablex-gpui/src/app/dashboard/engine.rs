@@ -74,6 +74,8 @@ impl Family {
             ConnectionKind::Kafka => None,
             // N/A: the counters of a server are in its monitoring endpoint (`/varz`, HTTP), not in a request a connection of the protocol makes.
             ConnectionKind::Nats => None,
+            // N/A: a table's load is in CloudWatch, another service, not in DynamoDB's API.
+            ConnectionKind::Dynamodb => None,
         }
     }
 

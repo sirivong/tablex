@@ -94,6 +94,7 @@ fn kind_name(kind: ConnectionKind) -> &'static str {
         ConnectionKind::Elasticsearch => "Elasticsearch",
         ConnectionKind::Kafka => "Kafka",
         ConnectionKind::Nats => "NATS",
+        ConnectionKind::Dynamodb => "DynamoDB",
     }
 }
 
@@ -217,6 +218,10 @@ impl TunnelPlan {
             ConnectionKind::Elasticsearch => elasticsearch_target(&parts)?,
             ConnectionKind::Nats => nats_target(&parts)?,
             ConnectionKind::Mongodb => mongodb_target(&parts)?,
+            // A request is signed for the service's own host name, which its certificate names too.
+            ConnectionKind::Dynamodb => {
+                return Err(PlanError::InvalidUri("DynamoDB requests are signed for the service's own host name, so they cannot go through a tunnel"))
+            }
             // Every bootstrap server is forwarded (the cluster hands out the addresses of its other brokers, which are only
             // reached when they are listed here too): see `kafka_targets`.
             ConnectionKind::Kafka => {
@@ -265,6 +270,8 @@ impl TunnelPlan {
             ConnectionKind::Sqlite | ConnectionKind::Duckdb => {
                 return Err(PlanError::NoNetworkEndpoint(self.kind))
             }
+            // Never planned.
+            ConnectionKind::Dynamodb => return Err(PlanError::RewriteMismatch),
             // Rewritten above: it forwards several endpoints.
             ConnectionKind::Kafka => return Err(PlanError::RewriteMismatch),
         };

@@ -75,6 +75,8 @@ impl TlsFamily {
             | ConnectionKind::Trino
             | ConnectionKind::Cassandra
             | ConnectionKind::Elasticsearch
+            // HTTPS unless the `endpoint` option says `http://`.
+            | ConnectionKind::Dynamodb
             | ConnectionKind::Kafka | ConnectionKind::Nats => None,
         }
     }

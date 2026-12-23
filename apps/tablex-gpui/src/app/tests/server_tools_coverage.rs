@@ -13,7 +13,7 @@ enum Cover {
     NotApplicable(&'static str),
 }
 
-const EVERY_KIND: [ConnectionKind; 17] = [
+const EVERY_KIND: [ConnectionKind; 18] = [
     ConnectionKind::Postgres,
     ConnectionKind::Mysql,
     ConnectionKind::Mariadb,
@@ -31,6 +31,7 @@ const EVERY_KIND: [ConnectionKind; 17] = [
     ConnectionKind::Clickhouse,
     ConnectionKind::Mongodb,
     ConnectionKind::Redis,
+    ConnectionKind::Dynamodb,
 ];
 
 fn dashboard_cover(kind: ConnectionKind) -> Cover {
@@ -51,6 +52,7 @@ fn dashboard_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Nats => Cover::NotApplicable("the counters of a server are on its monitoring endpoint (`/varz`, HTTP), not in a request the protocol makes"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the counters of a cluster are nested JSON (`_cluster/stats`, `_nodes/stats`), not rows a chart reads"),
         ConnectionKind::Kafka => Cover::NotApplicable("a broker's counters are JMX metrics, which no request of the protocol reads"),
+        ConnectionKind::Dynamodb => Cover::NotApplicable("a table's load is in CloudWatch, another service, not in DynamoDB's API"),
     }
 }
 
@@ -72,6 +74,7 @@ fn process_list_cover(kind: ConnectionKind) -> Cover {
         ConnectionKind::Nats => Cover::NotApplicable("the connections of a server are on its monitoring endpoint (`/connz`, HTTP), not in a request the protocol makes, and a client cannot end another one"),
         ConnectionKind::Elasticsearch => Cover::NotApplicable("the running tasks are nested JSON (`GET _tasks`), not rows of sessions, and a task is stopped by a request of its own"),
         ConnectionKind::Kafka => Cover::NotApplicable("a cluster has no sessions of clients to list or end: the consumer groups are `SHOW GROUPS`"),
+        ConnectionKind::Dynamodb => Cover::NotApplicable("a service with no sessions of clients to list or end"),
     }
 }
 
