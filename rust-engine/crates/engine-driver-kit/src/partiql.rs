@@ -57,7 +57,7 @@ pub struct Select {
     /// `SELECT *` of the table itself: every row it returns is a whole item.
     pub whole: bool,
     pub filtered: bool,
-    /// The names a projection asks for (`SELECT a, b.c FROM`: `a`, `c`); empty for `SELECT *`.
+    /// The names DynamoDB gives the columns of a projection (`SELECT a, b.c FROM`: `a`, `c`); empty for `SELECT *`.
     pub projection: Vec<String>,
     pub browse: Option<Browse>,
 }
@@ -345,6 +345,35 @@ fn browse(tokens: &[Token]) -> Option<Browse> {
     at.peek().is_none().then_some(Browse { table, index, conditions, order })
 }
 
+/// The name DynamoDB gives what one projected path selects: the member at its end (`a.b` and `a['b']` are `b`); where the
+/// path goes into a list, the name and the positions there (`d[0]`; `d[1].e` is `d[1]`). A list whose first position is
+/// followed by a member does not count (`d[0].e` is `e`). As DynamoDB Local names them.
+fn column_name(path: &[Token]) -> Option<String> {
+    let mut at = Cursor { tokens: path, at: 0 };
+    // Each name of the path, with the list positions right after it.
+    let mut steps: Vec<(String, Vec<u64>)> = vec![(at.name()?, Vec::new())];
+    loop {
+        if at.symbol(".") {
+            steps.push((at.name()?, Vec::new()));
+        } else if at.symbol("[") {
+            match at.next()? {
+                Kind::Text(member) => steps.push((member.clone(), Vec::new())),
+                Kind::Number(position) => steps.last_mut()?.1.push(position.parse().ok()?),
+                _ => return None,
+            }
+            at.symbol("]").then_some(())?;
+        } else {
+            break;
+        }
+    }
+    let last = steps.len() - 1;
+    let listed = steps.iter().enumerate().find(|(at, (_, positions))| !positions.is_empty() && !(positions[..] == [0] && *at < last));
+    Some(match listed {
+        Some((_, (name, positions))) => positions.iter().fold(name.clone(), |name, position| format!("{name}[{position}]")),
+        None => steps.pop()?.0,
+    })
+}
+
 fn select(tokens: &[Token]) -> Select {
     let is = |token: &Token, expected: &str| matches!(&token.kind, Kind::Word(word) if word.eq_ignore_ascii_case(expected));
     let from = tokens.iter().position(|token| is(token, "from"));
@@ -355,12 +384,7 @@ fn select(tokens: &[Token]) -> Select {
     let listed = tokens.get(1..from.unwrap_or(1)).unwrap_or_default();
     let projection = listed
         .split(|token| matches!(&token.kind, Kind::Symbol(comma) if comma == ","))
-        .filter_map(|item| {
-            item.iter().rev().find_map(|token| match &token.kind {
-                Kind::Name(name) | Kind::Word(name) => Some(name.clone()),
-                _ => None,
-            })
-        })
+        .filter_map(column_name)
         .collect();
     Select {
         projection,
@@ -561,7 +585,27 @@ mod tests {
             Statement::Select(select) => select.projection,
             other => panic!("{other:?}"),
         };
-        assert_eq!(projection("SELECT a, \"from\", b.c, d[0] FROM t WHERE e = 1"), ["a", "from", "c", "d"]);
+        assert_eq!(projection("SELECT a, \"from\", b.c, d[0] FROM t WHERE e = 1"), ["a", "from", "c", "d[0]"]);
         assert!(projection("SELECT * FROM t").is_empty());
+        // Each as DynamoDB Local names it.
+        for (path, name) in [
+            ("d[1].e", "d[1]"),
+            ("d[1].f[1]", "d[1]"),
+            ("d [ 00 ]", "d[0]"),
+            ("\"d\"[0]", "d[0]"),
+            ("m.n[0]", "n[0]"),
+            ("m.n[0].o", "o"),
+            ("m.\"p.q\"", "p.q"),
+            ("a['b']", "b"),
+            ("a['c'][1]['b']", "c[1]"),
+            ("d[0].b", "b"),
+            ("d[1].c[0]", "d[1]"),
+            ("a.c[0].c[1].b", "c[1]"),
+            ("l[0][0]", "l[0][0]"),
+            ("l[0][1].b", "l[0][1]"),
+            ("l[1].b[1].b", "l[1]"),
+        ] {
+            assert_eq!(projection(&format!("SELECT {path} FROM t")), [name], "{path}");
+        }
     }
 }

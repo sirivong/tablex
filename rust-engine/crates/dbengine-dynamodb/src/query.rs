@@ -598,8 +598,8 @@ fn read(
     // No item of the page has any of what was asked for: the names asked for are the columns, all of them missing. And the
     // page's marks travel on a column, so one with more behind it has one.
     if names.is_empty() {
-        names = select.projection.clone();
-        names.dedup();
+        let mut seen = std::collections::HashSet::new();
+        names = select.projection.iter().filter(|name| seen.insert(name.as_str())).cloned().collect();
     }
     if names.is_empty() && window.more.is_some() {
         names = vec!["item".to_owned()];
