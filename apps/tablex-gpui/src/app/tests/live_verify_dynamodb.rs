@@ -61,9 +61,9 @@ fn ddb_make(uri: &str, table: &str) {
     );
     let put = |item: serde_json::Value| ddb_call(uri, "PutItem", &json!({ "TableName": table, "Item": item }));
     put(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "name": {"S": "alpha"}, "note": {"NULL": true}, "n": {"N": "10"}, "tags": {"SS": ["x", "y"]},
-        "meta": {"M": {"k": {"S": "v"}}}, "raw": {"B": "Cv8="}, "flag": {"BOOL": true}, "city": {"S": "hue"}}));
-    put(json!({"pk": {"S": "a"}, "sk": {"N": "2"}, "name": {"S": "beta"}, "n": {"N": "20"}}));
-    put(json!({"pk": {"S": "a"}, "sk": {"N": "3"}, "name": {"S": "gamma"}, "n": {"N": "30"}, "deep": {"M": {"s": {"SS": ["q"]}}}}));
+        "meta": {"M": {"k": {"S": "v"}}}, "raw": {"B": "Cv8="}, "flag": {"BOOL": true}, "city": {"S": "hue"}, "any": {"S": "x"}}));
+    put(json!({"pk": {"S": "a"}, "sk": {"N": "2"}, "name": {"S": "beta"}, "n": {"N": "20"}, "any": {"N": "1"}}));
+    put(json!({"pk": {"S": "a"}, "sk": {"N": "3"}, "name": {"S": "gamma"}, "n": {"N": "30"}, "deep": {"M": {"s": {"SS": ["q"]}}}, "any": {"NULL": true}}));
     for n in 1..=7 {
         put(json!({"pk": {"S": "p"}, "sk": {"N": n.to_string()}, "name": {"S": format!("page{n}")}}));
     }
@@ -263,7 +263,8 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     rig.edit_cell(third, name, "doomed");
     rig.delete_row(third);
     rig.stage_insert(r#"{"pk":"b","sk":9,"name":"new"}"#);
-    assert_eq!(rig.staged(), (5, 2), "{:?}", rig.detail_error());
+    // The delete took the edit of its row with it: DynamoDB takes one change of an item in a transaction.
+    assert_eq!(rig.staged(), (4, 2), "{:?}", rig.detail_error());
     let request = rig.batch_request();
     let changes = request.payload["changes"].as_array().unwrap().clone();
     let on_third: Vec<&str> = changes.iter().filter(|change| change["key"]["sk"] == json!("3")).map(|change| change["op"].as_str().unwrap()).collect();
@@ -279,8 +280,9 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     let inserted = ddb_item(&uri, &table, "b", 9);
     assert_eq!(inserted.as_object().map(|item| item.len()), Some(3), "no attribute for an empty field: {inserted}");
 
-    // 8. A second edit of one cell is checked against the loaded value, not the first edit's text; a number the server writes
-    // its own way (`1.50` is `1.5`) is read again, so the next edit of it goes through; a NULL takes its column's type.
+    // 8. A second edit of one cell is checked against the loaded value, not the first edit's text; the next edit is checked
+    // against the page read again (the service writes `1.50` its own way, as `1.5`; DynamoDB Local keeps it); a NULL takes its
+    // column's type.
     ddb_open(&mut rig, &region, &table);
     rig.rerun_table("\"pk\" = 'a'", "");
     let first = ddb_row(&rig, "a", "1");
@@ -291,7 +293,8 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     ddb_apply(&mut rig);
     assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
     let item = ddb_item(&uri, &table, "a", 1);
-    assert_eq!((&item["n"], &item["note"]), (&json!({"N": "1.5"}), &json!({"S": "no longer null"})), "{item}");
+    assert_eq!(item["n"]["N"].as_str().and_then(|n| n.parse::<f64>().ok()), Some(1.5), "{item}");
+    assert_eq!(item["note"], json!({"S": "no longer null"}), "{item}");
     rig.rerun_table("\"pk\" = 'a'", "");
     let first = ddb_row(&rig, "a", "1");
     let n = ca_column(&mut rig, "n");
@@ -299,6 +302,21 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     ddb_apply(&mut rig);
     assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
     assert_eq!(ddb_item(&uri, &table, "a", 1)["n"], json!({"N": "2"}));
+
+    // A text for a NULL of a column of several types (`any`), when it could be a number, is not guessed: the attribute is
+    // named, the edit stays staged.
+    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "a"}, "sk": {"N": "4"}, "any": {"NULL": true}}}));
+    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "a"}, "sk": {"N": "5"}, "any": {"N": "2"}}}));
+    rig.rerun_table("\"pk\" = 'a'", "");
+    let (fourth, any) = (ddb_row(&rig, "a", "4"), ca_column(&mut rig, "any"));
+    rig.edit_cell(fourth, any, "5");
+    assert_eq!(rig.staged().0, 1, "{:?}", rig.detail_error());
+    ddb_apply(&mut rig);
+    let error = rig.detail_error().unwrap_or_default();
+    assert!(error.contains("`any`") && error.contains("PartiQL"), "{error}; {:?}", rig.log_text());
+    assert_eq!(rig.staged().0, 1, "still staged");
+    assert_eq!(ddb_item(&uri, &table, "a", 4)["any"], json!({"NULL": true}));
+    ddb_discard(&mut rig);
 
     // 9. A map that holds a set cannot be written from its text: refused with the reason, and still staged.
     ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "d"}, "sk": {"N": "1"}, "deep": {"M": {"s": {"SS": ["q"]}}}}}));

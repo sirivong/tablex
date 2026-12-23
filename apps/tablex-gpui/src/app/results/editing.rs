@@ -1689,11 +1689,6 @@ impl AppRoot {
                 change.types = change.values.keys().filter(|name| !keys.contains(&name.as_str())).map(|name| (name.clone(), page_type(name))).filter(|(_, kind)| !kind.is_empty()).collect();
             }
         }
-        // DynamoDB takes one change of an item in a transaction: a row both edited and deleted is deleted.
-        if dynamodb {
-            let deleted: Vec<_> = changes.iter().filter(|change| change.op == SqlRowOp::Delete).map(|change| change.key.clone()).collect();
-            changes.retain(|change| change.op != SqlRowOp::Update || !deleted.contains(&change.key));
-        }
         if let Some(op) = changes
             .iter()
             .map(|change| change.op)
