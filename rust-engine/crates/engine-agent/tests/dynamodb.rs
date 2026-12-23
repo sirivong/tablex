@@ -1,6 +1,7 @@
 //! What the tools do on a DynamoDB connection, against a fake session: the guards of the statements, and what is not
 //! offered with its reason. `live_dynamodb` runs the same through the real driver.
 
+use engine_agent::limits::RowCollector;
 use engine_agent::table::{ColumnDescription, TableDescription};
 use engine_agent::testing::{connection, Behavior, FakeCatalog, FakeProvider, FakeSession, ScriptedApprover};
 use engine_agent::{AgentAccess, AgentError, AppShow, ApprovalDecision, ApprovalLevel, CancelToken, ConnectionKind, Limits, ToolLayer, ToolOutcome};
@@ -276,10 +277,86 @@ fn a_script_cancelled_during_a_write_says_its_outcome_is_unknown() {
     });
     let (code, message) = refused(outcome, "cancelled batch");
     assert_eq!(code, "query.cancelled", "{message}");
-    for word in ["statement 1 of the script", "may have been applied", "0 change(s) before it"] {
+    for word in ["cancelled at statement 1", "may have been applied", "0 change(s) before it", "Nothing after statement 1 ran"] {
         assert!(message.contains(word), "{word}: {message}");
     }
     assert_eq!(rig.session.run_count(), 1);
+}
+
+/// A cancel after writes of a script says how many were applied, and keeps one whose outcome nobody knows.
+#[test]
+fn a_cancelled_script_says_what_ran_before_it() {
+    let lost = AgentError::driver("query.failed", "the statement may have been applied: reload the data", false);
+    for (during_write, kind) in [(false, ConnectionKind::Dynamodb), (true, ConnectionKind::Dynamodb), (false, ConnectionKind::PostgreSql)] {
+        let mut session = FakeSession::new(kind);
+        session.databases = vec![REGION.into()];
+        let session = session.arc();
+        let cancel = CancelToken::new();
+        // Statement 1 applies, statement 2 is lost, statement 3 applies; the cancel comes as statement 3 ends, or while
+        // statement 4 is on its way.
+        let (token, error) = (cancel.clone(), lost.clone());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        session.set_behavior(Behavior::Script(Box::new(move |request, one| {
+            let at = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            match at {
+                2 => Err(error.clone()),
+                3 => {
+                    if !during_write {
+                        token.cancel();
+                    }
+                    Ok(RowCollector::new(Vec::new(), 0, request.limits).finish(false, Some(1)))
+                }
+                4 => {
+                    token.cancel();
+                    assert!(one.is_cancelled());
+                    Err(AgentError::Cancelled)
+                }
+                _ => Ok(RowCollector::new(Vec::new(), 0, request.limits).finish(false, Some(1))),
+            }
+        })));
+        let mut info = connection("d", kind, Some(AgentAccess::ReadWrite));
+        info.approval = ApprovalLevel::Dangerous;
+        let layer = ToolLayer::new(FakeCatalog::new(vec![info]), FakeProvider::new().with_session("d", session), "test")
+            .with_approver(ScriptedApprover::new(ApprovalDecision::Approve, true));
+        assert!(!layer.call("open_session", json!({"connection_id": "d"})).is_error());
+        let script: Vec<String> = (1..=5).map(|n| format!("UPDATE t SET a={n} WHERE pk='a'")).collect();
+        let arguments = json!({"connection_id": "d", "script": script.join("; "), "continue_on_error": true});
+        let (code, message) = refused(layer.call_cancellable("execute_batch", arguments, &cancel), "cancelled batch");
+        if kind == ConnectionKind::PostgreSql {
+            assert_eq!((code.as_str(), message.as_str()), ("agent.cancelled", "the statement was cancelled"));
+            continue;
+        }
+        assert_eq!(code, "query.cancelled", "{message}");
+        for word in ["cancelled at statement 4", "2 change(s) before it were applied", "outcome of statement(s) 2 is unknown", "Nothing after statement 4 ran"] {
+            assert!(message.contains(word), "{during_write}: {word}: {message}");
+        }
+        assert_eq!(message.contains("the write was cancelled after it was sent"), during_write, "{message}");
+    }
+}
+
+/// The region is the database: taken by the tools of the app, with or without a session.
+#[test]
+fn the_region_as_the_database_is_accepted() {
+    let rig = rig(AgentAccess::ReadWrite);
+    rig.catalog.update("d", |info| info.endpoint = Some(REGION.into()));
+    for (tool, arguments) in [
+        ("list_namespaces", json!({"database": REGION})),
+        ("execute_and_show", json!({"query": "SELECT * FROM t", "database": REGION})),
+        ("open_table", json!({"database": REGION, "object": "t"})),
+    ] {
+        let outcome = rig.call(tool, arguments);
+        assert!(!outcome.is_error(), "{tool}: {outcome:?}");
+    }
+    let (code, message) = refused(rig.call("open_table", json!({"database": "dev", "object": "t"})), "open_table");
+    assert!(code == "agent.invalid_arguments" && message.contains(REGION), "{code} {message}");
+    // Without a session the address names the region, or nobody can tell it.
+    for (endpoint, taken) in [(Some(REGION), true), (None, false)] {
+        let catalog = FakeCatalog::new(vec![connection("d", ConnectionKind::Dynamodb, Some(AgentAccess::ReadWrite))]);
+        catalog.update("d", |info| info.endpoint = endpoint.map(str::to_owned));
+        let layer = ToolLayer::new(catalog, FakeProvider::new(), "test").with_app(Arc::new(NoApp));
+        let outcome = layer.call("open_table", json!({"connection_id": "d", "database": REGION, "object": "t"}));
+        assert_eq!(!outcome.is_error(), taken, "{endpoint:?}: {outcome:?}");
+    }
 }
 
 #[test]

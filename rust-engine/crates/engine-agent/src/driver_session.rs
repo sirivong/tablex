@@ -28,8 +28,8 @@ use engine_driver_api::sql::{
 };
 use crate::dynamodb::{self, PageMarks};
 use engine_driver_api::{
-    CancelRequest, Capability, NavigatorRequest, QueryRequest, SqlDialectInfo, MISSING_CELLS_METADATA, NEXT_TOKEN_METADATA,
-    READ_SUMMARY_METADATA,
+    CancelRequest, Capability, NavigatorRequest, QueryRequest, SqlDialectInfo, BYTE_BOUND_METADATA, MISSING_CELLS_METADATA,
+    NEXT_TOKEN_METADATA, READ_SUMMARY_METADATA,
 };
 use engine_driver_host::{DriverHandle, DriverSession, LoaderError, SharedDriverSession};
 use engine_driver_kit::sql::SqlLexOptions;
@@ -280,6 +280,7 @@ impl DriverSessionAdapter {
             let metadata = field.metadata();
             marks.missing.push(metadata.get(MISSING_CELLS_METADATA).map_or_else(Vec::new, |hex| dynamodb::bitmap(hex)));
             marks.next_token = marks.next_token.or_else(|| metadata.get(NEXT_TOKEN_METADATA).cloned());
+            marks.byte_bound |= metadata.contains_key(BYTE_BOUND_METADATA);
             marks.read = marks.read.or_else(|| metadata.get(READ_SUMMARY_METADATA).and_then(|text| serde_json::from_str(text).ok()));
         }
         Ok(marks)

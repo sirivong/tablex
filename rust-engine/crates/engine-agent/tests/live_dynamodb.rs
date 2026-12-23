@@ -370,7 +370,7 @@ fn pages_lose_no_row_and_no_token() {
     let other = format!("SELECT sk FROM \"{name}\"");
     let failed = rig.call("execute_query", json!({"statement": other, "next_token": token}));
     let ToolOutcome::Failure(error) = failed else { panic!("a token of another statement was taken") };
-    assert!(error.message.contains("statement that gave it"), "{}", error.message);
+    assert!(error.message.contains("statement and connection that gave it"), "{}", error.message);
 
     // The second page, cut by the size limit: the note says to keep the token, and doing so goes on without a gap.
     let small = rig_with_bytes(6_000);
@@ -383,6 +383,10 @@ fn pages_lose_no_row_and_no_token() {
     let again = small.query(&whole, json!({"row_limit": rows, "next_token": token}));
     assert_eq!((again["row_count"].clone(), cell(&again, 0, "sk")), (json!(rows), "3"), "{}", notes(&again));
     assert!(again["next_token"].is_string(), "{}", notes(&again));
+    // In a script the note names the tool that takes the token.
+    let batch = rig.ok("execute_batch", json!({"script": format!("SELECT sk FROM \"{name}\""), "row_limit": 2}));
+    let result = &batch["statements"][0]["result"];
+    assert!(result["next_token"].is_string() && notes(result).contains("to execute_query with next_token"), "{batch}");
 }
 
 /// Large items: a page stops at a few times the result limit instead of reading on to its rows, and the token goes on.
@@ -401,6 +405,8 @@ fn a_page_of_large_items_is_bounded_in_bytes() {
         let first = rig.query(&statement, json!({}));
         // 1 MiB of items of 380 KB: two.
         assert_eq!((first["row_count"].clone(), first["truncated"].clone()), (json!(2), json!(true)), "{statement}: {}", notes(&first));
+        assert_eq!(first["truncation"], "byte_limit", "{statement}: {first_notes}", first_notes = notes(&first));
+        assert_eq!(rig.query(&statement, json!({"row_limit": 1}))["truncation"], "row_limit", "{statement}");
         assert!(first["next_token"].is_string() && notes(&first).contains("stopped at its bound"), "{}", notes(&first));
         assert_eq!(rig.read_all(&statement, 200, "sk").0, every, "{statement}");
     }
@@ -426,4 +432,12 @@ fn a_returning_write_counts_what_it_returns() {
     let deleted = rig.query(&format!("DELETE FROM \"{name}\" WHERE pk='a' AND sk=0 RETURNING ALL OLD *"), json!({"dangerous": true}));
     assert_eq!(deleted["affected_rows"], 1, "{deleted}");
     assert_eq!(table.count(), 2);
+    // No item was there: none came back, so none was removed, alone and in a script.
+    let nothing = format!("DELETE FROM \"{name}\" WHERE pk='a' AND sk=0 RETURNING ALL OLD *");
+    let none = rig.query(&nothing, json!({"dangerous": true}));
+    assert_eq!((none["affected_rows"].clone(), none["row_count"].clone()), (json!(0), json!(0)), "{none}");
+    assert!(!notes(&none).contains("unknown"), "{none}");
+    // (A DELETE is dangerous, which a script never runs: an UPDATE that returns shows the script's total.)
+    let plain = rig.query(&format!("DELETE FROM \"{name}\" WHERE pk='a' AND sk=0"), json!({"dangerous": true}));
+    assert!(plain.get("affected_rows").is_none() && notes(&plain).contains("unknown"), "{plain}");
 }

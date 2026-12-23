@@ -9,6 +9,7 @@ use crate::ports::ConnectionKind;
 use crate::result::{Paging, QueryResult, ReadSummary, Truncation};
 use crate::table::TableDescription;
 use engine_driver_kit::partiql::{self, Statement};
+use engine_driver_kit::sql::SqlTokenKind;
 use std::time::Duration;
 
 /// The cell of an attribute an item does not have (PartiQL's own word for it), which is not `NULL`.
@@ -87,6 +88,32 @@ pub(crate) fn unknown_outcome(timeout: Option<Duration>) -> AgentError {
     }
 }
 
+/// Whether a write that failed with `error` may have been applied all the same: [`unknown_outcome`] says so, and so does
+/// the driver of a request that was sent and not answered (in the same words).
+pub(crate) fn may_have_been_applied(error: &AgentError) -> bool {
+    error.to_string().contains("may have been applied")
+}
+
+/// The answer to a script cancelled at its statement `at` (from 1) after `applied` of its changes took effect, with
+/// `unknown` the statements before it of which that cannot be told; `current` is what the cancel said of the statement
+/// itself, when it was a write on its way.
+pub(crate) fn cancelled_script(at: usize, applied: usize, unknown: &[usize], current: Option<&str>) -> AgentError {
+    let mut message = format!("the script was cancelled at statement {at}");
+    if let Some(current) = current {
+        message.push_str(&format!(": {current}"));
+    }
+    message.push_str(&format!(". {applied} change(s) before it were applied"));
+    if !unknown.is_empty() {
+        let listed: Vec<String> = unknown.iter().map(usize::to_string).collect();
+        message.push_str(&format!(
+            ". The outcome of statement(s) {} is unknown, they may have been applied: read the items before you send them again",
+            listed.join(", ")
+        ));
+    }
+    message.push_str(&format!(". Nothing after statement {at} ran"));
+    AgentError::driver("query.cancelled", message, false)
+}
+
 /// An attribute that is a key of the table or of an index: DynamoDB declares those, and nothing else.
 fn declared(description: &TableDescription, column: &str) -> bool {
     description.primary_key.iter().any(|key| key == column)
@@ -133,6 +160,8 @@ pub(crate) fn schema_note(access: AgentAccess, named: Option<usize>, late: usize
 #[derive(Debug, Default)]
 pub(crate) struct PageMarks {
     pub next_token: Option<String>,
+    /// The page ended because of its bytes, not its rows.
+    pub byte_bound: bool,
     pub read: Option<ReadSummary>,
     /// Per column, the rows with no value at all (bit `row % 8` of byte `row / 8`); empty when every row has one.
     pub missing: Vec<Vec<u8>>,
@@ -145,6 +174,13 @@ impl PageMarks {
             .and_then(|byte| self.missing.get(column)?.get(byte))
             .is_some_and(|byte| byte & (1 << (row % 8)) != 0)
     }
+}
+
+/// Whether the statement has the `RETURNING` clause: the word outside texts, names and comments.
+fn returning(text: &str) -> bool {
+    let Some(options) = ConnectionKind::Dynamodb.lex_options() else { return false };
+    engine_driver_kit::sql::token_iter(text, &options)
+        .any(|token| token.kind == SqlTokenKind::Word && text[token.range].eq_ignore_ascii_case("RETURNING"))
 }
 
 /// The bitmap of `MISSING_CELLS_METADATA` (lower-case hex) as bytes.
@@ -174,6 +210,9 @@ pub(crate) fn annotate(result: &mut QueryResult, text: &str, resumed: bool, mark
         if !result.columns.is_empty() {
             // `RETURNING`: the items returned are the ones changed.
             result.affected_rows = Some(page_rows);
+        } else if result.affected_rows.is_none() && returning(text) {
+            // `RETURNING` gives back the item a DELETE removed: none came back, so there was none.
+            result.affected_rows = Some(0);
         } else if result.affected_rows.is_none() {
             notes.push("DynamoDB does not say whether there was an item to delete, so how many were removed is unknown (there is no affected_rows)".to_owned());
         }
@@ -214,8 +253,10 @@ pub(crate) fn annotate(result: &mut QueryResult, text: &str, resumed: bool, mark
         notes.push("MISSING marks an attribute the item does not have; NULL is an attribute of DynamoDB's NULL type".to_owned());
     }
     if cut {
-        result.truncation = Some(Truncation::ByteLimit);
         result.truncated = true;
+    }
+    if cut || marks.byte_bound {
+        result.truncation = Some(Truncation::ByteLimit);
     }
     result.paging = Paging { next_token, read: marks.read, notes };
 }
@@ -314,6 +355,7 @@ mod tests {
                 stopped_early,
             }),
             missing: Vec::new(),
+            byte_bound: false,
         }
     }
 
@@ -352,6 +394,26 @@ mod tests {
         let mut later = result(&["a", "b"], 10, false);
         annotate(&mut later, "SELECT * FROM t", true, marks(None), 5);
         assert!(noted(&later, "row_limit=2, and the next_token this call had"), "{:?}", later.paging);
+    }
+
+    /// Fewer rows than asked because of their bytes is `byte_limit`, though every row of the driver's page is here; and a
+    /// DELETE that asked for the item back and got none removed none.
+    #[test]
+    fn the_driver_s_byte_bound_and_an_empty_returning_delete_are_told() {
+        let mut bound = result(&["a"], 10, true);
+        annotate(&mut bound, "SELECT * FROM t", false, PageMarks { byte_bound: true, ..marks(None) }, 1);
+        assert_eq!((bound.truncation, bound.paging.next_token.as_deref()), (Some(Truncation::ByteLimit), Some("tok")));
+        for (text, removed) in [
+            ("DELETE FROM t WHERE pk='a' RETURNING ALL OLD *", Some(0)),
+            ("delete from t where pk='a' returning all old *", Some(0)),
+            ("DELETE FROM t WHERE pk='RETURNING'", None),
+            ("DELETE FROM t WHERE \"returning\"='a' -- RETURNING", None),
+        ] {
+            let mut gone = result(&[], 10, false);
+            annotate(&mut gone, text, false, PageMarks::default(), 0);
+            assert_eq!(gone.affected_rows, removed, "{text}");
+            assert_eq!(noted(&gone, "unknown"), removed.is_none(), "{text}");
+        }
     }
 
     #[test]

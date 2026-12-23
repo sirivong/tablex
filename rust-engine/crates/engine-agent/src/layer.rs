@@ -2180,6 +2180,28 @@ impl ToolLayer {
         )))
     }
 
+    /// [`check_region`](Self::check_region) for the tools that need no session: the open one's region, else the one the
+    /// address names (where a host would be); an address that names none takes a session to tell.
+    fn check_app_region(&self, info: &ConnectionInfo, database: Option<&str>) -> Result<(), AgentError> {
+        let Some(database) = database.filter(|_| info.kind == ConnectionKind::Dynamodb) else {
+            return Ok(());
+        };
+        let open = lock(&self.sessions).get(&info.id).filter(|slot| !slot.revision.differs_from(info.revision)).cloned();
+        if let Some(slot) = open {
+            return self.check_region(&slot, Some(database));
+        }
+        match info.endpoint.as_deref() {
+            Some(region) if region == database => Ok(()),
+            Some(region) => Err(AgentError::invalid(format!(
+                "a DynamoDB connection has one database, its region `{}`: give that",
+                clean_name(region, MAX_NAME_CHARS)
+            ))),
+            None => Err(AgentError::invalid(
+                "the region of this DynamoDB connection is not in its address: call open_session first, then list_namespaces names it",
+            )),
+        }
+    }
+
     fn require_sql(slot: &OpenSession, tool: ToolName) -> Result<(), AgentError> {
         match slot.info.language {
             Language::Sql => Ok(()),
@@ -2963,6 +2985,9 @@ impl ToolLayer {
         let mut affected = 0u64;
         // DynamoDB does not say how many items a DELETE removed: the script's total is then unknown, not zero.
         let mut uncounted = false;
+        // DynamoDB, where a script is no transaction: the statements that may have been applied although they failed.
+        let dynamodb = slot.info.kind == ConnectionKind::Dynamodb;
+        let mut unknown = Vec::new();
         let mut stop: Option<AgentError> = None;
         for (at, (text, classified, is_write)) in plan.iter().enumerate() {
             // A token of its own, cancelled with the call's: a statement that runs out of time
@@ -3008,19 +3033,21 @@ impl ToolLayer {
                 }
                 Err(AgentError::Cancelled) => {
                     self.end_script_transaction(own.as_ref(), trace);
+                    if dynamodb && (changes > 0 || !unknown.is_empty()) {
+                        return Err(crate::dynamodb::cancelled_script(at + 1, changes, &unknown, None));
+                    }
                     return Err(AgentError::Cancelled);
                 }
                 // The whole call was cancelled while a DynamoDB write was on its way (there is no transaction to roll
                 // back): the answer says so, and what had already been applied.
-                Err(AgentError::Driver { code, message, .. }) if cancel.is_cancelled() && *is_write && slot.info.kind == ConnectionKind::Dynamodb => {
-                    return Err(AgentError::driver(
-                        code,
-                        format!("statement {} of the script: {message}. The {changes} change(s) before it were applied and nothing after it ran", at + 1),
-                        false,
-                    ));
+                Err(AgentError::Driver { message, .. }) if cancel.is_cancelled() && *is_write && dynamodb => {
+                    return Err(crate::dynamodb::cancelled_script(at + 1, changes, &unknown, Some(&message)));
                 }
                 Err(error) => {
                     failed += 1;
+                    if dynamodb && *is_write && crate::dynamodb::may_have_been_applied(&error) {
+                        unknown.push(at + 1);
+                    }
                     statements.push(BatchStatement {
                         index: at + 1,
                         statement: preview,
@@ -4725,6 +4752,7 @@ impl ToolLayer {
         {
             Self::check_database(Some(name))?;
         }
+        self.check_app_region(&info, Some(&request.database))?;
         let app = self.app.as_ref().ok_or_else(|| AgentError::UnknownTool("open_table".into()))?;
         app.open_object(
             &info.id,
@@ -4748,10 +4776,7 @@ impl ToolLayer {
     ) -> Result<ExecuteAndShowResult, AgentError> {
         let (info, access) = self.authorize(ToolName::ExecuteAndShow, &request.connection_id)?;
         Self::check_database(request.database.as_deref())?;
-        // As `check_region`, without a session: a DynamoDB address names its region where a host would be.
-        if info.kind == ConnectionKind::Dynamodb && request.database.as_deref().is_some_and(|database| info.endpoint.as_deref() != Some(database)) {
-            return Err(AgentError::invalid("a DynamoDB connection has one database, its region: leave `database` out"));
-        }
+        self.check_app_region(&info, request.database.as_deref())?;
         self.check_length(&request.query)?;
         if request.query.trim().is_empty() {
             return Err(AgentError::invalid("the query is empty"));
