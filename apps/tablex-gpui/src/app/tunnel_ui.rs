@@ -554,6 +554,11 @@ fn nats_secret(saved: &SavedConnection) -> Option<NatsAuth> {
         .filter(|auth| matches!(auth, NatsAuth::Token | NatsAuth::NKey))
 }
 
+/// Whether `saved` signs in with DynamoDB temporary keys: a secret access key and a session token that expire together.
+fn has_temporary_keys(saved: &SavedConnection) -> bool {
+    saved.kind == ConnectionKind::Dynamodb && crate::connections::uri_has_session_token(&saved.uri)
+}
+
 /// What a prompt before a connect asks for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypedSecret {
@@ -1142,11 +1147,12 @@ impl AppRoot {
             let keep = Rc::new(Cell::new(false));
             let secret = nats_secret(&saved).filter(|_| what == TypedSecret::Password);
             // Temporary keys expire in hours: what is typed for them is kept for this run only, so that no half of them is saved.
-            let temporary = saved.kind == ConnectionKind::Dynamodb && crate::connections::uri_has_session_token(&saved.uri);
+            let temporary = has_temporary_keys(&saved);
             let offers_save = !temporary && engine_connect::key_home::passwords_saved();
             let (title, label) = match secret {
                 _ if what == TypedSecret::Wallet => (t!("app_dialogs.wallet_password_required"), t!("app_dialogs.wallet_password_for", p1 = saved.name)),
                 _ if what == TypedSecret::SessionToken => (t!("app_dialogs.session_token_required"), t!("app_dialogs.session_token_for", p1 = saved.name)),
+                _ if temporary => (t!("app_dialogs.secret_key_required"), t!("app_dialogs.secret_key_for", p1 = saved.name)),
                 Some(NatsAuth::Token) => (t!("app_dialogs.token_required"), t!("app_dialogs.token_for", p1 = saved.name)),
                 Some(_) => (t!("app_dialogs.seed_required"), t!("app_dialogs.seed_for", p1 = saved.name)),
                 None => (t!("app_dialogs.password_required"), t!("app_dialogs.password_for", p1 = saved.name)),
@@ -1366,12 +1372,14 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = saved.id.to_string();
-        let password = asks_for_password(saved) && !self.connection_ui.session_passwords.contains(&key);
-        // DynamoDB temporary keys of a connection that saves nothing need their session token typed too, after the secret key.
-        let session_token = saved.kind == ConnectionKind::Dynamodb
-            && !saved.save_password
-            && crate::connections::uri_has_session_token(&saved.uri)
-            && !self.connection_ui.session_passwords.contains(&engine_connect::session_passwords::token_key(&key));
+        let temporary = has_temporary_keys(saved);
+        let refused = temporary && self.connection_ui.refused_keys.contains(&key);
+        let password = (asks_for_password(saved) || refused) && !self.connection_ui.session_passwords.contains(&key);
+        // DynamoDB temporary keys need their session token typed too, after the secret key, when none is saved (or the saved one
+        // was refused).
+        let session_token = temporary
+            && !self.connection_ui.session_passwords.contains(&engine_connect::session_passwords::token_key(&key))
+            && (refused || !saved.save_password || !self.session_token_stored(saved));
         if uri_override.is_some() || !(password || session_token) {
             return false;
         }
@@ -1410,6 +1418,21 @@ impl AppRoot {
         true
     }
 
+    /// Forgets the secret key and the session token typed for `connection` in this run.
+    fn forget_temporary_keys(&mut self, connection: &str) {
+        self.connection_ui.session_passwords.clear(connection);
+        self.connection_ui.session_passwords.clear(&engine_connect::session_passwords::token_key(connection));
+    }
+
+    /// Whether the credential store has a session token for `saved` (a store that cannot say counts as one: the connect
+    /// reports why).
+    fn session_token_stored(&self, saved: &SavedConnection) -> bool {
+        let account = saved.id.to_string();
+        [account.to_uppercase(), account]
+            .iter()
+            .any(|account| self.connection_ui.credentials.contains(crate::credentials::SecretKind::SessionToken, account).unwrap_or(true))
+    }
+
     /// "Enter Password" on a connection that does not save one: the prompt, then a connect.
     pub(super) fn enter_password(&mut self, connection: &str, cx: &mut Context<Self>) {
         let Some(saved) = self
@@ -1421,6 +1444,10 @@ impl AppRoot {
             return;
         };
         let key = saved.id.to_string();
+        // Temporary keys are asked for together: what this run holds of them is forgotten first.
+        if has_temporary_keys(&saved) {
+            self.forget_temporary_keys(&key);
+        }
         self.ask_for_password(
             &saved,
             Rc::new(move |this, cx| this.ensure_connected(key.clone(), None, cx)),
@@ -1563,8 +1590,17 @@ impl AppRoot {
     ) {
         let message = failure.message();
         // The server refused the password typed for this run: it is asked for again next time.
-        if matches!(&failure, ConnectFailure::Message(text) if crate::connections::is_auth_failure(text)) {
+        let saved = self.saved_connections.iter().find(|saved| saved.matches_id(connection_key));
+        let kind = saved.map(|saved| saved.kind);
+        let temporary = saved.is_some_and(has_temporary_keys);
+        let refused = matches!(&failure, ConnectFailure::Message(text) if kind.map_or_else(|| crate::connections::is_auth_failure(text), |kind| crate::connections::is_auth_failure_of(kind, text)));
+        if refused {
             self.connection_ui.session_passwords.clear(connection_key);
+            // Temporary keys expire together: both are asked for again, saved ones included.
+            if temporary {
+                self.forget_temporary_keys(connection_key);
+                self.connection_ui.refused_keys.insert(connection_key.to_owned());
+            }
         }
         if !self
             .sessions

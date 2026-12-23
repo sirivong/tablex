@@ -952,3 +952,155 @@ fn a_dynamodb_connection_with_temporary_keys_asks_for_the_secret_key_and_then_th
     assert_eq!(dialogs.iter().filter(|name| matches!(**name, "db-password" | "session-token")).collect::<Vec<_>>(), [&"db-password", &"session-token"]);
     assert_eq!((secret.as_deref(), token.as_deref()), (Some("the-secret-key"), Some("the-session-token")));
 }
+
+/// A DynamoDB endpoint that says one session token has expired and takes any other (no signature is checked).
+fn expiring_endpoint(expired: &'static str) -> String {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                let (mut length, mut refused, mut line) = (0, false, String::new());
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        refused |= name.eq_ignore_ascii_case("x-amz-security-token") && value.trim() == expired;
+                    }
+                    line.clear();
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let (status, body) = match refused {
+                    true => ("403 Forbidden", r#"{"__type":"com.amazonaws.dynamodb.v20120810#ExpiredTokenException","message":"The security token included in the request has expired"}"#),
+                    false => ("200 OK", r#"{"TableNames":[]}"#),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    format!("http%3A%2F%2F127.0.0.1%3A{port}")
+}
+
+impl PasswordRig<'_> {
+    /// Installs the real DynamoDB driver beside the Redis one.
+    fn install_dynamodb(&mut self) {
+        let dylib = built_driver("dbengine-dynamodb", "");
+        let store = engine_driver_host::InstalledDriverStore::new(&self.store_dir);
+        store
+            .save(engine_driver_host::InstalledDriverRecord {
+                id: "dynamodb".into(),
+                version: "0.0.0-test".into(),
+                sha256: driver_sha256(&dylib),
+                path: dylib,
+                team_id: "TEST".into(),
+                installed_at: "2026-10-11T00:00:00Z".into(),
+                app_abi_version: 2,
+                uri_schemes: vec!["dynamodb".into()],
+                license: "MIT".into(),
+                source_repo: String::new(),
+                disabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        self.app.update(self.visual, |this, _| this.driver_ui.installed = drivers::DriverManagerUi::installed_ids(&store));
+    }
+
+    /// A saved DynamoDB connection with temporary keys to `endpoint`; `saved`: its secrets in the credential store.
+    fn add_temporary_keys(&mut self, endpoint: &str, save_password: bool, saved: &[(crate::credentials::SecretKind, &str)]) {
+        let id = uuid::Uuid::new_v4();
+        let mut form = ConnectionFormState {
+            id: Some(id),
+            name: format!("Table {id}"),
+            kind: ConnectionKind::Dynamodb,
+            uri: format!("dynamodb://ASIAEXAMPLE@eu-west-1?endpoint={endpoint}&session_token="),
+            use_uri: true,
+            save_password,
+            ..Default::default()
+        };
+        form.parse_uri_fields();
+        // A record says its password is saved only when one was typed for it, as in the dialog.
+        if save_password {
+            form.password = "typed-when-saved".into();
+        }
+        let record = form.to_record(1.0, None).unwrap();
+        assert_eq!(record.save_password, save_password);
+        for (kind, secret) in saved {
+            crate::credentials::CredentialStore::write(&*self.keys, *kind, &record.id, secret).unwrap();
+        }
+        let connection = SavedConnection::from_record(&record);
+        self.app.update(self.visual, |this, cx| {
+            this.saved_connections.push(connection);
+            this.navigator.set_connections(this.saved_connections.clone());
+            this.sync_sidebar_connections(cx);
+        });
+        self.key = id.to_string();
+    }
+
+    /// Answers one prompt after the other, and says no other follows.
+    fn answer(&mut self, typed: &[&str]) {
+        for text in typed {
+            self.wait_dialog("password-prompt-input");
+            assert!(!self.rendered("password-prompt-save-box"), "temporary keys are not saved from a prompt");
+            self.visual.simulate_input(text);
+            self.visual.simulate_keystrokes("enter");
+            settle(self.visual);
+        }
+    }
+}
+
+/// A session token DynamoDB says has expired (or the key it does not know) is an authentication failure: the next connect asks
+/// for the secret key and the token again, whether the connection saves them or not, and "Enter Password" asks for both too.
+#[gpui::test]
+fn a_refused_dynamodb_session_token_is_asked_again_with_the_secret_key(cx: &mut TestAppContext) {
+    use crate::credentials::SecretKind::{Database, SessionToken};
+    let endpoint = expiring_endpoint("old-token");
+    let mut rig = PasswordRig::new(cx, None);
+    rig.install_dynamodb();
+    let asked = |rig: &PasswordRig<'_>| rig.app.read_with(rig.visual, |this, _| this.tunnel_ui.opened_dialogs.iter().filter(|name| matches!(**name, "db-password" | "session-token")).copied().collect::<Vec<_>>());
+    let both = ["db-password", "session-token"];
+
+    // Nothing saved: both are typed, the old token is refused, and both are asked for again.
+    rig.add_temporary_keys(&endpoint, false, &[]);
+    rig.connect();
+    rig.answer(&["secret", "old-token"]);
+    let failed = rig.wait_failed();
+    assert!(failed.contains("ExpiredTokenException"), "{failed}");
+    assert!(!rig.remembered());
+    rig.connect();
+    rig.answer(&["secret", "new-token"]);
+    rig.wait_connected();
+    assert_eq!(asked(&rig), [both, both].concat());
+
+    // Both saved: they are used without a prompt; refused, both are asked for and the typed ones win.
+    let before = asked(&rig).len();
+    rig.add_temporary_keys(&endpoint, true, &[(Database, "secret"), (SessionToken, "old-token")]);
+    rig.connect();
+    rig.wait_failed();
+    assert_eq!(asked(&rig).len(), before);
+    rig.connect();
+    rig.answer(&["secret", "new-token"]);
+    rig.wait_connected();
+    assert_eq!(&asked(&rig)[before..], both);
+
+    // The secret key saved and no token stored: the token is asked for.
+    let before = asked(&rig).len();
+    rig.add_temporary_keys(&endpoint, true, &[(Database, "secret")]);
+    rig.connect();
+    rig.answer(&["new-token"]);
+    rig.wait_connected();
+    assert_eq!(&asked(&rig)[before..], ["session-token"]);
+
+    // "Enter Password" asks for both, although a token of this run is known.
+    let before = asked(&rig).len();
+    rig.add_temporary_keys(&endpoint, false, &[]);
+    let key = rig.key.clone();
+    rig.app.update(rig.visual, |this, _| this.connection_ui.session_passwords.set(&engine_connect::session_passwords::token_key(&key), "stale"));
+    rig.app.update(rig.visual, |this, cx| this.enter_password(&key, cx));
+    rig.answer(&["secret", "new-token"]);
+    rig.wait_connected();
+    assert_eq!(&asked(&rig)[before..], both);
+}

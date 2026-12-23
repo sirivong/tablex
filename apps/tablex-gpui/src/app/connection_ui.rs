@@ -36,6 +36,8 @@ pub(super) struct ConnectionUiState {
     /// Every [`Connector`](engine_connect::connect::Connector) of the app reads them (see
     /// [`AppRoot::connector`]).
     pub(super) session_passwords: SessionPasswords,
+    /// DynamoDB connections with temporary keys whose secrets the server refused: both are asked for again, saved or not.
+    pub(super) refused_keys: HashSet<String>,
     /// Where the key of the saved passwords lives (Linux: a choice, see `key_home_ui`).
     pub(super) key_home: super::key_home_ui::KeyHomeUi,
     /// The master password: the unlock modal's waiters, the idle timer.
@@ -60,6 +62,7 @@ impl Default for ConnectionUiState {
             #[cfg(test)]
             credentials: Arc::new(MemoryCredentials::default()),
             session_passwords: SessionPasswords::default(),
+            refused_keys: HashSet::new(),
             key_home: Default::default(),
             vault: Default::default(),
             background_connect: false,
@@ -2293,6 +2296,9 @@ impl AppRoot {
                             this.refresh_saved_connections(cx);
                             if let (Some(group), Some(id)) = (&place_in_group, form.id) {
                                 this.place_connection_in_group(&id.to_string(), group, cx);
+                            }
+                            if let Some(id) = form.id {
+                                this.connection_ui.refused_keys.remove(&id.to_string());
                             }
                             if let (Some(id), false) = (form.id, form.password.is_empty()) {
                                 // A password that is not saved is kept for this run (what is saved

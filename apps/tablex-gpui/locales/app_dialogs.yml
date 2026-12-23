@@ -57,9 +57,17 @@ app_dialogs:
     vi: "Cần session token"
     zh-CN: 需要会话令牌
   session_token_for:
-    en: "Session token for %{p1}"
-    vi: "Session token của %{p1}"
-    zh-CN: "%{p1} 的会话令牌"
+    en: "Session token for %{p1}. New temporary keys have a new access key ID too: change that in the connection (Edit Connection)."
+    vi: "Session token của %{p1}. Khóa tạm mới có cả access key ID mới: đổi nó trong kết nối (Sửa kết nối)."
+    zh-CN: "%{p1} 的会话令牌。新的临时密钥也有新的访问密钥 ID：请在连接中修改（编辑连接）。"
+  secret_key_required:
+    en: "Secret access key required"
+    vi: "Cần secret access key"
+    zh-CN: 需要秘密访问密钥
+  secret_key_for:
+    en: "Secret access key for %{p1}. New temporary keys have a new access key ID too: change that in the connection (Edit Connection)."
+    vi: "Secret access key của %{p1}. Khóa tạm mới có cả access key ID mới: đổi nó trong kết nối (Sửa kết nối)."
+    zh-CN: "%{p1} 的秘密访问密钥。新的临时密钥也有新的访问密钥 ID：请在连接中修改（编辑连接）。"
   token_required:
     en: "Token required"
     vi: "Cần token"
