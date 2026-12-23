@@ -284,6 +284,7 @@ enum Items {
 }
 
 /// The skills the list shows for `query`: names that start with it before names that hold it.
+/// All of them: the folder holds no more than a list can scroll.
 fn filter_skills(skills: &[SkillEntry], query: &str) -> Vec<usize> {
     let query = query.to_ascii_lowercase();
     let mut rows: Vec<usize> = (0..skills.len())
@@ -291,7 +292,6 @@ fn filter_skills(skills: &[SkillEntry], query: &str) -> Vec<usize> {
         .collect();
     // Stable: the folders' order within each half.
     rows.sort_by_key(|&ix| !skills[ix].name.starts_with(&query));
-    rows.truncate(MAX_ROWS);
     rows
 }
 

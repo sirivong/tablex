@@ -429,3 +429,20 @@ fn picking_a_skill_keeps_the_text_behind_the_caret(cx: &mut TestAppContext) {
     keys(visual, "enter");
     assert_eq!(composer_value(&app, visual), "/revenue-rules orders by day");
 }
+
+#[gpui::test]
+fn the_list_holds_every_skill_the_folder_may_have(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..engine_ai::skills::MAX_SKILLS {
+        let name = format!("s{n:02}");
+        skill_file(dir.path(), &name, &format!("name: {name}\ndescription: d"), "Body.");
+    }
+    let (app, visual, _armed) = skills_app(cx, vec![], dir.path());
+    typed(visual, "/");
+    wait_rows(&app, visual, "s00");
+    assert_eq!(mention_rows(&app, visual).unwrap().0.len(), 64);
+    keys(visual, "up");
+    assert_eq!(mention_rows(&app, visual).unwrap().1, Some(63), "around the top");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "/s63 ");
+}
