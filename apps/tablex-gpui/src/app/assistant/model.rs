@@ -28,8 +28,9 @@ pub enum ChatItem {
         left_out: Vec<String>,
         no_fields: Vec<String>,
     },
-    /// The skill the message before it asked for by name, whose body went with it.
-    Skill(String),
+    /// A skill the message before it asked for: its body went with it, or (`left_out`) it could
+    /// not be used.
+    Skill { name: String, left_out: bool },
     /// The model's answer as Markdown source; it grows while the answer streams.
     Assistant(String),
     /// The reasoning summary; grows while it streams.
@@ -381,8 +382,8 @@ pub(super) enum Update {
         left_out: Vec<String>,
         no_fields: Vec<String>,
     },
-    /// The skill whose body goes with the run's message.
-    Skill(String),
+    /// A skill the run's message asked for, and whether it was left out.
+    Skill { name: String, left_out: bool },
     ToolStarted {
         id: String,
         name: String,
@@ -506,7 +507,7 @@ impl Transcript {
                                 transcript.items.push(ChatItem::User(text.clone()));
                                 let mut files = Vec::new();
                                 let mut tables = None;
-                                let mut skill = None;
+                                let mut skills = Vec::new();
                                 for added in attached {
                                     match added {
                                         Attached::Tables {
@@ -521,8 +522,11 @@ impl Transcript {
                                                 no_fields: no_fields.clone(),
                                             })
                                         }
-                                        Attached::Skill { name, .. } => {
-                                            skill = Some(ChatItem::Skill(name.clone()));
+                                        Attached::Skill { name, left_out, .. } => {
+                                            skills.push(ChatItem::Skill {
+                                                name: name.clone(),
+                                                left_out: *left_out,
+                                            });
                                         }
                                         Attached::File { name, size, .. } => files.push(FileChip {
                                             name: name.clone(),
@@ -544,7 +548,7 @@ impl Transcript {
                                     transcript.items.push(ChatItem::Files(files));
                                 }
                                 transcript.items.extend(tables);
-                                transcript.items.extend(skill);
+                                transcript.items.extend(skills);
                             }
                             UserBlock::ToolResult { .. } => {}
                         }
@@ -857,7 +861,9 @@ impl Transcript {
                 left_out,
                 no_fields,
             }),
-            Update::Skill(name) => self.items.push(ChatItem::Skill(name)),
+            Update::Skill { name, left_out } => {
+                self.items.push(ChatItem::Skill { name, left_out });
+            }
             Update::ToolStarted { id, name } => self.items.push(ChatItem::Tool(ToolStep {
                 id,
                 name,
@@ -1164,7 +1170,7 @@ mod tests {
                 ChatItem::User(_) => "user",
                 ChatItem::Tables { .. } => "tables",
                 ChatItem::Files(_) => "files",
-                ChatItem::Skill(_) => "skill",
+                ChatItem::Skill { .. } => "skill",
                 ChatItem::Assistant(_) => "answer",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",

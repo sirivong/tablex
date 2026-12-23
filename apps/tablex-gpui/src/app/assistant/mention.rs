@@ -270,6 +270,11 @@ pub fn skill_query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
 /// The id of a skill's inline token starts with this; a table's is JSON.
 const SKILL_TOKEN: &str = "skill:";
 
+/// The name a skill's inline token carries; `None` for a table's.
+pub(super) fn skill_of_token(id: &str) -> Option<&str> {
+    id.strip_prefix(SKILL_TOKEN)
+}
+
 /// One skill the list can offer.
 #[derive(Debug, Clone)]
 pub struct SkillEntry {

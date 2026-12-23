@@ -75,7 +75,7 @@ fn skill_items(app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext) ->
     items_of(app, visual)
         .into_iter()
         .filter_map(|item| match item {
-            ChatItem::Skill(name) => Some(name),
+            ChatItem::Skill { name, .. } => Some(name),
             _ => None,
         })
         .collect()
@@ -115,7 +115,7 @@ fn slash_lists_the_skills_that_fit_and_a_picked_one_goes_with_the_message_once(
     enter_and_wait(&app, visual);
     let (text, attached) = input_of(&armed, 0, 0);
     assert_eq!(text, "/revenue-rules last month");
-    let [engine_ai::Attached::Skill { name, text }] = attached.as_slice() else {
+    let [engine_ai::Attached::Skill { name, text, .. }] = attached.as_slice() else {
         panic!("{attached:?}")
     };
     assert_eq!(name, "revenue-rules");
@@ -463,4 +463,217 @@ fn reset_section_and_reset_to_defaults_switch_every_skill_on_again(cx: &mut Test
     click(visual, "settings-nav-editor".into());
     click(visual, "settings-reset-section-editor".into());
     assert_eq!(draft_of(&app, visual).ai.skills_off.len(), 1);
+}
+
+/// The names of the skill blocks a request's user message carried, the ones that could not be
+/// used marked with `!`.
+fn sent_skills(armed: &Armed, request: usize, message: usize) -> Vec<String> {
+    input_of(armed, request, message)
+        .1
+        .iter()
+        .filter_map(|added| match added {
+            engine_ai::Attached::Skill { name, text, .. } => Some(
+                if text.contains("could not be used") {
+                    format!("!{name}")
+                } else {
+                    name.clone()
+                },
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `/`, Enter: the first skill of the list, `naming-rules`.
+fn pick_first(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) {
+    typed(visual, "/");
+    wait_rows(app, visual, "naming-rules");
+    keys(visual, "enter");
+}
+
+#[gpui::test]
+fn a_picked_skill_goes_whatever_follows_or_precedes_it(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    let (app, visual, armed) =
+        skills_app(cx, vec![say("a"), say("b"), say("c")], dir.path());
+    pick_first(&app, visual);
+    keys(visual, "backspace");
+    typed(visual, ", check orders");
+    enter_and_wait(&app, visual);
+    assert_eq!(input_of(&armed, 0, 0).0, "/naming-rules, check orders");
+    assert_eq!(sent_skills(&armed, 0, 0), ["naming-rules"]);
+
+    pick_first(&app, visual);
+    typed(visual, "check orders");
+    to_start(visual);
+    typed(visual, "Please ");
+    enter_and_wait(&app, visual);
+    assert_eq!(input_of(&armed, 1, 2).0, "Please /naming-rules check orders");
+    assert_eq!(sent_skills(&armed, 1, 2), ["naming-rules"]);
+
+    // The token deleted again: nothing goes.
+    pick_first(&app, visual);
+    keys(visual, "backspace");
+    keys(visual, "backspace");
+    typed(visual, "check");
+    enter_and_wait(&app, visual);
+    assert!(sent_skills(&armed, 2, 4).is_empty());
+    assert_eq!(skill_items(&app, visual), ["naming-rules", "naming-rules"]);
+}
+
+#[gpui::test]
+fn a_picked_skill_goes_with_a_held_message_and_with_one_typed_while_an_answer_runs(
+    cx: &mut TestAppContext,
+) {
+    let dir = skills_folder();
+    let (release, gate) = std::sync::mpsc::channel();
+    let slow = Step::Wait {
+        text: "thinking".into(),
+        gate,
+    };
+    let (app, visual, armed) = skills_app(cx, vec![say("a"), slow, say("c")], dir.path());
+    // Held: an action's message that was not sent, for another database of the connection.
+    let target = engine_ai::Scope {
+        connection_id: WAREHOUSE.into(),
+        database: Some("reporting".into()),
+        schema: Some("analytics".into()),
+    };
+    let panel = panel_of(&app, visual);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.hold(
+                "compare".into(),
+                "Not sent yet.".into(),
+                Some((target, "warehouse".into())),
+                window,
+                cx,
+            )
+        })
+    });
+    settle(visual);
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "backspace");
+    pick_first(&app, visual);
+    typed(visual, "compare");
+    to_start(visual);
+    typed(visual, "Now ");
+    enter_and_wait(&app, visual);
+    assert_eq!(sent_skills(&armed, 0, 0), ["naming-rules"]);
+
+    // Typed while an answer runs: Enter does not send, the token stays and goes later.
+    typed(visual, "slow one");
+    keys(visual, "enter");
+    wait_chat(visual, "the run", |visual| is_running(&app, visual));
+    pick_first(&app, visual);
+    typed(visual, "next");
+    to_start(visual);
+    typed(visual, "And ");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "And /naming-rules next");
+    release.send(()).unwrap();
+    wait_chat(visual, "the slow answer", |visual| !is_running(&app, visual));
+    settle(visual);
+    enter_and_wait(&app, visual);
+    assert_eq!(sent_skills(&armed, 2, 4), ["naming-rules"]);
+}
+
+#[gpui::test]
+fn a_picked_skill_that_cannot_be_used_is_said_not_dropped(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    skill_file(dir.path(), "zz-broken", "name: zz-broken\ndescription: d", "Body.");
+    let (app, visual, armed) =
+        skills_app(cx, vec![say("a"), say("b"), say("c")], dir.path());
+
+    // Deleted.
+    typed(visual, "/");
+    wait_rows(&app, visual, "naming-rules");
+    typed(visual, "rev");
+    keys(visual, "enter");
+    std::fs::remove_dir_all(dir.path().join("revenue-rules")).unwrap();
+    typed(visual, "check");
+    enter_and_wait(&app, visual);
+    assert_eq!(sent_skills(&armed, 0, 0), ["!revenue-rules"]);
+    assert!(shown(visual, "assistant-skill-left-out-1"), "said in the chat");
+    assert!(!shown(visual, "assistant-skill-1"), "not the chip of one that went");
+
+    // Switched off.
+    pick_first(&app, visual);
+    switch_off(&app, visual, "naming-rules");
+    typed(visual, "check");
+    enter_and_wait(&app, visual);
+    assert_eq!(sent_skills(&armed, 1, 2), ["!naming-rules"]);
+
+    // Its file no longer reads.
+    typed(visual, "/");
+    wait_rows(&app, visual, "zz-broken");
+    keys(visual, "enter");
+    std::fs::write(dir.path().join("zz-broken/SKILL.md"), "nothing").unwrap();
+    typed(visual, "check");
+    enter_and_wait(&app, visual);
+    assert_eq!(sent_skills(&armed, 2, 4), ["!zz-broken"]);
+}
+
+#[gpui::test]
+fn a_retry_keeps_a_picked_skill_or_says_it_is_gone(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    let fail = || {
+        Step::Fail(engine_ai::ProviderError::Overloaded(
+            super::assistant::scripted::failure("busy"),
+        ))
+    };
+    let (app, visual, armed) =
+        skills_app(cx, vec![fail(), fail(), say("ok")], dir.path());
+    pick_first(&app, visual);
+    typed(visual, "check");
+    to_start(visual);
+    typed(visual, "Please ");
+    enter_and_wait(&app, visual);
+    let retry = |visual: &mut gpui::VisualTestContext| {
+        app.update(visual, |this, cx| assert!(this.assistant_retry(cx)));
+        wait_chat(visual, "the retry", |visual| !is_running(&app, visual));
+        settle(visual);
+    };
+    retry(visual);
+    assert_eq!(sent_skills(&armed, 1, 0), ["naming-rules"]);
+    switch_off(&app, visual, "naming-rules");
+    retry(visual);
+    assert_eq!(sent_skills(&armed, 2, 0), ["!naming-rules"]);
+    assert!(shown(visual, "assistant-skill-left-out-1"));
+}
+
+#[gpui::test]
+fn history_shows_again_a_skill_picked_behind_other_words_and_one_that_was_not_used(
+    cx: &mut TestAppContext,
+) {
+    let dir = skills_folder();
+    let (app, visual, _armed, _kept, _store) =
+        kept_app(cx, vec![say("a"), say("b")], "read", 0);
+    use_skills(&app, visual, dir.path());
+    pick_first(&app, visual);
+    typed(visual, "check");
+    to_start(visual);
+    typed(visual, "Please ");
+    enter_and_wait(&app, visual);
+    pick_first(&app, visual);
+    switch_off(&app, visual, "naming-rules");
+    typed(visual, "again");
+    enter_and_wait(&app, visual);
+    let id = open_conversation_id(&app, visual).unwrap();
+
+    wait_history(&app, visual, 1);
+    let chat = chat_of(&app, visual);
+    let scope = chat.read_with(visual, |chat, _| chat.scope().cloned());
+    app.update(visual, |this, cx| {
+        chat.update(cx, |chat, cx| chat.new_chat(scope, "warehouse", cx));
+        this.assistant_sync(cx);
+    });
+    settle(visual);
+    open_history_menu(visual);
+    click(visual, "assistant-history-row-0".into());
+    wait_chat(visual, "the conversation", |visual| {
+        open_conversation_id(&app, visual).as_deref() == Some(id.as_str())
+    });
+    settle(visual);
+    assert!(shown(visual, "assistant-skill-1"));
+    assert!(shown(visual, "assistant-skill-left-out-4"));
 }

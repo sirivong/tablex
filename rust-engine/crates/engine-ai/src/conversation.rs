@@ -81,8 +81,13 @@ pub enum Attached {
         text: String,
     },
     /// A skill the user asked for by name (`/name`): `text` is its body as sent, with the line
-    /// that says whose it is.
-    Skill { name: String, text: String },
+    /// that says whose it is. `left_out`: it could not be used, and `text` says so instead.
+    Skill {
+        name: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        left_out: bool,
+    },
     /// An image. `data` (base64) is sent and never stored: a stored conversation keeps the name,
     /// and once read back sends a line saying an image was there.
     Image {

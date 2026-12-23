@@ -78,6 +78,10 @@ pub struct Outgoing {
     pub mentions: Arc<[Mention]>,
     /// The attached files and images.
     pub files: Arc<[Arc<Attachment>]>,
+    /// The skills picked with `/`, by the names their tokens carry.
+    pub skills: Arc<[String]>,
+    /// The text begins with such a token, so its first word is not read as a name typed by hand.
+    pub starts_with_skill: bool,
     /// The composer's content as it was sent, tokens and all: what is put back if it is given
     /// back.
     pub composed: Option<InputContent>,

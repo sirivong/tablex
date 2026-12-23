@@ -412,7 +412,7 @@ mod assistant_panel_tests {
             .map(|item| match item {
                 ChatItem::User(_) => "user",
                 ChatItem::Tables { .. } => "tables",
-                ChatItem::Skill(_) => "skill",
+                ChatItem::Skill { .. } => "skill",
                 ChatItem::Files(_) => "files",
                 ChatItem::Reasoning(_) => "reasoning",
                 ChatItem::Tool(_) => "tool",

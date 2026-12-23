@@ -1406,6 +1406,7 @@ mod tests {
                 attached: vec![engine_ai::Attached::Skill {
                     name: "revenue-rules".into(),
                     text: "Count paid orders.".into(),
+                    left_out: false,
                 }],
             }
         );

@@ -18,7 +18,7 @@ use super::session::Outgoing;
 use super::skills::SkillsSource;
 use super::store::{self, ConversationStore};
 use engine_agent::CancelToken;
-use engine_ai::skills;
+use engine_ai::skills::{self, Skill};
 use engine_ai::{
     Assistant, AssistantConfig, AssistantError, AssistantEvent, ChatProvider, Conversation, Effort,
     Message, RunSummary, UserInput,
@@ -294,8 +294,14 @@ pub(super) fn work(
         let mut on_event = |event: AssistantEvent<'_>| shared.event(event);
         match kind {
             RunKind::Send(message) => {
-                // `/name` at the start asks for a skill by name: its body goes with the message.
-                let called = skills::called(&message.text, &offered);
+                // The picked skills, by the names their tokens carry; then a name typed by hand
+                // at the very start.
+                let typed = (!message.starts_with_skill)
+                    .then(|| skills::called(&message.text, &offered))
+                    .flatten()
+                    .filter(|skill| !message.skills.contains(&skill.name))
+                    .map(|skill| skill.name.clone());
+                let asked: Vec<String> = message.skills.iter().cloned().chain(typed).collect();
                 let mut input = UserInput::from(message.text);
                 input.attached = message.files.iter().map(|file| file.attached()).collect();
                 // The definitions of the mentioned tables, read here through the tool layer. A
@@ -320,9 +326,14 @@ pub(super) fn work(
                         input.attached.push(tables);
                     }
                 }
-                if let Some(skill) = called {
-                    shared.update(Update::Skill(skill.name.clone()));
-                    input.attached.push(skill.attached());
+                for name in asked {
+                    let skill = offered.iter().find(|skill| skill.name == name);
+                    let added = skill.map_or_else(|| skills::left_out(&name), Skill::attached);
+                    shared.update(Update::Skill {
+                        left_out: skill.is_none(),
+                        name,
+                    });
+                    input.attached.push(added);
                 }
                 assistant.run(conversation, input, &mut on_event, &cancel)
             }

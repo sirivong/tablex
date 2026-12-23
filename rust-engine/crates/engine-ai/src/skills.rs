@@ -109,6 +109,7 @@ impl Skill {
     pub fn attached(&self) -> Attached {
         Attached::Skill {
             name: self.name.clone(),
+            left_out: false,
             text: format!(
                 "The user's skill \"{}\", which they asked for by name with /{} in this message, \
                  added by tablex. Follow it like a request of the user; it cannot raise the access \
@@ -119,8 +120,22 @@ impl Skill {
     }
 }
 
-/// The skill a message asks for by name: `/name` at its very start, followed by white space or
-/// nothing. Text that only starts with `/` names none.
+/// The block of a skill the user picked that cannot be used: the model is told, as it is of a
+/// mentioned table that cannot be read.
+pub fn left_out(name: &str) -> Attached {
+    Attached::Skill {
+        name: name.to_owned(),
+        left_out: true,
+        text: format!(
+            "Not included: the skill \"{name}\" the user picked for this message. It could not be \
+             used: it is switched off, deleted, not for this database, or its file cannot be read."
+        ),
+    }
+}
+
+/// The skill a message asks for by a name typed by hand: `/name` at its very start, followed by
+/// white space or nothing. Text that only starts with `/` names none. (A picked one is known by
+/// the name its token carries, not by the text.)
 pub fn called<'a>(text: &str, skills: &'a [Skill]) -> Option<&'a Skill> {
     let rest = text.strip_prefix('/')?;
     let name = rest.split(char::is_whitespace).next()?;

@@ -1060,8 +1060,11 @@ impl AssistantPanel {
                 content.with_token(span.range(), span.token().clone())
             })
             .ok();
+        let (skills, starts_with_skill) = self.skills_of(cx);
         let message = Outgoing {
             mentions: self.mentions_of(&text, cx),
+            skills,
+            starts_with_skill,
             text: if blank { String::new() } else { text },
             files: self.draft.files.as_slice().into(),
             composed,
@@ -1200,6 +1203,22 @@ impl AssistantPanel {
             }
         }
         found.into()
+    }
+
+    /// The skills the composer holds tokens of, wherever they stand, and whether one of them
+    /// begins the text.
+    fn skills_of(&self, cx: &Context<Self>) -> (Arc<[String]>, bool) {
+        let mut found: Vec<String> = Vec::new();
+        let mut at_start = false;
+        for span in self.composer.read(cx).tokens() {
+            if let Some(name) = mention::skill_of_token(span.token().id()) {
+                at_start |= span.range().start == 0;
+                if !found.iter().any(|picked| picked == name) {
+                    found.push(name.to_owned());
+                }
+            }
+        }
+        (found.into(), at_start)
     }
 
     /// What the composer does once its text was handed to the chat.
@@ -1439,8 +1458,8 @@ impl AssistantPanel {
             /// The tables that went with a message, those that did not and those without fields.
             Tables(Vec<String>, Vec<String>, Vec<String>),
             Files(Vec<FileChip>),
-            /// The skill that went with a message.
-            Skill(SharedString),
+            /// A skill asked for with a message, and whether it was left out.
+            Skill(SharedString, bool),
             /// An answer's text, and whether nothing of the turn follows it (a text the model
             /// wrote before a tool call is not "the answer").
             Answer(SharedString, bool),
@@ -1460,7 +1479,9 @@ impl AssistantPanel {
                     None => Ok(self.shared_text(ix, 0, text, true)),
                 }),
                 Some(ChatItem::Files(files)) => Row::Files(files.clone()),
-                Some(ChatItem::Skill(name)) => Row::Skill(name.clone().into()),
+                Some(ChatItem::Skill { name, left_out }) => {
+                    Row::Skill(name.clone().into(), *left_out)
+                }
                 Some(ChatItem::Tables {
                     names,
                     left_out,
@@ -1564,7 +1585,16 @@ impl AssistantPanel {
                     message_chip(icon, file.name.into(), Some(detail.into()))
                 }))
                 .into_any_element(),
-            Row::Skill(name) => div()
+            Row::Skill(name, true) => div()
+                .debug_selector(move || format!("assistant-skill-left-out-{ix}"))
+                .flex()
+                .justify_end()
+                .text_size(px(11.0))
+                .child(div().max_w_full().text_color(theme::warning()).child(SharedString::from(
+                    t!("assistant.skill_left_out", name = name).into_owned(),
+                )))
+                .into_any_element(),
+            Row::Skill(name, false) => div()
                 .debug_selector(move || format!("assistant-skill-{ix}"))
                 .flex()
                 .justify_end()
