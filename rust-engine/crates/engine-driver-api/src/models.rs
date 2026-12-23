@@ -232,7 +232,7 @@ pub const READ_ONLY_CELLS_METADATA: &str = "tablex.read_only";
 pub const READ_SUMMARY_METADATA: &str = "tablex.read";
 
 /// Arrow field metadata of the first column of a truncated page: the token that goes on from it, for
-/// `QueryRequest.payload.next_token`.
+/// `QueryRequest.payload.next_token` of the same statement.
 pub const NEXT_TOKEN_METADATA: &str = "tablex.next_token";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

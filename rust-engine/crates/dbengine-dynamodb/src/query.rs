@@ -7,10 +7,12 @@
 //!   from there. An offset with no kept position is reached by reading and dropping the rows before
 //!   it, only while it is still a row number: once a page of the statement held fewer rows than
 //!   asked, or on a filtered read this connection keeps nothing of, the position is lost and the call
-//!   says so instead of skipping rows. `payload.next_token` goes on from a token a page gave.
+//!   says so instead of skipping rows. `payload.next_token` goes on from a token a page gave, with that statement only.
 //! * **A call reads a bounded amount.** With a filter, at most [`FILTERED_REQUESTS`] requests (1 MiB
 //!   each) however few items matched; any page stops at [`PAGE_BYTES`] or [`MAX_REQUESTS`]. A page
 //!   that stopped there is `truncated` and may hold fewer rows than asked, even none.
+//!   `payload.page_bytes` lowers the byte bound of a page: it ends before the item that would pass it (never before its
+//!   first), with the token that goes on from there.
 //! * **The marks of a page travel on its columns**, so a page with rows or more behind it has one: a projection none of the
 //!   page's items has is listed as columns that are `MISSING` in every row.
 //! * `INSERT`, `UPDATE` and `DELETE` run once, never retried. `DELETE` and `DROP TABLE` need
@@ -29,6 +31,7 @@ use engine_driver_kit::api::sql::codes;
 use engine_driver_kit::api::{PageFlags, QueryRequest, NEXT_TOKEN_METADATA, READ_SUMMARY_METADATA};
 use engine_driver_kit::{BackendError, OperationGuard, QueryOutput};
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 
 /// Rows of a page when the request says `limit: 0`.
@@ -57,19 +60,32 @@ pub(crate) struct Resume {
     pub skip: usize,
 }
 
+/// What ties a token to its statement: a position of one read would skip rows of another without a word.
+fn fingerprint(statement: &str) -> String {
+    Sha256::digest(statement.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl Resume {
-    fn token(&self) -> String {
-        let text = json!({"s": self.start, "k": self.skip}).to_string();
+    fn token(&self, statement: &str) -> String {
+        let text = json!({"s": self.start, "k": self.skip, "q": fingerprint(statement)}).to_string();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
     }
 
-    fn from_token(token: &str) -> Option<Self> {
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).ok()?;
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
-        Some(Self {
-            start: Some(value.get("s")?.clone()).filter(|start| !start.is_null()),
-            skip: usize::try_from(value.get("k")?.as_u64()?).ok()?,
-        })
+    fn from_token(token: &str, statement: &str) -> Result<Self, &'static str> {
+        let odd = "next_token is not one a page gave";
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).map_err(|_| odd)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| odd)?;
+        let resume = || {
+            Some(Self {
+                start: Some(value.get("s")?.clone()).filter(|start| !start.is_null()),
+                skip: usize::try_from(value.get("k")?.as_u64()?).ok()?,
+            })
+        };
+        let resume = resume().ok_or(odd)?;
+        if value["q"].as_str() != Some(fingerprint(statement).as_str()) {
+            return Err("next_token goes with the statement that gave it: send that statement again as it was, or read the first page without next_token");
+        }
+        Ok(resume)
     }
 }
 
@@ -174,6 +190,18 @@ struct Window {
     /// The call stopped at its bound, not at the end of the page or of the data.
     stopped: bool,
     bytes: usize,
+    /// About what the items take, when the request bounds it.
+    item_bytes: usize,
+}
+
+/// About the bytes `value` takes on the wire: its names and texts.
+fn weight(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Array(list) => list.iter().map(weight).sum(),
+        Value::Object(map) => map.iter().map(|(name, value)| name.len() + weight(value)).sum(),
+        _ => 4,
+    }
 }
 
 /// Reads `take` rows from `skip` rows after `resume`. `key_names`: the read goes on after any item's
@@ -185,8 +213,10 @@ fn window(
     skip: u64,
     take: usize,
     filtered: bool,
+    page_bytes: usize,
 ) -> Result<Window, DdbError> {
-    let mut window = Window { items: Vec::new(), more: None, unskipped: skip, scanned: 0, stopped: false, bytes: 0 };
+    let mut window =
+        Window { items: Vec::new(), more: None, unskipped: skip, scanned: 0, stopped: false, bytes: 0, item_bytes: 0 };
     let (mut start, mut behind) = (resume.start, resume.skip);
     let mut requests = 0;
     loop {
@@ -202,9 +232,16 @@ fn window(
         for (index, item) in reply.items.into_iter().enumerate() {
             let key = key_names.map(|names| key_of(&item, names));
             if index >= behind {
+                let bytes = match window.unskipped {
+                    0 if page_bytes < usize::MAX => item.values().map(weight).sum::<usize>() + item.keys().map(String::len).sum::<usize>(),
+                    _ => 0,
+                };
+                // The first item of a page is always in it, however large.
+                let full = !window.items.is_empty() && window.item_bytes.saturating_add(bytes) > page_bytes;
                 if window.unskipped > 0 {
                     window.unskipped -= 1;
-                } else if window.items.len() == take {
+                } else if window.items.len() == take || full {
+                    window.stopped = window.items.len() < take;
                     window.more = Some(match (key_names, before) {
                         (Some(_), Some(before)) => Resume { start: Some(before), skip: 0 },
                         (Some(_), None) => Resume { start: start.clone(), skip: 0 },
@@ -212,6 +249,7 @@ fn window(
                     });
                     return Ok(window);
                 } else {
+                    window.item_bytes = window.item_bytes.saturating_add(bytes);
                     window.items.push(item);
                 }
             }
@@ -226,7 +264,7 @@ fn window(
         }
         start = Some(next);
         let most = if filtered { FILTERED_REQUESTS } else { MAX_REQUESTS };
-        if requests >= most || window.bytes >= PAGE_BYTES {
+        if requests >= most || window.bytes >= PAGE_BYTES || window.item_bytes >= page_bytes {
             window.more = Some(Resume { start, skip: 0 });
             window.stopped = true;
             return Ok(window);
@@ -298,9 +336,9 @@ fn checked(request: &QueryRequest) -> Result<(statement::Parsed, Option<Resume>)
     }
     let token = match request.payload.get("next_token").and_then(Value::as_str) {
         None => None,
-        Some(token) if statement.is_read() => Some(
-            Resume::from_token(token).ok_or_else(|| refused("query.bad_request", "next_token is not one a page gave"))?,
-        ),
+        Some(token) if statement.is_read() => {
+            Some(Resume::from_token(token, &parsed.text).map_err(|message| refused("query.bad_request", message))?)
+        }
         Some(_) => return Err(refused("query.bad_request", "next_token goes with a read")),
     };
     Ok((parsed, token))
@@ -455,6 +493,11 @@ fn read(
         }
     };
     let skip = offset - at;
+    let page_bytes = request
+        .payload
+        .get("page_bytes")
+        .and_then(Value::as_u64)
+        .map_or(usize::MAX, |bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
     let fetched = |mut reply: crate::http::Reply, next: &str| {
         let scanned = reply.value["ScannedCount"].as_u64().unwrap_or(0);
         let next = Some(reply.value[next].take()).filter(|next| !next.is_null());
@@ -478,6 +521,7 @@ fn read(
             skip,
             take,
             filtered,
+            page_bytes,
         ),
         None => window(
             |start, limit| {
@@ -497,6 +541,7 @@ fn read(
             skip,
             take,
             filtered,
+            page_bytes,
         ),
     }
     .map_err(read_failed)?;
@@ -522,7 +567,7 @@ fn read(
         }
     }
     if let Some(more) = &window.more {
-        metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token());
+        metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token(text));
     }
     if let Some(plan) = &planned {
         let summary = json!({
@@ -673,11 +718,32 @@ mod tests {
     }
 
     #[test]
-    fn a_token_is_the_position_it_was_made_of() {
+    fn a_token_is_the_position_it_was_made_of_and_goes_with_its_statement() {
         for resume in [Resume::default(), Resume { start: Some(json!({"pk": {"S": "a"}})), skip: 3 }, Resume { start: Some(json!("t")), skip: 0 }] {
-            assert_eq!(Resume::from_token(&resume.token()), Some(resume));
+            assert_eq!(Resume::from_token(&resume.token("SELECT 1"), "SELECT 1"), Ok(resume.clone()));
+            assert!(Resume::from_token(&resume.token("SELECT 1"), "SELECT 2").is_err_and(|message| message.contains("statement that gave it")));
         }
-        assert_eq!(Resume::from_token("e30"), None);
+        assert!(Resume::from_token("e30", "SELECT 1").is_err_and(|message| message.contains("not one a page gave")));
+        // The text of the parsed statement is what counts: a `;` or a comment around it changes nothing.
+        let token = Resume::default().token("SELECT * FROM t");
+        assert!(checked(&request(0, json!({"sql": " -- again\n SELECT * FROM t ;", "next_token": token}))).is_ok());
+        assert_eq!(code(json!({"sql": "SELECT * FROM u", "next_token": token}), 0), "query.bad_request");
+    }
+
+    #[test]
+    fn a_page_ends_before_the_item_that_would_pass_its_bytes() {
+        let keys = ["n".to_owned()];
+        // Each item weighs 5: the name `n`, the tag `N`, one digit and two quotes.
+        let read = |resume, bytes| window(numbers(10, 7, |_| true), Some(&keys), resume, 0, 10, false, bytes).unwrap();
+        let first = read(Resume::default(), 11);
+        assert_eq!((of(&first.items), first.stopped), (vec![0, 1], true));
+        let second = read(first.more.unwrap(), 11);
+        assert_eq!(of(&second.items), [2, 3]);
+        // One item is always read, and a statement goes on inside its reply.
+        let one = window(numbers(10, 7, |_| true), None, Resume::default(), 0, 10, false, 0).unwrap();
+        assert_eq!((of(&one.items), one.more), (vec![0], Some(Resume { start: None, skip: 1 })));
+        let all = read(Resume::default(), usize::MAX);
+        assert_eq!((all.items.len(), all.more, all.stopped), (10, None, false));
     }
 
     /// Replies of `per` items numbered from 0 to `total`, resumed by the key or token `{"n": last}`.
@@ -706,7 +772,7 @@ mod tests {
     #[test]
     fn a_page_goes_on_where_the_last_one_ended() {
         let keys = ["n".to_owned()];
-        let read = |resume, skip, take| window(numbers(25, 7, |_| true), Some(&keys), resume, skip, take, false).unwrap();
+        let read = |resume, skip, take| window(numbers(25, 7, |_| true), Some(&keys), resume, skip, take, false, usize::MAX).unwrap();
         let first = read(Resume::default(), 0, 10);
         assert_eq!(of(&first.items), (0..10).collect::<Vec<_>>());
         let second = read(first.more.unwrap(), 0, 10);
@@ -722,7 +788,7 @@ mod tests {
     #[test]
     fn a_statement_goes_on_inside_a_reply() {
         // A filtered statement gets whole replies: the position is the reply's token and the rows behind.
-        let read = |resume| window(numbers(25, 7, |n| n % 2 == 0), None, resume, 0, 5, true).unwrap();
+        let read = |resume| window(numbers(25, 7, |n| n % 2 == 0), None, resume, 0, 5, true, usize::MAX).unwrap();
         let first = read(Resume::default());
         assert_eq!(of(&first.items), [0, 2, 4, 6, 8]);
         let second = read(first.more.unwrap());
@@ -732,12 +798,12 @@ mod tests {
     #[test]
     fn a_filter_that_matches_nothing_stops_after_its_share() {
         let keys = ["n".to_owned()];
-        let none = window(numbers(1000, 7, |_| false), Some(&keys), Resume::default(), 0, 10, true).unwrap();
+        let none = window(numbers(1000, 7, |_| false), Some(&keys), Resume::default(), 0, 10, true, usize::MAX).unwrap();
         assert_eq!((none.items.len(), none.scanned, none.stopped), (0, 70, true));
         // And says where to go on.
         assert_eq!(none.more, Some(Resume { start: Some(json!({"n": {"N": "69"}})), skip: 0 }));
         // A jump that does not reach its page within the share says how far it is.
-        let far = window(numbers(1000, 7, |_| true), Some(&keys), Resume::default(), 100, 10, true).unwrap();
+        let far = window(numbers(1000, 7, |_| true), Some(&keys), Resume::default(), 100, 10, true, usize::MAX).unwrap();
         assert_eq!((far.items.len(), far.unskipped, far.stopped), (0, 30, true));
     }
 
@@ -828,7 +894,7 @@ mod tests {
             Ok(Fetched { items: Vec::new(), next: Some(json!("again")), scanned: 0, bytes: 1 })
         };
         for filtered in [false, true] {
-            let error = window(same, None, Resume::default(), 0, 10, filtered).err().expect("an error");
+            let error = window(same, None, Resume::default(), 0, 10, filtered, usize::MAX).err().expect("an error");
             assert!(error.to_string().contains("same position"), "{error}");
         }
         // New tokens for ever and nothing in them: stopped too.
@@ -837,7 +903,7 @@ mod tests {
             count += 1;
             Ok(Fetched { items: Vec::new(), next: Some(json!(count)), scanned: 0, bytes: 1 })
         };
-        let stopped = window(endless, None, Resume::default(), 0, 10, false).unwrap();
+        let stopped = window(endless, None, Resume::default(), 0, 10, false, usize::MAX).unwrap();
         assert!(stopped.stopped && stopped.items.is_empty());
         assert_eq!(stopped.more, Some(Resume { start: Some(json!(MAX_REQUESTS)), skip: 0 }));
     }
