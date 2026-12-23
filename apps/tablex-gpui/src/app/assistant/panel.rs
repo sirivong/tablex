@@ -3245,10 +3245,6 @@ impl AssistantPanel {
                     .child(
                         div()
                             .debug_selector(|| "assistant-composer".into())
-                            // The textarea passes on the Enter that sends, and a key nothing takes is
-                            // typed: a line end at the caret, inside the message being sent. It ends
-                            // here. (Shift+Enter is the textarea's own and does not come this far.)
-                            .on_action(|_: &InputEnter, _, _| {})
                             .flex_1()
                             .min_w_0()
                             .child(
