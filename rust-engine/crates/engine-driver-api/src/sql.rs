@@ -385,7 +385,8 @@ pub struct SqlRowChange {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub values: Map<String, Value>,
     /// `update`: the edited columns' values as they were loaded, encoded like `values` (a NULL cell is `null`, any other
-    /// cell the text the page shows, a boolean a boolean). The change is refused when the row holds something else now.
+    /// cell the text the page shows, a boolean a boolean). A binary value in `original` and in `values` is `0x` and hex
+    /// digits. The change is refused when the row holds something else now.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub original: Map<String, Value>,
     /// `update`: the edited columns the loaded row had no value at all for (`MISSING_CELLS_METADATA`), which is not NULL.
