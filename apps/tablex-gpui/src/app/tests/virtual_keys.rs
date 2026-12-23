@@ -342,14 +342,16 @@ fn virtual_keys_are_stored_in_the_app_database_and_read_back_at_start(cx: &mut T
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join(engine_storage::app_db::FILE_NAME);
     let (connection, storage) = (rig.key.clone(), crate::connections::storage_connection_id(&rig.key));
+    // Each load and write runs on a thread of its own, which `settle` does not wait for. The key of another connection
+    // says when the first load has landed: it would replace what is declared before it does.
+    engine_storage::virtual_keys::add(&store, "another", &vk_key(VkKind::Primary, "journal", &["code"]), 0.0).unwrap();
     rig.app.update(rig.visual, |this, cx| this.load_virtual_keys_from(store.clone(), cx));
-    settle(rig.visual);
+    let app = rig.app.clone();
+    wait_until(rig.visual, "the stored keys are read", |visual| app.read_with(visual, |this, _| !this.virtual_keys.of("another").is_empty()));
     vk_declare(&mut rig, vk_key(VkKind::Primary, "journal", &["msg"]));
     vk_declare(&mut rig, vk_foreign("journal", &["customer_id"], "customers", &["id"]));
-    let (app, path) = (rig.app.clone(), store.clone());
-    let storage_id = storage.clone();
-    wait_until(rig.visual, "the keys are written", |_| engine_storage::virtual_keys::list(&path, &storage_id).map_or(0, |keys| keys.len()) == 2);
-    let _ = app;
+    // A key is in the registry once the write of it has answered, so none of the two can arrive after the clear below.
+    wait_until(rig.visual, "the keys are written", |visual| app.read_with(visual, |this, _| this.virtual_keys.of(&storage).len()) == 2);
 
     // A new start reads them back, with the row ids the database gave.
     rig.app.update(rig.visual, |this, cx| {
@@ -357,7 +359,7 @@ fn virtual_keys_are_stored_in_the_app_database_and_read_back_at_start(cx: &mut T
         assert!(this.virtual_keys.of(&storage).is_empty());
         this.load_virtual_keys_from(store.clone(), cx);
     });
-    settle(rig.visual);
+    wait_until(rig.visual, "the keys are read back", |visual| app.read_with(visual, |this, _| this.virtual_keys.of(&storage).len()) == 2);
     let loaded = vk_declared(&rig);
     assert_eq!(loaded.len(), 2, "{loaded:?}");
     assert!(loaded.iter().all(|key| key.id > 0));
