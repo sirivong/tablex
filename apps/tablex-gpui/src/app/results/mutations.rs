@@ -107,13 +107,14 @@ type TypedValues = (Vec<(String, MutationValue)>, Vec<(String, String)>);
 fn partiql_insert_values(text: &str, columns: &mut Vec<crate::catalog::CatalogColumn>, shown: Option<&InsertRowRequest>) -> Result<TypedValues, String> {
     use crate::json_text::Member;
     let members = crate::json_text::object_members(text).map_err(|error| String::from(InsertValuesError::Json(error)))?;
+    let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
     let (mut values, mut types) = (Vec::with_capacity(members.len()), Vec::new());
     for (name, member) in members {
         if !columns.iter().any(|column| column.name == name) {
             columns.push(new_attribute(&name, ""));
         }
         let column = columns.iter().find(|column| column.name == name).expect("just added");
-        if let Some((value, kind)) = shown.and_then(|shown| left_as_shown(shown, columns, &name, &member)) {
+        if let Some((value, kind)) = shown.and_then(|shown| left_as_shown(shown, columns, &name, &member).or_else(|| renamed(shown, columns, &names, column, &member))) {
             types.extend(kind.map(|kind| (name.clone(), kind)));
             values.push((name, value));
             continue;
@@ -208,6 +209,20 @@ fn left_as_shown(shown: &InsertRowRequest, columns: &[crate::catalog::CatalogCol
         _ => written == *member,
     };
     same.then(|| (value.clone(), shown.types.iter().find(|(typed, _)| typed == name).map(|(_, kind)| kind.clone())))
+}
+
+/// The value and the type of the attribute of `shown` the draft now has under the new name of `column`: one that is not in `names` any
+/// more and was written as `member` is. JSON has no binary value and no set, so a rename would else make them a string and a list.
+/// `None` when there is none, or when two of different types were written alike.
+fn renamed(shown: &InsertRowRequest, columns: &[crate::catalog::CatalogColumn], names: &[String], column: &crate::catalog::CatalogColumn, member: &crate::json_text::Member<'_>) -> Option<(MutationValue, Option<String>)> {
+    if column.primary_key || shown.values.iter().any(|(held, _)| *held == column.name) {
+        return None;
+    }
+    let is_key = |name: &str| columns.iter().any(|column| column.primary_key && column.name == name);
+    let gone = shown.values.iter().map(|(held, _)| held).filter(|held| !names.contains(*held) && !is_key(held.as_str()));
+    let mut found = gone.filter_map(|held| left_as_shown(shown, columns, held, member).map(|(value, _)| (value, shown_kind(shown, columns, held).map(str::to_owned))));
+    let (value, kind) = found.next()?;
+    found.all(|(_, other)| other == kind).then_some((value, kind))
 }
 
 /// [`insert_request_json`] for DynamoDB: each value as its type in JSON. What the draft does not change is taken from

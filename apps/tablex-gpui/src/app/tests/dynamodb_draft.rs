@@ -399,3 +399,29 @@ fn white_space_in_a_missing_number_or_boolean_adds_no_attribute(cx: &mut TestApp
         }
     }
 }
+
+/// An attribute given another name in the draft keeps its value and its type, which JSON cannot say for binary values and sets.
+#[test]
+fn a_renamed_attribute_keeps_its_type() {
+    let columns = vec![crate::catalog::CatalogColumn { name: "set".into(), data_type: "set<decimal>".into(), ..Default::default() }];
+    let empty = || crate::staged_sql::InsertRowRequest { database: "d".into(), schema: "d".into(), table: "t".into(), values: Vec::new(), types: Vec::new() };
+    let row = |held: &[(&str, &str, &str)]| crate::staged_sql::InsertRowRequest {
+        values: held.iter().map(|(name, text, _)| ((*name).into(), MutationValue::Text((*text).into()))).collect(),
+        types: held.iter().filter(|(_, _, kind)| !kind.is_empty()).map(|(name, _, kind)| ((*name).into(), (*kind).into())).collect(),
+        ..empty()
+    };
+    let confirm = |draft: &str, shown: &crate::staged_sql::InsertRowRequest| crate::app::results::mutations::insert_from_draft(draft, true, &columns, empty(), Some(shown), None).unwrap();
+    let typed = |held: &[(&str, &str)]| held.iter().map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned())).collect::<Vec<_>>();
+
+    // The type of `set` is its column's: the row gave it none.
+    let shown = row(&[("b", "0x01", "binary"), ("set", "[1,2]", ""), ("s", "0x02", "string")]);
+    let sent = confirm(r#"{"b2": "0x01", "set2": [1, 2], "s2": "0x02"}"#, &shown);
+    assert_eq!(sent.types, typed(&[("b2", "binary"), ("set2", "set<decimal>"), ("s2", "string")]));
+    assert_eq!(sent.values[1], ("set2".into(), MutationValue::Text("[1,2]".into())));
+    // Added beside the one it repeats, or renamed and changed: the JSON's own type.
+    assert_eq!(confirm(r#"{"b": "0x01", "b2": "0x01"}"#, &shown).types, typed(&[("b", "binary"), ("b2", "string")]));
+    assert_eq!(confirm(r#"{"set2": [1, 3]}"#, &shown).types, typed(&[("set2", "list")]));
+    // Two of different types that were written alike: which one was renamed cannot be told.
+    let alike = row(&[("b", "0x01", "binary"), ("s", "0x01", "string")]);
+    assert_eq!(confirm(r#"{"x": "0x01"}"#, &alike).types, typed(&[("x", "string")]));
+}
