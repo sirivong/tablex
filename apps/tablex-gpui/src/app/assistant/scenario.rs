@@ -244,8 +244,9 @@ impl AppRoot {
         self.assistant.scenario_folder = Some(folder);
     }
 
-    /// A temporary skills folder for a scenario: three skills and one file that cannot be used.
-    pub(in crate::app) fn seed_skills_for_scenario(&mut self) {
+    /// A temporary skills folder for a scenario: three skills and one file that cannot be used,
+    /// or with `skills` false none at all.
+    pub(in crate::app) fn seed_skills_for_scenario(&mut self, skills: bool) {
         let root = std::env::temp_dir().join(format!(
             "tablex-scenario-skills-{}",
             uuid::Uuid::new_v4()
@@ -261,11 +262,11 @@ impl AppRoot {
             ),
             (
                 "slow-query-checklist",
-                "---\nname: slow-query-checklist\ndescription: The steps to take before adding an index to make a query faster.\ndatabases: [postgres, mysql]\n---\n1. Read the plan. 2. Check the row estimate. 3. Only then add an index.\n",
+                "---\nname: slow-query-checklist\ndescription: The steps to take before adding an index to make a query faster: read the plan and see which node takes the time, compare the rows the planner expects with the rows it gets, refresh the statistics when the two are far apart, check whether an index that is already there could serve the filter and the sort, and only then add one, saying what it costs on writes.\ndatabases: [postgres, mysql]\n---\n1. Read the plan. 2. Check the row estimate. 3. Only then add an index.\n",
             ),
             ("draft", "Notes without front matter.\n"),
         ];
-        for (folder, text) in files {
+        for (folder, text) in files.into_iter().filter(|_| skills) {
             let folder = root.join(folder);
             let _ = std::fs::create_dir_all(&folder)
                 .and_then(|()| std::fs::write(folder.join(engine_ai::skills::FILE_NAME), text));
@@ -429,7 +430,7 @@ impl AppRoot {
             kind,
             ScenarioKind::AssistantSkills | ScenarioKind::AssistantSkillUsed
         ) {
-            self.seed_skills_for_scenario();
+            self.seed_skills_for_scenario(true);
         }
         let provider =
             Scripted::new(steps).with_fallback("That is all I can say in this scenario.");

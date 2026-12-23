@@ -701,3 +701,57 @@ fn without_a_connection_no_skill_list_opens_in_the_disabled_composer(
     assert!(mention_rows(&app, visual).is_none() && !shown(visual, "assistant-mention"));
     assert_eq!(armed.provider.calls(), 0);
 }
+
+/// The bounds of `selector`, drawn or scrolled out of sight.
+fn scene_bounds(visual: &mut gpui::VisualTestContext, selector: &str) -> gpui::Bounds<gpui::Pixels> {
+    visual
+        .debug_bounds(leak(selector.to_owned()))
+        .unwrap_or_else(|| panic!("{selector} is rendered"))
+}
+
+/// The scenario `name` in the window the captures use: the section starts near the top and it
+/// and `parts` are all inside the page, above its footer.
+fn section_in_view(cx: &mut TestAppContext, name: &str, parts: &[&str]) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = scenario_app(cx, name);
+    visual.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(860.0)));
+    wait_chat(visual, "the section", |visual| {
+        parts.iter().all(|part| shown(visual, part))
+    });
+    settle(visual);
+    let section = scene_bounds(visual, "ai-skills");
+    let footer = scene_bounds(visual, "settings-reset-defaults").top();
+    assert!(
+        section.top() >= gpui::px(0.0) && section.top() < gpui::px(160.0),
+        "{name}: the section starts at {:?}",
+        section.top()
+    );
+    for part in parts.iter().copied().chain(["ai-skills"]) {
+        let bounds = scene_bounds(visual, part);
+        assert!(
+            bounds.top() >= section.top() && bounds.bottom() <= footer,
+            "{name}: {part} at {bounds:?}, the footer at {footer:?}"
+        );
+        assert!(bounds.right() <= gpui::px(1280.0), "{name}: {part} at {bounds:?}");
+    }
+}
+
+#[gpui::test]
+fn the_settings_skills_scenario_shows_the_section_inside_the_window(cx: &mut TestAppContext) {
+    section_in_view(
+        cx,
+        "settings-ai-skills",
+        &[
+            "ai-skill-naming-rules",
+            "ai-skill-revenue-rules",
+            "ai-skill-slow-query-checklist",
+            "ai-skill-kinds-revenue-rules",
+            "ai-skill-problem-draft",
+        ],
+    );
+}
+
+#[gpui::test]
+fn the_empty_skills_scenario_shows_the_empty_state_inside_the_window(cx: &mut TestAppContext) {
+    section_in_view(cx, "settings-ai-skills-empty", &["ai-skills-new", "ai-skills-empty"]);
+}

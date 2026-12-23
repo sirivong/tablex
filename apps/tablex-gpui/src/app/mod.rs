@@ -982,7 +982,11 @@ impl AppRoot {
             Some(crate::ui_scenario::ScenarioKind::SettingsAi) => app.seed_settings_ai_scenario(),
             #[cfg(any(test, feature = "ui-scenarios"))]
             Some(crate::ui_scenario::ScenarioKind::SettingsAiSkills) => {
-                app.seed_settings_ai_skills_scenario()
+                app.seed_settings_ai_skills_scenario(true)
+            }
+            #[cfg(any(test, feature = "ui-scenarios"))]
+            Some(crate::ui_scenario::ScenarioKind::SettingsAiSkillsEmpty) => {
+                app.seed_settings_ai_skills_scenario(false)
             }
             #[cfg(any(test, feature = "ui-scenarios"))]
             Some(crate::ui_scenario::ScenarioKind::SettingsAiOllama) => {

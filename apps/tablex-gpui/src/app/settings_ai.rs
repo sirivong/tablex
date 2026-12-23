@@ -365,8 +365,6 @@ impl AppRoot {
                     page.ai.skills = Some(Arc::new(library));
                     page.ai.skills_reading = None;
                 }
-                #[cfg(any(test, feature = "ui-scenarios"))]
-                this.scroll_to_skills_for_scenario();
                 cx.notify();
                 this.notify_pane_views(cx);
             });

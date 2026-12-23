@@ -472,24 +472,15 @@ impl AppRoot {
     }
 
     /// `--ui-scenario settings-ai-skills`: the AI Assistant page scrolled to its Skills section,
-    /// with skills (one switched off) and a file that cannot be used.
+    /// with skills (one switched off) and a file that cannot be used; `-empty`: with none yet.
     #[cfg(any(test, feature = "ui-scenarios"))]
-    pub(super) fn seed_settings_ai_skills_scenario(&mut self) {
+    pub(super) fn seed_settings_ai_skills_scenario(&mut self, skills: bool) {
         self.seed_settings_ai_scenario();
         if let Some(seed) = self.settings_ui.scenario_seed.as_mut() {
             seed.draft.ai.skills_off.insert("slow-query-checklist".into());
         }
-        self.seed_skills_for_scenario();
+        self.seed_skills_for_scenario(skills);
         self.assistant.scenario_scroll_skills = true;
-    }
-
-    #[cfg(any(test, feature = "ui-scenarios"))]
-    pub(super) fn scroll_to_skills_for_scenario(&mut self) {
-        if let Some(page) = self.settings_ui.page.as_ref() {
-            if self.assistant.scenario_scroll_skills {
-                page.scroll.scroll_to_bottom();
-            }
-        }
     }
 
     /// `--ui-scenario settings-ai-ollama`: the AI Assistant page with Ollama selected, a model
@@ -1471,6 +1462,9 @@ impl AppRoot {
         let ai_page = !searching && target == Page::Section(Section::Ai);
 
         let mut content: Vec<AnyElement> = Vec::new();
+        // Where the Skills section stands among the rows, for a scene that scrolls to it.
+        #[cfg(any(test, feature = "ui-scenarios"))]
+        let mut skills_row = None;
         if searching {
             content.push(self.render_section_heading(t!("settings.search_results"), None, cx));
             content.push(
@@ -1551,6 +1545,10 @@ impl AppRoot {
                         }
                     }
                     if section == Section::Ai {
+                        #[cfg(any(test, feature = "ui-scenarios"))]
+                        if self.assistant.scenario_scroll_skills {
+                            skills_row = Some(content.len());
+                        }
                         content.push(self.render_ai_skills_section(cx));
                     }
                     if section == Section::Query {
@@ -1587,7 +1585,7 @@ impl AppRoot {
             .as_ref()
             .map(|page| page.scroll.clone())
             .unwrap_or_default();
-        div()
+        let body = div()
             .id("settings-content")
             .debug_selector(|| "settings-content".into())
             .flex_1()
@@ -1598,8 +1596,19 @@ impl AppRoot {
             .gap(px(4.0))
             .px(px(20.0))
             .py(px(16.0))
-            .track_scroll(&scroll)
-            .overflow_y_scrollbar()
+            .track_scroll(&scroll);
+        // A scene of the Skills section: the page scrolls by the handle it holds (the scrollbar's
+        // wrapper keeps one of its own), with room below so the section can stand at the top.
+        #[cfg(any(test, feature = "ui-scenarios"))]
+        if let Some(row) = skills_row {
+            scroll.scroll_to_top_of_item(row);
+            return body
+                .overflow_y_scroll()
+                .children(content)
+                .child(div().flex_none().h(window.viewport_size().height))
+                .into_any_element();
+        }
+        body.overflow_y_scrollbar()
             .children(content)
             .into_any_element()
     }
