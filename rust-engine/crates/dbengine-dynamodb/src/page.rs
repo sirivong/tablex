@@ -4,7 +4,7 @@
 //! are (`tablex.missing`): missing is not the `NULL` type. The first column says how the page was read
 //! (`tablex.read`) and where to go on (`tablex.next_token`).
 
-use crate::value::{column_label, parts, text, Item};
+use crate::value::{column_label, parts, text, Item, Tag};
 use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
@@ -33,13 +33,14 @@ fn missing(items: &[Item], name: &str) -> Option<String> {
     })
 }
 
+/// The cells are built from values of the column's own type only: a NULL (`{"NULL": true}`) is none.
 fn array(label: &str, items: &[Item], name: &str) -> ArrayRef {
     let values = items.iter().map(|item| item.get(name));
     match label {
         "boolean" => {
             let mut builder = BooleanBuilder::with_capacity(items.len());
             for value in values {
-                builder.append_option(value.and_then(parts).and_then(|(_, content)| content.as_bool()));
+                builder.append_option(value.and_then(parts).filter(|(tag, _)| *tag == Tag::Bool).and_then(|(_, content)| content.as_bool()));
             }
             Arc::new(builder.finish())
         }
@@ -48,6 +49,7 @@ fn array(label: &str, items: &[Item], name: &str) -> ArrayRef {
             for value in values {
                 let bytes = value
                     .and_then(parts)
+                    .filter(|(tag, _)| *tag == Tag::B)
                     .and_then(|(_, content)| content.as_str())
                     .and_then(|base64| base64::engine::general_purpose::STANDARD.decode(base64).ok());
                 builder.append_option(bytes);
@@ -125,7 +127,7 @@ mod tests {
             {"pk": {"S": "a"}, "note": {"NULL": true}, "ok": {"BOOL": true}, "raw": {"B": "Cv8="}},
             {"pk": {"S": "b"}},
             {"pk": {"S": "c"}, "note": {"S": "NULL"}, "ok": {"BOOL": false}, "mixed": {"N": "1"}},
-            {"pk": {"S": "d"}, "mixed": {"M": {"a": {"N": "1"}}}}
+            {"pk": {"S": "d"}, "ok": {"NULL": true}, "mixed": {"M": {"a": {"N": "1"}}}}
         ]));
         let names = ["pk", "note", "ok", "raw", "mixed"].map(String::from);
         let info = HashMap::from([("tablex.read".to_owned(), "x".to_owned())]);
@@ -140,7 +142,9 @@ mod tests {
         assert_eq!(missing(1).as_deref(), Some("0a"));
         let note = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
         assert!(note.is_null(0) && note.is_null(1) && note.value(2) == "NULL");
-        assert!(!batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap().value(2));
+        let flags = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
+        // A NULL in a boolean column is NULL, not true.
+        assert!(flags.value(0) && !flags.value(2) && flags.is_null(1) && flags.is_null(3));
         assert_eq!(batch.column(3).as_any().downcast_ref::<BinaryArray>().unwrap().value(0), [0x0a, 0xff]);
         let mixed = batch.column(4).as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!((mixed.value(2), mixed.value(3)), ("1", r#"{"a":1}"#));
