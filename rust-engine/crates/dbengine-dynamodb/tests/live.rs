@@ -348,7 +348,11 @@ fn every_type_and_a_missing_attribute() {
         "s": "text", "n": "99999999999999999999999999999999999999", "b": "0x0102", "t": "false",
         "m": "{\"a\": 0.12345678901234567890123}", "l": "[2]", "ss": "[\"r\",\"s\"]", "ns": "[3.5]", "bs": "[\"0xff\"]"
     });
-    mutate(&mut conn, &table.0, "update", json!({"op": "update", "key": {"pk": "a"}, "values": values})).unwrap();
+    // As the page showed them: the cells' text, NULL as null, a boolean as one.
+    let loaded = json!({
+        "s": "", "n": big, "b": "0x00ff", "t": true, "m": cell("m"), "l": cell("l"), "ss": cell("ss"), "ns": cell("ns"), "bs": cell("bs")
+    });
+    mutate(&mut conn, &table.0, "update", edit("a", values, loaded, &[], json!({}))).unwrap();
     let item = table.get(json!({"pk": {"S": "a"}}));
     assert_eq!(item["n"], json!({"N": "99999999999999999999999999999999999999"}));
     assert_eq!(item["b"], json!({"B": "AQI="}));
@@ -358,10 +362,12 @@ fn every_type_and_a_missing_attribute() {
     assert_eq!(item["ns"], json!({"NS": ["3.5"]}));
     assert_eq!(item["bs"], json!({"BS": ["/w=="]}));
     assert!(item["ss"]["SS"].as_array().is_some_and(|set| set.len() == 2));
-    let (code, ..) = rejected(mutate(&mut conn, &table.0, "update", json!({"op": "update", "key": {"pk": "a"}, "values": {"nested": "{}"}})));
+    let nested = edit("a", json!({"nested": "{}"}), json!({"nested": cell("nested")}), &[], json!({}));
+    let (code, ..) = rejected(mutate(&mut conn, &table.0, "update", nested));
     assert_eq!(code, "mutation.value_not_editable");
     // A missing attribute takes the type of its column.
-    mutate(&mut conn, &table.0, "update", json!({"op": "update", "key": {"pk": "b"}, "values": {"n": "7", "ss": "[\"v\"]"}})).unwrap();
+    let types = json!({"n": "decimal", "ss": "set<string>"});
+    mutate(&mut conn, &table.0, "update", edit("b", json!({"n": "7", "ss": "[\"v\"]"}), json!({}), &["n", "ss"], types)).unwrap();
     let item = table.get(json!({"pk": {"S": "b"}}));
     assert_eq!((&item["n"], &item["ss"]), (&json!({"N": "7"}), &json!({"SS": ["v"]})));
 }
@@ -407,8 +413,16 @@ fn pages_filters_and_indexes() {
         assert_eq!(seen, (0..expected as u32).collect::<Vec<_>>(), "{sql}");
         // Back to a page read before, and a jump past what was read.
         assert_eq!(read(&mut conn, &sql, 10, 10).cells, read(&mut conn, &sql, 10, 10).cells, "{sql}");
+        let jumped = read(&mut conn, &sql, 25, 5).cells;
         let mut fresh = ok(ctx.connect());
-        assert_eq!(read(&mut fresh, &sql, 30, 5).cells, read(&mut conn, &sql, 30, 5).cells, "{sql}");
+        if sql.contains(" OR ") {
+            // A filtered read this connection has not started: the position is not guessed.
+            let (code, _, message) = rejected(fresh.open_page(&sql, 25, 5, false));
+            assert_eq!(code, "query.failed", "{message}");
+            assert!(message.contains("no longer known"), "{message}");
+        } else {
+            assert_eq!(read(&mut fresh, &sql, 25, 5).cells, jumped, "{sql}");
+        }
     }
     let descending = read(&mut conn, &format!("SELECT * FROM \"{name}\" WHERE pk = 'a' AND sk BETWEEN 10 AND 20 ORDER BY sk DESC"), 0, 5);
     assert_eq!(numbers(&descending), [20, 19, 18, 17, 16]);
@@ -483,6 +497,37 @@ fn a_filter_that_matches_nothing_does_not_read_the_whole_table() {
         }
         assert!(token.is_empty(), "{sql}: the read never ended");
     }
+
+    // A short page of matches: the next page goes on from it, and no other offset is guessed.
+    for sql in [
+        format!("SELECT * FROM \"{}\" WHERE attribute_exists(fill)", table.0),
+        format!("SELECT pk FROM \"{}\" WHERE fill IS NOT MISSING", table.0),
+    ] {
+        let first = read(&mut conn, &sql, 0, 50);
+        let got = first.cells.len();
+        assert!(first.truncated && got > 0 && got < 50, "{sql}: {got} rows");
+        let second = read(&mut conn, &sql, 50, 50);
+        let mut seen: Vec<String> = first.column("pk");
+        seen.extend(second.column("pk"));
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), got + second.cells.len(), "{sql}: no row twice");
+        if !second.truncated {
+            assert_eq!(seen.len(), 60, "{sql}: no row skipped");
+        }
+        let (code, _, message) = rejected(conn.open_page(&sql, 7, 5, false));
+        assert_eq!(code, "query.failed", "{message}");
+        assert!(message.contains("no longer known"), "{message}");
+
+        // A jump the call cannot reach in its share says so, and goes on when asked again.
+        let mut other = ok(ctx.connect());
+        assert_eq!(read(&mut other, &sql, 0, 2).cells.len(), 2);
+        let (code, retryable, message) = rejected(other.open_page(&sql, 50, 2, false));
+        assert_eq!((code.as_str(), retryable), ("query.failed", true), "{message}");
+        assert!(message.contains("did not reach row 51"), "{message}");
+        let reached = read(&mut other, &sql, 50, 2);
+        assert_eq!(reached.cells.len(), 2, "{sql}");
+    }
 }
 
 #[test]
@@ -492,8 +537,10 @@ fn writes_are_conditional_and_a_batch_is_all_or_nothing() {
     let table = Table::new("writes", &[("pk", "S"), ("sk", "N")], json!({}));
     let name = &table.0;
     let key = |sk: u32| json!({"pk": {"S": "a"}, "sk": {"N": sk.to_string()}});
-    let insert = |sk: u32| json!({"op": "insert", "values": {"pk": "a", "sk": sk, "qty": 1}});
-    let update = |sk: u32, qty: &str| json!({"op": "update", "key": {"pk": "a", "sk": sk}, "values": {"qty": qty}});
+    let insert = |sk: u32| json!({"op": "insert", "values": {"pk": "a", "sk": sk, "qty": "1"}, "types": {"qty": "decimal"}});
+    let update = |sk: u32, qty: &str, loaded: &str| {
+        json!({"op": "update", "key": {"pk": "a", "sk": sk}, "values": {"qty": qty}, "original": {"qty": loaded}})
+    };
     let delete = |sk: u32| json!({"op": "delete", "key": {"pk": "a", "sk": sk}});
     let mut conn = ok(ctx.connect());
 
@@ -502,44 +549,55 @@ fn writes_are_conditional_and_a_batch_is_all_or_nothing() {
     assert_eq!(code, "mutation.failed", "{message}");
     let select = format!("SELECT * FROM \"{name}\"");
     assert_eq!(read(&mut conn, &select, 0, 10).column("qty"), ["1"]);
-    assert_eq!(mutate(&mut conn, name, "update", update(1, "2")).unwrap().affected_rows, 1);
+    assert_eq!(mutate(&mut conn, name, "update", update(1, "2", "1")).unwrap().affected_rows, 1);
+    assert_eq!(table.get(key(1))["qty"], json!({"N": "2"}));
 
     // Another writer changes the item behind the rows on screen: the edit must not overwrite it.
-    read(&mut conn, &select, 0, 10);
     table.put(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "qty": {"N": "50"}}));
-    let (code, _, message) = rejected(mutate(&mut conn, name, "update", update(1, "3")));
+    let (code, _, message) = rejected(mutate(&mut conn, name, "update", update(1, "3", "2")));
     assert_eq!(code, "mutation.no_rows_affected");
-    eprintln!("stale edit: {message}");
+    assert!(message.contains("changed since it was loaded"), "{message}");
     assert_eq!(table.get(key(1))["qty"], json!({"N": "50"}));
-    // An attribute that appeared since the read is not overwritten either.
-    read(&mut conn, &select, 0, 10);
+    // An attribute that appeared since it was loaded as missing is not overwritten either.
     table.put(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "qty": {"N": "50"}, "note": {"S": "theirs"}}));
-    let edit = json!({"op": "update", "key": {"pk": "a", "sk": 1}, "values": {"note": "mine"}});
-    assert_eq!(rejected(mutate(&mut conn, name, "update", edit.clone())).0, "mutation.no_rows_affected");
-    // Read again, the edit applies.
-    read(&mut conn, &select, 0, 10);
-    mutate(&mut conn, name, "update", edit).unwrap();
+    let appeared = json!({"op": "update", "key": {"pk": "a", "sk": 1}, "values": {"note": "mine"}, "original_missing": ["note"]});
+    assert_eq!(rejected(mutate(&mut conn, name, "update", appeared)).0, "mutation.no_rows_affected");
+    // Loaded again, the edit applies.
+    let fresh = json!({"op": "update", "key": {"pk": "a", "sk": 1}, "values": {"note": "mine"}, "original": {"note": "theirs"}});
+    mutate(&mut conn, name, "update", fresh).unwrap();
     assert_eq!(table.get(key(1))["note"], json!({"S": "mine"}));
+    // An edit that does not say what it replaces is never written.
+    let blind = json!({"op": "update", "key": {"pk": "a", "sk": 1}, "values": {"qty": "0"}});
+    assert_eq!(rejected(mutate(&mut conn, name, "update", blind)).0, "mutation.bad_request");
 
-    for (kind, change) in [("update", update(9, "1")), ("delete", delete(9))] {
-        let (code, _, message) = rejected(mutate(&mut conn, name, kind, change));
-        assert_eq!(code, "mutation.no_rows_affected", "{message}");
-    }
+    let (code, _, message) = rejected(mutate(&mut conn, name, "update", update(9, "1", "1")));
+    assert_eq!(code, "mutation.no_rows_affected");
+    assert!(message.contains("was deleted"), "{message}");
+    let (code, _, message) = rejected(mutate(&mut conn, name, "delete", delete(9)));
+    assert_eq!(code, "mutation.no_rows_affected", "{message}");
     assert_eq!(table.count(), 1, "an update never creates an item");
 
     let batch = |changes: Vec<Value>| json!({ "changes": changes });
-    let applied = mutate(&mut conn, name, "batch", batch(vec![insert(2), insert(3), update(1, "7"), ])).unwrap();
+    let applied = mutate(&mut conn, name, "batch", batch(vec![insert(2), insert(3), update(1, "7", "50")])).unwrap();
     assert_eq!((applied.affected_rows, table.count()), (3, 3));
-    // One change fails: none is applied.
-    let (code, _, message) = rejected(mutate(&mut conn, name, "batch", batch(vec![insert(4), update(9, "1"), delete(2)])));
+    // One row is refused when it is read: nothing is sent.
+    let (code, _, message) = rejected(mutate(&mut conn, name, "batch", batch(vec![insert(4), update(2, "8", "1"), update(3, "9", "5")])));
     assert_eq!(code, "mutation.no_rows_affected", "{message}");
-    assert!(message.starts_with("change 1:"), "{message}");
+    assert!(message.starts_with("change 2:") && message.ends_with("nothing was sent"), "{message}");
+    assert_eq!((table.count(), &table.get(key(2))["qty"]), (3, &json!({"N": "1"})));
+    // One write fails in the transaction: none is applied.
+    let (code, _, message) = rejected(mutate(&mut conn, name, "batch", batch(vec![insert(4), delete(9), delete(2)])));
+    assert_eq!(code, "mutation.no_rows_affected", "{message}");
+    assert!(message.starts_with("change 1:") && message.ends_with("nothing was applied"), "{message}");
     assert_eq!(table.count(), 3);
-    assert_eq!(rejected(mutate(&mut conn, name, "batch", batch(vec![update(1, "8"), delete(1)]))).0, "mutation.bad_request");
+    assert_eq!(rejected(mutate(&mut conn, name, "batch", batch(vec![update(1, "8", "7"), delete(1)]))).0, "mutation.bad_request");
     assert_eq!(rejected(mutate(&mut conn, name, "batch", batch((10..111).map(insert).collect()))).0, "mutation.bad_request");
     assert_eq!(table.count(), 3, "101 changes are refused before anything is sent");
     let applied = mutate(&mut conn, name, "batch", batch((10..110).map(insert).collect())).unwrap();
     assert_eq!((applied.affected_rows, table.count()), (100, 103));
+    // A hundred updates are read in one lot and written in one transaction.
+    let updates = mutate(&mut conn, name, "batch", batch((10..110).map(|sk| update(sk, "2", "1")).collect())).unwrap();
+    assert_eq!((updates.affected_rows, &table.get(key(109))["qty"]), (100, &json!({"N": "2"})));
     mutate(&mut conn, name, "delete", delete(10)).unwrap();
     assert_eq!(table.count(), 102);
     let large = "x".repeat(400 * 1024);
@@ -557,7 +615,9 @@ fn writes_are_conditional_and_a_batch_is_all_or_nothing() {
     assert_eq!(table.get(json!({"pk": {"S": "p"}, "sk": {"N": "1"}}))["qty"], json!({"N": "4"}));
     let delete = format!("DELETE FROM \"{name}\" WHERE pk = 'p' AND sk = 1");
     assert_eq!(rejected(conn.open_page(&delete, 0, 10, false)).0, "query.confirmation_required");
-    conn.open_page(&delete, 0, 10, true).unwrap();
+    // How many a DELETE removed is not said by the server.
+    let page = conn.open_page(&delete, 0, 10, true).unwrap();
+    assert_eq!((page.columns.len(), page.total_count, page.total_is_exact), (0, None, false));
     assert!(table.get(json!({"pk": {"S": "p"}, "sk": {"N": "1"}})).is_null());
 
     let dropped = Table::new("dropped", &[("id", "S")], json!({}));
@@ -565,4 +625,94 @@ fn writes_are_conditional_and_a_batch_is_all_or_nothing() {
     assert_eq!(rejected(conn.open_page(&drop, 0, 10, false)).0, "query.confirmation_required");
     conn.open_page(&drop, 0, 10, true).unwrap();
     assert!(api("DescribeTable", json!({"TableName": dropped.0})).is_err());
+}
+
+/// An `update` of item `pk` of a table keyed by `pk`, with what the host loaded.
+fn edit(pk: &str, values: Value, original: Value, original_missing: &[&str], types: Value) -> Value {
+    json!({"op": "update", "key": {"pk": pk}, "values": values, "original": original,
+           "original_missing": original_missing, "types": types})
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn an_edit_of_a_row_the_connection_never_read_is_checked_and_keeps_its_type() {
+    let ctx = load();
+    let table = Table::new("unread", &[("pk", "S")], json!({}));
+    table.put(json!({"pk": {"S": "a"}, "qty": {"N": "50"}}));
+    let mut conn = ok(ctx.connect());
+    // Loaded as 1, changed elsewhere since: not overwritten.
+    let stale = edit("a", json!({"qty": "7"}), json!({"qty": "1"}), &[], json!({"qty": "decimal"}));
+    let (code, _, message) = rejected(mutate(&mut conn, &table.0, "update", stale));
+    assert_eq!(code, "mutation.no_rows_affected", "{message}");
+    assert!(message.contains("changed since it was loaded"), "{message}");
+    assert_eq!(table.get(json!({"pk": {"S": "a"}}))["qty"], json!({"N": "50"}));
+    // As loaded: the number stays a number.
+    let current = edit("a", json!({"qty": "7"}), json!({"qty": "50"}), &[], json!({"qty": "decimal"}));
+    mutate(&mut conn, &table.0, "update", current).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "a"}}))["qty"], json!({"N": "7"}));
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn a_newer_read_does_not_replace_what_the_edit_saw() {
+    let ctx = load();
+    let table = Table::new("twotabs", &[("pk", "S")], json!({}));
+    table.put(json!({"pk": {"S": "a"}, "qty": {"N": "7"}}));
+    let mut conn = ok(ctx.connect());
+    let select = format!("SELECT * FROM \"{}\"", table.0);
+    assert_eq!(read(&mut conn, &select, 0, 10).column("qty"), ["7"]);
+    table.put(json!({"pk": {"S": "a"}, "qty": {"N": "8"}}));
+    // Another tab of the same connection reads the newer value; the first still shows 7.
+    assert_eq!(read(&mut conn, &select, 0, 10).column("qty"), ["8"]);
+    let stale = edit("a", json!({"qty": "9"}), json!({"qty": "7"}), &[], json!({"qty": "decimal"}));
+    let (code, _, message) = rejected(mutate(&mut conn, &table.0, "update", stale));
+    assert_eq!(code, "mutation.no_rows_affected", "{message}");
+    assert_eq!(table.get(json!({"pk": {"S": "a"}}))["qty"], json!({"N": "8"}));
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn a_null_or_missing_cell_takes_the_type_of_its_column() {
+    let ctx = load();
+    let table = Table::new("nulls", &[("pk", "S")], json!({}));
+    table.put(json!({"pk": {"S": "a"}, "qty": {"NULL": true}}));
+    let mut conn = ok(ctx.connect());
+    let change = edit("a", json!({"qty": "3", "extra": "4"}), json!({"qty": null}), &["extra"], json!({"qty": "decimal", "extra": "decimal"}));
+    mutate(&mut conn, &table.0, "update", change).unwrap();
+    let item = table.get(json!({"pk": {"S": "a"}}));
+    assert_eq!((&item["qty"], &item["extra"]), (&json!({"N": "3"}), &json!({"N": "4"})));
+    let insert = json!({"op": "insert", "values": {"pk": "b", "qty": "5"}, "types": {"qty": "decimal"}});
+    mutate(&mut conn, &table.0, "insert", insert).unwrap();
+    assert_eq!(table.get(json!({"pk": {"S": "b"}}))["qty"], json!({"N": "5"}));
+}
+
+#[test]
+#[ignore = "needs TABLEX_DYNAMODB_ENDPOINT (a DynamoDB Local of your own)"]
+fn every_kind_of_loaded_value_is_told_from_the_one_there_now() {
+    let ctx = load();
+    let table = Table::new("loaded", &[("pk", "S")], json!({}));
+    let item = json!({
+        "pk": {"S": "a"}, "z": {"NULL": true}, "e": {"S": ""}, "m": {"M": {}}, "l": {"L": []},
+        "set": {"SS": ["b", "a"]}, "flag": {"BOOL": false}
+    });
+    table.put(item);
+    let mut conn = ok(ctx.connect());
+    // NULL, the empty string and empty containers as loaded: each is the condition of its own write.
+    let change = edit(
+        "a",
+        json!({"z": "1", "e": "x", "m": "{\"k\": 1}", "l": "[1]", "set": "[\"c\"]", "flag": "true"}),
+        json!({"z": null, "e": "", "m": "{}", "l": "[]", "set": "[\"a\",\"b\"]", "flag": false}),
+        &[],
+        json!({"z": "decimal"}),
+    );
+    mutate(&mut conn, &table.0, "update", change).unwrap();
+    let written = table.get(json!({"pk": {"S": "a"}}));
+    assert_eq!(written["z"], json!({"N": "1"}));
+    assert_eq!(written["m"], json!({"M": {"k": {"N": "1"}}}));
+    assert_eq!((&written["set"], &written["flag"]), (&json!({"SS": ["c"]}), &json!({"BOOL": true})));
+    // NULL where a value was loaded, and a value where NULL was.
+    for (values, loaded) in [(json!({"e": "y"}), json!({"e": null})), (json!({"z": "2"}), json!({"z": null}))] {
+        let (code, ..) = rejected(mutate(&mut conn, &table.0, "update", edit("a", values, loaded, &[], json!({"z": "decimal"}))));
+        assert_eq!(code, "mutation.no_rows_affected");
+    }
 }

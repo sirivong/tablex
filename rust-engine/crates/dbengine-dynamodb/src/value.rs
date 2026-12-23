@@ -12,6 +12,10 @@
 //!
 //! An edit writes back the attribute's own type. JSON text cannot say that a value inside a map or a
 //! list is binary or a set, so such a map or list is not edited as text.
+//!
+//! The members of a map and the elements of a set have no order, and two reads may send them in two:
+//! their text is in name order, so that the same value is always the same text (an edit compares what
+//! was shown with what is there).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -62,6 +66,17 @@ impl Tag {
         [Self::S, Self::N, Self::B, Self::Bool, Self::Null, Self::M, Self::L, Self::Ss, Self::Ns, Self::Bs]
             .into_iter()
             .find(|tag| tag.code() == code)
+    }
+
+    /// The type a column label names; `None` for `null` and `mixed`, which name no one type.
+    pub(crate) fn of_label(label: &str) -> Option<Option<Self>> {
+        if matches!(label, "null" | "mixed") {
+            return Some(None);
+        }
+        [Self::S, Self::N, Self::B, Self::Bool, Self::M, Self::L, Self::Ss, Self::Ns, Self::Bs]
+            .into_iter()
+            .find(|tag| tag.label() == label)
+            .map(Some)
     }
 
     /// The type name a column carries. `decimal` is what the app keeps as exact text.
@@ -189,7 +204,8 @@ pub(crate) fn write_json(value: &Value, out: &mut String) {
         Tag::Null => out.push_str("null"),
         Tag::M => {
             out.push('{');
-            for (index, (name, member)) in content.as_object().into_iter().flatten().enumerate() {
+            let members: BTreeMap<&String, &Value> = content.as_object().into_iter().flatten().collect();
+            for (index, (name, member)) in members.into_iter().enumerate() {
                 if index > 0 {
                     out.push(',');
                 }
@@ -200,9 +216,15 @@ pub(crate) fn write_json(value: &Value, out: &mut String) {
             out.push('}');
         }
         Tag::L => list(elements, out, write_json),
-        Tag::Ss => list(elements, out, |element, out| quoted(&text(element), out)),
-        Tag::Ns => list(elements, out, number),
-        Tag::Bs => list(elements, out, |element, out| quoted(&hex_of(&text(element)), out)),
+        Tag::Ss | Tag::Ns | Tag::Bs => {
+            let mut members: Vec<&Value> = elements.iter().collect();
+            members.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            match tag {
+                Tag::Ss => list(members.iter().copied(), out, |element, out| quoted(&text(element), out)),
+                Tag::Ns => list(members.iter().copied(), out, number),
+                _ => list(members.iter().copied(), out, |element, out| quoted(&hex_of(&text(element)), out)),
+            }
+        }
     }
 }
 
@@ -406,6 +428,22 @@ mod tests {
         assert!(from_json(&json!("a"), Some(Tag::Ss)).is_err());
         // And a list never becomes one.
         assert_eq!(from_json(&json!(r#"["a"]"#), Some(Tag::L)).unwrap(), json!({"L": [{"S": "a"}]}));
+    }
+
+    #[test]
+    fn the_same_map_or_set_is_the_same_text_whatever_its_order() {
+        let one = json!({"M": {"b": {"SS": ["y", "x"]}, "a": {"NS": ["2", "10"]}}});
+        let other = json!({"M": {"a": {"NS": ["10", "2"]}, "b": {"SS": ["x", "y"]}}});
+        assert_eq!(text(&one), text(&other));
+        assert_eq!(text(&one).unwrap(), r#"{"a":[10,2],"b":["x","y"]}"#);
+    }
+
+    #[test]
+    fn a_column_label_names_its_type() {
+        for tag in [Tag::S, Tag::N, Tag::B, Tag::Bool, Tag::M, Tag::L, Tag::Ss, Tag::Ns, Tag::Bs] {
+            assert_eq!(Tag::of_label(tag.label()), Some(Some(tag)));
+        }
+        assert_eq!((Tag::of_label("null"), Tag::of_label("mixed"), Tag::of_label("number")), (Some(None), Some(None), None));
     }
 
     #[test]

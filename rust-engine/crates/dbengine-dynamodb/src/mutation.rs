@@ -9,90 +9,37 @@
 //! * A `key` names the partition key and, when the table has one, the sort key, and nothing else.
 //! * `insert` never replaces an item (`attribute_not_exists` on the key); an attribute given as
 //!   `null` is left out, so the item does not have it.
-//! * `update` sets attributes, each with the attribute's own type (see `value::from_json`): a
-//!   number stays a number, a set a set. It applies only while the item exists **and every edited
-//!   attribute still holds what the driver last read of it** (or is still not there): an edit made
-//!   on stale rows changes nothing. An item this connection has not read has only the existence to
-//!   go by. A key attribute cannot be changed.
+//! * `update` says what it replaces: every column of `values` is in `original` (what was loaded) or in
+//!   `original_missing`, else the request is refused. Before anything is written the items of all
+//!   updates are read with a strongly consistent `BatchGetItem`; an item that is gone, or an edited
+//!   attribute that no longer shows what was loaded, refuses the whole request. The write is then
+//!   conditional on the exact typed values that were read, so a change in between fails it too.
+//! * The new value takes the type of the value there is now (a number stays a number, a set a set);
+//!   for a NULL or missing one, the key or index declaration, else the column type in `types`. A key
+//!   attribute cannot be changed.
 //! * One change is one `PutItem`, `UpdateItem` or `DeleteItem`. A `batch` of several is one
 //!   `TransactWriteItems`: all of it or none, at most [`MAX_TRANSACTION`] changes, one per item.
 //!   More is refused before anything is sent.
 //! * A write is sent once. When its outcome is not known it is `mutation.commit_unknown`.
 
-use crate::http::{random, Area, DdbError, Retry};
+use crate::http::{self, random, Area, Client, DdbError, Retry};
 use crate::plan::Expression;
-use crate::schema::{self, Table};
-use crate::value::{self, from_json, nests_typed, parts, Item, Tag};
+use crate::schema::{self, items_of_value, Table};
+use crate::value::{self, base64_of_hex, from_json, nests_typed, parts, Item, Tag};
 use crate::Connection;
 use engine_driver_kit::api::sql::{codes, SqlBatch, SqlRowChange, SqlRowOp};
 use engine_driver_kit::api::MutationRequest;
 use engine_driver_kit::{BackendError, MutationOutcome, OperationGuard};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 /// The most one `TransactWriteItems` takes.
 pub(crate) const MAX_TRANSACTION: usize = 100;
-/// Pages of items remembered per connection.
-const MAX_PAGES: usize = 16;
-/// Reply bytes the remembered pages came in; the newest page is kept whatever its size.
-const MAX_BYTES: usize = 8 * 1024 * 1024;
-
-/// The items read last, newest page first: an edit is conditional on what its row held.
-#[derive(Default)]
-pub(crate) struct Loaded {
-    /// `(table, items, bytes)`.
-    pages: VecDeque<(String, Arc<Vec<Item>>, usize)>,
-}
-
-impl Loaded {
-    pub(crate) fn remember(&mut self, table: &str, items: Arc<Vec<Item>>, bytes: usize) {
-        if items.is_empty() {
-            return;
-        }
-        self.pages.push_front((table.to_owned(), items, bytes));
-        let mut total = 0;
-        let mut kept = 0;
-        for (_, _, bytes) in &self.pages {
-            total += bytes;
-            if kept > 0 && (total > MAX_BYTES || kept == MAX_PAGES) {
-                break;
-            }
-            kept += 1;
-        }
-        self.pages.truncate(kept);
-    }
-
-    fn items<'a, 'b: 'a>(&'a self, table: &'b str) -> impl Iterator<Item = &'a Item> {
-        self.pages
-            .iter()
-            .filter(move |(name, _, _)| name == table)
-            .flat_map(|(_, items, _)| items.iter())
-    }
-
-    /// The item with `key`, as last read.
-    pub(crate) fn item<'a>(&'a self, table: &str, key: &Item) -> Option<&'a Item> {
-        self.pages
-            .iter()
-            .filter(|(name, _, _)| name == table)
-            .flat_map(|(_, items, _)| items.iter())
-            .find(|item| key.iter().all(|(name, value)| item.get(name) == Some(value)))
-    }
-
-    /// The type of `attribute` in the items read, when they agree on one.
-    pub(crate) fn tag(&self, table: &str, attribute: &str) -> Option<Tag> {
-        let mut found = None;
-        for (tag, _) in self.items(table).filter_map(|item| parts(item.get(attribute)?)) {
-            match found {
-                _ if tag == Tag::Null => {}
-                None => found = Some(tag),
-                Some(seen) if seen == tag => {}
-                Some(_) => return None,
-            }
-        }
-        found
-    }
-}
+/// The most one `BatchGetItem` takes.
+const KEYS_PER_READ: usize = 100;
+/// Requests one lot of keys is read with: a reply holds 16 MB at most, and the keys the server was
+/// too busy for come back to be asked again.
+const READ_ROUNDS: u32 = 32;
 
 fn bad_request(message: impl Into<String>) -> BackendError {
     BackendError::with_code(codes::MUTATION_BAD_REQUEST, message)
@@ -158,6 +105,22 @@ impl Request {
                 SqlRowOp::Update | SqlRowOp::Delete if change.key.is_empty() => return Err(bad_request("key is empty")),
                 _ => {}
             }
+            if change.op == SqlRowOp::Update {
+                // Never an unconditional write.
+                for name in change.values.keys() {
+                    match (change.original.contains_key(name), change.original_missing.contains(name)) {
+                        (true, false) | (false, true) => {}
+                        (true, true) => {
+                            return Err(bad_request(format!("`{name}` is in both `original` and `original_missing`")))
+                        }
+                        (false, false) => {
+                            return Err(bad_request(format!(
+                                "an update says what it replaces: `{name}` is in neither `original` nor `original_missing`; nothing was sent"
+                            )))
+                        }
+                    }
+                }
+            }
         }
         Ok(Self { table, changes })
     }
@@ -170,8 +133,6 @@ pub(crate) struct Write {
     pub key: Item,
     /// `PutItem`, `UpdateItem` or `DeleteItem` (and its member of a transaction).
     pub body: Map<String, Value>,
-    /// The item as it is once written, when it is known whole.
-    pub after: Option<Item>,
 }
 
 impl Write {
@@ -207,56 +168,96 @@ fn key_item(table: &Table, key: &Map<String, Value>) -> Result<Item, BackendErro
         .collect()
 }
 
-/// Validates one change against the table and what was read of it; nothing is sent.
-pub(crate) fn prepare(change: &SqlRowChange, table: &Table, loaded: &Loaded) -> Result<Write, BackendError> {
+/// The key of the item a change is of: an insert's is among its values.
+fn key_of_change(change: &SqlRowChange, table: &Table) -> Result<Item, BackendError> {
+    if change.op != SqlRowOp::Insert {
+        return key_item(table, &change.key);
+    }
+    let key = table
+        .keys
+        .names()
+        .into_iter()
+        .map(|name| match change.values.get(&name) {
+            Some(value) if !value.is_null() => Ok((name, value.clone())),
+            _ => Err(invalid(format!("an insert needs the key attribute `{name}`"))),
+        })
+        .collect::<Result<Map<_, _>, _>>()?;
+    key_item(table, &key)
+}
+
+/// The value to write to `name`, in the type of the value there is now; for a NULL or missing one, the
+/// type its declaration or its column says.
+fn typed(table: &Table, change: &SqlRowChange, name: &str, value: &Value, held: Option<&Value>) -> Result<Value, BackendError> {
+    if value.is_null() {
+        return Ok(json!({"NULL": true}));
+    }
+    let held = held.and_then(parts).map(|(tag, _)| tag).filter(|tag| *tag != Tag::Null);
+    let tag = match held.or_else(|| table.declared(name)) {
+        Some(tag) => Some(tag),
+        None => match change.types.get(name) {
+            // `null` and `mixed` columns have no one type: the value says its own.
+            Some(label) => Tag::of_label(label).ok_or_else(|| bad_request(format!("`{name}`: `{label}` is no column type")))?,
+            None if change.op == SqlRowOp::Update && value.is_string() => {
+                return Err(bad_request(format!(
+                    "`{name}` is NULL or missing now: give the type of its column in `types`, so that the value is not stored as a string by guess"
+                )))
+            }
+            None => None,
+        },
+    };
+    from_json(value, tag).map_err(|error| invalid(format!("`{name}`: {error}")))
+}
+
+/// Whether `held` is what was loaded: the text a page shows for it, a NULL being `null`.
+fn as_loaded(loaded: &Value, held: &Value) -> bool {
+    match (loaded, value::text(held)) {
+        (Value::Null, shown) => shown.is_none(),
+        (_, None) => false,
+        (Value::String(loaded), Some(shown)) => {
+            *loaded == *shown
+                || matches!(parts(held), Some((Tag::B, content)) if base64_of_hex(loaded).as_deref() == content.as_str())
+        }
+        // A boolean or a number sent as one: its text is its JSON.
+        (loaded, Some(shown)) => {
+            let text = loaded.to_string();
+            *shown == *text
+        }
+    }
+}
+
+fn gone(key: &Item) -> BackendError {
+    BackendError::with_code(
+        codes::MUTATION_NO_ROWS_AFFECTED,
+        format!("the item with {} was deleted since it was loaded", describe_key(key)),
+    )
+}
+
+/// Validates one change against the table and, for an update, `current`: the item as it is now.
+/// Nothing is sent.
+pub(crate) fn prepare(change: &SqlRowChange, table: &Table, current: Option<&Item>) -> Result<Write, BackendError> {
     let mut expression = Expression::default();
     let mut body = Map::new();
     body.insert("TableName".into(), json!(table.name));
-    let typed = |name: &str, value: &Value, known: Option<Tag>| {
-        let key = table.keys.attrs().find(|attr| attr.name == name).map(|attr| attr.tag);
-        // An index key attribute has one type too.
-        let index = || {
-            table
-                .indexes
-                .iter()
-                .flat_map(|index| index.keys.attrs())
-                .find(|attr| attr.name == name)
-                .map(|attr| attr.tag)
-        };
-        let tag = key.or_else(index).or(known).or_else(|| loaded.tag(&table.name, name));
-        from_json(value, tag).map_err(|error| invalid(format!("`{name}`: {error}")))
-    };
-    let (key, after) = match change.op {
+    let key = key_of_change(change, table)?;
+    match change.op {
         SqlRowOp::Insert => {
             let item = change
                 .values
                 .iter()
                 .filter(|(_, value)| !value.is_null())
-                .map(|(name, value)| Ok((name.clone(), typed(name, value, None)?)))
+                .map(|(name, value)| Ok((name.clone(), typed(table, change, name, value, None)?)))
                 .collect::<Result<Item, BackendError>>()?;
-            let mut key = Item::new();
-            for name in table.keys.names() {
-                let value = item
-                    .get(&name)
-                    .ok_or_else(|| invalid(format!("an insert needs the key attribute `{name}`")))?;
-                key.insert(name, value.clone());
-            }
             let name = expression.name(&table.keys.partition.name);
             body.insert("ConditionExpression".into(), json!(format!("attribute_not_exists({name})")));
-            body.insert("Item".into(), Value::Object(item.clone()));
-            (key, Some(item))
+            body.insert("Item".into(), Value::Object(item));
         }
         SqlRowOp::Delete => {
-            let key = key_item(table, &change.key)?;
             let name = expression.name(&table.keys.partition.name);
             body.insert("ConditionExpression".into(), json!(format!("attribute_exists({name})")));
             body.insert("Key".into(), Value::Object(key.clone()));
-            (key, None)
         }
         SqlRowOp::Update => {
-            let key = key_item(table, &change.key)?;
-            let old = loaded.item(&table.name, &key);
-            let mut after = old.cloned();
+            let current = current.ok_or_else(|| gone(&key))?;
             let partition = expression.name(&table.keys.partition.name);
             let mut conditions = vec![format!("attribute_exists({partition})")];
             let mut sets = Vec::with_capacity(change.values.len());
@@ -266,34 +267,91 @@ pub(crate) fn prepare(change: &SqlRowChange, table: &Table, loaded: &Loaded) -> 
                         "`{name}` is part of the key and cannot be changed: delete the item and insert it again"
                     )));
                 }
-                let held = old.and_then(|item| item.get(name));
+                let held = current.get(name);
+                let unchanged = match (change.original.get(name), held) {
+                    (Some(loaded), Some(held)) => as_loaded(loaded, held),
+                    (Some(_), None) => false,
+                    // In `original_missing`.
+                    (None, held) => held.is_none(),
+                };
+                if !unchanged {
+                    return Err(BackendError::with_code(
+                        codes::MUTATION_NO_ROWS_AFFECTED,
+                        format!(
+                            "`{name}` of the item with {} was changed since it was loaded: reload and edit it again",
+                            describe_key(&key)
+                        ),
+                    ));
+                }
                 if held.is_some_and(nests_typed) {
                     return Err(BackendError::with_code(
                         codes::MUTATION_VALUE_NOT_EDITABLE,
                         format!("`{name}` holds binary values or sets, which JSON text cannot write back: change it with PartiQL"),
                     ));
                 }
-                let new = typed(name, value, held.and_then(parts).map(|(tag, _)| tag))?;
+                let new = typed(table, change, name, value, held)?;
                 let attribute = expression.name(name);
-                sets.push(format!("{attribute} = {}", expression.value(new.clone())));
-                match (old, held) {
-                    (_, Some(held)) => conditions.push(format!("{attribute} = {}", expression.value(held.clone()))),
-                    (Some(_), None) => conditions.push(format!("attribute_not_exists({attribute})")),
-                    (None, None) => {}
-                }
-                if let Some(after) = &mut after {
-                    after.insert(name.clone(), new);
-                }
+                sets.push(format!("{attribute} = {}", expression.value(new)));
+                conditions.push(match held {
+                    None => format!("attribute_not_exists({attribute})"),
+                    Some(held) if matches!(parts(held), Some((Tag::Null, _))) => {
+                        format!("attribute_type({attribute}, {})", expression.value(json!({"S": "NULL"})))
+                    }
+                    Some(held) => format!("{attribute} = {}", expression.value(held.clone())),
+                });
             }
             body.insert("UpdateExpression".into(), json!(format!("SET {}", sets.join(", "))));
             body.insert("ConditionExpression".into(), json!(conditions.join(" AND ")));
             body.insert("Key".into(), Value::Object(key.clone()));
-            (key, after)
         }
-    };
+    }
     expression.into_request(&mut body);
     body.insert("ReturnValuesOnConditionCheckFailure".into(), json!("ALL_OLD"));
-    Ok(Write { op: change.op, key, body, after })
+    Ok(Write { op: change.op, key, body })
+}
+
+/// The items of `keys` as they are now: their key and the `attributes`, strongly consistent.
+fn read_current(
+    client: &Client,
+    table: &Table,
+    keys: &[&Item],
+    attributes: &BTreeSet<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Item>, DdbError> {
+    let mut expression = Expression::default();
+    let projection: Vec<String> = attributes.iter().map(|name| expression.name(name)).collect();
+    let mut read = Map::new();
+    read.insert("ConsistentRead".into(), json!(true));
+    read.insert("ProjectionExpression".into(), json!(projection.join(", ")));
+    expression.into_request(&mut read);
+    let mut items = Vec::with_capacity(keys.len());
+    for lot in keys.chunks(KEYS_PER_READ) {
+        let mut pending: Vec<Value> = lot.iter().map(|key| Value::Object((*key).clone())).collect();
+        let (mut rounds, mut idle) = (0, 0);
+        while !pending.is_empty() {
+            if rounds == READ_ROUNDS {
+                return Err(DdbError::Protocol(
+                    "the items as they are now could not be read: the server kept leaving keys out; nothing was sent".into(),
+                ));
+            }
+            rounds += 1;
+            let asked = pending.len();
+            let mut read = read.clone();
+            read.insert("Keys".into(), Value::Array(std::mem::take(&mut pending)));
+            let request = json!({"RequestItems": Map::from_iter([(table.name.clone(), Value::Object(read))])});
+            let mut reply = client.call("BatchGetItem", &request, Retry::Read, cancelled)?;
+            items.extend(items_of_value(reply.value["Responses"][&table.name].take()));
+            if let Value::Array(left) = reply.value["UnprocessedKeys"][&table.name]["Keys"].take() {
+                pending = left;
+            }
+            // Nothing read at all: the table is throttled.
+            if pending.len() >= asked {
+                idle += 1;
+                http::pause(idle, cancelled)?;
+            }
+        }
+    }
+    Ok(items)
 }
 
 fn describe_key(key: &Item) -> String {
@@ -310,9 +368,12 @@ fn condition_failed(write: &Write, held: Option<&Value>) -> BackendError {
         (SqlRowOp::Insert, _) => BackendError::with_code(codes::MUTATION_FAILED, format!("an item with {key} already exists")),
         (SqlRowOp::Update, Some(_)) => BackendError::with_code(
             codes::MUTATION_NO_ROWS_AFFECTED,
-            format!("the item with {key} changed since it was read: reload and edit it again"),
+            format!("the item with {key} was changed since it was loaded: reload and edit it again"),
         ),
-        _ => BackendError::with_code(codes::MUTATION_NO_ROWS_AFFECTED, format!("there is no item with {key}")),
+        (SqlRowOp::Update, None) => gone(&write.key),
+        (SqlRowOp::Delete, _) => {
+            BackendError::with_code(codes::MUTATION_NO_ROWS_AFFECTED, format!("there is no item with {key}"))
+        }
     }
 }
 
@@ -352,6 +413,15 @@ fn write_failed(error: DdbError, writes: &[Write]) -> BackendError {
     error.into_backend(Area::Mutation)
 }
 
+/// `error` about change `index` of `count`, before anything was sent.
+fn refused(index: usize, count: usize, error: BackendError) -> BackendError {
+    if count == 1 {
+        return error;
+    }
+    let code = error.code.unwrap_or_default();
+    BackendError::with_code(code, format!("change {index}: {}; nothing was sent", error.message))
+}
+
 pub(crate) fn mutate(
     connection: &Connection,
     request: &MutationRequest,
@@ -370,22 +440,41 @@ pub(crate) fn mutate(
             error.into_backend(Area::Mutation)
         }
     })?;
-    let writes = {
-        let state = connection.state();
-        let writes = plan
-            .changes
-            .iter()
-            .map(|change| prepare(change, &table, &state.loaded))
-            .collect::<Result<Vec<_>, _>>()?;
-        writes
-    };
-    for (index, write) in writes.iter().enumerate() {
-        if let Some(other) = writes[..index].iter().position(|other| other.key == write.key) {
+    let count = plan.changes.len();
+    let keys = plan
+        .changes
+        .iter()
+        .enumerate()
+        .map(|(index, change)| key_of_change(change, &table).map_err(|error| refused(index, count, error)))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, key) in keys.iter().enumerate() {
+        if let Some(other) = keys[..index].iter().position(|other| other == key) {
             return Err(bad_request(format!(
                 "changes {other} and {index} address the same item: a transaction takes one change per item; nothing was sent"
             )));
         }
     }
+    let updates = || plan.changes.iter().zip(&keys).filter(|(change, _)| change.op == SqlRowOp::Update);
+    let edited: Vec<&Item> = updates().map(|(_, key)| key).collect();
+    let current = if edited.is_empty() {
+        Vec::new()
+    } else {
+        let attributes = updates()
+            .flat_map(|(change, _)| change.values.keys().map(String::as_str))
+            .chain(table.keys.attrs().map(|attr| attr.name.as_str()))
+            .collect();
+        read_current(client, &table, &edited, &attributes, &cancelled).map_err(|error| error.into_backend(Area::Mutation))?
+    };
+    let writes = plan
+        .changes
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .map(|(index, (change, key))| {
+            let item = current.iter().find(|item| key.iter().all(|(name, value)| item.get(name) == Some(value)));
+            prepare(change, &table, item).map_err(|error| refused(index, count, error))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let result = match writes.as_slice() {
         [write] => client.call(write.api().0, &Value::Object(write.body.clone()), Retry::Never, &cancelled),
         _ => {
@@ -400,16 +489,13 @@ pub(crate) fn mutate(
         }
     };
     result.map_err(|error| write_failed(error, &writes))?;
-    let affected = writes.len() as u64;
-    let written: Vec<Item> = writes.into_iter().filter_map(|write| write.after).collect();
-    let bytes = written.iter().map(|item| item.len() * 64).sum();
-    connection.state().loaded.remember(&table.name, Arc::new(written), bytes);
-    Ok(MutationOutcome::new(affected))
+    Ok(MutationOutcome::new(writes.len() as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::test_server::{config, serve};
     use crate::schema::test_table;
     use engine_driver_kit::api::OperationId;
 
@@ -417,25 +503,29 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn loaded() -> Loaded {
-        let mut loaded = Loaded::default();
-        loaded.remember(
-            "orders",
-            Arc::new(items(json!([{
-                "pk": {"S": "a"}, "sk": {"N": "1"}, "total": {"N": "5"}, "tags": {"SS": ["x"]},
-                "raw": {"M": {"b": {"B": "Cv8="}}}
-            }]))),
-            100,
-        );
-        loaded
+    /// The item `a` / 1 as it is now.
+    fn current() -> Item {
+        items(json!([{
+            "pk": {"S": "a"}, "sk": {"N": "1"}, "total": {"N": "5"}, "tags": {"SS": ["y", "x"]}, "gone": {"NULL": true},
+            "bytes": {"B": "Cv8="}, "raw": {"M": {"b": {"B": "Cv8="}}}
+        }]))
+        .remove(0)
     }
 
     fn change(value: Value) -> SqlRowChange {
         serde_json::from_value(value).unwrap()
     }
 
+    fn update(values: Value, original: Value, original_missing: Value, types: Value) -> Result<Write, BackendError> {
+        let change = change(json!({
+            "op": "update", "key": {"pk": "a", "sk": "1"}, "values": values,
+            "original": original, "original_missing": original_missing, "types": types
+        }));
+        prepare(&change, &test_table(), Some(&current()))
+    }
+
     fn prepared(value: Value) -> Result<Write, BackendError> {
-        prepare(&change(value), &test_table(), &loaded())
+        prepare(&change(value), &test_table(), Some(&current()))
     }
 
     fn code(result: Result<Write, BackendError>) -> String {
@@ -443,36 +533,105 @@ mod tests {
     }
 
     #[test]
-    fn an_update_is_bound_to_the_key_and_to_what_was_read() {
-        let write = prepared(json!({"op": "update", "key": {"pk": "a", "sk": "1"}, "values": {"total": "7", "tags": "[\"y\"]", "note": "n"}})).unwrap();
+    fn an_update_is_conditional_on_the_values_it_read() {
+        let write = update(
+            json!({"total": "7", "tags": "[\"z\"]", "gone": "g", "note": "n"}),
+            json!({"total": "5", "tags": "[\"x\",\"y\"]", "gone": null}),
+            json!(["note"]),
+            json!({"gone": "string", "note": "string"}),
+        )
+        .unwrap();
         assert_eq!(
             Value::Object(write.body),
             json!({
                 "TableName": "orders",
                 "Key": {"pk": {"S": "a"}, "sk": {"N": "1"}},
-                "UpdateExpression": "SET #a1 = :v0, #a2 = :v2, #a3 = :v4",
-                "ConditionExpression": "attribute_exists(#a0) AND #a1 = :v1 AND #a2 = :v3 AND attribute_not_exists(#a3)",
-                "ExpressionAttributeNames": {"#a0": "pk", "#a1": "total", "#a2": "tags", "#a3": "note"},
+                "UpdateExpression": "SET #a1 = :v0, #a2 = :v2, #a3 = :v4, #a4 = :v6",
+                "ConditionExpression": "attribute_exists(#a0) AND #a1 = :v1 AND #a2 = :v3 AND attribute_type(#a3, :v5) AND attribute_not_exists(#a4)",
+                "ExpressionAttributeNames": {"#a0": "pk", "#a1": "total", "#a2": "tags", "#a3": "gone", "#a4": "note"},
                 "ExpressionAttributeValues": {
-                    ":v0": {"N": "7"}, ":v1": {"N": "5"}, ":v2": {"SS": ["y"]}, ":v3": {"SS": ["x"]}, ":v4": {"S": "n"}
+                    ":v0": {"N": "7"}, ":v1": {"N": "5"}, ":v2": {"SS": ["z"]}, ":v3": {"SS": ["y", "x"]},
+                    ":v4": {"S": "g"}, ":v5": {"S": "NULL"}, ":v6": {"S": "n"}
                 },
                 "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
             })
         );
-        assert_eq!(write.after.unwrap()["total"], json!({"N": "7"}));
-        // An item that was not read: only its existence is asked.
-        let other = prepared(json!({"op": "update", "key": {"pk": "z", "sk": 2}, "values": {"total": "7"}})).unwrap();
-        assert_eq!(other.body["ConditionExpression"], "attribute_exists(#a0)");
-        // The type comes from the other items of the table.
-        assert_eq!(other.body["ExpressionAttributeValues"], json!({":v0": {"N": "7"}}));
+        // Binary is loaded as hex, either case.
+        assert!(update(json!({"bytes": "0x01"}), json!({"bytes": "0x0AFF"}), json!([]), json!({})).is_ok());
+    }
+
+    #[test]
+    fn a_value_that_is_no_longer_what_was_loaded_refuses_the_edit() {
+        let refused = |original: Value, missing: Value| {
+            let name = original.as_object().unwrap().keys().next().cloned().unwrap_or_else(|| missing[0].as_str().unwrap().to_owned());
+            let values = Value::Object(Map::from_iter([(name, json!("1"))]));
+            let error = update(values, original, missing, json!({})).expect_err("a refusal");
+            assert_eq!(error.code.as_deref(), Some(codes::MUTATION_NO_ROWS_AFFECTED), "{}", error.message);
+            assert!(error.message.contains("changed since it was loaded"), "{}", error.message);
+        };
+        refused(json!({"total": "4"}), json!([]));
+        // Loaded NULL or missing, holding a value now, and the other way round.
+        refused(json!({"total": null}), json!([]));
+        refused(json!({}), json!(["total"]));
+        refused(json!({"note": "x"}), json!([]));
+        refused(json!({"gone": "NULL"}), json!([]));
+        refused(json!({}), json!(["gone"]));
+        let gone = prepare(
+            &change(json!({"op": "update", "key": {"pk": "a", "sk": "1"}, "values": {"total": "1"}, "original": {"total": "5"}})),
+            &test_table(),
+            None,
+        )
+        .unwrap_err();
+        assert!(gone.message.contains("was deleted"), "{}", gone.message);
+    }
+
+    #[test]
+    fn a_null_or_missing_value_takes_the_type_its_column_says() {
+        let written = |value: Value, types: Value| {
+            update(json!({"gone": value}), json!({"gone": null}), json!([]), types).map(|write| write.body["ExpressionAttributeValues"][":v0"].clone())
+        };
+        assert_eq!(written(json!("7"), json!({"gone": "decimal"})).unwrap(), json!({"N": "7"}));
+        assert_eq!(written(json!("0x01"), json!({"gone": "binary"})).unwrap(), json!({"B": "AQ=="}));
+        assert_eq!(written(json!("true"), json!({"gone": "boolean"})).unwrap(), json!({"BOOL": true}));
+        assert_eq!(written(json!("[\"a\"]"), json!({"gone": "set<string>"})).unwrap(), json!({"SS": ["a"]}));
+        // A column of no one type: the value says its own.
+        assert_eq!(written(json!("7"), json!({"gone": "mixed"})).unwrap(), json!({"S": "7"}));
+        assert_eq!(written(json!(7), json!({})).unwrap(), json!({"N": "7"}));
+        assert_eq!(written(Value::Null, json!({})).unwrap(), json!({"NULL": true}));
+        // A text with no type is not guessed to be a string.
+        assert_eq!(written(json!("7"), json!({})).unwrap_err().code.as_deref(), Some(codes::MUTATION_BAD_REQUEST));
+        assert_eq!(written(json!("7"), json!({"gone": "number"})).unwrap_err().code.as_deref(), Some(codes::MUTATION_BAD_REQUEST));
+        assert_eq!(written(json!("x"), json!({"gone": "decimal"})).unwrap_err().code.as_deref(), Some(codes::MUTATION_INVALID_VALUE));
+    }
+
+    #[test]
+    fn an_update_that_does_not_say_what_it_replaces_is_refused() {
+        let request = |change: Value| {
+            Request::parse(&MutationRequest {
+                operation_id: OperationId(1),
+                kind: "update".into(),
+                database: None,
+                object: Some("t".into()),
+                identity: json!({}),
+                payload: change,
+            })
+        };
+        for change in [
+            json!({"op": "update", "key": {"pk": "a"}, "values": {"n": "1"}}),
+            json!({"op": "update", "key": {"pk": "a"}, "values": {"n": "1", "m": "2"}, "original": {"n": "0"}}),
+            json!({"op": "update", "key": {"pk": "a"}, "values": {"n": "1"}, "original": {"n": "0"}, "original_missing": ["n"]}),
+        ] {
+            assert_eq!(request(change).unwrap_err().code.as_deref(), Some(codes::MUTATION_BAD_REQUEST));
+        }
+        assert!(request(json!({"op": "update", "key": {"pk": "a"}, "values": {"n": "1"}, "original_missing": ["n"]})).is_ok());
     }
 
     #[test]
     fn what_cannot_be_written_is_refused_before_it_is_sent() {
-        let update = |values: Value| prepared(json!({"op": "update", "key": {"pk": "a", "sk": "1"}, "values": values}));
-        assert_eq!(code(update(json!({"pk": "b"}))), "mutation.invalid_value");
-        assert_eq!(code(update(json!({"total": "many"}))), "mutation.invalid_value");
-        assert_eq!(code(update(json!({"raw": "{}"}))), "mutation.value_not_editable");
+        let edit = |values: Value, original: Value| update(values, original, json!([]), json!({}));
+        assert_eq!(code(edit(json!({"pk": "b"}), json!({"pk": "a"}))), "mutation.invalid_value");
+        assert_eq!(code(edit(json!({"total": "many"}), json!({"total": "5"}))), "mutation.invalid_value");
+        assert_eq!(code(edit(json!({"raw": "{}"}), json!({"raw": "{\"b\":\"0x0aff\"}"}))), "mutation.value_not_editable");
         assert_eq!(code(prepared(json!({"op": "delete", "key": {"pk": "a"}}))), "mutation.bad_request");
         assert_eq!(code(prepared(json!({"op": "delete", "key": {"pk": "a", "sk": "1", "total": "5"}}))), "mutation.bad_request");
         assert_eq!(code(prepared(json!({"op": "delete", "key": {"pk": "a", "sk": null}}))), "mutation.invalid_value");
@@ -480,13 +639,38 @@ mod tests {
     }
 
     #[test]
-    fn an_insert_never_replaces_and_leaves_nulls_out() {
-        let write = prepared(json!({"op": "insert", "values": {"pk": "n", "sk": 3, "total": "1.50", "city": "Hue", "note": null}})).unwrap();
+    fn an_insert_never_replaces_takes_column_types_and_leaves_nulls_out() {
+        let write = prepared(json!({
+            "op": "insert", "values": {"pk": "n", "sk": "3", "total": "1.50", "city": "Hue", "note": null}, "types": {"total": "decimal"}
+        }))
+        .unwrap();
         assert_eq!(
             write.body["Item"],
             json!({"pk": {"S": "n"}, "sk": {"N": "3"}, "total": {"N": "1.50"}, "city": {"S": "Hue"}})
         );
         assert_eq!(write.body["ConditionExpression"], "attribute_not_exists(#a0)");
+    }
+
+    #[test]
+    fn keys_left_unread_are_asked_again() {
+        let reply = |items: Value, left: Value| (200, json!({"Responses": {"orders": items}, "UnprocessedKeys": left}).to_string());
+        let second = json!({"pk": {"S": "b"}, "sk": {"N": "2"}});
+        let (address, server) = serve(vec![
+            reply(json!([{"pk": {"S": "a"}, "sk": {"N": "1"}}]), json!({"orders": {"Keys": [second]}})),
+            // Nothing at all: a pause, then again.
+            reply(json!([]), json!({"orders": {"Keys": [second]}})),
+            reply(json!([second]), json!({})),
+        ]);
+        let client = Client::new(config(&address));
+        let keys = items(json!([{"pk": {"S": "a"}, "sk": {"N": "1"}}, second]));
+        let found = read_current(&client, &test_table(), &keys.iter().collect::<Vec<_>>(), &BTreeSet::from(["pk", "total"]), &|| false).unwrap();
+        assert_eq!(found.len(), 2);
+        let asked = server.join().unwrap();
+        assert_eq!(asked.len(), 3);
+        let first = &asked[0].body["RequestItems"]["orders"];
+        assert_eq!((first["ConsistentRead"].as_bool(), first["ProjectionExpression"].as_str()), (Some(true), Some("#a0, #a1")));
+        assert_eq!(first["Keys"].as_array().unwrap().len(), 2);
+        assert_eq!(asked[2].body["RequestItems"]["orders"]["Keys"], json!([second]));
     }
 
     #[test]
@@ -507,17 +691,19 @@ mod tests {
 
     #[test]
     fn a_failed_condition_says_what_happened() {
-        let write = |op: &str| prepared(match op {
-            "insert" => json!({"op": "insert", "values": {"pk": "a", "sk": 1}}),
-            "update" => json!({"op": "update", "key": {"pk": "a", "sk": 1}, "values": {"total": "1"}}),
-            _ => json!({"op": "delete", "key": {"pk": "a", "sk": 1}}),
-        })
-        .unwrap();
+        let write = |op: &str| {
+            match op {
+                "insert" => prepared(json!({"op": "insert", "values": {"pk": "a", "sk": 1}})),
+                "update" => update(json!({"total": "1"}), json!({"total": "5"}), json!([]), json!({})),
+                _ => prepared(json!({"op": "delete", "key": {"pk": "a", "sk": 1}})),
+            }
+            .unwrap()
+        };
         let service = |code: &str, body: Value| DdbError::Service { status: 400, code: code.into(), message: "m".into(), body };
         let one = |op, body| write_failed(service("ConditionalCheckFailedException", body), &[write(op)]);
         assert_eq!(one("insert", json!({})).code.as_deref(), Some("mutation.failed"));
         assert!(one("update", json!({"Item": {}})).message.contains("changed since"));
-        assert!(one("update", json!({})).message.contains("no item"));
+        assert!(one("update", json!({})).message.contains("was deleted"));
         assert_eq!(one("delete", json!({})).code.as_deref(), Some("mutation.no_rows_affected"));
         let writes = [write("insert"), write("update")];
         let cancelled = write_failed(
@@ -535,22 +721,5 @@ mod tests {
 
     fn service_fault() -> DdbError {
         DdbError::Service { status: 500, code: "InternalServerError".into(), message: String::new(), body: Value::Null }
-    }
-
-    #[test]
-    fn the_remembered_pages_are_bounded_and_the_newest_wins() {
-        let mut loaded = Loaded::default();
-        let page = |total: &str| Arc::new(items(json!([{"pk": {"S": "a"}, "total": {"N": total}}])));
-        let key = items(json!([{"pk": {"S": "a"}}])).remove(0);
-        loaded.remember("t", page("1"), 10);
-        loaded.remember("t", page("2"), 10);
-        assert_eq!(loaded.item("t", &key).unwrap()["total"], json!({"N": "2"}));
-        assert!(loaded.item("u", &key).is_none());
-        for _ in 0..40 {
-            loaded.remember("t", page("3"), 10);
-        }
-        assert_eq!(loaded.pages.len(), MAX_PAGES);
-        loaded.remember("t", page("4"), MAX_BYTES + 1);
-        assert_eq!(loaded.pages.len(), 1);
     }
 }

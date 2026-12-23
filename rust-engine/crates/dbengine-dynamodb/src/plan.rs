@@ -87,9 +87,10 @@ fn literal(literal: &Literal, tag: Option<Tag>) -> Result<Value, String> {
     })
 }
 
-fn condition(condition: &Condition, keys: &Keys, expression: &mut Expression) -> Result<String, String> {
+fn condition(condition: &Condition, table: &Table, expression: &mut Expression) -> Result<String, String> {
+    // A key attribute, of the table or of an index, has one type, wherever the condition ends up.
     let tag = match condition.path.as_slice() {
-        [name] => keys.attrs().find(|attr| attr.name == *name).map(|attr| attr.tag),
+        [name] => table.declared(name),
         _ => None,
     };
     let path = expression.path(&condition.path);
@@ -104,7 +105,11 @@ fn condition(condition: &Condition, keys: &Keys, expression: &mut Expression) ->
             let list = list.iter().map(|typed| value(typed, expression)).collect::<Result<Vec<_>, _>>()?;
             format!("{path} IN ({})", list.join(", "))
         }
-        Test::BeginsWith(typed) => format!("begins_with({path}, {})", value(typed, expression)?),
+        Test::BeginsWith(typed) => {
+            // A prefix is of a string or of bytes: a number is not made one.
+            let prefix = literal(typed, tag.filter(|tag| matches!(tag, Tag::S | Tag::B)))?;
+            format!("begins_with({path}, {})", expression.value(prefix))
+        }
         Test::Contains(typed) => format!("contains({path}, {})", value(typed, expression)?),
         Test::Exists(true) => format!("attribute_exists({path})"),
         Test::Exists(false) => format!("attribute_not_exists({path})"),
@@ -136,12 +141,15 @@ fn key_conditions(keys: &Keys, conditions: &[Condition]) -> Option<KeyConditions
         _ => return None,
     };
     let sort = keys.sort.as_ref().map(|sort| on(&sort.name)).unwrap_or_default();
+    let prefixed = keys.sort.as_ref().is_some_and(|sort| matches!(sort.tag, Tag::S | Tag::B));
     let fits = match sort.as_slice() {
         [] => true,
-        [at] => matches!(
-            conditions[*at].test,
-            Test::Compare("=" | "<" | "<=" | ">" | ">=", _) | Test::Between(..) | Test::BeginsWith(_)
-        ),
+        [at] => match conditions[*at].test {
+            Test::Compare("=" | "<" | "<=" | ">" | ">=", _) | Test::Between(..) => true,
+            // `begins_with` is no key condition of a number.
+            Test::BeginsWith(_) => prefixed,
+            _ => false,
+        },
         // `>= a AND <= b` is one `BETWEEN`.
         [first, second] => matches!(
             (&conditions[*first].test, &conditions[*second].test),
@@ -181,11 +189,11 @@ pub(crate) fn plan(table: &Table, browse: &Browse) -> Result<Plan, String> {
     let mut expression = Expression::default();
     let mut used = Vec::new();
     if let Some(chosen) = &chosen {
-        let mut parts = vec![condition(&conditions[chosen.partition], keys, &mut expression)?];
+        let mut parts = vec![condition(&conditions[chosen.partition], table, &mut expression)?];
         used.push(chosen.partition);
         match chosen.sort.as_slice() {
             [] => {}
-            [at] => parts.push(condition(&conditions[*at], keys, &mut expression)?),
+            [at] => parts.push(condition(&conditions[*at], table, &mut expression)?),
             both => {
                 let bound = |wanted: &str| {
                     both.iter().find_map(|at| match &conditions[*at].test {
@@ -195,7 +203,7 @@ pub(crate) fn plan(table: &Table, browse: &Browse) -> Result<Plan, String> {
                 };
                 if let (Some(low), Some(high)) = (bound(">="), bound("<=")) {
                     let between = Condition { path: conditions[both[0]].path.clone(), test: Test::Between(low, high) };
-                    parts.push(condition(&between, keys, &mut expression)?);
+                    parts.push(condition(&between, table, &mut expression)?);
                 }
             }
         }
@@ -204,7 +212,7 @@ pub(crate) fn plan(table: &Table, browse: &Browse) -> Result<Plan, String> {
     }
     let filter = (0..conditions.len())
         .filter(|at| !used.contains(at))
-        .map(|at| condition(&conditions[at], &table.keys, &mut expression))
+        .map(|at| condition(&conditions[at], table, &mut expression))
         .collect::<Result<Vec<_>, _>>()?;
     let filtered = !filter.is_empty();
     if filtered {
@@ -326,6 +334,26 @@ mod tests {
         let all = planned("SELECT * FROM orders").unwrap();
         assert_eq!((all.operation, all.filtered), ("Scan", false));
         assert_eq!(Value::Object(all.request), json!({"TableName": "orders"}));
+    }
+
+    #[test]
+    fn a_filter_left_to_a_scan_takes_the_declared_types_of_index_keys() {
+        // `at` is the sort key of two indexes (a number), `mail` the key of one (a string).
+        let scan = request("SELECT * FROM orders WHERE at = '5' AND mail = 7 AND total = '1'");
+        assert_eq!(scan["ExpressionAttributeValues"], json!({":v0": {"N": "5"}, ":v1": {"S": "7"}, ":v2": {"S": "1"}}));
+    }
+
+    #[test]
+    fn a_number_sort_key_takes_no_begins_with() {
+        let plan = planned("SELECT * FROM orders WHERE pk = 'a' AND begins_with(sk, '1')").unwrap();
+        assert_eq!(plan.operation, "Scan");
+        assert_eq!(plan.request["ExpressionAttributeValues"][":v1"], json!({"S": "1"}));
+        // A string sort key does.
+        let mut table = test_table();
+        table.keys.sort = Some(crate::schema::Attr { name: "sk".into(), tag: Tag::S });
+        let Statement::Select(select) = parse("SELECT * FROM orders WHERE pk = 'a' AND begins_with(sk, '1')").unwrap().statement else { panic!() };
+        let plan = super::plan(&table, &select.browse.unwrap()).unwrap();
+        assert_eq!((plan.operation, plan.filtered), ("Query", false));
     }
 
     #[test]

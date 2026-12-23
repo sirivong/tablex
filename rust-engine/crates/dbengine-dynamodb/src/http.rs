@@ -3,10 +3,12 @@
 //! * Every request is `POST /` with `X-Amz-Target` naming the operation, signed with Signature
 //!   Version 4 (`sign`). A redirect is never followed.
 //! * **Cancel** ends the wait at once: a request runs on a thread of its own, which the caller stops
-//!   waiting for. DynamoDB has nothing to cancel on the server, so the request itself runs out
-//!   there; `dbengine_shutdown` waits a moment for such threads.
-//! * **Retry**: reads only, on throttling and 5xx, with exponential backoff and jitter, within
-//!   [`REQUEST_TIMEOUT`]. A write is sent once.
+//!   waiting for, and that thread closes its socket (see [`Guarded`]) and ends, sending nothing more.
+//!   A request that is still connecting ends when the connect does ([`CONNECT_TIMEOUT`] at most).
+//!   DynamoDB has nothing to cancel on the server, so what it already received runs there.
+//! * **Retry**: reads only, on throttling and 5xx, with exponential backoff and jitter. A call with
+//!   its retries ends within [`REQUEST_TIMEOUT`]: each attempt has what is left of it. A write is
+//!   sent once.
 //! * No error text holds the secret key or the session token.
 
 use crate::config::{Config, Credentials};
@@ -14,13 +16,17 @@ use crate::sign;
 use arrow_array::temporal_conversions::timestamp_s_to_datetime;
 use engine_driver_kit::BackendError;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, Connector, DefaultConnector, NextTimeout, Transport};
 use ureq::Agent;
 
 /// A reply of DynamoDB is at most 1 MiB of items (16 MiB for a batch), so this is only a guard.
@@ -176,6 +182,99 @@ pub(crate) fn join_workers() {
     }
 }
 
+thread_local! {
+    /// Raised to end the request this thread runs.
+    static ABORT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+fn aborted() -> Result<(), ureq::Error> {
+    let raised = ABORT.with(|abort| abort.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)));
+    if raised {
+        return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::ConnectionAborted, "the operation was cancelled")));
+    }
+    Ok(())
+}
+
+/// Puts [`Guarded`] around every connection of the agent.
+#[derive(Debug)]
+struct Guard;
+
+impl Connector<Box<dyn Transport>> for Guard {
+    type Out = Guarded;
+
+    fn connect(
+        &self,
+        _details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<Box<dyn Transport>>,
+    ) -> Result<Option<Guarded>, ureq::Error> {
+        Ok(chained.map(Guarded))
+    }
+}
+
+/// A connection that fails as soon as the request on it is cancelled, which makes `ureq` drop it and
+/// so close its socket: a thread nobody waits for does not stay until a silent server answers.
+#[derive(Debug)]
+struct Guarded(Box<dyn Transport>);
+
+impl Transport for Guarded {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        // A cancel while the connection was being made: the request is not sent after all.
+        aborted()?;
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let started = Instant::now();
+        loop {
+            aborted()?;
+            let remaining = (!timeout.after.is_not_happening()).then(|| (*timeout.after).saturating_sub(started.elapsed()));
+            if remaining == Some(Duration::ZERO) {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let slice = remaining.map_or(POLL, |remaining| remaining.min(POLL));
+            match self.0.await_input(NextTimeout { after: slice.into(), reason: timeout.reason }) {
+                Err(ureq::Error::Timeout(_)) => {}
+                other => return other,
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+/// The wait before retry number `attempt` (from 1): half of an exponential step, and a random share
+/// of the other half, so that callers throttled together spread out.
+fn backoff(attempt: u32) -> Duration {
+    let step = MAX_BACKOFF.min(FIRST_BACKOFF * 2_u32.saturating_pow(attempt.saturating_sub(1)));
+    step / 2 + Duration::from_nanos(random() % (step.as_nanos() as u64 / 2 + 1))
+}
+
+fn sleep(pause: Duration, cancelled: &dyn Fn() -> bool) -> Result<(), DdbError> {
+    let until = Instant::now() + pause;
+    while Instant::now() < until {
+        if cancelled() {
+            return Err(DdbError::Cancelled { sent: false });
+        }
+        std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+    }
+    Ok(())
+}
+
+/// Waits as long as before retry number `attempt`, for a caller that has a reply to ask again.
+pub(crate) fn pause(attempt: u32, cancelled: &dyn Fn() -> bool) -> Result<(), DdbError> {
+    sleep(backoff(attempt), cancelled)
+}
+
 /// A number no two calls share: for the jitter of a backoff and the token of a transaction.
 pub(crate) fn random() -> u64 {
     // `RandomState` is seeded by the system once per process and differs for every new one.
@@ -190,19 +289,27 @@ pub(crate) struct Client {
     host: String,
     region: String,
     credentials: Credentials,
+    /// What one call may take, its retries included.
+    limit: Duration,
 }
 
 impl Client {
     pub(crate) fn new(config: Config) -> Self {
-        let agent = Agent::config_builder()
+        let settings = Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(REQUEST_TIMEOUT))
             .user_agent("tablex-dynamodb-driver")
-            .build()
-            .into();
-        Self { agent, url: config.url, host: config.host, region: config.region, credentials: config.credentials }
+            .build();
+        let agent = Agent::with_parts(settings, DefaultConnector::new().chain(Guard), DefaultResolver::default());
+        Self {
+            agent,
+            url: config.url,
+            host: config.host,
+            region: config.region,
+            credentials: config.credentials,
+            limit: REQUEST_TIMEOUT,
+        }
     }
 
     pub(crate) fn region(&self) -> &str {
@@ -212,10 +319,11 @@ impl Client {
     /// Runs `operation` (`Scan`, `PutItem` ...) with `body`.
     pub(crate) fn call(&self, operation: &str, body: &Value, retry: Retry, cancelled: &dyn Fn() -> bool) -> Result<Reply, DdbError> {
         let body = body.to_string();
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + self.limit;
         let mut attempt = 0;
         loop {
-            let error = match self.send(operation, &body, cancelled) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match self.send(operation, &body, left, cancelled) {
                 Ok(reply) => return Ok(reply),
                 Err(error) => error,
             };
@@ -223,19 +331,11 @@ impl Client {
             if retry == Retry::Never || attempt >= ATTEMPTS || !(error.is_throttling() || error.is_server_fault()) {
                 return Err(error);
             }
-            // Half of the step is kept, the other half is random: callers throttled together spread out.
-            let step = MAX_BACKOFF.min(FIRST_BACKOFF * 2_u32.pow(attempt - 1));
-            let pause = step / 2 + Duration::from_nanos(random() % (step.as_nanos() as u64 / 2 + 1));
-            let until = Instant::now() + pause;
-            if until >= deadline {
+            let pause = backoff(attempt);
+            if Instant::now() + pause >= deadline {
                 return Err(error);
             }
-            while Instant::now() < until {
-                if cancelled() {
-                    return Err(DdbError::Cancelled { sent: false });
-                }
-                std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
-            }
+            sleep(pause, cancelled)?;
         }
     }
 
@@ -276,17 +376,22 @@ impl Client {
             .map_err(|_| DdbError::NotSent("a credential or the address holds a character HTTP cannot carry".into()))
     }
 
-    fn send(&self, operation: &str, body: &str, cancelled: &dyn Fn() -> bool) -> Result<Reply, DdbError> {
+    /// One attempt, which has `left` to end in.
+    fn send(&self, operation: &str, body: &str, left: Duration, cancelled: &dyn Fn() -> bool) -> Result<Reply, DdbError> {
         if cancelled() {
             return Err(DdbError::Cancelled { sent: false });
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
         let request = self.request(operation, body, now)?;
+        let request = self.agent.configure_request(request).timeout_global(Some(left)).build();
         let agent = self.agent.clone();
+        let abort = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&abort);
         let (sender, receiver) = sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("dbengine-dynamodb".into())
             .spawn(move || {
+                ABORT.with(|abort| *abort.borrow_mut() = Some(flag));
                 let _ = sender.send(exchange(&agent, request));
             })
             .map_err(|error| DdbError::NotSent(format!("cannot start a request thread: {error}")))?;
@@ -294,7 +399,10 @@ impl Client {
         loop {
             match receiver.recv_timeout(POLL) {
                 Ok(result) => return result.map_err(|error| self.scrub(error)),
-                Err(RecvTimeoutError::Timeout) if cancelled() => return Err(DdbError::Cancelled { sent: true }),
+                Err(RecvTimeoutError::Timeout) if cancelled() => {
+                    abort.store(true, Ordering::Release);
+                    return Err(DdbError::Cancelled { sent: true });
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(DdbError::NoReply("the request failed".into())),
             }
@@ -575,6 +683,50 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(error.outcome_unknown());
         assert_eq!(error.into_backend(Area::Query).code.as_deref(), Some("query.cancelled"));
+        drop(server);
+    }
+
+    #[test]
+    fn a_cancel_closes_the_socket_and_leaves_no_thread() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let started = Instant::now();
+            let mut buffer = [0_u8; 4096];
+            // The request, then nothing more until the client closes.
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break Some(started.elapsed()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = stream.flush();
+                        break None;
+                    }
+                }
+            }
+        });
+        let client = Client::new(config(&address));
+        let started = Instant::now();
+        let error = client
+            .call("Scan", &json!({}), Retry::Read, &|| started.elapsed() > Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(error, DdbError::Cancelled { sent: true });
+        let closed = server.join().unwrap().expect("the socket was not closed");
+        assert!(closed < Duration::from_secs(2), "{closed:?}");
+    }
+
+    #[test]
+    fn a_call_ends_within_its_limit_whatever_its_attempts() {
+        let (address, server) = serve(vec![throttled(), (0, String::new())]);
+        let mut client = Client::new(config(&address));
+        client.limit = Duration::from_millis(700);
+        let started = Instant::now();
+        let error = client.call("Scan", &json!({}), Retry::Read, &|| false).unwrap_err();
+        assert!(matches!(error, DdbError::NoReply(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
         drop(server);
     }
 

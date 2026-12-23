@@ -3,17 +3,19 @@
 //! * A table tab's `SELECT` (see `statement::Browse`) is read with `Query` or `Scan` (`plan`); any
 //!   other `SELECT` with `ExecuteStatement`. Both are pageable.
 //! * **Paging is by key, not by offset.** Where a page ended (the key of its last item, or the
-//!   statement's token) is kept per connection, so the next page goes on from there; a jump to
-//!   another offset reads and drops the rows before it. `payload.next_token` goes on from a token a
-//!   page gave.
+//!   statement's token) is kept per connection, so the next page goes on from there. An offset with
+//!   no kept position is reached by reading and dropping the rows before it, only while it is still a
+//!   row number: after a page that held fewer rows than asked, or on a filtered read this connection
+//!   has not started, the position is lost and the call says so instead of skipping rows.
+//!   `payload.next_token` goes on from a token a page gave.
 //! * **A call reads a bounded amount.** With a filter, at most [`FILTERED_REQUESTS`] requests (1 MiB
-//!   each) however few items matched; any page stops at [`PAGE_BYTES`]. A page that stopped there is
-//!   `truncated` and may hold fewer rows than asked, even none.
+//!   each) however few items matched; any page stops at [`PAGE_BYTES`] or [`MAX_REQUESTS`]. A page
+//!   that stopped there is `truncated` and may hold fewer rows than asked, even none.
 //! * `INSERT`, `UPDATE` and `DELETE` run once, never retried. `DELETE` and `DROP TABLE` need
 //!   `payload.confirmed`; `payload.read_only` takes `SELECT`, `SHOW TABLES` and `DESCRIBE` only.
 
 use crate::describe;
-use crate::http::{Area, DdbError, Retry};
+use crate::http::{Area, Client, DdbError, Retry};
 use crate::page::{self, key_of};
 use crate::plan::plan;
 use crate::schema::{self, attribute_names, items_of, Table};
@@ -26,7 +28,6 @@ use engine_driver_kit::api::{PageFlags, QueryRequest, NEXT_TOKEN_METADATA, READ_
 use engine_driver_kit::{BackendError, OperationGuard, QueryOutput};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Rows of a page when the request says `limit: 0`.
 const DEFAULT_PAGE_ROWS: u64 = 200;
@@ -36,8 +37,13 @@ const MAX_PAGE_ROWS: u64 = 100_000;
 pub(crate) const FILTERED_REQUESTS: u32 = 10;
 /// Reply bytes one page is built from at most.
 const PAGE_BYTES: usize = 64 * 1024 * 1024;
-/// Positions kept per connection.
+/// Requests one call makes of a read at all.
+const MAX_REQUESTS: u32 = 1000;
+/// Positions kept per statement, and the statements a connection keeps them for.
 const MAX_CURSORS: usize = 64;
+const MAX_READINGS: usize = 16;
+/// `ListTables` requests of one listing (100 names each).
+const LIST_REQUESTS: u32 = 1000;
 /// The most one request is asked to evaluate.
 const MAX_LIMIT: u64 = 1_000_000;
 
@@ -65,28 +71,64 @@ impl Resume {
     }
 }
 
-/// Where the row `offset` of `statement` starts.
-pub(crate) struct Cursor {
+/// Where the pages of one statement start.
+#[derive(Default)]
+pub(crate) struct Reading {
     statement: String,
-    offset: u64,
-    resume: Resume,
+    /// A page held fewer rows than were asked and had more behind it: from there on an offset counted
+    /// by page size is no row number.
+    stretched: bool,
+    /// `(offset, where it starts)`.
+    cursors: Vec<(u64, Resume)>,
 }
 
-/// The nearest kept position at or before `offset`.
-fn position(cursors: &[Cursor], statement: &str, offset: u64) -> (u64, Resume) {
-    cursors
-        .iter()
-        .filter(|cursor| cursor.statement == statement && cursor.offset <= offset)
-        .max_by_key(|cursor| cursor.offset)
-        .map_or((0, Resume::default()), |cursor| (cursor.offset, cursor.resume.clone()))
-}
-
-fn keep(cursors: &mut Vec<Cursor>, statement: &str, offset: u64, resume: &Resume) {
-    cursors.retain(|cursor| !(cursor.statement == statement && cursor.offset == offset));
-    if cursors.len() >= MAX_CURSORS {
-        cursors.remove(0);
+/// Where to read the row `offset` of `statement` from: `(offset of the position, position)`, or `None`
+/// when that cannot be told without skipping rows nobody saw.
+fn position(readings: &[Reading], statement: &str, offset: u64, filtered: bool) -> Option<(u64, Resume)> {
+    let start = (0, Resume::default());
+    if offset == 0 {
+        return Some(start);
     }
-    cursors.push(Cursor { statement: statement.to_owned(), offset, resume: resume.clone() });
+    let Some(reading) = readings.iter().find(|reading| reading.statement == statement) else {
+        // Nothing is known of earlier pages: a filtered read may have had short ones.
+        return (!filtered).then_some(start);
+    };
+    if let Some((at, resume)) = reading.cursors.iter().find(|(at, _)| *at == offset) {
+        return Some((*at, resume.clone()));
+    }
+    (!reading.stretched).then(|| {
+        reading
+            .cursors
+            .iter()
+            .filter(|(at, _)| *at < offset)
+            .max_by_key(|(at, _)| *at)
+            .map_or(start, |(at, resume)| (*at, resume.clone()))
+    })
+}
+
+/// The kept positions of `statement`, now the latest used.
+fn reading<'a>(readings: &'a mut Vec<Reading>, statement: &str) -> &'a mut Reading {
+    let kept = match readings.iter().position(|reading| reading.statement == statement) {
+        Some(at) => readings.remove(at),
+        None => {
+            if readings.len() >= MAX_READINGS {
+                readings.remove(0);
+            }
+            Reading { statement: statement.to_owned(), ..Reading::default() }
+        }
+    };
+    readings.push(kept);
+    readings.last_mut().expect("just pushed")
+}
+
+impl Reading {
+    fn keep(&mut self, offset: u64, resume: &Resume) {
+        self.cursors.retain(|(at, _)| *at != offset);
+        if self.cursors.len() >= MAX_CURSORS {
+            self.cursors.remove(0);
+        }
+        self.cursors.push((offset, resume.clone()));
+    }
 }
 
 /// One reply of a read.
@@ -154,8 +196,12 @@ fn window(
         let Some(next) = reply.next else {
             return Ok(window);
         };
+        if start.as_ref() == Some(&next) {
+            return Err(DdbError::Protocol("the server answered the same position again: the read cannot go on".into()));
+        }
         start = Some(next);
-        if (filtered && requests >= FILTERED_REQUESTS) || window.bytes >= PAGE_BYTES {
+        let most = if filtered { FILTERED_REQUESTS } else { MAX_REQUESTS };
+        if requests >= most || window.bytes >= PAGE_BYTES {
             window.more = Some(Resume { start, skip: 0 });
             window.stopped = true;
             return Ok(window);
@@ -258,9 +304,14 @@ pub(crate) fn open_query(
                 let names = attribute_names(&[], &returned);
                 return output(returned, &names, |_| None, HashMap::new(), false, None);
             }
-            // The reply does not count: an INSERT or an UPDATE is of one item, a DELETE of one or none.
-            let affected = u64::from(!matches!(parsed.statement, Statement::Delete));
-            Ok(QueryOutput::command_complete(affected, None))
+            // The reply does not count. An INSERT or an UPDATE that succeeded wrote one item; a DELETE succeeds with an item
+            // there or not, so how many it removed is unknown.
+            let mut done = QueryOutput::command_complete(1, None);
+            if matches!(parsed.statement, Statement::Delete) {
+                done.total_count = None;
+                done.total_is_exact = false;
+            }
+            Ok(done)
         }
         Statement::Drop(table) => {
             client
@@ -269,17 +320,8 @@ pub(crate) fn open_query(
             Ok(QueryOutput::command_complete(0, None))
         }
         Statement::ShowTables => {
-            let mut names = Vec::new();
-            let mut after = None;
             let skip = usize::try_from(request.offset).unwrap_or(usize::MAX);
-            loop {
-                let (page, next) = list_tables(connection, after.as_deref(), &cancelled).map_err(read_failed)?;
-                names.extend(page);
-                after = next;
-                if after.is_none() || names.len() > skip.saturating_add(take) {
-                    break;
-                }
-            }
+            let names = list_tables(client, None, &cancelled, |_| true, skip.saturating_add(take)).map_err(read_failed)?;
             let truncated = names.len() > skip.saturating_add(take);
             let items = names
                 .into_iter()
@@ -312,24 +354,41 @@ pub(crate) fn open_query(
     }
 }
 
-/// One `ListTables` reply: the names and where the next one starts.
+/// The table names after `after` that `matches` takes, until there are more than `enough` or none are left.
 pub(crate) fn list_tables(
-    connection: &Connection,
+    client: &Client,
     after: Option<&str>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, Option<String>), DdbError> {
-    let mut request = json!({"Limit": 100});
-    if let Some(after) = after {
-        request["ExclusiveStartTableName"] = json!(after);
+    matches: impl Fn(&str) -> bool,
+    enough: usize,
+) -> Result<Vec<String>, DdbError> {
+    let mut names = Vec::new();
+    let mut after = after.map(str::to_owned);
+    for _ in 0..LIST_REQUESTS {
+        let mut request = json!({"Limit": 100});
+        if let Some(after) = &after {
+            request["ExclusiveStartTableName"] = json!(after);
+        }
+        let reply = client.call("ListTables", &request, Retry::Read, cancelled)?;
+        names.extend(
+            reply.value["TableNames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|name| matches(name))
+                .map(str::to_owned),
+        );
+        let next = reply.value["LastEvaluatedTableName"].as_str().map(str::to_owned);
+        if next.is_none() || names.len() > enough {
+            return Ok(names);
+        }
+        if next == after {
+            return Err(DdbError::Protocol("the server answered the same table name again: the list cannot go on".into()));
+        }
+        after = next;
     }
-    let reply = connection.client.call("ListTables", &request, Retry::Read, cancelled)?;
-    let names = reply.value["TableNames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|name| name.as_str().map(str::to_owned))
-        .collect();
-    Ok((names, reply.value["LastEvaluatedTableName"].as_str().map(str::to_owned)))
+    Err(DdbError::Protocol("the list of tables did not end".into()))
 }
 
 fn read(
@@ -353,6 +412,7 @@ fn read(
         _ => None,
     };
     let offset = request.offset;
+    let filtered = planned.as_ref().map_or(select.filtered, |plan| plan.filtered);
     // Rows reached by a token have no offset of their own: nothing is remembered for them.
     let numbered = token.is_none();
     let (at, resume) = match token {
@@ -361,9 +421,17 @@ fn read(
             let mut state = connection.state();
             // The first page starts over: positions of an earlier run of the statement are behind it.
             if offset == 0 {
-                state.cursors.retain(|cursor| cursor.statement != text);
+                state.readings.retain(|reading| reading.statement != text);
             }
-            position(&state.cursors, text, offset)
+            position(&state.readings, text, offset, filtered).ok_or_else(|| {
+                refused(
+                    "query.failed",
+                    format!(
+                        "where row {} of this read starts is no longer known (a page before it may have held fewer rows than asked): run it again from the first page",
+                        offset + 1
+                    ),
+                )
+            })?
         }
     };
     let skip = offset - at;
@@ -389,7 +457,7 @@ fn read(
             resume,
             skip,
             take,
-            plan.filtered,
+            filtered,
         ),
         None => window(
             |start, limit| {
@@ -408,7 +476,7 @@ fn read(
             resume,
             skip,
             take,
-            select.filtered,
+            filtered,
         ),
     }
     .map_err(read_failed)?;
@@ -418,21 +486,35 @@ fn read(
     }
 
     let mut metadata = HashMap::new();
+    if numbered {
+        let mut state = connection.state();
+        let kept = reading(&mut state.readings, text);
+        match &window.more {
+            // Not at the page yet: the position reached is a row number, and the next call goes on from it.
+            Some(more) if window.unskipped > 0 => {
+                kept.keep(offset - window.unskipped, more);
+                return Err(BackendError::with_code(
+                    "query.failed",
+                    format!("the read did not reach row {} in one call: run the page again to read on", offset + 1),
+                )
+                .retryable());
+            }
+            Some(more) => {
+                // A host asks for the next page by the page size, or by the rows it got.
+                kept.keep(offset + take as u64, more);
+                let returned = window.items.len() as u64;
+                if returned < take as u64 {
+                    kept.stretched = true;
+                    if returned > 0 {
+                        kept.keep(offset + returned, more);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     if let Some(more) = &window.more {
         metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token());
-        let mut state = connection.state();
-        let returned = window.items.len() as u64;
-        if !numbered {
-        } else if window.unskipped > 0 {
-            // Not at the page yet: the next call for it goes on from here.
-            keep(&mut state.cursors, text, offset - window.unskipped, more);
-        } else {
-            // A host asks for the next page by the page size, or by the rows it got.
-            keep(&mut state.cursors, text, offset + take as u64, more);
-            if returned > 0 && returned < take as u64 {
-                keep(&mut state.cursors, text, offset + returned, more);
-            }
-        }
     }
     if let Some(plan) = &planned {
         let summary = json!({
@@ -447,7 +529,7 @@ fn read(
     }
 
     let keys = table.as_ref().map(|table| table.keys.names()).unwrap_or_default();
-    // Only whole items are remembered and edited: what a projection leaves out is not missing.
+    // Only whole items are edited: what a projection leaves out is not missing.
     let whole = match &planned {
         Some(plan) => plan.whole,
         None => select.whole,
@@ -466,14 +548,9 @@ fn read(
             .and_then(|table| table.keys.attrs().find(|attr| attr.name == name))
             .map(|attr| attr.tag.label())
     };
-    let editable = table.as_ref().filter(|_| whole).map(|table| table.name.clone());
-    let items = Arc::new(items);
-    if let Some(table) = &editable {
-        connection.state().loaded.remember(table, Arc::clone(&items), window.bytes);
-    }
     let (batch, columns) = page::build(&items, &names, declared, metadata).map_err(|reason| refused("query.failed", reason))?;
     let data = PageData {
-        keys: if editable.is_some() { keys } else { Vec::new() },
+        keys: if whole { keys } else { Vec::new() },
         names,
         items,
     };
@@ -622,20 +699,68 @@ mod tests {
     }
 
     #[test]
-    fn positions_are_found_by_statement_and_offset() {
-        let mut cursors = Vec::new();
+    fn an_offset_is_never_reached_by_skipping_rows_nobody_saw() {
+        let mut readings = Vec::new();
         let resume = |skip| Resume { start: None, skip };
-        keep(&mut cursors, "a", 10, &resume(1));
-        keep(&mut cursors, "a", 20, &resume(2));
-        keep(&mut cursors, "b", 15, &resume(3));
-        keep(&mut cursors, "a", 10, &resume(4));
-        assert_eq!(cursors.len(), 3);
-        assert_eq!(position(&cursors, "a", 19), (10, resume(4)));
-        assert_eq!(position(&cursors, "a", 20), (20, resume(2)));
-        assert_eq!(position(&cursors, "a", 9), (0, resume(0)));
-        for offset in 100..200 {
-            keep(&mut cursors, "c", offset, &resume(0));
+        // Nothing known: the first page, and a jump only where rows can be counted.
+        assert_eq!(position(&readings, "a", 0, true), Some((0, resume(0))));
+        assert_eq!(position(&readings, "a", 20, true), None);
+        assert_eq!(position(&readings, "a", 20, false), Some((0, resume(0))));
+        // Full pages: offsets are row numbers, so the nearest position before counts the rest.
+        let kept = reading(&mut readings, "a");
+        kept.keep(10, &resume(1));
+        kept.keep(20, &resume(2));
+        kept.keep(10, &resume(4));
+        assert_eq!(kept.cursors.len(), 2);
+        assert_eq!(position(&readings, "a", 20, true), Some((20, resume(2))));
+        assert_eq!(position(&readings, "a", 25, true), Some((20, resume(2))));
+        assert_eq!(position(&readings, "a", 9, true), Some((0, resume(0))));
+        // After a short page only the kept positions are known.
+        reading(&mut readings, "a").stretched = true;
+        assert_eq!(position(&readings, "a", 20, true), Some((20, resume(2))));
+        for unknown in [9, 25, 30] {
+            assert_eq!(position(&readings, "a", unknown, true), None, "{unknown}");
+            assert_eq!(position(&readings, "a", unknown, false), None, "{unknown}");
         }
-        assert_eq!(cursors.len(), MAX_CURSORS);
+        for offset in 100..200 {
+            reading(&mut readings, "b").keep(offset, &resume(0));
+        }
+        assert_eq!(reading(&mut readings, "b").cursors.len(), MAX_CURSORS);
+        // The statement unused longest is forgotten, and then is unknown.
+        for other in 0..MAX_READINGS {
+            reading(&mut readings, &other.to_string());
+        }
+        assert_eq!(readings.len(), MAX_READINGS);
+        assert_eq!(position(&readings, "a", 20, true), None);
+    }
+
+    #[test]
+    fn a_table_list_that_does_not_move_is_stopped() {
+        let same = json!({"TableNames": ["a"], "LastEvaluatedTableName": "a"}).to_string();
+        let (address, server) = crate::http::test_server::serve(vec![(200, same.clone()), (200, same.clone()), (200, same)]);
+        let client = Client::new(crate::http::test_server::config(&address));
+        let error = list_tables(&client, None, &|| false, |_| true, 10).unwrap_err();
+        assert!(error.to_string().contains("same table name"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_read_that_does_not_move_is_stopped() {
+        let same = |_: Option<&Value>, _: Option<u64>| {
+            Ok(Fetched { items: Vec::new(), next: Some(json!("again")), scanned: 0, bytes: 1 })
+        };
+        for filtered in [false, true] {
+            let error = window(same, None, Resume::default(), 0, 10, filtered).err().expect("an error");
+            assert!(error.to_string().contains("same position"), "{error}");
+        }
+        // New tokens for ever and nothing in them: stopped too.
+        let mut count = 0;
+        let endless = |_: Option<&Value>, _: Option<u64>| {
+            count += 1;
+            Ok(Fetched { items: Vec::new(), next: Some(json!(count)), scanned: 0, bytes: 1 })
+        };
+        let stopped = window(endless, None, Resume::default(), 0, 10, false).unwrap();
+        assert!(stopped.stopped && stopped.items.is_empty());
+        assert_eq!(stopped.more, Some(Resume { start: Some(json!(MAX_REQUESTS)), skip: 0 }));
     }
 }

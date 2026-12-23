@@ -10,8 +10,8 @@
 //!   tables, the columns are the keys and what a sample of items holds (`navigator`, `describe`).
 //! * Values: DynamoDB's types (`value`); numbers are exact text; a missing attribute is told from a
 //!   `NULL` one (`page`).
-//! * Mutations: items by their whole key, conditional, several of them in one transaction
-//!   (`mutation`).
+//! * Mutations: items by their whole key, conditional on what the host loaded and on a fresh read,
+//!   several of them in one transaction (`mutation`).
 //! * Cancel: ends the wait here at once; DynamoDB has nothing to cancel on the server.
 
 mod config;
@@ -37,7 +37,7 @@ use engine_driver_kit::{
 };
 use http::{Area, Client, Retry};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use value::Item;
 
@@ -51,14 +51,13 @@ pub struct PageData {
     /// then nothing can be edited.
     keys: Vec<String>,
     names: Vec<String>,
-    items: Arc<Vec<Item>>,
+    items: Vec<Item>,
 }
 
-/// What one connection keeps between calls.
+/// What one connection keeps between calls: where the pages of its statements start.
 #[derive(Default)]
 pub(crate) struct State {
-    pub cursors: Vec<query::Cursor>,
-    pub loaded: mutation::Loaded,
+    pub readings: Vec<query::Reading>,
 }
 
 /// One kit connection.
@@ -73,6 +72,11 @@ pub struct Connection {
 impl Connection {
     fn new(client: Client) -> Self {
         Self { client, gate: Mutex::new(()), state: Mutex::default(), closed: AtomicBool::new(false) }
+    }
+
+    /// What ends a catalog call early: they have no operation to cancel, only the connection to close.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Calls fail with `<area>.not_connected` after a disconnect.
@@ -261,6 +265,24 @@ mod tests {
         assert!(error.retryable);
         drop(holder);
         assert!(connection.lock_within(Area::Query, Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn a_disconnect_ends_a_listing_the_server_does_not_answer() {
+        let (address, server) = http::test_server::serve(vec![(0, String::new())]);
+        let connection = Connection::new(Client::new(http::test_server::config(&address)));
+        let request = NavigatorRequest { parent: None, database: Some("us-east-1".into()), payload: None, cursor: None, limit: 0 };
+        let started = Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                DynamoDb::disconnect(&connection);
+            });
+            DynamoDb::list_nav_nodes(&connection, &request).expect_err("cancelled")
+        });
+        assert_eq!(error.code.as_deref(), Some("navigator.cancelled"), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(server);
     }
 
     #[test]

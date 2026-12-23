@@ -89,6 +89,15 @@ impl Table {
     pub(crate) fn index(&self, name: &str) -> Option<&Index> {
         self.indexes.iter().find(|index| index.name == name)
     }
+
+    /// The type of a key attribute of the table or of one of its indexes: the only types there are.
+    pub(crate) fn declared(&self, name: &str) -> Option<Tag> {
+        self.keys
+            .attrs()
+            .chain(self.indexes.iter().flat_map(|index| index.keys.attrs()))
+            .find(|attr| attr.name == name)
+            .map(|attr| attr.tag)
+    }
 }
 
 pub(crate) fn load(client: &Client, name: &str, cancelled: &dyn Fn() -> bool) -> Result<Table, DdbError> {
@@ -97,15 +106,20 @@ pub(crate) fn load(client: &Client, name: &str, cancelled: &dyn Fn() -> bool) ->
 }
 
 /// The first items of a scan.
-pub(crate) fn sample(client: &Client, name: &str) -> Result<Vec<Item>, DdbError> {
+pub(crate) fn sample(client: &Client, name: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Item>, DdbError> {
     let request = json!({"TableName": name, "Limit": SAMPLE_ITEMS});
-    let mut reply = client.call("Scan", &request, Retry::Read, &|| false)?;
+    let mut reply = client.call("Scan", &request, Retry::Read, cancelled)?;
     Ok(items_of(&mut reply.value))
 }
 
 /// The `Items` of a reply, taken out of it.
 pub(crate) fn items_of(reply: &mut Value) -> Vec<Item> {
-    match reply["Items"].take() {
+    items_of_value(reply["Items"].take())
+}
+
+/// A list of items as a reply has it.
+pub(crate) fn items_of_value(list: Value) -> Vec<Item> {
+    match list {
         Value::Array(items) => items
             .into_iter()
             .filter_map(|item| match item {

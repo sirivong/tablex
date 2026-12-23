@@ -44,6 +44,7 @@ pub(crate) fn list_nav_nodes(connection: &Connection, request: &NavigatorRequest
     } as usize;
     let cursor = request.cursor.as_deref().filter(|cursor| !cursor.is_empty());
     let failed = |error: crate::http::DdbError| error.into_backend(Area::Navigator);
+    let closed = || connection.is_closed();
     let empty = NavigatorPage { nodes: Vec::new(), next_cursor: None };
     match (database, object) {
         (None, None) => Ok(NavigatorPage { nodes: vec![database_node(region)], next_cursor: None }),
@@ -54,26 +55,16 @@ pub(crate) fn list_nav_nodes(connection: &Connection, request: &NavigatorRequest
                 return Ok(empty);
             }
             let filter = payload_str(request, "filter").map(str::to_lowercase);
-            let mut names = Vec::new();
-            let mut after = cursor.map(str::to_owned);
+            let matches = |name: &str| filter.as_deref().is_none_or(|filter| name.to_lowercase().contains(filter));
             // One name more than the page tells whether there is a next one.
-            loop {
-                let (page, next) = list_tables(connection, after.as_deref(), &|| false).map_err(failed)?;
-                names.extend(page.into_iter().filter(|name| {
-                    filter.as_deref().is_none_or(|filter| name.to_lowercase().contains(filter))
-                }));
-                after = next;
-                if after.is_none() || names.len() > limit {
-                    break;
-                }
-            }
+            let mut names = list_tables(&connection.client, cursor, &closed, matches, limit).map_err(failed)?;
             let next_cursor = (names.len() > limit).then(|| names[limit - 1].clone());
             names.truncate(limit);
             Ok(NavigatorPage { nodes: names.iter().map(|name| table_node(region, name)).collect(), next_cursor })
         }
         (Some(_), Some(object)) => {
-            let table = schema::load(&connection.client, object, &|| false).map_err(failed)?;
-            let sample = schema::sample(&connection.client, &table.name).unwrap_or_default();
+            let table = schema::load(&connection.client, object, &closed).map_err(failed)?;
+            let sample = schema::sample(&connection.client, &table.name, &closed).unwrap_or_default();
             let columns = schema::columns(&table, &sample);
             let from = match cursor {
                 None => 0,

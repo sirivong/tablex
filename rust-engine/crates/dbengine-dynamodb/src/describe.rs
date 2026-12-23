@@ -197,7 +197,8 @@ pub(crate) fn describe_object(connection: &Connection, request: &Value) -> Resul
         return Err(bad_request("missing object"));
     }
     let client = &connection.client;
-    let table = schema::load(client, &object.object, &|| false).map_err(|error| {
+    let closed = || connection.is_closed();
+    let table = schema::load(client, &object.object, &closed).map_err(|error| {
         if error.code() == "ResourceNotFoundException" {
             BackendError::with_code(codes::DESCRIBE_NOT_FOUND, format!("`{}` does not exist", object.object))
         } else {
@@ -205,8 +206,8 @@ pub(crate) fn describe_object(connection: &Connection, request: &Value) -> Resul
         }
     })?;
     // An account that may describe but not read still gets the keys.
-    let sample = schema::sample(client, &table.name).unwrap_or_default();
-    let ttl = time_to_live(client, &table.name, &|| false);
+    let sample = schema::sample(client, &table.name, &closed).unwrap_or_default();
+    let ttl = time_to_live(client, &table.name, &closed);
     serde_json::to_value(properties(&table, schema::columns(&table, &sample), ttl.as_deref()))
         .map_err(|error| BackendError::new(error.to_string()))
 }
