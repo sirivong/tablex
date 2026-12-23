@@ -106,10 +106,9 @@ fn what_the_driver_refuses_is_refused_in_its_words_before_anyone_is_asked() {
 #[test]
 fn a_script_runs_statement_by_statement_and_never_in_a_transaction() {
     let rig = rig(AgentAccess::ReadWrite);
-    for arguments in [json!({"script": "INSERT INTO t VALUE {'pk':'a'}", "use_transaction": true})] {
-        let (code, message) = refused(rig.call("execute_batch", arguments), "use_transaction");
-        assert!(code == "agent.unsupported" && message.contains("execute_batch without use_transaction"), "{code} {message}");
-    }
+    let transaction = json!({"script": "INSERT INTO t VALUE {'pk':'a'}", "use_transaction": true});
+    let (code, message) = refused(rig.call("execute_batch", transaction), "use_transaction");
+    assert!(code == "agent.unsupported" && message.contains("execute_batch without use_transaction"), "{code} {message}");
     let (code, message) = refused(rig.call("begin_transaction", json!({})), "begin");
     assert!(code == "agent.unsupported" && message.contains("no interactive transaction"), "{code} {message}");
     for script in ["INSERT INTO t VALUE {'pk':'a'}; DROP TABLE t", "SELECT * FROM t; delete from t where pk='a'"] {

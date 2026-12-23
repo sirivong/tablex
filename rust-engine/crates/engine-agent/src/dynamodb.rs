@@ -133,10 +133,7 @@ impl PageMarks {
 
 /// The bitmap of `MISSING_CELLS_METADATA` (lower-case hex) as bytes.
 pub(crate) fn bitmap(hex: &str) -> Vec<u8> {
-    hex.as_bytes()
-        .chunks_exact(2)
-        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
+    (0..hex.len() / 2).filter_map(|at| u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()).collect()
 }
 
 /// Adds to `result`, the first rows of a page of `page_rows` rows read by `text`, what the model has to know: where to read
