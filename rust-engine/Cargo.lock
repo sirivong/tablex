@@ -1703,6 +1703,8 @@ dependencies = [
  "engine-driver-kit",
  "hmac 0.12.1",
  "percent-encoding",
+ "rcgen",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "ureq",

@@ -7,8 +7,10 @@
 //!   A request that is still connecting ends when the connect does ([`CONNECT_TIMEOUT`] at most).
 //!   DynamoDB has nothing to cancel on the server, so what it already received runs there.
 //! * **Retry**: reads only, on throttling and 5xx, with exponential backoff and jitter. A call with
-//!   its retries ends within [`REQUEST_TIMEOUT`]: each attempt has what is left of it. A write is
-//!   sent once.
+//!   its retries ends within [`REQUEST_TIMEOUT`]: each attempt has what is left of it, and is ended
+//!   like a cancelled one when that runs out. A write is sent once.
+//! * The timeout is kept out of the request's own settings: `ureq` builds the TLS setup anew for
+//!   every connection of such a request, and no session would be resumed.
 //! * No error text holds the secret key or the session token.
 
 use crate::config::{Config, Credentials};
@@ -25,6 +27,7 @@ use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ureq::tls::TlsConfig;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, Connector, DefaultConnector, NextTimeout, Transport};
 use ureq::Agent;
@@ -295,10 +298,18 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(config: Config) -> Self {
+        Self::with_tls(config, TlsConfig::default())
+    }
+
+    /// [`new`](Self::new) trusting what `tls` says (a test's own certificate).
+    fn with_tls(config: Config, tls: TlsConfig) -> Self {
         let settings = Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
+            // Behind the deadline each attempt keeps: no request thread stays longer.
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .tls_config(tls)
             .user_agent("tablex-dynamodb-driver")
             .build();
         let agent = Agent::with_parts(settings, DefaultConnector::new().chain(Guard), DefaultResolver::default());
@@ -383,7 +394,7 @@ impl Client {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
         let request = self.request(operation, body, now)?;
-        let request = self.agent.configure_request(request).timeout_global(Some(left)).build();
+        let deadline = Instant::now() + left;
         let agent = self.agent.clone();
         let abort = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abort);
@@ -399,11 +410,17 @@ impl Client {
         loop {
             match receiver.recv_timeout(POLL) {
                 Ok(result) => return result.map_err(|error| self.scrub(error)),
-                Err(RecvTimeoutError::Timeout) if cancelled() => {
-                    abort.store(true, Ordering::Release);
-                    return Err(DdbError::Cancelled { sent: true });
+                Err(RecvTimeoutError::Timeout) => {
+                    let cancel = cancelled();
+                    if cancel || Instant::now() >= deadline {
+                        abort.store(true, Ordering::Release);
+                        return Err(if cancel {
+                            DdbError::Cancelled { sent: true }
+                        } else {
+                            DdbError::NoReply("timed out".into())
+                        });
+                    }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(DdbError::NoReply("the request failed".into())),
             }
         }
@@ -641,6 +658,55 @@ mod tests {
         );
         assert_eq!(request.header("authorization"), Some(expected.as_str()));
         assert!(!request.head.contains("topsecret"));
+    }
+
+    #[test]
+    fn a_second_connection_resumes_the_tls_session_of_the_first() {
+        use rustls::pki_types::PrivateKeyDer;
+        use std::io::{Read, Write};
+        use ureq::tls::{Certificate, RootCerts};
+
+        let signed = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let certificate = signed.cert.der().clone();
+        let key = PrivateKeyDer::try_from(signed.signing_key.serialize_der()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .map(Arc::new)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = std::thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut connection = rustls::ServerConnection::new(Arc::clone(&server)).unwrap();
+                    let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+                    let (mut request, mut buffer) = (Vec::new(), [0_u8; 4096]);
+                    // The body of the request is `{}`.
+                    while !request.ends_with(b"\r\n\r\n{}") {
+                        let read = stream.read(&mut buffer).unwrap();
+                        assert!(read > 0, "the request was cut off");
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+                    stream.flush().unwrap();
+                    connection.send_close_notify();
+                    let _ = connection.complete_io(&mut socket);
+                    connection.handshake_kind()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut settings = config(&address);
+        settings.url = format!("https://{address}/");
+        let trusted = RootCerts::new_with_certs(&[Certificate::from_der(&certificate).to_owned()]);
+        let client = Client::with_tls(settings, TlsConfig::builder().root_certs(trusted).build());
+        for _ in 0..2 {
+            client.call("ListTables", &json!({}), Retry::Never, &|| false).unwrap();
+        }
+        assert_eq!(served.join().unwrap(), [Some(rustls::HandshakeKind::Full), Some(rustls::HandshakeKind::Resumed)]);
     }
 
     #[test]

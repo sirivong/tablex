@@ -29,6 +29,9 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 
 [dev-dependencies]
+# The offline TLS test makes a certificate and a server on the `ring` provider (no aws-lc).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 engine-driver-conformance = { path = "../engine-driver-conformance" }
 engine-driver-api = { path = "../engine-driver-api" }
 engine-driver-host = { path = "../engine-driver-host" }
