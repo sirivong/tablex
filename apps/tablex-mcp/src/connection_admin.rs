@@ -429,6 +429,10 @@ impl ConnectionStore {
             let hidden = settings.agent_info(&record).is_none_or(|info| info.effective_access() == AgentAccess::Off);
             let uri = match records::sign_in_refusal(kind, &record.uri, user.is_some()) {
                 Some(reason) => Err(reason.to_owned()),
+                // Every account's connections to a region go to one host: a key and secret given for one would replace all.
+                None if host.is_some() && kind == ConnectionKind::Dynamodb => Err(
+                    "its address is a region, which connections of any account share: change it by `connection_id`".to_owned(),
+                ),
                 None if host.is_some() && route.is_some() => Err(
                     "it goes through an SSH tunnel or a proxy, so its address does not say which server it reaches: change it by `connection_id`".to_owned(),
                 ),

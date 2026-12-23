@@ -296,6 +296,43 @@ async fn a_dynamodb_connection_takes_a_key_and_a_region_and_keeps_the_secret_in_
     assert!(!all.contains("Rot8") && !all.contains("Zq81"), "{all}");
 }
 
+/// A DynamoDB address is a region, shared by every account: a sign-in is changed one connection at a time, by id, and not
+/// where it comes from a profile or goes with a session token.
+#[tokio::test]
+async fn a_dynamodb_sign_in_is_changed_by_connection_id_only_and_not_where_it_cannot_be() {
+    let rig = approving().await;
+    let profile = saving(&unique("ddb-profile"), "dynamodb://eu-central-1?profile=work", "dynamodb", "test", VISIBLE);
+    let temporary = saving(&unique("ddb-temporary"), "dynamodb://ASIAEXAMPLE@eu-central-1?session_token=", "dynamodb", "test", VISIBLE);
+    let endpoint = saving(&unique("ddb-local"), "dynamodb://AKIDLOCAL@eu-central-1?endpoint=http%3A%2F%2Flocalhost%3A8000", "dynamodb", "test", VISIBLE);
+    let plain = saving(&unique("ddb-plain"), "dynamodb://AKIDPLAIN@eu-central-1", "dynamodb", "test", VISIBLE);
+
+    for (record, word) in [(&profile, "AWS profile"), (&temporary, "session token")] {
+        let result = rig.harness.call("update_connection", json!({"connection_id": shown_id(record), "user": "AKIDNEW", "password": ROTATED})).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{}", text(&result));
+        assert!(error_message(&result).contains(word), "{}", text(&result));
+        assert_eq!(record_of(&record.id).uri, record.uri);
+        assert_eq!(rig.secret(&record.id), None);
+    }
+    for args in [
+        json!({"host": "dynamodb.eu-central-1.amazonaws.com", "password": ROTATED}),
+        json!({"host": "dynamodb.eu-central-1.amazonaws.com", "kind": "dynamodb", "user": "AKIDNEW", "password": ROTATED}),
+        json!({"host": "localhost", "password": ROTATED}),
+    ] {
+        let result = rig.harness.call("update_connection", args.clone()).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{args}: {}", text(&result));
+        assert!(error_message(&result).contains("connection_id"), "{args}: {}", text(&result));
+    }
+    assert!(rig.seen.asked().is_empty());
+    assert_eq!((rig.secret(&plain.id), rig.secret(&endpoint.id)), (None, None));
+
+    // By id, the address the user set stays: the new secret goes where it did.
+    let updated = rig.harness.call("update_connection", json!({"connection_id": shown_id(&endpoint), "password": ROTATED})).await;
+    assert_eq!(code(&updated), "ok", "{}", text(&updated));
+    assert_eq!(record_of(&endpoint.id).uri, endpoint.uri);
+    assert_eq!(rig.secret(&endpoint.id).as_deref(), Some(ROTATED));
+    assert!(rig.seen.asked()[0].0.contains("localhost"), "{}", rig.seen.asked()[0].0);
+}
+
 /// A saved connection to `uri` of the connection type `connection_type` with `overrides`.
 fn save_connection(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
     let record = SavedConnectionRecord {

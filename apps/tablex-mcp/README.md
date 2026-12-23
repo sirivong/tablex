@@ -217,10 +217,17 @@ are reads, `DELETE` and `DROP TABLE` are dangerous changes, and anything else (`
 anybody is asked. A result with more rows has `next_token`: send it back as `next_token` with the same statement. `read` says
 whether the rows came from a query or a scan, how many items were read and whether the read stopped early, and `notes` says it
 in words. An attribute an item does not have is `MISSING`, not `NULL`, and a `DELETE` has no `affected_rows` (DynamoDB does not say
-whether there was an item). `describe_table` marks the columns that are no key as sampled from up to 100 items, and shows them
-only with access `read`. A connection's one database is its region (name it in `agent.production_databases` to close writes).
+whether there was an item; with `RETURNING` it is the number of items returned). A write that times out or is cancelled says
+its outcome is unknown: read the item before sending it again.
+
+DynamoDB declares the key attributes of a table and of its indexes only, and the others can be told only by reading items.
+Below access `read` no tool reads one. With `read`: `execute_query` reads what it asks for; `describe_table` and
+`generate_code` sample up to 100 items of the table (columns marked `sampled`); `get_schema_context` samples only tables
+named in `tables`, the first 10; `search_schema` and `get_ddl` never do, so a search matches table names, keys and index
+attributes. A connection's one database is its region (name it in `agent.production_databases` to close writes).
 `execute_batch` runs statements one by one; there is no transaction, `explain_query`, routine, dependency, process list or
-statistics tool, and each refusal says what to use instead. `add_connection` takes `dynamodb://ACCESS_KEY_ID@region` with the
+statistics tool, and each refusal says what to use instead. A page of items is also bounded in bytes (four times the result
+limit), and `update_connection` takes a DynamoDB connection by `connection_id` only. `add_connection` takes `dynamodb://ACCESS_KEY_ID@region` with the
 secret access key as `password`; an AWS profile, another endpoint and temporary keys are set up in the app.
 
 On SQL Server, Oracle, Db2 and Firebird what reaches beyond the tables is refused at every access level
@@ -264,8 +271,9 @@ When not everything was searched or shown, `complete` is false and `notes` says 
 
 PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server and Oracle are answered by one read of the catalog; the others
 (and any of these whose catalog read fails) by listing and describing the tables, at most 250 of them. MongoDB matches collection names, and
-with `read` the field names of a sample of documents; Kafka and NATS match the names of topics, streams and buckets. Redis keys have no
-schema: use `SCAN` with `MATCH` through `execute_redis_command`.
+with `read` the field names of a sample of documents; DynamoDB matches table names and the key attributes of tables and indexes
+and reads no item (`describe_table` shows the sampled attributes of one table); Kafka and NATS match the names of topics, streams
+and buckets. Redis keys have no schema: use `SCAN` with `MATCH` through `execute_redis_command`.
 
 ## Sessions of the server: `list_processes` and `kill_process`
 
@@ -330,7 +338,9 @@ and `note` says so. Checked against live servers: PostgreSQL 17, MySQL 8.4, Mari
 Oracle 23, ClickHouse 25.8 (tables and views) and MongoDB 7; Db2 12 only for a catalog view (nothing is
 created on that server).
 MongoDB has no DDL: the result is the collection's options (capped, time series, view source and pipeline),
-its validator and its indexes as JSON text (`format` is `json`). Redis keys have a type and a value, not a
+its validator and its indexes as JSON text (`format` is `json`). A DynamoDB table is its `CreateTable` request as JSON,
+with what else is known of it (status, counts, billing, stream, TTL, indexes) in `note`, and an index is described in words
+(`format` is `text`); no item is read. Redis keys have a type and a value, not a
 definition, so `get_ddl` says so.
 
 ## Dependencies: `object_dependencies`
@@ -364,7 +374,8 @@ the columns the driver describes: `rust` (serde struct), `go` (struct with `db` 
 `UInt32`, `NUMBER(10)`, `nvarchar`, ...) into a few kinds, a nullable column becomes `Option<T>`, `*T`,
 `T | null`, `Optional[T]` or `T?`, and `naming` picks the field style (`language`, `as_is`, `snake`, `camel`,
 `pascal`). The answer is the code, the type's name and the file name it would have. It needs access
-`schema_only`, reads columns and never data, and uses the templates tablex ships (not the user's edited ones).
+`schema_only`, reads columns and never data (on DynamoDB, with access `read`, the attributes that are no key are sampled
+from items), and uses the templates tablex ships (not the user's edited ones).
 
 | | SQL engines (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, SQL Server, Oracle, Db2, Firebird, Trino, Cassandra, ScyllaDB, Elasticsearch, OpenSearch, DynamoDB) | MongoDB | Redis |
 |---|---|---|---|
