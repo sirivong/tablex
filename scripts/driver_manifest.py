@@ -163,6 +163,7 @@ DRIVER_META = {
     "elasticsearch": ("nosql", "Elasticsearch and OpenSearch over their REST API, with SQL and search requests, TLS, password or API key."),
     "kafka": ("nosql", "Apache Kafka over its wire protocol, with topics, messages, consumer groups and brokers, TLS and SASL PLAIN or SCRAM."),
     "nats": ("nosql", "NATS and JetStream: streams, key-value buckets, object stores, publish, request and live subscriptions, with TLS, password, token, NKey or credentials file."),
+    "dynamodb": ("nosql", "Amazon DynamoDB over its API, with PartiQL, table browsing and conditional edits, access keys or an AWS profile."),
 }
 
 
