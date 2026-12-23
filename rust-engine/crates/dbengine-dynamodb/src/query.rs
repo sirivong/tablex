@@ -630,6 +630,32 @@ mod tests {
         assert!(checked(&request(0, json!({"sql": "DELETE FROM t WHERE pk='a'", "confirmed": true}))).is_ok());
     }
 
+    /// The list the agent tools are tested against too.
+    #[test]
+    fn every_text_of_the_shared_list_is_guarded() {
+        let cases: &[(&str, &str)] = include!("../../engine-driver-kit/tests/data/partiql_guard.rs");
+        for &(sql, class) in cases {
+            let run = |payload: Value| checked(&request(0, payload)).map(|_| ()).map_err(|error| error.code.unwrap().into_owned());
+            let read_only = run(json!({"sql": sql, "read_only": true, "confirmed": true}));
+            let unconfirmed = run(json!({"sql": sql}));
+            let confirmed = run(json!({"sql": sql, "confirmed": true}));
+            match class {
+                "read" => assert_eq!((read_only, unconfirmed), (Ok(()), Ok(())), "{sql}"),
+                "write" => {
+                    assert_eq!(read_only, Err("query.read_only_violation".into()), "{sql}");
+                    assert_eq!(unconfirmed, Ok(()), "{sql}");
+                }
+                "dangerous" => {
+                    assert_eq!(read_only, Err("query.read_only_violation".into()), "{sql}");
+                    assert_eq!(unconfirmed, Err("query.confirmation_required".into()), "{sql}");
+                    assert_eq!(confirmed, Ok(()), "{sql}");
+                }
+                "refused" => assert!(read_only.is_err() && confirmed.is_err(), "{sql}"),
+                other => panic!("{other}"),
+            }
+        }
+    }
+
     #[test]
     fn page_sizes_default_and_cap() {
         assert_eq!((page_rows(0), page_rows(7), page_rows(u64::MAX)), (200, 7, 100_000));

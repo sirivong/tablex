@@ -5,7 +5,7 @@
 //!   environment variables; `?endpoint=` for DynamoDB Local or a VPC endpoint (`config`).
 //! * Query: a table tab's `SELECT` is a `Query` or a `Scan` with expressions (`plan`); other PartiQL
 //!   goes to `ExecuteStatement`; `SHOW TABLES`, `DESCRIBE` and `DROP TABLE` are the table commands
-//!   (`statement`, `query`). Reads are paged by key and bounded per call.
+//!   (`engine_driver_kit::partiql`, `query`). Reads are paged by key and bounded per call.
 //! * Names: there is no schema. The navigator's one `database` is the region, the tables are its
 //!   tables, the columns are the keys and what a sample of items holds (`navigator`, `describe`).
 //! * Values: DynamoDB's types (`value`); numbers are exact text; a missing attribute is told from a
@@ -24,7 +24,6 @@ mod plan;
 mod query;
 mod schema;
 mod sign;
-mod statement;
 mod value;
 
 use config::Config;
@@ -32,6 +31,7 @@ use engine_driver_kit::api::{
     Capability, DriverCapabilities, MutationRequest, NavigatorPage, NavigatorRequest, QueryRequest, RowFields,
     SqlDialectInfo,
 };
+use engine_driver_kit::partiql as statement;
 use engine_driver_kit::{
     default_inspect_row, BackendError, ConnectRequest, DriverBackend, MutationOutcome, OperationGuard, Page, QueryOutput,
 };

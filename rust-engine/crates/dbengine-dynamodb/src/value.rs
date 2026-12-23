@@ -19,6 +19,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+pub(crate) use engine_driver_kit::partiql::number;
 use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -236,25 +237,6 @@ pub(crate) fn nests_typed(value: &Value) -> bool {
         Some((Tag::L, Value::Array(list))) => list.iter().any(inner),
         _ => false,
     }
-}
-
-/// A number as DynamoDB takes it: a sign, digits with an optional point, an optional exponent. The
-/// range and the 38 digits of precision are the server's to check.
-pub(crate) fn number(text: &str) -> Option<&str> {
-    let text = text.trim();
-    let text = text.strip_prefix('+').unwrap_or(text);
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))),
-        None => (unsigned, None),
-    };
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let valid = digits(whole)
-        && digits(fraction)
-        && !(whole.is_empty() && fraction.is_empty())
-        && exponent.is_none_or(|exponent| !exponent.is_empty() && digits(exponent));
-    valid.then_some(text)
 }
 
 /// A number's value: whether it is negative, its significant digits and the power of ten of the last one.

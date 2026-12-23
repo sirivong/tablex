@@ -1,21 +1,23 @@
-//! What a text asks for: a PartiQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) or one of the
-//! table commands (`SHOW TABLES`, `DESCRIBE <table>`, `DROP TABLE <table>`).
+//! DynamoDB's text language: a PartiQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) or one of the
+//! table commands (`SHOW TABLES`, `DESCRIBE <table>`, `DROP TABLE <table>`). The driver runs what this
+//! reads and the agent tools judge a text by it, so what is a read, what is dangerous and what is
+//! refused cannot differ between the two.
 //!
 //! `SELECT` is the only PartiQL statement that reads, and it cannot write, so the first word says
 //! whether a statement changes anything. A `SELECT *` of one table or index whose `WHERE` is a chain
-//! of `AND`s ([`Browse`], what a table tab runs) is read by the driver itself with `Query` or `Scan`
-//! (`plan`); every other `SELECT` goes to `ExecuteStatement` as it is.
+//! of `AND`s ([`Browse`], what a table tab runs) is read by the driver itself with `Query` or `Scan`;
+//! every other `SELECT` goes to `ExecuteStatement` as it is.
 
 /// One condition of a [`Browse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Condition {
+pub struct Condition {
     /// The attribute, and the members below it (`address.city`).
     pub path: Vec<String>,
     pub test: Test,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Test {
+pub enum Test {
     /// `=`, `<>`, `<`, `<=`, `>`, `>=`.
     Compare(&'static str, Literal),
     Between(Literal, Literal),
@@ -29,7 +31,7 @@ pub(crate) enum Test {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Literal {
+pub enum Literal {
     Text(String),
     /// The digits as typed.
     Number(String),
@@ -40,7 +42,7 @@ pub(crate) enum Literal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Browse {
+pub struct Browse {
     pub table: String,
     pub index: Option<String>,
     pub conditions: Vec<Condition>,
@@ -49,7 +51,7 @@ pub(crate) struct Browse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Select {
+pub struct Select {
     /// The table after `FROM`, when there is one.
     pub table: Option<String>,
     /// `SELECT *` of the table itself: every row it returns is a whole item.
@@ -59,7 +61,7 @@ pub(crate) struct Select {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Statement {
+pub enum Statement {
     Select(Select),
     Insert,
     Update,
@@ -70,12 +72,12 @@ pub(crate) enum Statement {
 }
 
 impl Statement {
-    pub(crate) fn is_read(&self) -> bool {
+    pub fn is_read(&self) -> bool {
         matches!(self, Self::Select(_) | Self::ShowTables | Self::Describe(_))
     }
 
     /// Why the statement needs the user's confirmation, if it does.
-    pub(crate) fn danger(&self) -> Option<&'static str> {
+    pub fn danger(&self) -> Option<&'static str> {
         match self {
             Self::Delete => Some("DELETE removes an item"),
             Self::Drop(_) => Some("DROP TABLE deletes the table with every item in it"),
@@ -85,14 +87,14 @@ impl Statement {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Parsed {
+pub struct Parsed {
     pub statement: Statement,
     /// From the first token to the last: without the comments around it and the `;`.
     pub text: String,
 }
 
 /// `(code after "query.", message)`.
-pub(crate) type Refusal = (&'static str, String);
+pub type Refusal = (&'static str, String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
@@ -225,7 +227,7 @@ impl<'a> Cursor<'a> {
             Kind::Number(number) if number.starts_with("0x") && !negative => Literal::Binary(number.clone()),
             Kind::Number(number) => {
                 let number = if negative { format!("-{number}") } else { number.clone() };
-                crate::value::number(&number)?;
+                self::number(&number)?;
                 Literal::Number(number)
             }
             _ if negative => return None,
@@ -356,7 +358,7 @@ fn select(tokens: &[Token]) -> Select {
     }
 }
 
-pub(crate) fn parse(sql: &str) -> Result<Parsed, Refusal> {
+pub fn parse(sql: &str) -> Result<Parsed, Refusal> {
     let bad = |message: String| ("bad_request", message);
     let mut tokens = lex(sql).map_err(bad)?;
     let semicolon = |token: &Token| matches!(&token.kind, Kind::Symbol(symbol) if symbol == ";");
@@ -409,6 +411,25 @@ pub(crate) fn parse(sql: &str) -> Result<Parsed, Refusal> {
         }
     };
     Ok(Parsed { statement, text })
+}
+
+/// A number as DynamoDB takes it: a sign, digits with an optional point, an optional exponent. The
+/// range and the 38 digits of precision are the server's to check.
+pub fn number(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))),
+        None => (unsigned, None),
+    };
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let valid = digits(whole)
+        && digits(fraction)
+        && !(whole.is_empty() && fraction.is_empty())
+        && exponent.is_none_or(|exponent| !exponent.is_empty() && digits(exponent));
+    valid.then_some(text)
 }
 
 #[cfg(test)]

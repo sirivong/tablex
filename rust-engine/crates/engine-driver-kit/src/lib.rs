@@ -20,6 +20,7 @@ mod ffi;
 pub mod kafka;
 mod macros;
 mod operation;
+pub mod partiql;
 pub mod psql;
 mod session;
 pub mod sql;
