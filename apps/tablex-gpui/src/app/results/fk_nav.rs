@@ -61,10 +61,10 @@ pub(in crate::app) struct FkMenu {
 }
 
 /// One part of a key: the column to filter on in the target table and the cell's value.
-struct Part {
-    column: String,
-    data_type: String,
-    value: Option<String>,
+pub(in crate::app) struct Part {
+    pub(in crate::app) column: String,
+    pub(in crate::app) data_type: String,
+    pub(in crate::app) value: Option<String>,
 }
 
 /// The foreign keys of `props` that leave (`Referenced`) or reach (`Referencing`) `column`.
@@ -124,7 +124,7 @@ pub(in crate::app) fn target_namespace(from: &Namespace, kind: Option<Connection
 
 /// The WHERE of a key: one `column = literal` per part, joined with AND. A part that is NULL
 /// matches nothing under MATCH SIMPLE, so it is refused rather than turned into `IS NULL`.
-fn jump_filter(dialect: SqlDialect, binary: BinaryLiteral, parts: &[Part]) -> Result<String, Blocked> {
+pub(in crate::app) fn jump_filter(dialect: SqlDialect, binary: BinaryLiteral, parts: &[Part]) -> Result<String, Blocked> {
     if parts.iter().any(|part| part.value.is_none()) {
         return Err(Blocked::NullKey);
     }
@@ -134,7 +134,7 @@ fn jump_filter(dialect: SqlDialect, binary: BinaryLiteral, parts: &[Part]) -> Re
 }
 
 /// The text a blocked link says (a tooltip).
-fn blocked_text(blocked: &Blocked) -> Option<SharedString> {
+pub(in crate::app) fn blocked_text(blocked: &Blocked) -> Option<SharedString> {
     Some(match blocked {
         Blocked::Loading => return None,
         Blocked::Failed(error) => error.clone().into(),
@@ -194,10 +194,7 @@ impl AppRoot {
         let grid = self.grid(tab_id);
         let column = self.source_column_for_display(tab_id, cell.column)?;
         let name = grid.column_name(column)?;
-        let from = Namespace { connection: tab.connection_id.clone(), database: tab.database.clone(), schema: tab.schema.clone().unwrap_or_default() };
-        let kind = self.saved_connections.iter().find(|saved| saved.matches_id(&tab.connection_id)).map(|saved| saved.kind);
-        let dialect = self.sql_table_dialect(tab);
-        let binary = self.binary_literal_for_connection(&tab.connection_id);
+        let follow = self.fk_follow(tab, data, cell.row);
         // The virtual foreign keys of the user follow the table's own, their names marked.
         let (virtual_leaving, virtual_reaching) = self.tab_virtual_foreign_keys(tab);
         let entries = |direction| -> Vec<FkEntry> {
@@ -208,18 +205,12 @@ impl AppRoot {
             links(data, direction, name)
                 .chain(links_in(declared, direction, name))
                 .map(|fk| {
-                    let (target_name, pairs) = target(direction, fk);
-                    let (qualifier, table) = split_qualified(target_name);
                     let columns = match direction {
                         Direction::Referenced => fk.referenced_columns.join(", "),
                         Direction::Referencing => fk.columns.join(", "),
                     };
-                    let label = t!("grid.fk_via", table = target_name, columns = columns, name = fk.name.as_str()).into_owned();
-                    let jump = self.fk_parts(tab_id, data, &pairs, cell.row).and_then(|parts| {
-                        let filter = jump_filter(dialect, binary, &parts)?;
-                        Ok(FkJump { namespace: target_namespace(&from, kind, qualifier), table: table.to_owned(), filter })
-                    });
-                    FkEntry { label, jump }
+                    let label = t!("grid.fk_via", table = target(direction, fk).0, columns = columns, name = fk.name.as_str()).into_owned();
+                    FkEntry { label, jump: follow(direction, fk).map(|(jump, _)| jump) }
                 })
                 .collect()
         };
@@ -227,8 +218,28 @@ impl AppRoot {
         (!menu.referenced.is_empty() || !menu.referencing.is_empty()).then_some(menu)
     }
 
+    /// Follows a key of the tab's table from display row `row`: where it leads and the key's parts.
+    pub(in crate::app) fn fk_follow<'a>(
+        &'a self,
+        tab: &'a Tab,
+        data: &'a TableProperties,
+        row: usize,
+    ) -> impl Fn(Direction, &TableForeignKey) -> Result<(FkJump, Vec<Part>), Blocked> + 'a {
+        let from = Namespace { connection: tab.connection_id.clone(), database: tab.database.clone(), schema: tab.schema.clone().unwrap_or_default() };
+        let kind = self.saved_connections.iter().find(|saved| saved.matches_id(&tab.connection_id)).map(|saved| saved.kind);
+        let dialect = self.sql_table_dialect(tab);
+        let binary = self.binary_literal_for_connection(&tab.connection_id);
+        move |direction, fk| {
+            let (target_name, pairs) = target(direction, fk);
+            let (qualifier, table) = split_qualified(target_name);
+            let parts = self.fk_parts(tab.id, data, &pairs, row)?;
+            let filter = jump_filter(dialect, binary, &parts)?;
+            Ok((FkJump { namespace: target_namespace(&from, kind, qualifier), table: table.to_owned(), filter }, parts))
+        }
+    }
+
     /// The parts of a key read from `row` (display row): `pairs` are (column there, column here).
-    fn fk_parts(&self, tab_id: u64, data: &TableProperties, pairs: &[(&str, &str)], row: usize) -> Result<Vec<Part>, Blocked> {
+    pub(in crate::app) fn fk_parts(&self, tab_id: u64, data: &TableProperties, pairs: &[(&str, &str)], row: usize) -> Result<Vec<Part>, Blocked> {
         let grid = self.grid(tab_id);
         let mut parts = Vec::with_capacity(pairs.len());
         for (there, here) in pairs {
