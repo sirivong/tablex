@@ -359,6 +359,63 @@ fn the_settings_section_lists_each_skill_with_a_switch_and_each_broken_file(
     wait_shown(visual, "ai-skill-added");
 }
 
+/// More than three lines of the Skills section.
+fn long_description() -> String {
+    "Read the orders table before saying what a change costs on writes. ".repeat(12)
+}
+
+/// A description as a skill's row draws it, 300px wide, keeping the layout of its text.
+struct DrawnDescription(Option<gpui::TextLayout>);
+
+impl gpui::Render for DrawnDescription {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        let full = gpui::SharedString::from(long_description());
+        let text = gpui::StyledText::new(full.clone());
+        self.0 = Some(text.layout().clone());
+        gpui::div()
+            .w(gpui::px(300.0))
+            .child(super::settings_ai::skill_description("long".into(), full, text))
+    }
+}
+
+#[gpui::test]
+fn a_long_skill_description_ends_in_an_ellipsis(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = settings_app(cx);
+    let view = visual.update(|_, cx| gpui::AppContext::new(cx, |_| DrawnDescription(None)));
+    visual.draw(
+        gpui::point(gpui::px(0.0), gpui::px(0.0)),
+        gpui::size(gpui::AvailableSpace::Definite(gpui::px(300.0)), gpui::AvailableSpace::MinContent),
+        |_, _| {
+            use gpui::{IntoElement as _, ParentElement as _};
+            gpui::div().child(view.clone().into_any_element())
+        },
+    );
+    let drawn = view.read_with(visual, |view, _| view.0.as_ref().expect("drawn").wrapped_text());
+    assert!(drawn.ends_with('\u{2026}'), "{drawn:?}");
+    assert_eq!(drawn.lines().count(), 3, "{drawn:?}");
+}
+
+#[gpui::test]
+fn hovering_a_skill_description_shows_all_of_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!("name: long\ndescription: {}", long_description());
+    skill_file(dir.path(), "long", &extra, "Body.");
+    let (_app, visual) = skills_settings(cx, dir.path().to_path_buf());
+    wait_shown(visual, "ai-skill-long");
+    assert!(!shown(visual, "ai-skill-tooltip-long"));
+    let row = scene_bounds(visual, "ai-skill-description-long");
+    visual.simulate_mouse_move(row.center(), None, Default::default());
+    visual.executor().advance_clock(std::time::Duration::from_secs(1));
+    settle(visual);
+    let tooltip = scene_bounds(visual, "ai-skill-tooltip-long");
+    assert!(
+        tooltip.size.width <= gpui::px(420.0) && tooltip.size.height > row.size.height,
+        "the whole text, wrapped: {tooltip:?} beside {row:?}"
+    );
+}
+
 #[gpui::test]
 fn new_skill_writes_a_template_that_reads_and_open_folder_makes_the_folder(
     cx: &mut TestAppContext,

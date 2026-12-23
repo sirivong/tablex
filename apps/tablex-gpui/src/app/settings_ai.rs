@@ -343,6 +343,30 @@ fn kinds_text(skill: &Skill) -> SharedString {
     names.join(", ").into()
 }
 
+/// A skill's description in its row: at most three lines of `text` (`full` as drawn), ending in an
+/// ellipsis when there is more, and all of `full` on hover.
+pub(super) fn skill_description(name: String, full: SharedString, text: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    let selector = name.clone();
+    div()
+        .id(SharedString::from(format!("ai-skill-description-{name}")))
+        .debug_selector(move || format!("ai-skill-description-{selector}"))
+        .text_size(px(12.0))
+        .text_color(theme::text_muted())
+        .line_clamp(3)
+        // gpui draws the ellipsis only when told how the text overflows.
+        .text_ellipsis()
+        .tooltip(move |window, cx| {
+            let (name, full) = (name.clone(), full.clone());
+            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                let name = name.clone();
+                div().debug_selector(move || format!("ai-skill-tooltip-{name}")).child(full.clone())
+            })
+            .max_w(px(420.0))
+            .build(window, cx)
+        })
+        .child(text)
+}
+
 impl AppRoot {
     /// The skills may have changed on disk (the section is shown again): read them again the
     /// next time it is drawn.
@@ -452,13 +476,10 @@ impl AppRoot {
                                 .text_color(theme::text())
                                 .child(SharedString::from(name.clone())),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme::text_muted())
-                                .line_clamp(3)
-                                .child(SharedString::from(skill.description.clone())),
-                        )
+                        .child({
+                            let full = SharedString::from(skill.description.clone());
+                            skill_description(name.clone(), full.clone(), full)
+                        })
                         .child(
                             div()
                                 .debug_selector({
