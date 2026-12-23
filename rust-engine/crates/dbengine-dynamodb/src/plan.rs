@@ -10,7 +10,7 @@
 //! * The order is the sort key's, ascending or descending, in a `Query` only.
 
 use crate::schema::{Keys, Table};
-use crate::statement::{Browse, Condition, Literal, Test};
+use crate::statement::{Browse, Condition, KeyConditions, Literal, Test};
 use crate::value::{base64_of_hex, number, Item, Tag};
 use serde_json::{json, Map, Value};
 
@@ -124,40 +124,10 @@ fn condition(condition: &Condition, table: &Table, expression: &mut Expression) 
     })
 }
 
-/// The conditions of a key condition: the partition key's, and the sort key's one or two.
-struct KeyConditions {
-    partition: usize,
-    sort: Vec<usize>,
-}
-
+/// The key condition of a `Query` on `keys`, decided as the app decides it (see `partiql::key_conditions`).
 fn key_conditions(keys: &Keys, conditions: &[Condition]) -> Option<KeyConditions> {
-    let on = |name: &str| -> Vec<usize> {
-        (0..conditions.len())
-            .filter(|at| conditions[*at].path.len() == 1 && conditions[*at].path[0] == name)
-            .collect()
-    };
-    let partition = match on(&keys.partition.name).as_slice() {
-        [at] if matches!(conditions[*at].test, Test::Compare("=", _)) => *at,
-        _ => return None,
-    };
-    let sort = keys.sort.as_ref().map(|sort| on(&sort.name)).unwrap_or_default();
-    let prefixed = keys.sort.as_ref().is_some_and(|sort| matches!(sort.tag, Tag::S | Tag::B));
-    let fits = match sort.as_slice() {
-        [] => true,
-        [at] => match conditions[*at].test {
-            Test::Compare("=" | "<" | "<=" | ">" | ">=", _) | Test::Between(..) => true,
-            // `begins_with` is no key condition of a number.
-            Test::BeginsWith(_) => prefixed,
-            _ => false,
-        },
-        // `>= a AND <= b` is one `BETWEEN`.
-        [first, second] => matches!(
-            (&conditions[*first].test, &conditions[*second].test),
-            (Test::Compare(">=", _), Test::Compare("<=", _)) | (Test::Compare("<=", _), Test::Compare(">=", _))
-        ),
-        _ => false,
-    };
-    fits.then_some(KeyConditions { partition, sort })
+    let sort = keys.sort.as_ref().map(|sort| (sort.name.as_str(), matches!(sort.tag, Tag::S | Tag::B)));
+    crate::statement::key_conditions(&keys.partition.name, sort, conditions)
 }
 
 pub(crate) fn plan(table: &Table, browse: &Browse) -> Result<Plan, String> {

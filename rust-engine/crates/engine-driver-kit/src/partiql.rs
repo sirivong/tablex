@@ -345,6 +345,74 @@ fn browse(tokens: &[Token]) -> Option<Browse> {
     at.peek().is_none().then_some(Browse { table, index, conditions, order })
 }
 
+/// The conditions that make a `Query`'s key condition, by their place among the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConditions {
+    pub partition: usize,
+    /// None, one, or `>=` with `<=`.
+    pub sort: Vec<usize>,
+}
+
+/// Whether `conditions`, all of which must hold, are a `Query` of the keys `partition` and `sort` (its name, and whether it is
+/// a string or binary): `=` on the partition key, and on the sort key nothing, one condition a key condition takes, or `>=`
+/// with `<=`. A filter of a `Query` cannot name a key, so whatever else is said of the sort key makes the read a `Scan`.
+pub fn key_conditions(partition: &str, sort: Option<(&str, bool)>, conditions: &[Condition]) -> Option<KeyConditions> {
+    let on = |name: &str| -> Vec<usize> { (0..conditions.len()).filter(|at| conditions[*at].path.len() == 1 && conditions[*at].path[0] == name).collect() };
+    let partition = match on(partition).as_slice() {
+        [at] if matches!(conditions[*at].test, Test::Compare("=", _)) => *at,
+        _ => return None,
+    };
+    let prefixed = sort.is_some_and(|(_, prefixed)| prefixed);
+    let sort = sort.map(|(name, _)| on(name)).unwrap_or_default();
+    let fits = match sort.as_slice() {
+        [] => true,
+        [at] => match conditions[*at].test {
+            Test::Compare("=" | "<" | "<=" | ">" | ">=", _) | Test::Between(..) => true,
+            // `begins_with` is no key condition of a number.
+            Test::BeginsWith(_) => prefixed,
+            _ => false,
+        },
+        // `>= a AND <= b` is one `BETWEEN`.
+        [first, second] => matches!(
+            (&conditions[*first].test, &conditions[*second].test),
+            (Test::Compare(">=", _), Test::Compare("<=", _)) | (Test::Compare("<=", _), Test::Compare(">=", _))
+        ),
+        _ => false,
+    };
+    fits.then_some(KeyConditions { partition, sort })
+}
+
+/// The terms of an `AND` chain, the parentheses around a part of it opened; `None` at anything a term cannot be.
+fn and_terms(at: &mut Cursor, terms: &mut Vec<Condition>) -> Option<()> {
+    loop {
+        if at.symbol("(") {
+            and_terms(at, terms)?;
+            at.symbol(")").then_some(())?;
+        } else {
+            terms.push(at.condition()?);
+        }
+        if !at.word("and") {
+            return Some(());
+        }
+    }
+}
+
+/// Whether the rows of `sql`, a `SELECT * FROM table` with an optional `WHERE`, can be ordered by the sort key of the table
+/// keys `partition` and `sort`: when they are those of a `Query` ([`key_conditions`]), whether the driver plans it (a
+/// [`Browse`]) or the server runs the text (parentheses around parts of the `AND` chain). Anything else (`OR`, `NOT`, an
+/// index) is not told to be one.
+pub fn orders_as_query(sql: &str, partition: &str, sort: (&str, bool)) -> bool {
+    let Ok(tokens) = lex(sql) else { return false };
+    let mut at = Cursor { tokens: &tokens, at: 0 };
+    let mut terms = Vec::new();
+    let read = (at.word("select") && at.symbol("*") && at.word("from")).then_some(()).and_then(|()| {
+        at.name()?;
+        at.word("where").then_some(())?;
+        and_terms(&mut at, &mut terms)
+    });
+    read.is_some() && at.peek().is_none() && key_conditions(partition, Some(sort), &terms).is_some()
+}
+
 /// The name DynamoDB gives what one projected path selects: the member at its end (`a.b` and `a['b']` are `b`); where the
 /// path goes into a list, the name and the positions there (`d[0]`; `d[1].e` is `d[1]`). A list whose first position is
 /// followed by a member does not count (`d[0].e` is `e`). As DynamoDB Local names them.
@@ -486,6 +554,44 @@ mod tests {
 
     fn text(value: &str) -> Literal {
         Literal::Text(value.into())
+    }
+
+    #[test]
+    fn a_read_orders_by_the_sort_key_only_when_it_is_a_query() {
+        let orders = |condition: &str, prefixed: bool| orders_as_query(&format!("SELECT * FROM \"t\" WHERE {condition}"), "pk", ("sk", prefixed));
+        for query in [
+            "\"pk\" = 'a'",
+            "pk='a' AND n > 1",
+            "n IN (1, 2) AND \"pk\" = 5",
+            "\"pk\" = 'a' AND \"sk\" BETWEEN 1 AND 2 AND n = 'or b'",
+            "\"pk\" = 'a' AND sk >= 1 AND sk <= 2",
+            "(\"pk\" = 'a') AND n > 1",
+            "(\"pk\" = 'a' AND (sk > 1)) AND (n = 1 AND m = 2)",
+        ] {
+            assert!(orders(query, false), "{query}");
+        }
+        assert!(orders("pk = 'a' AND begins_with(sk, 'x')", true));
+        assert!(!orders("pk = 'a' AND begins_with(sk, 'x')", false));
+        for other in [
+            "pk >= 'a'",
+            "pk <> 'a'",
+            "note = 'pk = 1'",
+            "\"spk\" = 1",
+            "pk.x = 1",
+            "pk = 'a' AND sk > 1 AND sk < 5",
+            "pk = 'a' AND sk <> 3",
+            "pk = 'a' AND sk IN (1, 2)",
+            "pk = 'a' AND sk IS NOT NULL",
+            "pk = 'a' AND NOT (sk IN (1, 2))",
+            "pk = 'a' AND (n = 1 OR n = 2)",
+            "pk = 'a' OR pk = 'b'",
+            "n = 1 OR pk = 'a' AND m = 2",
+            "NOT pk = 'a'",
+            "(pk = 'a' AND n = 1",
+            "",
+        ] {
+            assert!(!orders(other, false), "{other}");
+        }
     }
 
     #[test]
