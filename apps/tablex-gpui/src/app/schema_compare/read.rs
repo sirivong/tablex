@@ -206,6 +206,8 @@ struct DriverReader {
     supports_schemas: bool,
     /// The driver has `metadata.schema_properties`.
     bulk: bool,
+    /// A description may read items of the table: not on DynamoDB, which bills each one.
+    read_items: bool,
     /// This session's own SSH tunnel; declared last, it goes after the session has disconnected through it.
     _tunnel: Option<engine_connect::connect::LiveTunnel>,
 }
@@ -215,7 +217,7 @@ impl DriverReader {
         let (session, tunnel) = spec.open()?;
         let supports_schemas = supports_schemas(&session, kind);
         let bulk = session.capabilities().has(engine_driver_api::Capability::MetadataSchemaProperties);
-        Ok(Self { session, namespace, supports_schemas, bulk, _tunnel: tunnel })
+        Ok(Self { session, namespace, supports_schemas, bulk, read_items: kind != ConnectionKind::Dynamodb, _tunnel: tunnel })
     }
 }
 
@@ -269,7 +271,15 @@ pub(in crate::app) fn list_all_objects(session: &mut DriverSession, namespace: &
 
 /// What the driver says of one table or view; `None`: it is gone.
 pub(in crate::app) fn describe_one(session: &DriverSession, namespace: &Namespace, supports_schemas: bool, name: &str) -> Result<Option<TableProperties>, String> {
+    describe_reading(session, namespace, supports_schemas, name, true)
+}
+
+/// [`describe_one`]; with `read_items` off no item of a DynamoDB table is read (see `spawn_describe_reading`).
+fn describe_reading(session: &DriverSession, namespace: &Namespace, supports_schemas: bool, name: &str, read_items: bool) -> Result<Option<TableProperties>, String> {
     let mut request = serde_json::json!({ "object": name });
+    if !read_items {
+        request["sample"] = false.into();
+    }
     if !namespace.database.is_empty() {
         request["database"] = namespace.database.clone().into();
     }
@@ -299,7 +309,7 @@ impl SchemaReader for DriverReader {
     }
 
     fn describe(&mut self, name: &str) -> Result<Option<TableProperties>, String> {
-        describe_one(&self.session, &self.namespace, self.supports_schemas, name)
+        describe_reading(&self.session, &self.namespace, self.supports_schemas, name, self.read_items)
     }
 
     fn describe_all(&mut self, page: &mut dyn FnMut(Vec<(String, TableProperties)>) -> bool) -> Result<(), String> {

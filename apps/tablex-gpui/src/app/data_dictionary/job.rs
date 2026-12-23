@@ -122,7 +122,15 @@ fn read_sql(work: SqlWork, include: Include, cancel: &AtomicBool, progress: &mut
         .map(|rows| parse_stats(work.kind, &rows))
         .unwrap_or_default();
     let mut reader = work.reader.open(&work.namespace, work.kind)?;
-    read_objects(&mut *reader, &work.names, work.listed, &notes, include, cancel, progress)
+    let mut objects = read_objects(&mut *reader, &work.names, work.listed, &notes, include, cancel, progress)?;
+    // DynamoDB declares no other column, and finding more would read (and bill) items.
+    if work.kind == ConnectionKind::Dynamodb {
+        let note = t!("data_dictionary.keys_only").into_owned();
+        for object in objects.iter_mut().filter(|object| object.error.is_none()) {
+            object.note = Some(note.clone());
+        }
+    }
+    Ok(objects)
 }
 
 pub(super) fn read_objects(

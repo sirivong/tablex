@@ -260,18 +260,32 @@ impl AppRoot {
         key: &PropertiesKey,
         cx: &mut Context<Self>,
     ) -> Result<gpui::Task<Result<TableProperties, DescribeError>>, DescribeError> {
+        self.spawn_describe_reading(key, true, cx)
+    }
+
+    /// [`Self::spawn_describe`]; with `read_items` off a DynamoDB table is described without reading (and billing) any item:
+    /// its keys and index attributes only.
+    pub(in crate::app) fn spawn_describe_reading(
+        &self,
+        key: &PropertiesKey,
+        read_items: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::Task<Result<TableProperties, DescribeError>>, DescribeError> {
         let session = self
             .driver_runtime
             .sessions
             .get(&key.connection)
             .cloned()
             .ok_or(DescribeError::NotConnected)?;
-        let request = serde_json::to_value(wire::SqlObjectRef {
+        let mut request = serde_json::to_value(wire::SqlObjectRef {
             database: Some(key.database.clone()).filter(|database| !database.is_empty()),
             schema: Some(key.schema.clone()).filter(|schema| !schema.is_empty()),
             object: key.object.clone(),
         })
         .map_err(DescribeError::Request)?;
+        if !read_items {
+            request["sample"] = false.into();
+        }
         // The driver's describe has no operation id to cancel it by: a server that does not answer is given up on (the thread
         // ends when the driver does), with a message, instead of waiting for ever.
         let timer = cx.background_executor().timer(super::super::stuck::DESCRIBE_TIMEOUT);

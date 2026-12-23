@@ -520,7 +520,9 @@ impl AppRoot {
                 Err(error) => Started::Failed(error),
             });
         }
-        let work = match self.spawn_describe(&key, cx) {
+        // A hover must not scan a table DynamoDB bills by the item.
+        let read_items = !self.saved_connections.iter().any(|saved| saved.matches_id(connection) && saved.kind == crate::connections::ConnectionKind::Dynamodb);
+        let work = match self.spawn_describe_reading(&key, read_items, cx) {
             Ok(work) => work,
             Err(error) => return Some(Started::Failed(error.to_string())),
         };

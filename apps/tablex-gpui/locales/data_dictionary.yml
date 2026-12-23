@@ -120,6 +120,10 @@ data_dictionary:
     en: "%{percent}% of the documents"
     vi: "%{percent}% số tài liệu"
     zh-CN: "%{percent}% 的文档"
+  keys_only:
+    en: "Only the keys and index attributes are listed"
+    vi: "Chỉ liệt kê khóa và các thuộc tính của index"
+    zh-CN: "仅列出键和索引属性"
   sampled:
     en: "Sampled, %{count} documents"
     vi: "Lấy mẫu, %{count} tài liệu"
