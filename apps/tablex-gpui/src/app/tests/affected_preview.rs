@@ -683,9 +683,11 @@ fn running_in_the_middle_of_a_script_count_reads_only_the_missing_section_again(
     // The first statement is counted at once and flagged by the driver; the second is still counting.
     rig.run(&format!("DELETE FROM items; {SLOW_DELETE}"));
     rig.wait_rendered("execute-confirm-run");
-    let handle = rig.handle.clone();
-    wait_until(rig.visual, "the second count to start", |_| handle.active_operation_count() > 0);
-    assert_eq!(rig.preview_reads(), 3, "a count and the rows of the first statement, the count of the second");
+    // A count and the rows of the first statement, then the count of the second, which is the one still running.
+    let (app, handle) = (rig.app.clone(), rig.handle.clone());
+    wait_until(rig.visual, "the second count to start", |visual| {
+        app.read_with(visual, |this, _| this.driver_runtime.preview_reads) == 3 && handle.active_operation_count() > 0
+    });
     let counting = t!("editor.affected_counting").into_owned();
     assert_eq!(rig.preview_texts().unwrap()[1].0, counting);
 
