@@ -854,6 +854,7 @@ impl ConnectionStore {
             Plan::Add { password: Some(_), .. } => "Password: one is given; it is saved in tablex's credential store and not shown here.",
             Plan::Add { .. } => "Password: none is saved; tablex asks for it when connecting.",
             Plan::Duplicate { source, .. } if source.save_password && !saves => "Password: passwords are not being saved (Don't save passwords is on), so the copy has none and tablex asks for it when connecting.",
+            Plan::Duplicate { source, .. } if source.save_password && records::uri_has_session_token(&source.uri) => "Password: the saved password and session token of the original are copied; they are not shown here.",
             Plan::Duplicate { source, .. } if source.save_password => "Password: the saved password of the original is copied; it is not shown here.",
             Plan::Duplicate { .. } => "Password: none (the original has none saved).",
             Plan::Remove { .. } => "",
@@ -1194,7 +1195,31 @@ impl ConnectionAdmin for ConnectionStore {
                 }
                 let missing = source.save_password && saves && password.is_none();
                 let dropped = source.save_password && !saves;
+                // Temporary DynamoDB keys: the session token goes with the secret key, neither signs in without the other.
+                let temporary = source.save_password && saves && records::uri_has_session_token(&source.uri);
+                let mut token = None;
+                if temporary {
+                    for account in accounts_of(&source.id) {
+                        token = self
+                            .connector
+                            .credentials()
+                            .load(SecretKind::SessionToken, &account)
+                            .map_err(|error| credentials_error(&self.connector, "the saved session token of the original could not be read, so nothing was copied", error))?;
+                        if token.is_some() {
+                            break;
+                        }
+                    }
+                }
                 let record = self.store(*copy, password.as_deref())?;
+                let token_warning = match token {
+                    Some(token) => self
+                        .connector
+                        .credentials()
+                        .write(SecretKind::SessionToken, &record.id, &token)
+                        .err()
+                        .map(|_| "the session token could not be saved: set it on the copy in tablex".to_owned()),
+                    None => temporary.then(|| "the original's saved session token was not found, so the copy has none".to_owned()),
+                };
                 ConnectionChanged {
                     connection_id: records::display_connection_id(&record.id),
                     password_saved: record.save_password,
@@ -1202,6 +1227,7 @@ impl ConnectionAdmin for ConnectionStore {
                     warning: missing
                         .then(|| "the original's saved password was not found, so the copy has none".to_owned())
                         .or_else(|| dropped.then(|| NOT_SAVED.to_owned()))
+                        .or(token_warning)
                         .or_else(|| self.driver_missing(&record.db_type)),
                     ..ConnectionChanged::default()
                 }

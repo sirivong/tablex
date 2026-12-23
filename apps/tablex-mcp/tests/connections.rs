@@ -333,6 +333,29 @@ async fn a_dynamodb_sign_in_is_changed_by_connection_id_only_and_not_where_it_ca
     assert!(rig.seen.asked()[0].0.contains("localhost"), "{}", rig.seen.asked()[0].0);
 }
 
+/// A copy of temporary DynamoDB keys takes their session token with the secret key: one without the other signs in nowhere.
+#[tokio::test]
+async fn a_copy_of_temporary_dynamodb_keys_takes_the_session_token_with_the_secret_key() {
+    const TOKEN: &str = "Tok3n+session/value=";
+    let rig = approving().await;
+    let original = saving(&unique("ddb-temporary-original"), "dynamodb://ASIAEXAMPLE@eu-central-1?session_token=", "dynamodb", "test", VISIBLE);
+    let keys = &rig.harness.fixture.keys;
+    keys.write(SecretKind::Database, &original.id, PASSWORD).unwrap();
+    keys.write(SecretKind::SessionToken, &original.id, TOKEN).unwrap();
+
+    let name = unique("ddb-temporary-copy");
+    let result = rig.harness.call("duplicate_connection", json!({"connection_id": shown_id(&original), "name": name})).await;
+    let copy = stored(&name).unwrap_or_else(|| panic!("{}", text(&result)));
+    // The copy says its keys are temporary, as the original does: without that the token is never sent.
+    assert_eq!(copy.uri, original.uri);
+    assert_eq!(keys.load(SecretKind::Database, &copy.id).unwrap().as_deref(), Some(PASSWORD));
+    assert_eq!(keys.load(SecretKind::SessionToken, &copy.id).unwrap().as_deref(), Some(TOKEN));
+    let question = rig.seen.asked().last().unwrap().0.clone();
+    assert!(question.contains("session token"), "{question}");
+    let all = rig.everything(&result);
+    assert!(!all.contains(TOKEN) && !all.contains(PASSWORD), "{all}");
+}
+
 /// A saved connection to `uri` of the connection type `connection_type` with `overrides`.
 fn save_connection(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
     let record = SavedConnectionRecord {
