@@ -22,6 +22,8 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 pub enum Reads<'a> {
     Sql(&'a SqlLexOptions),
+    /// SQL as above, where a text that is not ASCII is `N'…'`.
+    SqlServer(&'a SqlLexOptions),
     Mongo,
     Redis,
 }
@@ -144,7 +146,7 @@ fn braced(text: &str) -> Vec<(String, Range<usize>)> {
 /// The names `query` writes, each once, in order.
 pub fn referenced(query: &str, reads: Reads<'_>) -> Vec<String> {
     let mut names: Vec<String> = match reads {
-        Reads::Sql(lex) => sql_params::find(query, lex).into_iter().map(|parameter| parameter.name).collect(),
+        Reads::Sql(lex) | Reads::SqlServer(lex) => sql_params::find(query, lex).into_iter().map(|parameter| parameter.name).collect(),
         Reads::Mongo | Reads::Redis => braced(query).into_iter().map(|(name, _)| name).collect(),
     };
     let mut seen = std::collections::HashSet::new();
@@ -191,12 +193,12 @@ fn literal(value: &Value, reads: Reads<'_>) -> String {
 pub fn bind(query: &str, reads: Reads<'_>, filters: &[Filter], current: &BTreeMap<String, String>) -> Result<String, BindError> {
     let values = values(filters, current)?;
     match reads {
-        Reads::Sql(lex) => {
+        Reads::Sql(lex) | Reads::SqlServer(lex) => {
             let parameters = sql_params::find(query, lex);
             if let Some(unknown) = parameters.iter().find(|parameter| !values.contains_key(&parameter.name)) {
                 return Err(BindError::Unknown(unknown.name.clone()));
             }
-            sql_params::bind(query, &parameters, &values, lex).map_err(|error| match error {
+            sql_params::bind(query, &parameters, &values, lex, matches!(reads, Reads::SqlServer(_))).map_err(|error| match error {
                 sql_params::BindError::Missing(name) => BindError::Unknown(name),
                 sql_params::BindError::NotANumber(filter) => BindError::NotANumber { filter },
                 sql_params::BindError::NulInText(filter) | sql_params::BindError::EmptyRaw(filter) => BindError::Nul { filter },
@@ -244,6 +246,15 @@ mod tests {
         let slash = current(&[("region", "a\\")]);
         assert_eq!(bind("SELECT :region", Reads::Sql(&mysql), &filters, &slash).unwrap(), "SELECT 'a\\\\'");
         assert_eq!(bind("SELECT :region", Reads::Sql(&lex), &filters, &current(&[("region", "a\0b")])), Err(BindError::Nul { filter: "region".into() }));
+    }
+
+    #[test]
+    fn a_text_outside_ascii_is_a_national_literal_for_sql_server_alone() {
+        let filters = [filter("region", FilterKind::Text, "Đà Nẵng")];
+        let lex = SqlLexOptions::postgres();
+        assert_eq!(bind("SELECT :region", Reads::SqlServer(&lex), &filters, &BTreeMap::new()).unwrap(), "SELECT N'Đà Nẵng'");
+        assert_eq!(bind("SELECT :region", Reads::Sql(&lex), &filters, &BTreeMap::new()).unwrap(), "SELECT 'Đà Nẵng'");
+        assert_eq!(bind("SELECT :region", Reads::SqlServer(&lex), &filters, &current(&[("region", "EU")])).unwrap(), "SELECT 'EU'");
     }
 
     #[test]

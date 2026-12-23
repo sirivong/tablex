@@ -197,7 +197,8 @@ impl AppRoot {
         then: AfterParams,
         cx: &mut Context<Self>,
     ) -> Result<(), BindError> {
-        let bound = sql_params::bind(sql, parameters, &values, &self.sql_lex(tab_id));
+        let national = self.tab_connection_kind(tab_id) == Some(ConnectionKind::Mssql);
+        let bound = sql_params::bind(sql, parameters, &values, &self.sql_lex(tab_id), national);
         if let Some(runtime) = self.workspace.runtime_mut(tab_id) {
             runtime.param_values.extend(values);
         }

@@ -181,19 +181,20 @@ fn brace_parameter(sql: &str, found: &[SqlToken], at: usize) -> Option<usize> {
 }
 
 /// `sql` with every parameter of `parameters` replaced by its value, quoted for
-/// the dialect `lex` describes.
+/// the dialect `lex` describes. `national`: SQL Server, where a text that is not ASCII is `N'…'`.
 pub fn bind(
     sql: &str,
     parameters: &[Parameter],
     values: &HashMap<String, Value>,
     lex: &SqlLexOptions,
+    national: bool,
 ) -> Result<String, BindError> {
     let mut replacements: Vec<(&Range<usize>, String)> = Vec::new();
     for parameter in parameters {
         let value = values
             .get(&parameter.name)
             .ok_or_else(|| BindError::Missing(parameter.name.clone()))?;
-        let literal = literal(&parameter.name, value, lex)?;
+        let literal = literal(&parameter.name, value, lex, national)?;
         replacements.extend(parameter.occurrences.iter().map(|range| (range, literal.clone())));
     }
     replacements.sort_by_key(|(range, _)| range.start);
@@ -208,7 +209,7 @@ pub fn bind(
     Ok(bound)
 }
 
-fn literal(name: &str, value: &Value, lex: &SqlLexOptions) -> Result<String, BindError> {
+fn literal(name: &str, value: &Value, lex: &SqlLexOptions, national: bool) -> Result<String, BindError> {
     match value.kind {
         ValueKind::Null => Ok("NULL".into()),
         ValueKind::Number => {
@@ -227,7 +228,11 @@ fn literal(name: &str, value: &Value, lex: &SqlLexOptions) -> Result<String, Bin
             if value.text.contains('\0') {
                 return Err(BindError::NulInText(name.to_owned()));
             }
-            let mut quoted = String::with_capacity(value.text.len() + 2);
+            let mut quoted = String::with_capacity(value.text.len() + 3);
+            // SQL Server converts a literal without `N` to the database's code page (`?` for what it lacks).
+            if national && !value.text.is_ascii() {
+                quoted.push('N');
+            }
             quoted.push('\'');
             for c in value.text.chars() {
                 match c {
@@ -279,9 +284,21 @@ mod tests {
         Value { kind, text: text.into() }
     }
 
+    #[test]
+    fn a_text_value_outside_ascii_is_national_for_sql_server_and_typed_sql_is_left_alone() {
+        let lex = SqlLexOptions::postgres();
+        let sql = "SELECT :a, :b, :c";
+        let values: HashMap<String, Value> = [("a", value(ValueKind::Text, "Đặng's")), ("b", value(ValueKind::Text, "Dang")), ("c", value(ValueKind::Raw, "'東京'"))]
+            .into_iter()
+            .map(|(name, v)| (name.to_owned(), v))
+            .collect();
+        assert_eq!(bind(sql, &find(sql, &lex), &values, &lex, true).unwrap(), "SELECT N'Đặng''s', 'Dang', '東京'");
+        assert_eq!(bind(sql, &find(sql, &lex), &values, &lex, false).unwrap(), "SELECT 'Đặng''s', 'Dang', '東京'");
+    }
+
     fn bound(sql: &str, lex: &SqlLexOptions, values: &[(&str, Value)]) -> Result<String, BindError> {
         let values = values.iter().map(|(name, v)| ((*name).to_owned(), v.clone())).collect();
-        bind(sql, &find(sql, lex), &values, lex)
+        bind(sql, &find(sql, lex), &values, lex, false)
     }
 
     #[test]
