@@ -217,6 +217,19 @@ pub struct PageColumn {
     pub nullable: bool,
 }
 
+/// Arrow field metadata of a page column some rows have no value for at all (an attribute an item lacks), as opposed to a
+/// NULL one: the cells are NULL in the array, and this is the bitmap of them in lower-case hex, bit `row % 8` of byte
+/// `row / 8` set for a missing row. A host that does not look shows NULL.
+pub const MISSING_CELLS_METADATA: &str = "tablex.missing";
+
+/// Arrow field metadata of the first column of a page: how its rows were read, a JSON object (DynamoDB: `operation`
+/// `query` or `scan`, `index`, `filtered`, `scanned`, `returned`, `stopped_early`).
+pub const READ_SUMMARY_METADATA: &str = "tablex.read";
+
+/// Arrow field metadata of the first column of a truncated page: the token that goes on from it, for
+/// `QueryRequest.payload.next_token`.
+pub const NEXT_TOKEN_METADATA: &str = "tablex.next_token";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageFlags {
     pub truncated: bool,
