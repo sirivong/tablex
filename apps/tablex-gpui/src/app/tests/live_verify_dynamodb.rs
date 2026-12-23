@@ -192,6 +192,14 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     assert_eq!(rig.rows(), 10);
     let (pk, sk, note) = (ca_column(&mut rig, "pk"), ca_column(&mut rig, "sk"), ca_column(&mut rig, "note"));
     assert_eq!((pk, sk), (0, 1));
+    // A number column of the driver's page is shown as a number: typed so in the header and right-aligned.
+    let n = ca_column(&mut rig, "n");
+    rig.wait_rendered("grid-header-sort-1-unavailable");
+    let name = ca_column(&mut rig, "name");
+    for (column, label, numeric) in [(sk, "decimal", true), (n, "decimal", true), (name, "string", false)] {
+        let shown = rig.app.read_with(rig.visual, |this, _| (this.view(tab).header_column_type(column).to_string(), this.view(tab).column_is_numeric(column)));
+        assert_eq!(shown, (label.to_owned(), numeric), "column {column}");
+    }
     let (null_row, missing_row) = (ddb_row(&rig, "a", "1"), ddb_row(&rig, "a", "2"));
     assert_eq!(ddb_state(&rig, null_row, note), CellState::Null);
     assert_eq!(ddb_state(&rig, missing_row, note), CellState::Missing);
@@ -700,7 +708,7 @@ fn live_verify_dynamodb_writes_the_items_own_types(cx: &mut TestAppContext) {
     ddb_discard(&mut rig);
     ddb_use(&mut rig, tab);
 
-    // "Empty string" on an attribute the item does not have makes it, as a string, whatever the others hold.
+    // "Empty string" on an attribute the item does not have makes it, as on any cell of the column.
     let second = ddb_row(&rig, "c", "2");
     let (later, count) = (ca_column(&mut rig, "later"), ca_column(&mut rig, "count"));
     for column in [later, count] {
@@ -714,7 +722,7 @@ fn live_verify_dynamodb_writes_the_items_own_types(cx: &mut TestAppContext) {
     ddb_apply(&mut rig);
     assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
     let item = ddb_item(&uri, &table, "c", 2);
-    assert_eq!((&item["later"], &item["count"]), (&json!({"S": ""}), &json!({"S": ""})), "{item}");
+    assert_eq!((&item["later"], &item["count"]), (&json!({"S": ""}), &json!({"NULL": true})), "{item}");
 
     // A new row: an attribute the sample does not have is filled in the grid, and Set NULL leaves it out again.
     rig.rerun_table("\"pk\" = 'c'", "");
@@ -831,6 +839,7 @@ fn live_verify_dynamodb_previews_and_documents_without_reading_items(cx: &mut Te
     wait_until(rig.visual, "the preview's columns", |visual| {
         app.read_with(visual, |this, cx| this.quick_preview_pinned().and_then(|card| card.read(cx).columns_for_test()).is_some_and(|columns| columns.iter().any(|column| column == "city")))
     });
+    rig.wait_rendered("quick-preview-keys-only");
     let preview = asked.lock().unwrap().clone();
     assert!(preview.iter().any(|operation| operation == "DescribeTable"), "{preview:?}");
     assert!(!preview.iter().any(|operation| operation == "Scan" || operation == "Query"), "{preview:?}");
@@ -856,4 +865,167 @@ fn live_verify_dynamodb_previews_and_documents_without_reading_items(cx: &mut Te
     assert!(!text.contains("`note`"), "{text}");
     let dictionary = asked.lock().unwrap().clone();
     assert!(!dictionary.iter().any(|operation| operation == "Scan" || operation == "Query"), "{dictionary:?}");
+}
+
+/// What the Value panel's editor does with `text` typed for the cell at `row`, `column`.
+fn ddb_detail_edit(rig: &mut SqlRig<'_>, row: usize, column: usize, text: &str) {
+    let tab = rig.tab;
+    rig.app.update(rig.visual, |this, cx| {
+        this.select_grid_cell(tab, CellPosition { row, column });
+        this.open_cell_detail_tab(tab, crate::cell_detail::CellDetailTab::Details, cx);
+    });
+    settle(rig.visual);
+    rig.app.update_in(rig.visual, |this, window, cx| this.open_cell_detail_editor(tab, window, cx));
+    settle(rig.visual);
+    let editor = rig.app.read_with(rig.visual, |this, _| this.view(tab).detail_ui.edit.as_ref().expect("the value editor opens").editor.clone());
+    rig.app.update_in(rig.visual, |_, window, cx| editor.set_value(text, window, cx));
+    rig.app.update(rig.visual, |this, cx| this.commit_cell_detail_editor(tab, cx));
+    settle(rig.visual);
+}
+
+/// An editor left empty on an attribute the item does not have gives it none: typed, then cleared, nothing is written. Only
+/// "Empty string" stages an empty string.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_a_cleared_editor_adds_no_attribute(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    let put = |sk: u32, mut item: serde_json::Value| {
+        item["pk"] = json!({"S": "c"});
+        item["sk"] = json!({"N": sk.to_string()});
+        ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": item}));
+    };
+    put(1, json!({"count": {"N": "5"}, "note": {"S": "x"}}));
+    put(2, json!({}));
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let tab = rig.tab;
+    ddb_open(&mut rig, "us-east-1", &table);
+    rig.rerun_table("\"pk\" = 'c'", "");
+    let (row, count, note) = (ddb_row(&rig, "c", "2"), ca_column(&mut rig, "count"), ca_column(&mut rig, "note"));
+    for (column, typed) in [(count, "7"), (note, "typed")] {
+        rig.edit_cell(row, column, typed);
+        assert_eq!(rig.staged(), (1, 0), "{:?}", rig.detail_error());
+        rig.edit_cell(row, column, "");
+        assert_eq!(rig.staged(), (0, 0), "the cell's editor, cleared");
+        ddb_detail_edit(&mut rig, row, column, typed);
+        assert_eq!(rig.staged(), (1, 0), "{:?}", rig.detail_error());
+        ddb_detail_edit(&mut rig, row, column, "");
+        assert_eq!(rig.staged(), (0, 0), "the value panel's editor, cleared");
+    }
+    assert_eq!(ddb_item(&uri, &table, "c", 2), json!({"pk": {"S": "c"}, "sk": {"N": "2"}}));
+
+    // "Empty string" over a selection of items with and without the attributes: every cell is staged.
+    let other = ddb_row(&rig, "c", "1");
+    let outcome = rig.app.update(rig.visual, |this, cx| {
+        let selection = &this.view(tab).grid_ui.selection;
+        selection.borrow_mut().select(CellPosition { row: other.min(row), column: count.min(note) });
+        selection.borrow_mut().extend_to(CellPosition { row: other.max(row), column: count.max(note) });
+        this.generate_context_selection(tab, crate::app::results::context_menu::GenerateKind::EmptyString, cx)
+    });
+    assert_eq!(outcome, Ok((4, 0)), "{:?}", rig.detail_error());
+    let staged = rig.app.read_with(rig.visual, |this, _| {
+        let mut staged: Vec<(usize, String, MutationValue)> = this.workspace.runtime(tab).unwrap().pending_edits.iter().map(|edit| (edit.row, edit.request.column.clone(), edit.request.value.clone())).collect();
+        staged.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        staged
+    });
+    let text = |row: usize, column: &str| (row, column.to_owned(), MutationValue::Text(String::new()));
+    // A number is emptied as an empty number is everywhere, to NULL, whether the item has the attribute or not.
+    let null = |row: usize| (row, "count".to_owned(), MutationValue::Null);
+    let mut expected = vec![null(other), text(other, "note"), null(row), text(row, "note")];
+    expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    assert_eq!(staged, expected);
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+
+    // A copy of an item that holds "" in a number column opens a draft that can be confirmed.
+    put(2, json!({"count": {"S": ""}, "note": {"S": ""}}));
+    rig.rerun_table("\"pk\" = 'c'", "");
+    let row = ddb_row(&rig, "c", "2");
+    ddb_clone(&mut rig, row);
+    assert!(ddb_retype(&mut rig, |values| {
+        values.insert("pk".into(), json!("c"));
+        values.insert("sk".into(), json!("3"));
+    }));
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(ddb_item(&uri, &table, "c", 3), json!({"pk": {"S": "c"}, "sk": {"N": "3"}, "count": {"S": ""}, "note": {"S": ""}}));
+}
+
+/// In the JSON of a new item each value is stored as the type the JSON gives it, whatever the column of the other items holds.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_the_json_type_of_a_new_value_wins(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "c"}, "sk": {"N": "1"}, "a": {"S": "x"}, "b": {"S": "x"}, "c": {"S": "x"}, "d": {"S": "x"},
+        "number": {"N": "1"}, "set": {"SS": ["x"]}, "map": {"M": {}}, "bytes": {"B": "AQ=="}}}));
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let tab = rig.tab;
+    ddb_open(&mut rig, "us-east-1", &table);
+    rig.rerun_table("\"pk\" = 'c'", "");
+    rig.app.update(rig.visual, |this, cx| this.stage_empty_sql_insert(tab, cx));
+    settle(rig.visual);
+    rig.app.update_in(rig.visual, |this, window, cx| this.open_staged_sql_insert_editor(tab, 0, window, cx));
+    assert!(ddb_retype(&mut rig, |values| {
+        for (name, value) in [("pk", json!("c")), ("sk", json!(2)), ("a", json!(5)), ("b", json!(true)), ("c", json!({"k": "v"})), ("d", json!([1, "two"])),
+            ("number", json!("12")), ("set", json!(["y"])), ("map", json!("{not a map}")), ("bytes", json!("0x0aff"))] {
+            values.insert(name.into(), value);
+        }
+    }));
+    // Opened and confirmed again, nothing changes its type.
+    rig.app.update_in(rig.visual, |this, window, cx| this.open_staged_sql_insert_editor(tab, 0, window, cx));
+    assert!(ddb_retype(&mut rig, |_| {}));
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(
+        ddb_item(&uri, &table, "c", 2),
+        json!({"pk": {"S": "c"}, "sk": {"N": "2"}, "a": {"N": "5"}, "b": {"BOOL": true}, "c": {"M": {"k": {"S": "v"}}}, "d": {"L": [{"N": "1"}, {"S": "two"}]},
+            "number": {"S": "12"}, "set": {"SS": ["y"]}, "map": {"S": "{not a map}"}, "bytes": {"B": "Cv8="}})
+    );
+}
+
+/// A database sort is offered exactly where the sorted statement runs.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_offers_the_sort_only_where_it_runs(cx: &mut TestAppContext) {
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let tab = rig.tab;
+    ddb_open(&mut rig, "us-east-1", &table);
+    let mut wrong = Vec::new();
+    for (condition, offered) in [
+        ("\"pk\" = 'p'", true),
+        ("\"pk\" = 'p' AND \"sk\" >= 2 AND \"sk\" <= 4", true),
+        ("\"pk\" = 'p' AND \"sk\" BETWEEN 1 AND 3", true),
+        ("(\"pk\" = 'p') AND \"name\" <> 'page1'", true),
+        ("(\"pk\" = 'p' AND \"sk\" > 1) AND (\"name\" <> 'page1')", true),
+        ("\"pk\" = 'p' AND \"sk\" > 1 AND \"sk\" < 5", false),
+        ("\"pk\" = 'p' AND \"sk\" <> 3", false),
+        ("\"pk\" = 'p' AND \"sk\" IN (1, 2)", false),
+        ("\"pk\" = 'p' AND \"sk\" IS NOT NULL", false),
+        ("\"pk\" = 'p' AND NOT (\"sk\" IN (1, 2))", false),
+        ("\"pk\" = 'p' OR \"pk\" = 'a'", false),
+    ] {
+        rig.rerun_table(condition, "");
+        vl_ok(&mut rig, condition);
+        if rig.app.read_with(rig.visual, |this, _| this.partiql_sort_column(tab)).is_some() != offered {
+            wrong.push(condition);
+        }
+        if offered {
+            let rows = rig.rows();
+            rig.rerun_table(condition, "\"sk\" DESC");
+            vl_ok(&mut rig, condition);
+            assert_eq!(rig.rows(), rows, "{condition}");
+        }
+    }
+    assert!(wrong.is_empty(), "offered and run differ: {wrong:?}");
 }
