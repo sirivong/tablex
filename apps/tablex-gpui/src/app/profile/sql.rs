@@ -22,7 +22,7 @@
 use crate::app::results::column_type::{base_type_head, value_kind, ValueKind};
 use crate::connections::ConnectionKind;
 use crate::sql_ddl::{dialect_for, ident, table_sql, DdlDialect, TableId};
-use crate::sql_filter::sql_string_literal;
+use crate::sql_filter::{sql_national_literal, sql_string_literal};
 use crate::sql_table::SqlDialect;
 
 /// The rows of a sample.
@@ -199,7 +199,7 @@ pub(in crate::app) fn estimate(kind: ConnectionKind, qualifier: Option<&str>, ta
             qualifier.filter(|qualifier| !qualifier.is_empty()).map_or_else(|| "CURRENT SCHEMA".to_owned(), |_| namespace()),
             name()
         )),
-        ConnectionKind::Mssql => Some(format!("SELECT SUM(row_count) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID(N{}) AND index_id IN (0, 1)", literal(kind, quoted))),
+        ConnectionKind::Mssql => Some(format!("SELECT SUM(row_count) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID({}) AND index_id IN (0, 1)", sql_national_literal(quoted))),
         _ => None,
     }
 }
@@ -728,6 +728,7 @@ mod tests {
         assert!(estimate(K::Mysql, Some("shop"), "orders", "`shop`.`orders`").unwrap().contains("TABLE_SCHEMA = 'shop' AND TABLE_NAME = 'orders'"));
         assert!(estimate(K::Clickhouse, Some("shop"), "o'rders", "`shop`.`o'rders`").unwrap().contains("name = 'o''rders'"));
         assert!(estimate(K::Mssql, Some("dbo"), "orders", "[dbo].[orders]").unwrap().contains("OBJECT_ID(N'[dbo].[orders]')"));
+        assert!(estimate(K::Mssql, Some("dbo"), "Đặng", "[dbo].[Đặng]").unwrap().contains("OBJECT_ID(N'[dbo].[Đặng]')"));
         assert_eq!(estimate(K::Sqlite, None, "orders", "\"orders\""), None);
         // Every statement of every dialect is one SELECT, with nothing but reads in it.
         let sample = Sample::Rows { limit: 100_000, percent: Some(1.0) };

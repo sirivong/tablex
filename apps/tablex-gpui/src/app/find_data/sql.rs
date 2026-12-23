@@ -24,7 +24,7 @@ use engine_driver_api::sql::TableColumn;
 
 use crate::connections::ConnectionKind;
 use crate::sql_ddl::{dialect_for, ident, table_sql, DdlDialect, TableId};
-use crate::sql_filter::{escape_like, escape_like_with, is_numeric_literal, sql_string_literal, SqlFilterColumnKind, LIKE_ESCAPE};
+use crate::sql_filter::{escape_like, escape_like_with, is_numeric_literal, sql_national_literal, sql_string_literal, SqlFilterColumnKind, LIKE_ESCAPE};
 use crate::sql_table::{BinaryLiteral, SqlDialect};
 
 /// The most rows read of one table.
@@ -157,13 +157,9 @@ fn like_pattern(kind: ConnectionKind, prefix: &str, text: &str, suffix: &str) ->
         escaped = escaped.replace('[', "![");
     }
     let pattern = format!("{prefix}{escaped}{suffix}");
-    let literal = literal(kind, &pattern);
-    let escape = literal_of_escape(kind);
-    if kind == ConnectionKind::Mssql {
-        format!("N{literal} ESCAPE {escape}")
-    } else {
-        format!("{literal} ESCAPE {escape}")
-    }
+    // SQL Server: the subject is cast to `NVARCHAR(MAX)`, so the pattern is national whatever it holds.
+    let literal = if kind == ConnectionKind::Mssql { sql_national_literal(&pattern) } else { literal(kind, &pattern) };
+    format!("{literal} ESCAPE {}", literal_of_escape(kind))
 }
 
 fn literal_of_escape(kind: ConnectionKind) -> String {
@@ -509,6 +505,18 @@ mod tests {
 
     const ALL: [ConnectionKind; 7] =
         [ConnectionKind::Postgres, ConnectionKind::Mysql, ConnectionKind::Mariadb, ConnectionKind::Sqlite, ConnectionKind::Mssql, ConnectionKind::Clickhouse, ConnectionKind::Duckdb];
+
+    #[test]
+    fn sql_server_needles_and_key_values_outside_ascii_are_national_literals_once() {
+        let mssql = condition(ConnectionKind::Mssql, &options("Đặng", MatchMode::Contains, false));
+        assert_eq!(mssql, "CAST(note AS NVARCHAR(MAX)) COLLATE Latin1_General_CI_AS LIKE N'%Đặng%' ESCAPE '!'");
+        let word = condition(ConnectionKind::Mssql, &options("東京", MatchMode::WholeWord, true));
+        assert!(word.ends_with("LIKE N'% 東京 %' ESCAPE '!'") && !word.contains("NN'"), "{word}");
+        let key = vec![("id".to_owned(), "nvarchar(20)".to_owned()), ("code".to_owned(), "varchar(9)".to_owned())];
+        let values = [Some("🙂".to_owned()), Some("Dang".to_owned())];
+        assert_eq!(key_filter(SqlDialect::MSSQL, BinaryLiteral::Hex0x, &key, &values).as_deref(), Some("\"id\" = N'🙂' AND \"code\" = 'Dang'"));
+        assert_eq!(key_filter(SqlDialect::POSTGRES, BinaryLiteral::Postgres, &key, &values).as_deref(), Some("\"id\" = '🙂' AND \"code\" = 'Dang'"));
+    }
 
     #[test]
     fn identifiers_are_quoted_by_the_dialect_and_the_statement_is_a_limited_select() {

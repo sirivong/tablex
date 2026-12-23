@@ -177,6 +177,7 @@ impl AppRoot {
                 search: saved.is_some_and(|saved| matches!(saved.kind, crate::connections::ConnectionKind::Elasticsearch | crate::connections::ConnectionKind::Kafka)),
                 kafka: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Kafka),
                 partiql: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Dynamodb),
+                national_strings: saved.is_some_and(|saved| saved.kind == crate::connections::ConnectionKind::Mssql),
                 ..SqlDialect::from_capabilities(info)
             }),
             None => saved.map(|saved| SqlDialect::for_kind(saved.kind)),

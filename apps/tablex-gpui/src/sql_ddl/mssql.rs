@@ -11,18 +11,14 @@
 //!   identity and a computed column is refused.
 
 use super::{
-    column_list, default_sql, ident, index_columns, literal, named_fk, objects, table_sql, type_operand, type_sql, Change,
+    column_list, default_sql, ident, index_columns, named_fk, objects, table_sql, type_operand, type_sql, Change,
     ColumnSpec, DdlCapabilities, DdlDialect, DdlError, ForeignKeySpec, NameRules, NamespaceKind, ObjectCapabilities,
     TableId,
 };
+use crate::sql_filter::sql_national_literal;
 use crate::sql_table::SqlDialect;
 
 pub(super) struct SqlServer;
-
-/// `N'…'`: the arguments of `sp_rename` are `nvarchar`.
-fn nliteral(d: &dyn DdlDialect, text: &str) -> String {
-    format!("N{}", literal(d, text))
-}
 
 impl SqlServer {
     /// `[name] type [IDENTITY(1,1)] [NOT] NULL [DEFAULT x]`
@@ -177,7 +173,7 @@ impl DdlDialect for SqlServer {
             }
             Change::RenameTable { table, to } | Change::RenameView { table, to, .. } => {
                 objects::checked_name(self, "table", to)?;
-                vec![format!("EXEC sp_rename {}, {}", nliteral(self, &table_sql(self, table)?), nliteral(self, to))]
+                vec![format!("EXEC sp_rename {}, {}", sql_national_literal(&table_sql(self, table)?), sql_national_literal(to))]
             }
             Change::TruncateTable { table, restart_identity, cascade } => {
                 objects::truncate_statements(self, table, *restart_identity, *cascade)?
@@ -194,7 +190,7 @@ impl DdlDialect for SqlServer {
             Change::RenameColumn { table, from, to } => {
                 ident(self, "column", to)?;
                 let old = format!("{}.{}", table_sql(self, table)?, ident(self, "column", from)?);
-                vec![format!("EXEC sp_rename {}, {}, N'COLUMN'", nliteral(self, &old), nliteral(self, to))]
+                vec![format!("EXEC sp_rename {}, {}, N'COLUMN'", sql_national_literal(&old), sql_national_literal(to))]
             }
             Change::AlterColumn { table, from, to } => {
                 if from.generated {
@@ -307,12 +303,24 @@ mod tests {
     }
 
     #[test]
+    fn a_default_of_text_outside_ascii_is_a_national_literal_and_typed_sql_is_left_alone() {
+        let add = |default: &str| {
+            let column = ColumnSpec { default: Some(default.into()), ..column("note", "nvarchar(20)", true) };
+            sql(Change::AddColumn { table: table(), column })
+        };
+        assert_eq!(add("Đặng"), ["ALTER TABLE [dbo].[orders] ADD [note] nvarchar(20) NULL DEFAULT N'Đặng'"]);
+        assert_eq!(add("Dang"), ["ALTER TABLE [dbo].[orders] ADD [note] nvarchar(20) NULL DEFAULT 'Dang'"]);
+        assert_eq!(add("'Đặng'"), ["ALTER TABLE [dbo].[orders] ADD [note] nvarchar(20) NULL DEFAULT 'Đặng'"], "what the user quoted is SQL");
+    }
+
+    #[test]
     fn renames_go_through_sp_rename_with_string_literals() {
         assert_eq!(sql(Change::RenameTable { table: table(), to: "o2".into() }), ["EXEC sp_rename N'[dbo].[orders]', N'o2'"]);
         assert_eq!(
             sql(Change::RenameColumn { table: table(), from: "a".into(), to: "b'c".into() }),
             ["EXEC sp_rename N'[dbo].[orders].[a]', N'b''c', N'COLUMN'"]
         );
+        assert_eq!(sql(Change::RenameTable { table: table(), to: "東京".into() }), ["EXEC sp_rename N'[dbo].[orders]', N'東京'"]);
     }
 
     #[test]

@@ -1929,6 +1929,29 @@ mod tests {
     }
 
     #[test]
+    fn copies_for_sql_server_write_text_outside_ascii_as_national_literals() {
+        let row = |key: &str, name: &str| vec![CopyCell::new(key, "nvarchar(20)", false), CopyCell::new(name, "varchar(20)", false)];
+        let data = CopyData {
+            columns: vec!["k".into(), "v".into()],
+            rows: vec![row("Đặng", "Dang"), row("東京", "it's 🙂")],
+            table: "t".into(),
+            schema: Some("dbo".into()),
+            key_column: Some("k".into()),
+            keys: vec![CopyCell::new("Đặng", "nvarchar(20)", false), CopyCell::new("東京", "nvarchar(20)", false)],
+            target: SqlTarget { dialect: SqlDialect::MSSQL, binary: crate::sql_table::BinaryLiteral::Hex0x },
+        };
+        assert_eq!(data.format(CopyFormat::SqlInsert).unwrap(), "INSERT INTO \"dbo\".\"t\" (\"k\", \"v\") VALUES\n(N'Đặng', 'Dang'),\n(N'東京', N'it''s 🙂');");
+        let update = data.format(CopyFormat::SqlUpdate).unwrap();
+        assert!(update.contains("SET \"v\" = N'it''s 🙂' WHERE \"k\" = N'東京'"), "{update}");
+        for format in [CopyFormat::SqlWhere, CopyFormat::SqlSelect] {
+            let sql = data.format(format).unwrap();
+            assert!(sql.contains("N'Đặng'") && sql.contains("'Dang'") && !sql.contains("N'Dang'"), "{sql}");
+        }
+        let one_column = CopyData { columns: vec!["k".into()], rows: vec![vec![CopyCell::new("Đặng", "nvarchar(20)", false)], vec![CopyCell::new("Dang", "nvarchar(20)", false)]], ..data };
+        assert_eq!(one_column.format(CopyFormat::SqlIn).unwrap(), "(N'Đặng', 'Dang')");
+    }
+
+    #[test]
     fn copy_output_limit_rejects_instead_of_truncating() {
         let data = CopyData {
             columns: vec!["x".into()],

@@ -152,7 +152,13 @@ impl Keyset {
             .columns
             .iter()
             .zip(after)
-            .map(|(column, text)| sql_literal(Some(text), &column.data_type, target).map_err(ReadError::Refused))
+            .map(|(column, text)| {
+                // SQL Server: the key of a `char` or `varchar` column goes without `N`. With it the column is compared as Unicode,
+                // whose order is not the one `ORDER BY` reads it in (a SQL collation), and the next page would skip rows.
+                let mut target = target;
+                target.dialect.national_strings &= !matches!(base_type_head(&column.data_type).as_str(), "char" | "varchar");
+                sql_literal(Some(text), &column.data_type, target).map_err(ReadError::Refused)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let condition = match self.columns.as_slice() {
             [only] => format!("{} > {}", only.quoted, literals[0]),
@@ -664,7 +670,8 @@ pub(in crate::app) fn read_refusal(sql: &str, options: &engine_driver_kit::sql::
 impl PageFeed for PageReader {
     fn dialect(&self) -> Option<SqlTarget> {
         let info = self.session.connection_dialect()?;
-        Some(SqlTarget { dialect: crate::sql_table::SqlDialect::from_capabilities(info), binary: crate::sql_table::BinaryLiteral::for_kind(self.kind) })
+        let dialect = crate::sql_table::SqlDialect { national_strings: self.kind == ConnectionKind::Mssql, ..crate::sql_table::SqlDialect::from_capabilities(info) };
+        Some(SqlTarget { dialect, binary: crate::sql_table::BinaryLiteral::for_kind(self.kind) })
     }
 
     fn begin_table(&mut self) -> SnapshotState {
@@ -921,6 +928,17 @@ mod tests {
         assert!(Keyset::for_table(select, &key(&[("id", "Int64")]), true, clickhouse, ConnectionKind::Clickhouse).is_none());
         // A name the dialect cannot quote safely is not made into a statement.
         assert!(Keyset::for_table(select, &key(&[("back\\slash", "bigint")]), true, clickhouse, ConnectionKind::Postgres).is_none());
+    }
+
+    /// `N` on the key of a `varchar` column would compare it as Unicode, whose order is not the one `ORDER BY` reads a SQL
+    /// collation in: the page after `é-b` would skip `éa`.
+    #[test]
+    fn sql_server_pages_by_a_national_literal_on_a_national_column_only() {
+        let target = SqlTarget { dialect: crate::sql_table::SqlDialect::MSSQL, binary: crate::sql_table::BinaryLiteral::Hex0x };
+        for (data_type, literal) in [("nvarchar(20)", "N'é-b'"), ("nchar(3)", "N'é-b'"), ("varchar(20)", "'é-b'"), ("char(3)", "'é-b'")] {
+            let keyset = Keyset::for_table("SELECT * FROM t", &key(&[("k", data_type)]), true, target, ConnectionKind::Mssql).expect("a keyset");
+            assert_eq!(keyset.after(&["é-b".to_owned()], target).unwrap(), format!("SELECT * FROM t WHERE \"k\" > {literal} ORDER BY \"k\""), "{data_type}");
+        }
     }
 
     #[test]

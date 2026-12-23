@@ -547,10 +547,13 @@ pub fn is_numeric_literal(text: &str) -> bool {
     index == bytes.len()
 }
 
-/// `'...'` with quotes doubled (and backslashes doubled for MySQL).
+/// `'...'` with quotes doubled (and backslashes doubled for MySQL); `N'...'` on SQL Server when the text is not ASCII.
 pub fn sql_string_literal(dialect: SqlDialect, text: &str) -> String {
     let quote = dialect.string_quote;
-    let mut out = String::with_capacity(text.len() + 2);
+    let mut out = String::with_capacity(text.len() + 3);
+    if dialect.national_strings && !text.is_ascii() {
+        out.push('N');
+    }
     out.push(quote);
     for ch in text.chars() {
         if ch == quote {
@@ -561,6 +564,14 @@ pub fn sql_string_literal(dialect: SqlDialect, text: &str) -> String {
         out.push(ch);
     }
     out.push(quote);
+    out
+}
+
+/// SQL Server's `N'…'` whatever the text holds, for what it reads as `nvarchar`: an argument of a procedure or of
+/// `OBJECT_ID`, a `LIKE` pattern over a cast column.
+pub fn sql_national_literal(text: &str) -> String {
+    let mut out = sql_string_literal(SqlDialect { national_strings: false, ..SqlDialect::MSSQL }, text);
+    out.insert(0, 'N');
     out
 }
 
@@ -1556,6 +1567,48 @@ mod tests {
         assert_eq!(sql_string_literal(SQLITE, "a'b\\c"), "'a''b\\c'");
         assert_eq!(sql_string_literal(MYSQL, "a'b\\c"), "'a''b\\\\c'");
         assert_eq!(sql_string_literal(POSTGRES, ""), "''");
+    }
+
+    /// SQL Server converts a literal without `N` to the database's code page, and what that page lacks becomes `?`.
+    /// ASCII stays without it (`N` on an ASCII key of a `VARCHAR` column can stop an index seek).
+    #[test]
+    fn sql_server_text_outside_ascii_is_a_national_literal_and_no_other_engine_writes_one() {
+        let mssql = SqlDialect::for_kind(ConnectionKind::Mssql);
+        for (text, literal) in [
+            ("Đặng", "N'Đặng'"),
+            ("東京", "N'東京'"),
+            ("🙂", "N'🙂'"),
+            ("it's Đặng", "N'it''s Đặng'"),
+            ("Dang", "'Dang'"),
+            ("it's", "'it''s'"),
+            ("", "''"),
+        ] {
+            assert_eq!(sql_string_literal(mssql, text), literal, "{text:?}");
+        }
+        for kind in ConnectionKind::ALL.into_iter().filter(|kind| *kind != ConnectionKind::Mssql) {
+            assert_eq!(sql_string_literal(SqlDialect::for_kind(kind), "Đặng 東京 🙂"), "'Đặng 東京 🙂'", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn sql_server_filters_on_text_outside_ascii_compare_national_literals() {
+        use SqlFilterMode::{BeginsWith, Between, Equals, In, Like, NotEquals};
+        let mssql = SqlDialect::MSSQL;
+        let cast = TextCast::SqlServer;
+        let condition = |mode, value: &str, end: &str| {
+            let mut rule = rule("c", mode, value);
+            rule.end_value = end.into();
+            rule_condition_with(mssql, cast, Kind::Text, &rule).expect("complete rule")
+        };
+        assert_eq!(condition(Equals, "Đặng", ""), "\"c\" = N'Đặng'");
+        assert_eq!(condition(NotEquals, "'東京'", ""), "\"c\" <> N'東京'");
+        assert_eq!(condition(Equals, "Dang", ""), "\"c\" = 'Dang'");
+        assert_eq!(condition(In, "Đặng, Dang, 🙂", ""), "\"c\" IN (N'Đặng', 'Dang', N'🙂')");
+        assert_eq!(condition(Between, "a", "東京"), "\"c\" BETWEEN 'a' AND N'東京'");
+        assert!(condition(Like, "Đặng", "").contains(" LIKE N'%Đặng%' ESCAPE '!'"), "{}", condition(Like, "Đặng", ""));
+        assert!(condition(BeginsWith, "Da", "").contains(" LIKE 'Da%' ESCAPE '!'"), "{}", condition(BeginsWith, "Da", ""));
+        assert_eq!(sql_national_literal("it's Đặng"), "N'it''s Đặng'", "one prefix, whatever the text");
+        assert_eq!(sql_national_literal("Dang"), "N'Dang'");
     }
 
     #[test]

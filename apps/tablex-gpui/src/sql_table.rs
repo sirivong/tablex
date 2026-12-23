@@ -37,6 +37,10 @@ pub struct SqlDialect {
     /// A backslash inside a string literal is an escape and must be doubled
     /// (the MySQL family; `SqlDialectInfo::string_backslash_escapes`).
     pub backslash_escapes: bool,
+    /// A literal whose text is not ASCII is written `N'…'`: SQL Server converts one without it to the database's code page,
+    /// where what that page lacks becomes `?`. The driver cannot advertise it, so only [`Self::MSSQL`] and a connection's own
+    /// kind set it.
+    pub national_strings: bool,
     /// `LIKE` only accepts text, so non-text columns are cast first
     /// (`SqlDialectInfo::like_requires_text_cast`).
     pub like_requires_text_cast: bool,
@@ -67,6 +71,7 @@ impl SqlDialect {
         identifier_quote: '"',
         string_quote: '\'',
         backslash_escapes: false,
+        national_strings: false,
         like_requires_text_cast: true,
         double_quote_identifiers: true,
         bracket_identifiers: false,
@@ -79,6 +84,7 @@ impl SqlDialect {
         identifier_quote: '"',
         string_quote: '\'',
         backslash_escapes: false,
+        national_strings: false,
         like_requires_text_cast: false,
         double_quote_identifiers: true,
         bracket_identifiers: true,
@@ -91,6 +97,7 @@ impl SqlDialect {
         identifier_quote: '`',
         string_quote: '\'',
         backslash_escapes: true,
+        national_strings: false,
         like_requires_text_cast: false,
         double_quote_identifiers: false,
         bracket_identifiers: false,
@@ -106,6 +113,7 @@ impl SqlDialect {
         identifier_quote: '"',
         string_quote: '\'',
         backslash_escapes: false,
+        national_strings: true,
         like_requires_text_cast: false,
         double_quote_identifiers: true,
         bracket_identifiers: true,
@@ -170,6 +178,7 @@ impl SqlDialect {
             identifier_quote: single(&info.identifier_quote, '"'),
             string_quote: single(&info.string_literal_quote, '\''),
             backslash_escapes: info.string_backslash_escapes,
+            national_strings: false,
             like_requires_text_cast: info.like_requires_text_cast,
             double_quote_identifiers: info.double_quote_identifiers,
             bracket_identifiers: info.bracket_identifiers,
@@ -1331,6 +1340,17 @@ mod tests {
     }
 
     /// The text a SQL parser reads back from a string literal.
+    #[test]
+    fn only_sql_server_itself_writes_national_literals_and_no_driver_advertises_it() {
+        assert!(SqlDialect::for_kind(ConnectionKind::Mssql).national_strings);
+        for kind in ConnectionKind::ALL.into_iter().filter(|kind| *kind != ConnectionKind::Mssql) {
+            assert!(!SqlDialect::for_kind(kind).national_strings, "{kind:?}");
+        }
+        // MariaDB in `MSSQL` mode quotes names as SQL Server does; its strings are its own.
+        let mariadb = engine_driver_api::SqlDialectInfo { bracket_identifiers: true, double_quote_identifiers: true, ..driver_info("mysql") };
+        assert!(!SqlDialect::from_capabilities(&mariadb).national_strings);
+    }
+
     fn parse_literal(literal: &str, backslash_escapes: bool) -> String {
         let mut chars = literal[1..literal.len() - 1].chars().peekable();
         let mut out = String::new();
