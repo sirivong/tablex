@@ -677,3 +677,27 @@ fn history_shows_again_a_skill_picked_behind_other_words_and_one_that_was_not_us
     assert!(shown(visual, "assistant-skill-1"));
     assert!(shown(visual, "assistant-skill-left-out-4"));
 }
+
+/// A chat without a connection cannot send, with skills or without: the composer is disabled.
+#[gpui::test]
+fn without_a_connection_no_skill_list_opens_in_the_disabled_composer(
+    cx: &mut TestAppContext,
+) {
+    let dir = skills_folder();
+    let (app, visual, armed) = skills_app(cx, vec![], dir.path());
+    let chat = chat_of(&app, visual);
+    app.update(visual, |this, cx| {
+        chat.update(cx, |chat, cx| chat.new_chat(None, "", cx));
+        this.assistant_sync(cx);
+    });
+    settle(visual);
+    chat.read_with(visual, |chat, _| {
+        assert_eq!(chat.status().readiness, Readiness::NoConnection)
+    });
+    click(visual, "assistant-composer".into());
+    typed(visual, "/");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "");
+    assert!(mention_rows(&app, visual).is_none() && !shown(visual, "assistant-mention"));
+    assert_eq!(armed.provider.calls(), 0);
+}
