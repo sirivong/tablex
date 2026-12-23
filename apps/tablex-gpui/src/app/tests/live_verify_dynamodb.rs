@@ -138,6 +138,18 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     let key = rig.key.clone();
     let tab = rig.tab;
 
+    // 0. What Test Connection dials: the form's region, keys (temporary ones too, which DynamoDB Local takes) and endpoint make
+    // an address the driver connects with; a wrong endpoint fails it.
+    let endpoint = url::Url::parse(&uri).unwrap().query_pairs().find(|(name, _)| name == "endpoint").unwrap().1.into_owned();
+    for (endpoint, connects) in [(endpoint.as_str(), true), ("http://127.0.0.1:9", false)] {
+        let mut form = ConnectionFormState::new(ConnectionKind::Dynamodb);
+        (form.host, form.username, form.password) = ("us-east-1".into(), "test".into(), "a/secret+key".into());
+        (form.aws_temporary, form.aws_session_token, form.aws_endpoint) = (true, "to+ken/=".into(), endpoint.to_owned());
+        let dialled = runtime_uri_for_form(&form, None, &Default::default()).expect("the form spells an address");
+        let reply = rig.handle.connect(&serde_json::json!({ "uri": dialled.expose_for_test() }).to_string());
+        assert_eq!(reply.is_ok(), connects, "{endpoint}: {:?}", reply.err());
+    }
+
     // 1. The navigator: one database, the region; its tables; a table's columns and indexes.
     rig.expand(&connection_node(&key));
     let regions = rig.tree_children(&connection_node(&key));
@@ -415,7 +427,7 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
         let (editor, wanted) = (editor.clone(), expected.clone());
         wait_until(rig.visual, "the completion menu", |visual| {
             let (open, labels, _) = menu_state(&editor, visual);
-            open && labels.iter().any(|label| *label == wanted)
+            open && labels.contains(&wanted)
         });
         rig.visual.simulate_keystrokes("escape");
         settle(rig.visual);
