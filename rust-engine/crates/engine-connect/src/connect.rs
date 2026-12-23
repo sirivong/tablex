@@ -779,7 +779,9 @@ impl Connector {
                 ssh.set(hop, need, secret);
             }
         }
-        let database = if record.save_password {
+        // DynamoDB: a secret key typed for this run wins over the saved one, as its session token does.
+        let typed_key = record.db_type == crate::records::DB_TYPE_DYNAMODB && self.session_passwords.get(&display_connection_id(&record.id)).is_some();
+        let database = if record.save_password && !typed_key {
             self.load_saved(true, SecretKind::Database, &accounts)?
         } else {
             // Typed for this run, not saved: used (and masked) like a saved one.

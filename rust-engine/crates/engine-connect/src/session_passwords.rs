@@ -57,7 +57,8 @@ impl SessionPasswords {
     /// was typed. `None`: nothing was typed (the caller reads the credential store, or connects
     /// without a password).
     pub fn runtime_uri(&self, conn: &SavedConnection) -> Option<Result<RuntimeUri, String>> {
-        if conn.save_password {
+        // DynamoDB: a secret key typed for this run wins over the saved one.
+        if conn.save_password && conn.kind != crate::records::ConnectionKind::Dynamodb {
             return None;
         }
         let password = self.get(&conn.id.to_string())?;
@@ -92,6 +93,21 @@ mod tests {
             ssh_tunnel: false,
             preset: None,
         }
+    }
+
+    /// Temporary keys that were refused are typed again, and what is typed wins over what was saved: on DynamoDB only.
+    #[test]
+    fn a_dynamodb_secret_key_typed_for_this_run_wins_over_the_saved_one() {
+        let passwords = SessionPasswords::default();
+        let mut table = saved("dynamodb://AKID@eu-west-1", true);
+        table.kind = ConnectionKind::Dynamodb;
+        assert!(passwords.runtime_uri(&table).is_none(), "nothing typed: the saved one is read");
+        let database = saved("postgresql://alice@db.example.com/app", true);
+        for conn in [&table, &database] {
+            passwords.set(&conn.id.to_string(), "typed");
+        }
+        assert_eq!(passwords.runtime_uri(&table).unwrap().unwrap().expose(), "dynamodb://AKID:typed@eu-west-1");
+        assert!(passwords.runtime_uri(&database).is_none());
     }
 
     #[test]

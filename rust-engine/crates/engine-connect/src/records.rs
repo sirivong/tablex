@@ -53,6 +53,15 @@ pub fn is_auth_failure(message: &str) -> bool {
                 .any(|needle| lower.contains(needle)))
 }
 
+/// [`is_auth_failure`] for a connect of a `kind` connection. DynamoDB says it with AWS error codes: `ExpiredTokenException`
+/// and `UnrecognizedClientException` (the API reference's Common Errors: an expired session token, a key or token it does not
+/// know) and `SignatureDoesNotMatch` (the signing troubleshooting guide). `InvalidSignatureException` is not on the Common
+/// Errors page; it is how DynamoDB spells a signature that does not match, which the driver already handles.
+pub fn is_auth_failure_of(kind: ConnectionKind, message: &str) -> bool {
+    const AWS: [&str; 4] = ["ExpiredTokenException", "UnrecognizedClientException", "SignatureDoesNotMatch", "InvalidSignatureException"];
+    is_auth_failure(message) || kind == ConnectionKind::Dynamodb && AWS.iter().any(|code| message.contains(code))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionKind {
     Postgres,
@@ -1677,7 +1686,8 @@ pub(crate) fn resolve_runtime_uri_with(
     store: &dyn CredentialStore,
     session: Option<&str>,
 ) -> Result<String, RuntimeUriError> {
-    let password = if conn.save_password {
+    // DynamoDB: a secret key typed for this run (temporary keys the saved ones no longer are) wins over the saved one.
+    let password = if conn.save_password && !(conn.kind == ConnectionKind::Dynamodb && session.is_some()) {
         let account = conn.id.to_string();
         // No store at all is "no password"; any other failure to read is its own error.
         let load = |account: &str| match store.load(SecretKind::Database, account) {
@@ -2874,6 +2884,13 @@ mod tests {
         }
         assert!(is_auth_failure("NATS authentication failed: Authorization Violation"));
         assert!(is_auth_failure("nats: authorization violation"));
+        // AWS error codes count for a DynamoDB connect only, and a refused permission is no failed sign-in.
+        for code in ["ExpiredTokenException", "UnrecognizedClientException", "SignatureDoesNotMatch", "InvalidSignatureException"] {
+            let message = format!("the server says no ({code})");
+            assert!(is_auth_failure_of(ConnectionKind::Dynamodb, &message), "{message}");
+            assert!(!is_auth_failure_of(ConnectionKind::Postgres, &message), "{message}");
+        }
+        assert!(!is_auth_failure_of(ConnectionKind::Dynamodb, "not allowed to list the tables (AccessDeniedException)"));
     }
 
     #[test]
