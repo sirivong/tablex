@@ -19,6 +19,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Bump when the schema changes incompatibly; readers refuse newer files.
 pub const SESSION_VERSION: u32 = 1;
@@ -305,18 +306,27 @@ fn write_atomic_in(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<
     result
 }
 
-/// `std::fs::rename` over an existing file. On Windows a rename over a file that another writer is
-/// replacing at that moment (or that a reader or a scanner holds open) fails for a few milliseconds with
-/// "access denied" or a sharing violation: retried for about a second, then the error is the caller's.
+/// `std::fs::rename` over an existing file. On Windows two renames over one file at once refuse each
+/// other with "access denied", again and again under load, so this process does them one at a time.
+/// What another process or a scanner holds is retried for at most a second, then the error is the
+/// caller's.
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
     const BUSY: [i32; 3] = [5, 32, 33];
-    let mut attempt = 0u32;
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let mut first_refusal = None;
     loop {
-        match std::fs::rename(from, to) {
-            Err(error) if cfg!(windows) && attempt < 100 && error.raw_os_error().is_some_and(|code| BUSY.contains(&code)) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        let result = {
+            let _turn = cfg!(windows).then(|| locked(&ONE_AT_A_TIME));
+            std::fs::rename(from, to)
+        };
+        match result {
+            Err(error)
+                if cfg!(windows)
+                    && error.raw_os_error().is_some_and(|code| BUSY.contains(&code))
+                    && first_refusal.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
             }
             result => return result,
         }
@@ -536,6 +546,20 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "no temp files left behind: {leftovers:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_replaced_fails_soon_and_leaves_no_temp_file() {
+        let dir = temp_dir();
+        // A folder where the file should be: Windows refuses the rename with "access denied" every time.
+        let path = dir.join(FILE_NAME);
+        std::fs::create_dir(&path).unwrap();
+        let started = Instant::now();
+        assert!(write_atomic(&path, b"state").is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "the retry ends");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [FILE_NAME], "no temp file left behind");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
