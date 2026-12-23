@@ -323,7 +323,8 @@ fn front_matter(text: &str) -> Result<Front, Reason> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let bad = || Reason::BadLine(clean(line, 80));
+        let bad_at = |line: &str| Reason::BadLine(clean(line, 80));
+        let bad = || bad_at(line);
         if line.starts_with([' ', '\t']) {
             return Err(bad());
         }
@@ -346,8 +347,14 @@ fn front_matter(text: &str) -> Result<Front, Reason> {
         }
         let block = &lines[from..at];
         match key {
-            "name" => front.name = scalar(rest, block).ok_or_else(bad)?,
-            "description" => front.description = scalar(rest, block).ok_or_else(bad)?,
+            "name" | "description" => {
+                let value = scalar(rest, block).map_err(|at| at.map_or_else(bad, bad_at))?;
+                if key == "name" {
+                    front.name = value;
+                } else {
+                    front.description = value;
+                }
+            }
             "databases" => {
                 front.databases = list(rest, block).ok_or(Reason::BadDatabases)?;
             }
@@ -368,23 +375,28 @@ fn uncommented(value: &str) -> &str {
         .trim_end()
 }
 
-/// A scalar: plain, quoted, or a `|` or `>` block. The outer `None`: it cannot be read; the inner:
-/// there is no value.
-fn scalar(rest: &str, block: &[&str]) -> Option<Option<String>> {
-    let rest = rest.trim();
+/// Without the spaces and tabs around it: other white space is part of the text.
+fn unpadded(text: &str) -> &str {
+    text.trim_matches([' ', '\t'])
+}
+
+/// A scalar: plain, quoted, or a `|` or `>` block; `None` in `Ok`: there is no value. `Err`: it
+/// cannot be read, with the line at fault when that is not the key's own.
+fn scalar<'a>(rest: &str, block: &[&'a str]) -> Result<Option<String>, Option<&'a str>> {
+    let rest = unpadded(rest);
     if let Some(style) = rest.chars().next().filter(|c| matches!(c, '|' | '>')) {
         if !uncommented(&rest[1..])
             .chars()
             .all(|c| matches!(c, '-' | '+' | '1'..='9' | ' '))
         {
-            return None;
+            return Err(None);
         }
-        return Some(Some(block_scalar(block, style == '>')));
+        return block_scalar(block, style == '>').map(Some).map_err(Some);
     }
     // A plain or quoted value may go on over indented lines: they are folded into one.
     let mut value = String::new();
     let mut blank = false;
-    for line in std::iter::once(rest).chain(block.iter().map(|line| line.trim())) {
+    for line in std::iter::once(rest).chain(block.iter().map(|line| unpadded(line))) {
         if line.is_empty() {
             blank = !value.is_empty();
             continue;
@@ -400,13 +412,13 @@ fn scalar(rest: &str, block: &[&str]) -> Option<Option<String>> {
         value.push_str(line);
     }
     match value.chars().next() {
-        Some('"' | '\'') => quoted(&value).map(Some),
+        Some('"' | '\'') => quoted(&value).map(Some).ok_or(None),
         _ => {
             let plain = uncommented(&value);
             if plain.starts_with(['[', '{', '&', '*']) {
-                return None;
+                return Err(None);
             }
-            Some((!matches!(plain, "" | "~" | "null")).then(|| plain.to_owned()))
+            Ok((!matches!(plain, "" | "~" | "null")).then(|| plain.to_owned()))
         }
     }
 }
@@ -447,18 +459,24 @@ fn quoted(value: &str) -> Option<String> {
     None
 }
 
-fn block_scalar(block: &[&str], folded: bool) -> String {
+/// The text of a `|` or `>` block. Only spaces indent it, and a line indented less than the
+/// first one is given back as the error: it is refused rather than cut.
+fn block_scalar<'a>(block: &[&'a str], folded: bool) -> Result<String, &'a str> {
+    let spaces = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    // The first line with text sets the indentation, which takes at least one space.
     let indent = block
         .iter()
-        .find(|line| !line.trim().is_empty())
-        .map_or(0, |line| line.len() - line.trim_start().len());
+        .find(|line| !unpadded(line).is_empty())
+        .map_or(1, |line| spaces(line).max(1));
     let mut text = String::new();
     let mut newlines = 0;
-    for line in block {
-        let line = line.get(indent..).unwrap_or_else(|| line.trim_start());
-        if line.trim().is_empty() {
+    for &line in block {
+        if unpadded(line).is_empty() {
             newlines += 1;
             continue;
+        }
+        if spaces(line) < indent {
+            return Err(line);
         }
         if !text.is_empty() {
             if !folded {
@@ -470,14 +488,14 @@ fn block_scalar(block: &[&str], folded: bool) -> String {
             text.extend(std::iter::repeat_n('\n', newlines));
         }
         newlines = 0;
-        text.push_str(line);
+        text.push_str(&line[indent..]);
     }
-    text
+    Ok(text)
 }
 
 /// `[a, b]` or `- a` lines. The outer `None`: not a list; the inner: the key has no value.
 fn list(rest: &str, block: &[&str]) -> Option<Option<Vec<String>>> {
-    let item = |text: &str| scalar(text, &[]).flatten();
+    let item = |text: &str| scalar(text, &[]).ok().flatten();
     let rest = uncommented(rest.trim());
     if rest.starts_with('[') {
         let mut whole = rest.to_owned();

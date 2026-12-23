@@ -280,3 +280,19 @@ fn the_list_is_cut_at_its_budget_and_says_how_many_are_left_out() {
     assert!(text.ends_with("(7 more skills are left out of this list: it is full.)"));
     assert!(text.len() < PARAGRAPH.len() + LIST_BUDGET + 100);
 }
+
+/// A block scalar gives up no character, and a line indented less than the first is refused.
+#[test]
+fn a_block_scalar_keeps_every_character_of_its_lines() {
+    let block = |lines: &str| parse(&file(&format!("name: a\ndescription: |\n{lines}")), "f");
+    let skill = block("  \u{3000}收入规则\n  退款规则").unwrap();
+    assert_eq!(skill.description, "收入规则 退款规则");
+    assert_eq!(
+        block("    First line\n  second line"),
+        Err(Reason::BadLine("  second line".into()))
+    );
+    assert_eq!(block("\tTabbed"), Err(Reason::BadLine("\\tTabbed".into())));
+    // Deeper lines keep what is beyond the first one's indentation.
+    let skill = block("  one\n\n    two\n  three").unwrap();
+    assert_eq!(skill.description, "one two three");
+}
