@@ -762,6 +762,10 @@ pub fn duplicate_record(
     copy.id = id.to_ascii_uppercase();
     copy.name = format!("{} copy", source.name);
     copy.uri = public_connection_uri(&source.uri)?;
+    // Temporary DynamoDB keys stay temporary: the empty option (never the token) goes with the copy, which then asks for it.
+    if uri_has_session_token(&source.uri) {
+        copy.uri = with_session_token(&copy.uri, "");
+    }
     copy.save_password = false;
     copy.save_proxy_password = false;
     copy.network_settings_json = settings.to_string();

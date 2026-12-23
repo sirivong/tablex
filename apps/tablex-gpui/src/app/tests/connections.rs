@@ -895,7 +895,9 @@ fn a_dynamodb_session_token_is_saved_as_a_secret_and_never_in_the_saved_connecti
     let saved = SavedConnection::from_record(&record);
     let copied = |item| crate::app::connection_menu::copy_info(&saved, item, |_| Some("secret-key".into())).unwrap();
     use crate::app::connection_menu::CopyInfo;
-    for text in [export, copy.uri, copied(CopyInfo::ConnectionUrl)] {
+    // The sidebar's copy keeps only the empty option that says its keys are temporary.
+    assert!(copy.uri.ends_with("?session_token=") && !copy.uri.contains("the-token") && !copy.save_password, "{}", copy.uri);
+    for text in [export, copied(CopyInfo::ConnectionUrl)] {
         assert!(!text.contains("the-token") && !text.contains("session_token") && !text.contains("secret-key"), "{text}");
     }
     // The one copy that asks for the secret gives the secret key, not the token.
