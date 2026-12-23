@@ -818,7 +818,9 @@ pub(super) fn models_note(provider: AiProvider, draft_base_url: &str, count: usi
     } else {
         t!("settings.ai.key_saved_if_any")
     };
-    let asked = t!("settings.ai.refresh_asks", url = draft_base_url.trim(), key = key).into_owned();
+    // With no address there is nothing to ask: Refresh would be refused.
+    let url = draft_base_url.trim();
+    let asked = if url.is_empty() { t!("settings.ai.refresh_needs_url") } else { t!("settings.ai.refresh_asks", url = url, key = key) }.into_owned();
     match (count, provider) {
         (0, AiProvider::Anthropic) => t!("settings.ai.models_none", asked = asked).into_owned(),
         (0, _) => t!("settings.ai.models_none_type", asked = asked).into_owned(),

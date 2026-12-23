@@ -335,6 +335,10 @@ settings:
       en: "Refresh asks %{url} with %{key} (the Base URL below, applied or not)."
       vi: "Làm mới sẽ hỏi %{url} bằng %{key} (URL gốc bên dưới, đã áp dụng hay chưa)."
       zh-CN: 刷新会用 %{key} 向 %{url} 发出请求（下方的 Base URL，无论是否已应用）。
+    refresh_needs_url:
+      en: Enter the Base URL below, then refresh.
+      vi: Nhập URL gốc bên dưới rồi làm mới.
+      zh-CN: 请先填写下方的 Base URL，再刷新。
     models_none:
       en: "No models listed yet. %{asked}"
       vi: "Chưa có mô hình nào trong danh sách. %{asked}"

@@ -2310,6 +2310,17 @@ fn the_fallback_row_is_off_with_a_reason_unless_the_provider_is_anthropic(cx: &m
     assert!(!rendered(visual, "setting-unavailable-ai.fallback".into()));
 }
 
+#[test]
+fn the_note_under_refresh_names_no_address_when_there_is_none() {
+    for url in ["", "  "] {
+        let note = super::settings_ai::models_note(AiProvider::OpenAiCompatible, url, 0);
+        assert!(note.ends_with(&*t!("settings.ai.refresh_needs_url")), "{note}");
+        assert!(!note.contains("  "), "no gap where the address would be: {note}");
+    }
+    let note = super::settings_ai::models_note(AiProvider::OpenAiCompatible, " http://localhost:1234/v1 ", 2);
+    assert!(note.contains("http://localhost:1234/v1"), "{note}");
+}
+
 #[gpui::test]
 fn refresh_asks_the_selected_provider_and_its_models_stay_its_own(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
