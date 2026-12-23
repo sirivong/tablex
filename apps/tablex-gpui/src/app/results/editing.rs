@@ -1388,6 +1388,8 @@ impl AppRoot {
     /// edit on whichever row now sits at that index), and no query may be
     /// running: its result is about to replace the rows. `position` is a
     /// DISPLAY cell; whether the cell was NULL is read from its source cell.
+    /// Stages what an editor of the cell holds. On an attribute the item does not have (DynamoDB) an editor left empty adds
+    /// none: what was staged there is taken back.
     pub(in crate::app) fn try_stage_sql_edit(
         &mut self,
         tab_id: u64,
@@ -1395,6 +1397,19 @@ impl AppRoot {
         payload: &InlineEditPayload,
         original_text: &str,
         text: &str,
+    ) -> Result<(), SqlEditError> {
+        self.try_stage_cell_text(tab_id, position, payload, (original_text, text), false)
+    }
+
+    /// `empty_sets`: an empty text on a missing attribute is what a command ("Empty String") sets, the empty of the column's
+    /// type as on any other cell (NULL for a number), not an editor left empty.
+    fn try_stage_cell_text(
+        &mut self,
+        tab_id: u64,
+        position: CellPosition,
+        payload: &InlineEditPayload,
+        (original_text, text): (&str, &str),
+        empty_sets: bool,
     ) -> Result<(), SqlEditError> {
         let InlineEditPayload::Sql { key, .. } = payload else {
             return Err(SqlEditError::NotSqlCell);
@@ -1405,23 +1420,19 @@ impl AppRoot {
         if self.sql_row_key(tab_id, position.row).as_ref() != Ok(key) {
             return Err(SqlEditError::StaleRow);
         }
-        // An attribute the item does not have (DynamoDB): whatever is set there is a change, an empty text being the empty
-        // string in a column of numbers too.
         let missing = self.source_column_for_display(tab_id, position.column).is_some_and(|column| {
             self.grid(tab_id).cell_state(CellPosition { row: position.row, column }) == crate::grid::CellState::Missing
         });
-        let empty_string;
-        let payload = match missing && text.is_empty() {
-            true => {
-                let mut typed = payload.clone();
-                if let InlineEditPayload::Sql { data_type, .. } = &mut typed {
-                    *data_type = "text".into();
-                }
-                empty_string = typed;
-                &empty_string
+        if missing && text.is_empty() && !empty_sets {
+            let runtime = self.workspace.runtime_mut(tab_id).ok_or(SqlEditError::StructureUnavailable)?;
+            // What an Apply in flight sends is not taken back under it.
+            if runtime.sql_apply_running {
+                return Err(SqlEditError::ApplyRunning);
             }
-            false => payload,
-        };
+            runtime.pending_edits.retain(|pending| pending.row != position.row || pending.column != position.column);
+            runtime.remove_pending_cell_text(position);
+            return Ok(());
+        }
         let original_is_null = self
             .source_column_for_display(tab_id, position.column)
             .is_some_and(|column| {
@@ -1443,8 +1454,8 @@ impl AppRoot {
         )
     }
 
-    /// [`Self::try_stage_sql_edit`] for callers that only need to know whether
-    /// the edit was staged.
+    /// What a command sets on a cell (Empty String, a generated value), as [`Self::try_stage_sql_edit`] but an empty text on
+    /// a missing attribute sets it too; whether it was staged.
     pub(in crate::app) fn stage_sql_edit(
         &mut self,
         tab_id: u64,
@@ -1453,7 +1464,7 @@ impl AppRoot {
         original_text: &str,
         text: &str,
     ) -> bool {
-        self.try_stage_sql_edit(tab_id, position, payload, original_text, text)
+        self.try_stage_cell_text(tab_id, position, payload, (original_text, text), true)
             .is_ok()
     }
 
