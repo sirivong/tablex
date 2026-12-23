@@ -223,6 +223,9 @@ fn header_sort_button(
     tab_id: u64,
     column: usize,
     sort: ColumnSort,
+    // DynamoDB orders by one column only, when the query allows it: the others do not look sortable (their menu still sorts
+    // the loaded rows).
+    one_sort_column: bool,
     root: gpui::WeakEntity<AppRoot>,
     comment: Option<(gpui::SharedString, gpui::SharedString)>,
 ) -> impl IntoElement {
@@ -237,6 +240,9 @@ fn header_sort_button(
             theme::text_muted(),
             if descending { "page-desc" } else { "page-asc" },
         ),
+        (None, None) if one_sort_column && !sort.can_database_sort => {
+            ("icons/chevrons-up-down.svg", gpui::Rgba { a: 0.25, ..theme::text_faint() }, "unavailable")
+        }
         (None, None) => ("icons/chevrons-up-down.svg", theme::text_faint(), "none"),
     };
     let open_root = root.clone();
@@ -1834,6 +1840,7 @@ impl AppRoot {
                                     tab_id,
                                     column,
                                     column_sort,
+                                    partiql,
                                     menu_root.clone(),
                                     column_comments
                                         .get(column_name.as_str())

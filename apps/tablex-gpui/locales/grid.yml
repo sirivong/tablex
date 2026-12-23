@@ -1312,6 +1312,18 @@ grid:
     en: "DynamoDB orders only by the sort key of a query: filter the partition key with = in WHERE, then sort by the sort key."
     vi: "DynamoDB chỉ sắp xếp theo sort key của một query: lọc partition key bằng = trong WHERE rồi sắp theo sort key."
     zh-CN: "DynamoDB 只能按查询的排序键排序：在 WHERE 中用 = 过滤分区键，再按排序键排序。"
+  dynamodb_order_by_hint:
+    en: '"%{sort}" DESC, with WHERE "%{partition}" = …'
+    vi: '"%{sort}" DESC, kèm WHERE "%{partition}" = …'
+    zh-CN: '"%{sort}" DESC，需 WHERE "%{partition}" = …'
+  dynamodb_no_sort_key:
+    en: "This table has no sort key: it cannot be ordered"
+    vi: "Bảng này không có sort key: không sắp xếp được"
+    zh-CN: "此表没有排序键，无法排序"
+  dynamodb_order_by_needs_partition:
+    en: "Sorting needs the partition key in WHERE"
+    vi: "Muốn sắp xếp phải lọc partition key trong WHERE"
+    zh-CN: "排序需要在 WHERE 中指定分区键"
   dynamodb_no_sql_insert:
     en: "DynamoDB's PartiQL has another INSERT, which tablex does not write: copy the rows as JSON instead."
     vi: "PartiQL của DynamoDB dùng cú pháp INSERT khác mà tablex không sinh: hãy sao chép dạng JSON."

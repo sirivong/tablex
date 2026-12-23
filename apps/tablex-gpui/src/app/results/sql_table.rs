@@ -876,6 +876,7 @@ impl AppRoot {
             let dialect = self.sql_table_dialect(&tab);
             (dialect.cql, dialect.search, dialect.kafka)
         };
+        let order_hint = self.tab_is_partiql(tab_id).then(|| self.dynamodb_order_hint(tab_id));
         let run_block_ref = run_block.as_ref();
         let mut field_element = |field: SqlField,
                                  expanded: bool,
@@ -971,7 +972,7 @@ impl AppRoot {
                                 cx,
                             )
                             .child(inline_editor(&input, expanded, cx))
-                            .children(empty_hint(&input, field.placeholder(cql, search, kafka), field.hint_selector(), cx)),
+                            .children(empty_hint(&input, order_hint.clone().filter(|_| matches!(field, SqlField::OrderBy)).unwrap_or_else(|| field.placeholder(cql, search, kafka)), field.hint_selector(), cx)),
                         )
                         .when(mark.is_some(), |this| {
                             this.child(

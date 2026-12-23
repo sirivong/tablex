@@ -1026,6 +1026,17 @@ impl AppRoot {
         (0..runtime.grid.column_count()).find(|column| runtime.grid.column_name(*column) == Some(sort.name.as_str()))
     }
 
+    /// What the empty ORDER BY box of a DynamoDB table suggests: its sort key, which orders only a query of one partition.
+    pub(in crate::app) fn dynamodb_order_hint(&self, tab_id: u64) -> std::borrow::Cow<'static, str> {
+        let structure = self.workspace.runtime(tab_id).map_or(&[][..], |runtime| runtime.structure_columns.as_slice());
+        let keys: Vec<&str> = structure.iter().filter(|column| column.primary_key).map(|column| column.name.as_str()).collect();
+        match keys.as_slice() {
+            [partition, sort] => t!("grid.dynamodb_order_by_hint", sort = sort, partition = partition),
+            [_] => t!("grid.dynamodb_no_sort_key"),
+            _ => t!("grid.dynamodb_order_by_needs_partition"),
+        }
+    }
+
     /// Whether a database sort of `tab_id` can order by the column at `display_column`: any on SQL, DynamoDB's sort key only.
     fn database_sorts_column(&self, tab_id: u64, display_column: usize) -> bool {
         let partiql = self.workspace.tab(tab_id).is_some_and(|tab| tab.query_mode.is_sql_table() && self.sql_table_dialect(tab).partiql);
