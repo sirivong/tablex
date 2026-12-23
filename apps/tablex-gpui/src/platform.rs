@@ -337,6 +337,17 @@ mod tests {
         assert_eq!(free_path(path.clone(), Path::exists), dir.path().join("chart (3).png"));
     }
 
+    #[cfg(feature = "ui")]
+    #[gpui::test]
+    async fn the_save_prompt_completes_the_name_on_windows_only(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("chart.png"), b"first").unwrap();
+        let prompt = cx.update(|cx| prompt_for_new_path(cx, dir.path(), "chart.png"));
+        cx.simulate_new_path_selection(|dir| Some(dir.join("chart")));
+        let picked = prompt.await.unwrap().unwrap();
+        assert_eq!(picked, Some(dir.path().join(if cfg!(windows) { "chart (2).png" } else { "chart" })));
+    }
+
     #[test]
     fn data_paths_are_platform_dirs_under_the_app_folder() {
         let dir = app_data_dir().expect("a data dir exists");
