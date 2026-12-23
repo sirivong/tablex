@@ -683,7 +683,15 @@ fn from_uri(kind: ConnectionKind, uri: &str) -> Result<String, String> {
             }
         }
     }
+    // A DynamoDB address without an access key signs in with the AWS profile or environment of this computer.
+    if kind == ConnectionKind::Dynamodb && !names_key_and_region(&uri) {
+        return Err("a DynamoDB `uri` names the access key id and the region, such as dynamodb://ACCESS_KEY_ID@eu-west-1, with the secret access key as `password`; a sign-in from this computer's AWS files or environment, and another endpoint, are set up in the tablex app".into());
+    }
     records::sanitized_uri(&uri).map(|uri| with_default_tls(kind, uri))
+}
+
+fn names_key_and_region(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| !url.username().is_empty() && url.host_str().is_some_and(|host| !host.is_empty()))
 }
 
 /// `uri` with the TLS option a new connection gets ([`default_tls`]) when the URI makes no TLS
@@ -1093,8 +1101,15 @@ mod tests {
             "dynamodb://AKID:hunter2@eu-west-1",
             "dynamodb://AKID@eu-west-1?session_token=hunter2",
             "dynamodb://eu-west-1?profile=work",
+            "dynamodb://AKID@eu-west-1?PROFILE=work",
             "dynamodb://AKID@eu-west-1?endpoint=https://example.com",
+            "dynamodb://AKID@eu-west-1?Endpoint=https%3A%2F%2Fexample.com",
+            "dynamodb://AKID@eu-west-1?end%70oint=https://example.com",
             "dynamodb://AKID:12/hunter2@eu-west-1",
+            // Without a key the connection would sign in with this computer's AWS profile or environment.
+            "dynamodb://eu-west-1",
+            "dynamodb://@eu-west-1",
+            "dynamodb://AKID@",
         ] {
             let error = add(uri).unwrap_err();
             assert!(!error.contains("hunter2"), "{uri}: {error}");

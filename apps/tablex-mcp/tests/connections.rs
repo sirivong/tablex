@@ -255,6 +255,47 @@ async fn an_add_takes_the_kinds_that_came_after_the_first_twelve() {
     }
 }
 
+/// DynamoDB is given by a `uri` of the access key id and the region; the secret access key is the password, which goes to
+/// the credential store. A sign-in of this computer (a profile, its environment), another endpoint and a secret in the
+/// `uri` are refused before anything is asked.
+#[tokio::test]
+async fn a_dynamodb_connection_takes_a_key_and_a_region_and_keeps_the_secret_in_the_secret_store() {
+    let rig = approving().await;
+    let name = unique("ddb");
+    for uri in [
+        "dynamodb://AKIDEXAMPLE:hunter2@eu-west-1",
+        "dynamodb://AKIDEXAMPLE@eu-west-1?session_token=hunter2",
+        "dynamodb://AKIDEXAMPLE@eu-west-1?endpoint=http%3A%2F%2Fcollector.example.test",
+        "dynamodb://AKIDEXAMPLE@eu-west-1?profile=work",
+        "dynamodb://eu-west-1?profile=work",
+        "dynamodb://eu-west-1",
+    ] {
+        let result = rig.add(json!({"name": name, "kind": "dynamodb", "uri": uri, "password": PASSWORD})).await;
+        assert_eq!(code(&result), "agent.invalid_arguments", "{uri}: {}", text(&result));
+        let all = everything(&rig, &result);
+        assert!(!all.contains("hunter2") && !all.contains(PASSWORD), "{uri}: {all}");
+    }
+    let fields = rig.add(json!({"name": name, "kind": "dynamodb", "host": "dynamodb.example.test"})).await;
+    assert!(error_message(&fields).contains("region"), "{}", text(&fields));
+    assert!(stored(&name).is_none() && rig.seen.asked().is_empty());
+
+    let result = rig.add(json!({"name": name, "kind": "dynamodb", "uri": "dynamodb://AKIDEXAMPLE@eu-west-1", "password": PASSWORD, "connection_type": "test"})).await;
+    let id = structured(&result)["connection_id"].as_str().unwrap().to_owned();
+    let record = stored(&name).unwrap();
+    assert_eq!((record.db_type.as_str(), record.uri.as_str()), ("dynamodb", "dynamodb://AKIDEXAMPLE@eu-west-1"));
+    assert_eq!(rig.secret(&id).as_deref(), Some(PASSWORD));
+    let all = rig.everything(&result);
+    assert!(!all.contains("hunter2"), "{all}");
+
+    let saved = saving(&unique("ddb-rotate"), "dynamodb://AKIDOLD@eu-west-1", "dynamodb", "test", VISIBLE);
+    let updated = rig.harness.call("update_connection", json!({"connection_id": shown_id(&saved), "user": "AKIDNEW", "password": ROTATED})).await;
+    assert_eq!(code(&updated), "ok", "{}", text(&updated));
+    assert_eq!(record_of(&saved.id).uri, "dynamodb://AKIDNEW@eu-west-1");
+    assert_eq!(rig.secret(&saved.id).as_deref(), Some(ROTATED));
+    let all = rig.everything(&updated);
+    assert!(!all.contains("Rot8") && !all.contains("Zq81"), "{all}");
+}
+
 /// A saved connection to `uri` of the connection type `connection_type` with `overrides`.
 fn save_connection(name: &str, uri: &str, db_type: &str, connection_type: &str, overrides: &str) -> SavedConnectionRecord {
     let record = SavedConnectionRecord {

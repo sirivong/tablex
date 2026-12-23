@@ -1254,6 +1254,11 @@ pub fn sign_in_refusal(kind: ConnectionKind, uri: &str, new_user: bool) -> Optio
         ConnectionKind::Dynamodb if option("profile").is_some() => {
             return Some("it signs in with an AWS profile, not an access key and secret given here")
         }
+        // Temporary keys: another key or secret beside the old session token would not sign in. A saved URI keeps the option
+        // empty, so it is looked for by name.
+        ConnectionKind::Dynamodb if uri.split_once('?').is_some_and(|(_, query)| url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key.eq_ignore_ascii_case("session_token"))) => {
+            return Some("it signs in with temporary keys and a session token, which are set in the tablex app")
+        }
         ConnectionKind::Elasticsearch if uri_uses_api_key(uri) || option("api_key").is_some() => {
             return Some("it signs in with an API key, not a user name and password")
         }
@@ -3695,6 +3700,8 @@ mod tests {
         }
         assert!(!redact_secrets("failed dynamodb://AKID:hunter2@eu-west-1 now").contains("hunter2"));
         assert!(sign_in_refusal(ConnectionKind::Dynamodb, "dynamodb://eu-west-1?profile=work", true).is_some());
+        assert!(sign_in_refusal(ConnectionKind::Dynamodb, "dynamodb://AKID@eu-west-1?session_token=", true).is_some());
+        assert!(sign_in_refusal(ConnectionKind::Dynamodb, "dynamodb://AKID@eu-west-1", false).is_none());
         assert_eq!(ConnectionKind::from_persisted("dynamodb"), Some(ConnectionKind::Dynamodb));
         assert!(ConnectionKind::Dynamodb.applies_batches_atomically());
     }
