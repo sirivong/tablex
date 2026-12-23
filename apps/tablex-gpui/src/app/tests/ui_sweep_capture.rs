@@ -5857,8 +5857,8 @@ fn sweep_connection_dynamodb(c: &mut SweepCapture) -> Result<(), String> {
     c.shot_all(&name)
 }
 
-/// A DynamoDB table's page: a NULL beside a missing attribute (a dash), a map, sets and bytes, and the footer saying the filter
-/// scanned.
+/// A DynamoDB table's page, one customer's items by the sort key: a NULL beside a missing attribute (a dash), numbers, a map,
+/// sets and a boolean. Only the sort key's header can sort.
 fn sweep_dynamodb_grid(c: &mut SweepCapture) -> Result<(), String> {
     use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
@@ -5878,23 +5878,23 @@ fn sweep_dynamodb_grid(c: &mut SweepCapture) -> Result<(), String> {
         let schema = Schema::new(vec![
             field("customer", DataType::Utf8, ""),
             field("order", DataType::Utf8, ""),
-            field("note", DataType::Utf8, "0a"),
-            field("total", DataType::Utf8, "08"),
-            field("paid", DataType::Boolean, "04"),
-            field("tags", DataType::Utf8, "04"),
-            field("address", DataType::Utf8, "02"),
+            field("note", DataType::Utf8, "01"),
+            field("total", DataType::Utf8, "04"),
+            field("paid", DataType::Boolean, "02"),
+            field("tags", DataType::Utf8, "02"),
+            field("address", DataType::Utf8, "01"),
         ]);
-        let text = |values: [Option<&str>; 4]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        let text = |values: [Option<&str>; 3]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
         let batch = RecordBatch::try_new(
             Arc::new(schema),
             vec![
-                text([Some("ann"), Some("ann"), Some("bob"), Some("dee")]),
-                text([Some("1"), Some("2"), Some("1"), Some("7")]),
-                text([None, None, Some("leave at the door"), None]),
-                text([Some("12345678901234567890.5"), Some("0.05"), Some("99.99"), None]),
-                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])),
-                text([Some("[\"gift\",\"new\"]"), Some("[\"new\"]"), None, Some("[1,2,3]")]),
-                text([Some("{\"city\":\"Hue\",\"zip\":53000}"), None, Some("{\"city\":\"Da Nang\"}"), Some("{}")]),
+                text([Some("ann"), Some("ann"), Some("ann")]),
+                text([Some("3"), Some("2"), Some("1")]),
+                text([None, Some("leave at the door"), None]),
+                text([Some("12345678901234567890.5"), Some("99.99"), None]),
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+                text([Some("[\"gift\",\"new\"]"), None, Some("[1,2,3]")]),
+                text([None, Some("{\"city\":\"Da Nang\"}"), Some("{\"city\":\"Hue\",\"zip\":53000}")]),
             ],
         )
         .expect("a valid batch");
@@ -5913,14 +5913,17 @@ fn sweep_dynamodb_grid(c: &mut SweepCapture) -> Result<(), String> {
             target.title = "orders".into();
             target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
             target.sql = "SELECT * FROM \"orders\"".into();
-            target.table_where = "\"total\" >= 0".into();
-            target.applied_where = "\"total\" >= 0".into();
+            target.table_where = "\"customer\" = 'ann'".into();
+            target.applied_where = "\"customer\" = 'ann'".into();
+            target.table_order_by = "\"order\" DESC".into();
+            target.applied_order_by = "\"order\" DESC".into();
         }
         if let Some(runtime) = this.workspace.runtime_mut(tab) {
             runtime.structure_columns = columns;
-            runtime.read_note = Some(t!("grid.dynamodb_read_scanned", count = 1200).into_owned());
         }
-        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(batch)]))));
+        // The column types travel beside the page, as the driver's reply gives them.
+        let source = ArrowGridSource::new(vec![Arc::new(batch)]).with_driver_types(types.map(str::to_owned));
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(source)));
         this.reset_active_view();
         cx.notify();
     });
