@@ -1690,6 +1690,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbengine-dynamodb"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "base64 0.22.1",
+ "dirs",
+ "engine-driver-api",
+ "engine-driver-conformance",
+ "engine-driver-host",
+ "engine-driver-kit",
+ "hmac 0.12.1",
+ "percent-encoding",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "dbengine-elasticsearch"
 version = "0.1.0"
 dependencies = [

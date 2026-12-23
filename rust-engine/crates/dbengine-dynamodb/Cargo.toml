@@ -1,0 +1,34 @@
+[package]
+name = "dbengine-dynamodb"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The oldest tablex this driver works with (read by scripts/package-driver.sh into the catalog's
+# minAppVersion): the DynamoDB driver is new in 0.1.26.
+[package.metadata.tablex]
+min-app-version = "0.1.26"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "dbengine_dynamodb"
+
+[dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = "60"
+# Binary attributes travel as base64.
+base64 = "0.22"
+dirs = "5"
+engine-driver-kit = { path = "../engine-driver-kit" }
+# AWS Signature Version 4 (no AWS SDK: its size and build time).
+hmac = "0.12"
+percent-encoding = "2"
+serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+
+[dev-dependencies]
+engine-driver-conformance = { path = "../engine-driver-conformance" }
+engine-driver-api = { path = "../engine-driver-api" }
+engine-driver-host = { path = "../engine-driver-host" }
