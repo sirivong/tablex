@@ -15,7 +15,7 @@ pub use arrow::{
 pub use capability::{Capability, CapabilitySet, UnknownCapability};
 pub use cell_batch::{CCellText, CCellTextBatch, CELL_FLAG_NULL};
 pub use models::{
-    MISSING_CELLS_METADATA, NEXT_TOKEN_METADATA, READ_ONLY_CELLS_METADATA, READ_SUMMARY_METADATA,
+    BYTE_BOUND_METADATA, MISSING_CELLS_METADATA, NEXT_TOKEN_METADATA, READ_ONLY_CELLS_METADATA, READ_SUMMARY_METADATA,
     CancelRequest, DriverCapabilities, DriverError, DriverErrorEnvelope, ExportRequest,
     ExportResult, MutationRequest, MutationResult, NavigatorNode, NavigatorPage, NavigatorRequest,
     OperationId, PageColumn, PageFlags, QueryPage, QueryRequest, RowField, RowFields,

@@ -29,7 +29,7 @@ use crate::value::Item;
 use crate::{Connection, PageData};
 use base64::Engine as _;
 use engine_driver_kit::api::sql::codes;
-use engine_driver_kit::api::{PageFlags, QueryRequest, NEXT_TOKEN_METADATA, READ_SUMMARY_METADATA};
+use engine_driver_kit::api::{PageFlags, QueryRequest, BYTE_BOUND_METADATA, NEXT_TOKEN_METADATA, READ_SUMMARY_METADATA};
 use engine_driver_kit::{BackendError, OperationGuard, QueryOutput};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -195,6 +195,8 @@ struct Window {
     bytes: usize,
     /// About what the items take, when the request bounds it.
     item_bytes: usize,
+    /// It stopped short of its rows because of their bytes.
+    by_bytes: bool,
 }
 
 /// About the bytes `value` takes on the wire: its names and texts.
@@ -218,8 +220,16 @@ fn window(
     filtered: bool,
     page_bytes: usize,
 ) -> Result<Window, DdbError> {
-    let mut window =
-        Window { items: Vec::new(), more: None, unskipped: skip, scanned: 0, stopped: false, bytes: 0, item_bytes: 0 };
+    let mut window = Window {
+        items: Vec::new(),
+        more: None,
+        unskipped: skip,
+        scanned: 0,
+        stopped: false,
+        bytes: 0,
+        item_bytes: 0,
+        by_bytes: false,
+    };
     let (mut start, mut behind) = (resume.start, resume.skip);
     let mut requests = 0;
     loop {
@@ -245,6 +255,7 @@ fn window(
                     window.unskipped -= 1;
                 } else if window.items.len() == take || full {
                     window.stopped = window.items.len() < take;
+                    window.by_bytes = window.stopped;
                     window.more = Some(match (key_names, before) {
                         (Some(_), Some(before)) => Resume { start: Some(before), skip: 0 },
                         (Some(_), None) => Resume { start: start.clone(), skip: 0 },
@@ -267,9 +278,11 @@ fn window(
         }
         start = Some(next);
         let most = if filtered { FILTERED_REQUESTS } else { MAX_REQUESTS };
-        if requests >= most || window.bytes >= PAGE_BYTES || window.item_bytes >= page_bytes {
+        let heavy = window.bytes >= PAGE_BYTES || window.item_bytes >= page_bytes;
+        if requests >= most || heavy {
             window.more = Some(Resume { start, skip: 0 });
-            window.stopped = true;
+            window.stopped = window.items.len() < take;
+            window.by_bytes = heavy && window.stopped;
             return Ok(window);
         }
     }
@@ -574,6 +587,9 @@ fn read(
     if let Some(more) = &window.more {
         metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token(&client.scope(), text));
     }
+    if window.by_bytes {
+        metadata.insert(BYTE_BOUND_METADATA.to_owned(), "true".to_owned());
+    }
     if let Some(plan) = &planned {
         let summary = json!({
             "operation": plan.operation.to_ascii_lowercase(),
@@ -752,14 +768,19 @@ mod tests {
         // Each item weighs 5: the name `n`, the tag `N`, one digit and two quotes.
         let read = |resume, bytes| window(numbers(10, 7, |_| true), Some(&keys), resume, 0, 10, false, bytes).unwrap();
         let first = read(Resume::default(), 11);
-        assert_eq!((of(&first.items), first.stopped), (vec![0, 1], true));
+        assert_eq!((of(&first.items), first.stopped, first.by_bytes), (vec![0, 1], true, true));
         let second = read(first.more.unwrap(), 11);
         assert_eq!(of(&second.items), [2, 3]);
         // One item is always read, and a statement goes on inside its reply.
         let one = window(numbers(10, 7, |_| true), None, Resume::default(), 0, 10, false, 0).unwrap();
         assert_eq!((of(&one.items), one.more), (vec![0], Some(Resume { start: None, skip: 1 })));
         let all = read(Resume::default(), usize::MAX);
-        assert_eq!((all.items.len(), all.more, all.stopped), (10, None, false));
+        assert_eq!((all.items.len(), all.more, all.stopped, all.by_bytes), (10, None, false, false));
+        // A page of its rows is not one the bytes ended, and neither is a read that stopped at its requests.
+        let full = window(numbers(10, 7, |_| true), Some(&keys), Resume::default(), 0, 2, false, usize::MAX).unwrap();
+        assert!(full.more.is_some() && !full.by_bytes);
+        let share = window(numbers(1000, 7, |_| false), Some(&keys), Resume::default(), 0, 10, true, 11).unwrap();
+        assert!(share.stopped && !share.by_bytes);
     }
 
     /// Replies of `per` items numbered from 0 to `total`, resumed by the key or token `{"n": last}`.

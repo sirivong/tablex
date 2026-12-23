@@ -235,6 +235,10 @@ pub const READ_SUMMARY_METADATA: &str = "tablex.read";
 /// `QueryRequest.payload.next_token` of the same statement.
 pub const NEXT_TOKEN_METADATA: &str = "tablex.next_token";
 
+/// Arrow field metadata of the first column of a page that ended because of its bytes and not its rows (`true`): the
+/// bound of `QueryRequest.payload.page_bytes`, or the driver's own.
+pub const BYTE_BOUND_METADATA: &str = "tablex.byte_bound";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageFlags {
     pub truncated: bool,
