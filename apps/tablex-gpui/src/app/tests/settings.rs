@@ -3076,3 +3076,121 @@ fn ask_for_agent_approvals_in_offers_three_places_and_only_in_the_app_asks_about
     assert_eq!(written["ai"]["approve_in_app_only"], false);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+// ---- the page's scroll ------------------------------------------------------------------------
+
+/// The Settings tab in a window that shows only part of a long page.
+fn short_settings_app(cx: &mut TestAppContext) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext) {
+    let (app, visual) = settings_app(cx);
+    visual.simulate_resize(gpui::size(gpui::px(1300.0), gpui::px(700.0)));
+    open_settings_page(&app, visual);
+    (app, visual)
+}
+
+fn settings_bounds(visual: &mut gpui::VisualTestContext, selector: &str) -> gpui::Bounds<gpui::Pixels> {
+    visual
+        .debug_bounds(leak(selector.to_owned()))
+        .unwrap_or_else(|| panic!("{selector} is rendered"))
+}
+
+/// What of the page is on screen: the navigation beside it is as tall as the page's window.
+fn settings_viewport(visual: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+    let (content, nav) = (settings_bounds(visual, "settings-content"), settings_bounds(visual, "settings-nav"));
+    gpui::Bounds::new(gpui::point(content.left(), nav.top()), gpui::size(content.size.width, nav.size.height))
+}
+
+fn wheel_down_settings(visual: &mut gpui::VisualTestContext, by: f32) {
+    let position = settings_viewport(visual).center();
+    visual.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-by))),
+        ..Default::default()
+    });
+    settle(visual);
+}
+
+fn search_settings(visual: &mut gpui::VisualTestContext, text: &str) {
+    let search = settings_bounds(visual, "settings-search");
+    visual.simulate_click(search.center(), Default::default());
+    visual.simulate_input(text);
+    settle(visual);
+}
+
+/// Searches `query`, clicks the result's page name and checks that the row is on screen.
+fn jump_shows_the_row(
+    app: &gpui::Entity<AppRoot>,
+    visual: &mut gpui::VisualTestContext,
+    query: &str,
+    id: &str,
+) {
+    search_settings(visual, query);
+    click(visual, format!("setting-goto-{id}"));
+    // The Editor page's formatter scan changes a row above its last groups when it answers.
+    let start = std::time::Instant::now();
+    while app.read_with(visual, |this, _| this.format_ui.scan_task.is_some()) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the formatter scan");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        settle(visual);
+    }
+    let (view, row) = (settings_viewport(visual), settings_bounds(visual, &format!("setting-{id}")));
+    assert!(
+        row.top() >= view.top() && row.bottom() <= view.bottom(),
+        "{id}: the row at {row:?} is outside the page {view:?}"
+    );
+}
+
+#[gpui::test]
+fn a_search_result_far_down_the_ai_page_scrolls_to_its_row(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = short_settings_app(cx);
+    jump_shows_the_row(&app, visual, "Base URL", "ai.base_url");
+}
+
+#[gpui::test]
+fn a_search_result_far_down_the_editor_page_scrolls_to_its_row(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = short_settings_app(cx);
+    jump_shows_the_row(&app, visual, "Smart case", "editor.vim_smart_case");
+}
+
+#[gpui::test]
+fn another_settings_page_starts_at_its_top(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = short_settings_app(cx);
+    settings_nav(visual, "editor");
+    let top = settings_bounds(visual, "settings-reset-section-editor").top();
+    wheel_down_settings(visual, 600.0);
+    assert!(
+        settings_bounds(visual, "settings-reset-section-editor").top() < top - gpui::px(300.0),
+        "the wheel scrolls the page"
+    );
+    settings_nav(visual, "ai");
+    assert_eq!(settings_bounds(visual, "settings-reset-section-ai").top(), top);
+}
+
+#[gpui::test]
+fn a_new_query_shows_its_results_from_the_top(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = short_settings_app(cx);
+    search_settings(visual, "e");
+    let top = settings_bounds(visual, "settings-result-count").top();
+    wheel_down_settings(visual, 600.0);
+    assert!(settings_bounds(visual, "settings-result-count").top() < top - gpui::px(300.0), "the wheel scrolls the results");
+    visual.simulate_input("r");
+    settle(visual);
+    assert_eq!(settings_bounds(visual, "settings-result-count").top(), top);
+}
+
+#[gpui::test]
+fn tab_brings_a_settings_field_below_the_page_into_view(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = short_settings_app(cx);
+    settings_nav(visual, "editor");
+    let top = settings_bounds(visual, "settings-reset-section-editor").top();
+    click(visual, "setting-control-editor.tab_size".into());
+    for _ in 0..12 {
+        visual.simulate_keystrokes("tab");
+        settle(visual);
+    }
+    assert!(settings_bounds(visual, "settings-reset-section-editor").top() < top, "the focused field scrolled the page");
+}

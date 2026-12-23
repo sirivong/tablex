@@ -13,7 +13,7 @@ use crate::settings::Settings;
 use gpui::{Entity, SharedString, Subscription};
 use gpui_component::input::{InputEvent, NumberInput};
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_component::IndexPath;
+use gpui_component::{IndexPath, InteractiveElementExt as _};
 
 const NAV_WIDTH: f32 = 208.0;
 const CONTROL_WIDTH: f32 = 220.0;
@@ -133,6 +133,9 @@ pub(super) struct SettingsPage {
     resync: HashSet<&'static str>,
     /// The row a search result jumped to.
     highlight: Option<&'static str>,
+    /// The row the next paint scrolls to: its place among the rows is known only once they are built.
+    /// Kept while the Editor page waits for its formatter scan, whose row grows above other rows.
+    reveal: Option<&'static str>,
     /// Id of the connection type shown in the editor (Query page).
     selected_type: String,
     type_editor: Option<TypeEditor>,
@@ -183,6 +186,7 @@ impl SettingsPage {
             errors: HashMap::new(),
             resync: HashSet::new(),
             highlight: None,
+            reveal: None,
             selected_type: String::new(),
             type_editor: None,
             recording: None,
@@ -425,8 +429,7 @@ impl AppRoot {
         self.settings_ui.page.as_ref()?.type_editor.as_ref().map(|editor| editor.changes.clone())
     }
 
-    /// Types `text` in the search box (offscreen captures: the headless window does not scroll to a row,
-    /// the search shows the matching rows at the top).
+    /// Types `text` in the search box (offscreen captures: the matching rows stand at the top).
     #[cfg(all(test, feature = "bench"))]
     pub(super) fn settings_search_for_capture(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.settings_ui.page.as_ref() {
@@ -833,6 +836,7 @@ impl AppRoot {
             // the scroll position; a new query starts over.
             if !text.trim().is_empty() {
                 page.highlight = None;
+                page.reveal = None;
                 page.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
             }
             page.query = text;
@@ -868,7 +872,7 @@ impl AppRoot {
         };
         page.page = Page::Section(descriptor.section);
         page.highlight = Some(id);
-        page.scroll.scroll_to_item(flat_index(descriptor));
+        page.reveal = Some(id);
         self.notify_pane_views(cx);
     }
 
@@ -885,6 +889,7 @@ impl AppRoot {
             page.recording = None;
             page.page = target;
             page.highlight = None;
+            page.reveal = None;
             page.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         }
         self.notify_pane_views(cx);
@@ -1438,6 +1443,14 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scanning = self.format_ui.scan.is_none();
+        let reveal = self.settings_page_mut().and_then(|page| {
+            if scanning && page.page == Page::Section(Section::Editor) {
+                page.reveal
+            } else {
+                page.reveal.take()
+            }
+        });
         let page = self
             .settings_ui
             .page
@@ -1447,6 +1460,7 @@ impl AppRoot {
         let searching = !page.query.trim().is_empty();
         let target = page.page;
         let query = page.query.trim().to_owned();
+        let scroll = page.scroll.clone();
         self.ensure_setting_controls(&rows, window, cx);
         if !searching && target == Page::Section(Section::Query) {
             self.ensure_type_editor(window, cx);
@@ -1462,9 +1476,6 @@ impl AppRoot {
         let ai_page = !searching && target == Page::Section(Section::Ai);
 
         let mut content: Vec<AnyElement> = Vec::new();
-        // Where the Skills section stands among the rows, for a scene that scrolls to it.
-        #[cfg(any(test, feature = "ui-scenarios"))]
-        let mut skills_row = None;
         if searching {
             content.push(self.render_section_heading(t!("settings.search_results"), None, cx));
             content.push(
@@ -1532,6 +1543,9 @@ impl AppRoot {
                                 .into_any_element(),
                         );
                         for descriptor in descriptors {
+                            if reveal == Some(descriptor.id) {
+                                scroll.scroll_to_item(content.len());
+                            }
                             content.push(self.render_setting_row(descriptor, false, cx));
                         }
                         if section == Section::Ai && group == "Model" {
@@ -1547,9 +1561,14 @@ impl AppRoot {
                     if section == Section::Ai {
                         #[cfg(any(test, feature = "ui-scenarios"))]
                         if self.assistant.scenario_scroll_skills {
-                            skills_row = Some(content.len());
+                            scroll.scroll_to_top_of_item(content.len());
                         }
                         content.push(self.render_ai_skills_section(cx));
+                        // Room below, so that the scene's section can stand at the top.
+                        #[cfg(any(test, feature = "ui-scenarios"))]
+                        if self.assistant.scenario_scroll_skills {
+                            content.push(div().h(window.viewport_size().height).into_any_element());
+                        }
                     }
                     if section == Section::Query {
                         content.push(self.render_connection_types(cx));
@@ -1579,37 +1598,32 @@ impl AppRoot {
                 }
             }
         }
-        let scroll = self
-            .settings_ui
-            .page
-            .as_ref()
-            .map(|page| page.scroll.clone())
-            .unwrap_or_default();
-        let body = div()
+        // The page scrolls by the handle it holds, which `overflow_y_scrollbar` would not let it do
+        // (its wrapper keeps one of its own); the bounce and the scrollbar are what that wrapper draws.
+        let area = div()
             .id("settings-content")
             .debug_selector(|| "settings-content".into())
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .px(px(20.0))
             .py(px(16.0))
-            .track_scroll(&scroll);
-        // A scene of the Skills section: the page scrolls by the handle it holds (the scrollbar's
-        // wrapper keeps one of its own), with room below so the section can stand at the top.
-        #[cfg(any(test, feature = "ui-scenarios"))]
-        if let Some(row) = skills_row {
-            scroll.scroll_to_top_of_item(row);
-            return body
-                .overflow_y_scroll()
-                .children(content)
-                .child(div().flex_none().h(window.viewport_size().height))
-                .into_any_element();
-        }
-        body.overflow_y_scrollbar()
-            .children(content)
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .track_scroll(&scroll)
+            // Direct children, so that the handle can scroll to one; none shrinks to fit the window.
+            .children(content.into_iter().map(|row| div().flex_none().flex().flex_col().child(row)));
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(gpui_base::ScrollBounce::new("settings-content-bounce", &scroll, area))
+            .vertical_scrollbar(&scroll)
             .into_any_element()
     }
 
@@ -2333,24 +2347,6 @@ impl AppRoot {
             })
             .into_any_element()
     }
-}
-
-/// Position of a setting among the children of its page (the section heading
-/// first, then per group a header followed by its rows).
-fn flat_index(descriptor: &SettingDescriptor) -> usize {
-    let mut index = 1;
-    let mut groups: Vec<&str> = Vec::new();
-    for other in registry::visible(descriptor.section) {
-        if !groups.contains(&other.group) {
-            groups.push(other.group);
-            index += 1;
-        }
-        if other.id == descriptor.id {
-            return index;
-        }
-        index += 1;
-    }
-    0
 }
 
 fn subscribe_text(
