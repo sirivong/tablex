@@ -242,8 +242,9 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("grid-drag-rows-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, true)),
     ("grid-drag-footer", "result-grid", "populated", |c| sweep_grid_drag(c, false)),
     ("grid-drag-footer-mongo", "mongo-grid", "populated", |c| sweep_grid_drag(c, false)),
-    ("related-rows", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Right)),
-    ("related-rows-bottom", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Bottom)),
+    ("related-rows", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Right, false)),
+    ("related-rows-bottom", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Bottom, false)),
+    ("related-rows-production", "connection-tree", "sample", |c| sweep_related_rows(c, CellDetailPlacement::Right, true)),
     ("value-panel-right", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Right)),
     ("value-panel-bottom", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Bottom)),
     ("value-panel-popup", "result-grid", "populated", |c| sweep_value_panel(c, CellDetailPlacement::Popup)),
@@ -596,12 +597,18 @@ impl crate::app::find_data::FindSession for SweepRelated {
     }
 }
 
-/// "Related rows" under the Row tab of `orders`: the referenced row, and counted, capped and refused referencing tables.
-fn sweep_related_rows(c: &mut SweepCapture, placement: CellDetailPlacement) -> Result<(), String> {
+/// "Related rows" under the Row tab of `orders`: the referenced row, and counted, capped and refused referencing tables. On a
+/// Production connection the lines have no counts and the header has the "Count" button.
+fn sweep_related_rows(c: &mut SweepCapture, placement: CellDetailPlacement, production: bool) -> Result<(), String> {
     use engine_driver_api::sql::{TableForeignKey, TableProperties};
     sweep_open_orders(c);
     c.with_app(|this, _, cx| {
         let tab = this.active_id();
+        // The seeded tree lists the connection's objects without a session: the section needs it connected.
+        let connection = this.workspace.tab(tab).expect("the orders tab").connection_id.clone();
+        if let Some(epoch) = this.sessions.begin_connect(&connection) {
+            this.sessions.finish_connect(&connection, epoch, Ok(()));
+        }
         let key = |table: &str, column: &str, referenced_table: &str, referenced_column: &str| TableForeignKey {
             name: format!("{table}_{column}_fk"),
             table: table.into(),
@@ -618,6 +625,9 @@ fn sweep_related_rows(c: &mut SweepCapture, placement: CellDetailPlacement) -> R
         let asked = panel.props.key.clone().expect("the keys were asked for");
         assert!(panel.props.finish(&asked, Ok(props)));
         this.find_data_injected = Some(Arc::new(|_: &crate::app::data_transfer::Namespace| -> Result<Box<dyn crate::app::find_data::FindSession>, String> { Ok(Box::new(SweepRelated)) }));
+        if production {
+            this.connection_policy.set_profile(&connection, engine_connect::profile::ConnectionProfile { type_id: engine_connect::profile::PRODUCTION.into(), ..Default::default() });
+        }
         this.select_grid_cell(tab, crate::grid::CellPosition { row: 2, column: 0 });
         this.open_cell_detail_tab(tab, CellDetailTab::Row, cx);
         this.set_cell_detail_placement(tab, placement, cx);
