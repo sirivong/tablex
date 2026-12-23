@@ -139,7 +139,11 @@ impl AppRoot {
         } else {
             cx.new(|cx| InputState::new(window, cx).default_value(current.clone())).into()
         };
-        InlineEditPayload::StagedInsert { column_name, data_type: catalog.data_type }.store(
+        let data_type = match self.tab_is_partiql(tab_id) {
+            true => super::column_type::partiql_number_type(&catalog.data_type).to_owned(),
+            false => catalog.data_type,
+        };
+        InlineEditPayload::StagedInsert { column_name, data_type }.store(
             self,
             tab_id,
             position,

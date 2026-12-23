@@ -245,6 +245,16 @@ pub(in crate::app) fn grid_column_type_color(data_type: &str) -> gpui::Rgba {
     }
 }
 
+/// The type a DynamoDB number's text is checked as: it may carry an exponent (`1E+100`), which the exact decimals of other
+/// engines are not typed with here.
+pub(in crate::app) fn partiql_number_type(data_type: &str) -> &str {
+    if data_type == "decimal" {
+        "number"
+    } else {
+        data_type
+    }
+}
+
 /// Pure resolver: catalog (exact name, then ASCII case-insensitive), then the
 /// engine's native type, then the Arrow logical type. `catalog` is empty for
 /// ad-hoc queries and Mongo.

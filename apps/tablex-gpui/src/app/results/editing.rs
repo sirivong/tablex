@@ -504,6 +504,9 @@ impl AppRoot {
         let resolved = self
             .resolved_column_type(tab_id, source_column)
             .unwrap_or_else(|| "text".into());
+        if self.tab_is_partiql(tab_id) && resolved == "decimal" {
+            return super::column_type::partiql_number_type(&resolved).to_owned();
+        }
         let arrow_binary = self.grid(tab_id).column_type(source_column) == Some("binary");
         match (arrow_binary, value_kind(&resolved) == ValueKind::Binary) {
             (true, false) => "binary".into(),
@@ -533,6 +536,7 @@ impl AppRoot {
                 return Err(SqlEditError::KeyNotWritable(INVALID_UTF8_REASON))
             }
             Some(_) => self.sql_edit_data_type(tab_id, source_column, row),
+            None if self.tab_is_partiql(tab_id) => super::column_type::partiql_number_type(catalog_type).to_string(),
             None => catalog_type.to_string(),
         };
         mutation_value_from_cell(text, &data_type).map_err(SqlEditError::InvalidKey)
