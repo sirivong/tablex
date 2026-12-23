@@ -5,6 +5,8 @@ use crate::columns_panel::PropertiesTab;
 use crate::properties_model::LoadStatus;
 
 fn properties_open(visual: &mut gpui::VisualTestContext) {
+    // The rail is drawn once the grid has columns: a table's first page comes from the driver on another thread.
+    wait_until(visual, "the Properties rail", |visual| visual.debug_bounds("properties-rail-button").is_some());
     let button = visual.debug_bounds("properties-rail-button").expect("Properties rail button");
     visual.simulate_click(button.center(), Default::default());
     settle(visual);

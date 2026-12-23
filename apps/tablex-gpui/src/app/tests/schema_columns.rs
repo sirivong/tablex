@@ -175,6 +175,9 @@ fn completion_of_a_join_reads_the_columns_of_every_table_with_one_schema_request
     settle(visual);
     type_in_editor(visual, "select * from t1 join t2 on t2.");
     let (_, editor) = query_editor(&app, visual);
+    // The schema request runs on a thread of its own: the menu opens when it answers.
+    wait_until(visual, "the menu of the joined table's columns", |visual| menu_state(&editor, visual).0);
+    settle(visual);
     let (open, labels, _) = menu_state(&editor, visual);
     assert!(open, "the menu opens with the columns of the joined table");
     for column in ["id", "b", "c"] {
