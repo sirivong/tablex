@@ -319,7 +319,7 @@ pub struct TabRuntime {
     pub context_sql_sort: Option<ContextSqlSort>,
     /// DynamoDB pages by key, not by offset: the statement of the pages shown and, by the offset a later page is asked at, the
     /// token it starts from (`NEXT_TOKEN_METADATA`).
-    pub page_tokens: (String, HashMap<i64, String>),
+    pub page_tokens: HashMap<(String, i64), String>,
     /// DynamoDB: how the page on screen was read, when a filter had to scan or the read stopped early.
     pub read_note: Option<String>,
     /// `sqlTable` tabs: bar UI state (validation error, expand popovers).
@@ -463,18 +463,19 @@ impl TabRuntime {
 
     /// The token the page at `offset` of `sql` starts from, when an earlier page gave one.
     pub fn page_token(&self, sql: &str, offset: i64) -> Option<&str> {
-        let (statement, tokens) = &self.page_tokens;
-        (statement == sql).then(|| tokens.get(&offset)).flatten().map(String::as_str)
+        self.page_tokens.get(&(sql.to_owned(), offset)).map(String::as_str)
     }
 
-    /// A page of `sql` at `offset` landed with `next`, the token of the page asked at `next_offset`. The first page starts over.
+    /// A page of `sql` at `offset` landed with `next`, the token of the page asked at `next_offset`. The first page of a
+    /// statement starts it over; another statement's tokens stay (a script's result tabs page back and forth).
     pub fn keep_page_token(&mut self, sql: &str, offset: i64, next_offset: i64, next: Option<&str>) {
-        if offset == 0 || self.page_tokens.0 != sql {
-            self.page_tokens = (sql.to_owned(), HashMap::new());
+        if offset == 0 {
+            self.page_tokens.retain(|(statement, _), _| statement != sql);
         }
+        let at = (sql.to_owned(), next_offset);
         match next {
-            Some(next) => self.page_tokens.1.insert(next_offset, next.to_owned()),
-            None => self.page_tokens.1.remove(&next_offset),
+            Some(next) => self.page_tokens.insert(at, next.to_owned()),
+            None => self.page_tokens.remove(&at),
         };
     }
 
@@ -4119,7 +4120,8 @@ mod page_token_tests {
         assert_eq!(runtime.page_token("q", 200), None);
         runtime.keep_page_token("q", 0, 100, Some("again"));
         assert_eq!((runtime.page_token("q", 100), runtime.page_token("q", 200)), (Some("again"), None));
-        runtime.keep_page_token("other", 100, 200, Some("x"));
-        assert_eq!(runtime.page_token("q", 100), None);
+        // Another statement's pages (a script's next result tab) leave these.
+        runtime.keep_page_token("other", 0, 100, Some("x"));
+        assert_eq!((runtime.page_token("q", 100), runtime.page_token("other", 100)), (Some("again"), Some("x")));
     }
 }

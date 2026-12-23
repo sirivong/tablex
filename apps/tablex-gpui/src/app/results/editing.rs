@@ -1581,6 +1581,18 @@ impl AppRoot {
                 })
                 .map_or("", |column| column.data_type.as_str())
         };
+        // DynamoDB values carry their own types and have no row version: the driver checks an edit against what was loaded and
+        // takes a new value's type from its page column (see `SqlRowChange::original`).
+        let dynamodb = self.tab_connection_kind(tab.id) == Some(ConnectionKind::Dynamodb);
+        let grid = self.grid(tab.id);
+        let page_column = |name: &str| (0..grid.column_count()).find(|column| grid.column_name(*column) == Some(name));
+        let page_type = |name: &str| {
+            let page = match grid.source() {
+                GridContentSource::Arrow(source) => page_column(name).and_then(|column| source.driver_type(column)),
+                GridContentSource::Bson(_) => None,
+            };
+            page.unwrap_or_else(|| column_type(name)).to_owned()
+        };
         let mut changes: Vec<SqlRowChange> = Vec::with_capacity(edits.len() + rows.len());
         // One update per row; the key's JSON text identifies the row.
         let mut update_of_row: HashMap<String, usize> = HashMap::new();
@@ -1603,10 +1615,36 @@ impl AppRoot {
                     *slot.insert(changes.len() - 1)
                 }
             };
-            changes[index].values.insert(
-                edit.request.column.clone(),
-                mutation_value_to_json_for(&edit.request.value, column_type(&edit.request.column)),
-            );
+            let name = &edit.request.column;
+            changes[index].values.insert(name.clone(), mutation_value_to_json_for(&edit.request.value, column_type(name)));
+            if dynamodb {
+                // The cell as the page holds it, never the text staged over it, on the row that still has the edit's key.
+                let position = page_column(name)
+                    .filter(|_| self.sql_row_key(tab.id, edit.row).as_ref() == Ok(&edit.key))
+                    .map(|column| CellPosition { row: edit.row, column })
+                    .ok_or(SqlEditError::StaleRow)?;
+                let change = &mut changes[index];
+                change.types.insert(name.clone(), page_type(name));
+                match grid.cell_state(position) {
+                    crate::grid::CellState::Missing => change.original_missing.push(name.clone()),
+                    crate::grid::CellState::Null => {
+                        change.original.insert(name.clone(), serde_json::Value::Null);
+                    }
+                    crate::grid::CellState::Value => {
+                        let loaded = match grid.cell_bytes(position) {
+                            Some(bytes) => crate::binary_value::to_hex_form(bytes, crate::binary_value::HexForm::ZeroX).into(),
+                            None => {
+                                let text = grid.full_cell_text(position).ok_or(SqlEditError::StaleRow)?;
+                                match page_type(name).as_str() {
+                                    "boolean" => (text == "true").into(),
+                                    _ => serde_json::Value::String(text),
+                                }
+                            }
+                        };
+                        change.original.insert(name.clone(), loaded);
+                    }
+                }
+            }
         }
         for pending in rows {
             changes.push(match pending {
@@ -1642,8 +1680,17 @@ impl AppRoot {
                 }
             });
         }
+        if dynamodb {
+            // A new item's attributes take their page columns' types too (a set typed as `["a"]` stays a set).
+            let keys: Vec<&str> = self.workspace.runtime(tab.id).map_or_else(Vec::new, |runtime| {
+                runtime.structure_columns.iter().filter(|column| column.primary_key).map(|column| column.name.as_str()).collect()
+            });
+            for change in changes.iter_mut().filter(|change| change.op == SqlRowOp::Insert) {
+                change.types = change.values.keys().filter(|name| !keys.contains(&name.as_str())).map(|name| (name.clone(), page_type(name))).filter(|(_, kind)| !kind.is_empty()).collect();
+            }
+        }
         // DynamoDB takes one change of an item in a transaction: a row both edited and deleted is deleted.
-        if self.tab_connection_kind(tab.id) == Some(ConnectionKind::Dynamodb) {
+        if dynamodb {
             let deleted: Vec<_> = changes.iter().filter(|change| change.op == SqlRowOp::Delete).map(|change| change.key.clone()).collect();
             changes.retain(|change| change.op != SqlRowOp::Update || !deleted.contains(&change.key));
         }

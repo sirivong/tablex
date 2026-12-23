@@ -146,10 +146,9 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     rig.expand(&database_node(&key, &region));
     let schema = schema_node(&key, &region, &region);
     rig.expand(&schema);
-    assert_eq!(rig.tree_children(&schema), ["Tables"]);
+    // Tables are all there is to list, so no group stands between the region and them.
+    assert!(rig.tree_children(&schema).contains(&table), "{:?}", rig.tree_children(&schema));
     let tables = group_node(&key, &region, &region, ObjectGroup::Tables);
-    rig.expand(&tables);
-    assert!(rig.tree_children(&tables).contains(&table), "{:?}", rig.tree_children(&tables));
     let node = object_node(&key, &region, &region, &table);
     rig.expand(&node);
     assert_eq!(rig.tree_children(&node), ["Columns", "Indexes"]);
@@ -163,16 +162,7 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     let statement = rig.app.read_with(rig.visual, |this, _| this.sql_table_statement(this.workspace.tab(tab).unwrap())).unwrap();
     assert_eq!(statement, format!("SELECT * FROM \"{table}\""));
     assert_eq!(rig.rows(), 10);
-    let (pk, sk, note, name, n, tags, raw, deep) = (
-        ca_column(&mut rig, "pk"),
-        ca_column(&mut rig, "sk"),
-        ca_column(&mut rig, "note"),
-        ca_column(&mut rig, "name"),
-        ca_column(&mut rig, "n"),
-        ca_column(&mut rig, "tags"),
-        ca_column(&mut rig, "raw"),
-        ca_column(&mut rig, "deep"),
-    );
+    let (pk, sk, note) = (ca_column(&mut rig, "pk"), ca_column(&mut rig, "sk"), ca_column(&mut rig, "note"));
     assert_eq!((pk, sk), (0, 1));
     let (null_row, missing_row) = (ddb_row(&rig, "a", "1"), ddb_row(&rig, "a", "2"));
     assert_eq!(ddb_state(&rig, null_row, note), CellState::Null);
@@ -263,6 +253,7 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     rig.rerun_table("\"pk\" = 'a'", "");
     let (first, second, third) = (ddb_row(&rig, "a", "1"), ddb_row(&rig, "a", "2"), ddb_row(&rig, "a", "3"));
     let (note, n, tags, raw, name) = (ca_column(&mut rig, "note"), ca_column(&mut rig, "n"), ca_column(&mut rig, "tags"), ca_column(&mut rig, "raw"), ca_column(&mut rig, "name"));
+
     rig.edit_cell(second, note, "");
     assert_eq!(rig.staged(), (0, 0), "nothing typed into a missing attribute stages nothing");
     rig.edit_cell(first, n, "11.5");
@@ -288,12 +279,42 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     let inserted = ddb_item(&uri, &table, "b", 9);
     assert_eq!(inserted.as_object().map(|item| item.len()), Some(3), "no attribute for an empty field: {inserted}");
 
-    // 8. A map that holds a set cannot be written from its text: refused with the reason, and still staged.
+    // 8. A second edit of one cell is checked against the loaded value, not the first edit's text; a number the server writes
+    // its own way (`1.50` is `1.5`) is read again, so the next edit of it goes through; a NULL takes its column's type.
     ddb_open(&mut rig, &region, &table);
-    ddb_make_deep_edit(&mut rig, &uri, &table, deep);
-    let _ = (name, n, tags);
+    rig.rerun_table("\"pk\" = 'a'", "");
+    let first = ddb_row(&rig, "a", "1");
+    let (note, n) = (ca_column(&mut rig, "note"), ca_column(&mut rig, "n"));
+    rig.edit_cell(first, n, "7");
+    rig.edit_cell(first, n, "1.50");
+    rig.edit_cell(first, note, "no longer null");
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    let item = ddb_item(&uri, &table, "a", 1);
+    assert_eq!((&item["n"], &item["note"]), (&json!({"N": "1.5"}), &json!({"S": "no longer null"})), "{item}");
+    rig.rerun_table("\"pk\" = 'a'", "");
+    let first = ddb_row(&rig, "a", "1");
+    let n = ca_column(&mut rig, "n");
+    rig.edit_cell(first, n, "2");
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(ddb_item(&uri, &table, "a", 1)["n"], json!({"N": "2"}));
 
-    // 9. The console: the table commands, and Drop table asks first and removes it from the tree.
+    // 9. A map that holds a set cannot be written from its text: refused with the reason, and still staged.
+    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "d"}, "sk": {"N": "1"}, "deep": {"M": {"s": {"SS": ["q"]}}}}}));
+    rig.rerun_table("\"pk\" = 'd'", "");
+    let deep = ca_column(&mut rig, "deep");
+    rig.edit_cell(0, deep, "{\"s\":[\"r\"]}");
+    assert_eq!(rig.staged().0, 1, "{:?}", rig.detail_error());
+    ddb_apply(&mut rig);
+    let error = rig.detail_error().unwrap_or_default();
+    assert!(error.contains("sets"), "the reason is said: {error}; {:?}", rig.log_text());
+    assert_eq!(rig.staged().0, 1, "still staged");
+    assert_eq!(ddb_item(&uri, &table, "d", 1)["deep"], json!({"M": {"s": {"SS": ["q"]}}}));
+    ddb_discard(&mut rig);
+    rig.rerun_table("", "");
+
+    // 10. The console: the table commands, and Drop table asks first and removes it from the tree.
     ddb_wait(&mut rig, "the reload");
     rig.app.update(rig.visual, |this, _| {
         let target = this.workspace.tab_mut(tab).unwrap();
@@ -318,26 +339,130 @@ fn live_verify_dynamodb_browses_pages_edits_by_key_and_drops_a_table(cx: &mut Te
     });
 }
 
-/// An edit of `deep` (a map holding a set) on row `a/1`'s partition: refused at Apply.
-fn ddb_make_deep_edit(rig: &mut SqlRig<'_>, uri: &str, table: &str, _column: usize) {
-    use serde_json::json;
-    ddb_call(uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "d"}, "sk": {"N": "1"}, "deep": {"M": {"s": {"SS": ["q"]}}}}}));
-    rig.rerun_table("\"pk\" = 'd'", "");
-    let deep = ca_column(rig, "deep");
-    rig.edit_cell(0, deep, "{\"s\":[\"r\"]}");
-    assert_eq!(rig.staged().0, 1, "{:?}", rig.detail_error());
+/// Apply, confirmed, and waited for until it answered (applied or refused).
+fn ddb_apply(rig: &mut SqlRig<'_>) {
     rig.apply();
     rig.wait_apply_finished();
-    let error = rig.detail_error().unwrap_or_default();
-    assert!(error.contains("sets"), "the reason is said: {error}; {:?}", rig.log_text());
-    assert_eq!(rig.staged().0, 1, "still staged");
-    assert_eq!(ddb_item(uri, table, "d", 1)["deep"], json!({"M": {"s": {"SS": ["q"]}}}));
+}
+
+fn ddb_discard(rig: &mut SqlRig<'_>) {
     let tab = rig.tab;
     rig.app.update(rig.visual, |this, cx| {
         let runtime = this.workspace.runtime_mut(tab).unwrap();
         runtime.pending_edits.clear();
+        runtime.pending_sql_rows.clear();
+        runtime.pending_deleted_rows.clear();
         runtime.clear_pending_cell_texts();
+        this.view_mut(tab).detail_ui.error = None;
         cx.notify();
     });
-    rig.rerun_table("", "");
+}
+
+/// Makes `tab` the one on screen and the rig's own.
+fn ddb_use(rig: &mut SqlRig<'_>, tab: u64) {
+    rig.tab = tab;
+    rig.app.update(rig.visual, |this, cx| {
+        this.activate_tab_ui(tab, cx);
+        cx.notify();
+    });
+    settle(rig.visual);
+}
+
+/// Two tabs show one item; what one changes, the other refuses to overwrite: an edit, a delete and a new attribute.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_refuses_an_edit_from_a_stale_tab(cx: &mut TestAppContext) {
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let (key, region, stale) = (rig.key.clone(), "us-east-1".to_owned(), rig.tab);
+    let other = rig.app.update(rig.visual, |this, _| {
+        this.workspace.open_query_tab_with_metadata("other", TabMetadata { connection_id: key.clone(), ..Default::default() })
+    });
+    for tab in [stale, other] {
+        ddb_use(&mut rig, tab);
+        ddb_open(&mut rig, &region, &table);
+        rig.rerun_table("\"pk\" = 'a'", "");
+    }
+    // The other tab changes `name` of a/1, gives a/2 the `note` it did not have, and deletes a/3.
+    ddb_use(&mut rig, other);
+    let (name, note) = (ca_column(&mut rig, "name"), ca_column(&mut rig, "note"));
+    let (first, second, third) = (ddb_row(&rig, "a", "1"), ddb_row(&rig, "a", "2"), ddb_row(&rig, "a", "3"));
+    rig.edit_cell(first, name, "theirs");
+    rig.edit_cell(second, note, "theirs too");
+    rig.delete_row(third);
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+
+    // The stale tab still shows what it loaded: each edit of it is refused with what happened, and nothing is written.
+    ddb_use(&mut rig, stale);
+    for (sk, column, said) in [("1", "name", "changed since it was loaded"), ("2", "note", "changed since it was loaded"), ("3", "name", "deleted since it was loaded")] {
+        let column = ca_column(&mut rig, column);
+        let row = ddb_row(&rig, "a", sk);
+        rig.edit_cell(row, column, "mine");
+        assert_eq!(rig.staged(), (1, 0), "{:?}", rig.detail_error());
+        ddb_apply(&mut rig);
+        let error = rig.detail_error().unwrap_or_default();
+        assert!(error.contains(said), "a/{sk}: {error}; {:?}", rig.log_text());
+        assert_eq!(rig.staged(), (1, 0), "still staged");
+        ddb_discard(&mut rig);
+    }
+    assert_eq!(ddb_item(&uri, &table, "a", 1)["name"], serde_json::json!({"S": "theirs"}));
+    assert_eq!(ddb_item(&uri, &table, "a", 2)["note"], serde_json::json!({"S": "theirs too"}));
+    assert!(ddb_item(&uri, &table, "a", 3).is_null());
+
+    // Read again, the same edit goes through.
+    rig.rerun_table("\"pk\" = 'a'", "");
+    let (column, row) = (ca_column(&mut rig, "name"), ddb_row(&rig, "a", "1"));
+    rig.edit_cell(row, column, "mine");
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    assert_eq!(ddb_item(&uri, &table, "a", 1)["name"], serde_json::json!({"S": "mine"}));
+}
+
+/// A filter that matches little stops after its share of the table and says so: the page is short or empty, and Next goes on
+/// from where it stopped.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_pages_a_filter_that_stops_early(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_call(
+        &uri,
+        "CreateTable",
+        &json!({"TableName": table, "BillingMode": "PAY_PER_REQUEST", "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "N"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}]}),
+    );
+    // 45 items of 390 KB: ten requests of 1 MB (three such items each) do not reach the last one.
+    let filler = "x".repeat(390_000);
+    for sk in 1..=45 {
+        let name = if sk == 2 || sk == 45 { "hit" } else { "miss" };
+        ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "big"}, "sk": {"N": sk.to_string()}, "name": {"S": name}, "filler": {"S": filler}}}));
+    }
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    ddb_open(&mut rig, "us-east-1", &table);
+    rig.rerun_table("\"name\" = 'hit'", "");
+    assert_eq!(search_cells(&rig, "sk"), ["2"]);
+    assert_eq!(rig.paging(), (0, true));
+    assert!(ddb_note(&rig).is_some_and(|note| note.contains("stopped")), "{:?}", ddb_note(&rig));
+    // Next reads on from the token, to the end.
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        if !rig.paging().1 {
+            break;
+        }
+        ddb_page(&mut rig, true);
+        vl_ok(&mut rig, "the next page");
+        found.extend(search_cells(&rig, "sk"));
+    }
+    assert_eq!((found, rig.paging().1), (vec!["45".to_owned()], false));
+    while rig.paging().0 > 0 {
+        ddb_page(&mut rig, false);
+        vl_ok(&mut rig, "the page before");
+    }
+    assert_eq!(search_cells(&rig, "sk"), ["2"]);
 }
