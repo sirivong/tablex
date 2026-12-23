@@ -651,7 +651,7 @@ fn output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_driver_kit::api::OperationId;
+    use engine_driver_kit::api::{OperationId, MISSING_CELLS_METADATA};
 
     fn request(offset: u64, payload: Value) -> QueryRequest {
         QueryRequest {
@@ -906,5 +906,32 @@ mod tests {
         let stopped = window(endless, None, Resume::default(), 0, 10, false, usize::MAX).unwrap();
         assert!(stopped.stopped && stopped.items.is_empty());
         assert_eq!(stopped.more, Some(Resume { start: Some(json!(MAX_REQUESTS)), skip: 0 }));
+    }
+
+    /// Items that have none of the names asked for are `{}`: the page still has their columns, every cell of them marked
+    /// missing, and the token of the page, whether or not the table may be described.
+    #[test]
+    fn a_page_of_items_without_the_names_keeps_its_columns_marks_and_token() {
+        let described = json!({ "Table": crate::schema::test_table().description }).to_string();
+        let denied = json!({"__type": "com.amazonaws.dynamodb.v20120810#AccessDeniedException", "message": "no"}).to_string();
+        let sparse = json!({"Items": [{}, {}], "NextToken": "x"}).to_string();
+        for first in [(200, described), (400, denied)] {
+            let (address, server) = crate::http::test_server::serve(vec![first, (200, sparse.clone()), (200, sparse.clone())]);
+            let connection = Connection::new(Client::new(crate::http::test_server::config(&address)));
+            let parsed = statement::parse("SELECT d[0], rare FROM orders").expect("parsed");
+            let Statement::Select(select) = &parsed.statement else { panic!("a select") };
+            let request = request(0, json!({}));
+            let output = read(&connection, &request, &parsed.text, select, None, 2, &|| false).expect("a page");
+            let asked: Vec<String> = server.join().expect("the server").iter().map(|asked| asked.operation().to_owned()).collect();
+            assert_eq!(asked, ["DescribeTable", "ExecuteStatement", "ExecuteStatement"]);
+            assert_eq!((output.batch.num_rows(), output.flags.truncated), (2, true));
+            let schema = output.batch.schema();
+            let names: Vec<&str> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+            assert_eq!(names, ["d[0]", "rare"]);
+            for field in schema.fields() {
+                assert_eq!(field.metadata().get(MISSING_CELLS_METADATA).map(String::as_str), Some("03"), "{}", field.name());
+            }
+            assert!(schema.field(0).metadata().contains_key(NEXT_TOKEN_METADATA));
+        }
     }
 }
