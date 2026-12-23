@@ -780,48 +780,6 @@ pub fn search_id_column() -> crate::catalog::CatalogColumn {
     }
 }
 
-/// Whether every row a PartiQL WHERE lets through has `name` equal to one value: `name = …` as a term of a top-level `AND`
-/// chain (not under an `OR`, a `NOT` or parentheses, nor inside a string). DynamoDB orders only a `Query`, which needs that of its
-/// partition key.
-pub fn equates(where_clause: &str, name: &str) -> bool {
-    let text = strip_keyword(where_clause, "WHERE");
-    let compares = |term: &str| {
-        let term = term.trim_start();
-        let quoted = term.strip_prefix('"').and_then(|rest| rest.strip_prefix(name)).and_then(|rest| rest.strip_prefix('"'));
-        quoted.or_else(|| term.strip_prefix(name)).is_some_and(|rest| rest.trim_start().starts_with('='))
-    };
-    let (mut at, mut term, mut depth, mut found) = (0, 0, 0_u32, false);
-    while let Some(first) = text[at..].chars().next() {
-        let rest = &text[at..];
-        at += match first {
-            // A doubled quote inside is read as the end of one quoted text and the start of the next.
-            '\'' | '"' => rest[1..].find(first).map_or(rest.len(), |end| end + 2),
-            '(' => {
-                depth += 1;
-                1
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                1
-            }
-            c if c.is_alphanumeric() || c == '_' => {
-                let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-                let word = &rest[..end];
-                if depth == 0 && word.eq_ignore_ascii_case("or") {
-                    return false;
-                }
-                if depth == 0 && word.eq_ignore_ascii_case("and") {
-                    found |= compares(&text[term..at]);
-                    term = at + end;
-                }
-                end
-            }
-            c => c.len_utf8(),
-        };
-    }
-    found || compares(&text[term..])
-}
-
 /// First sort term of an ORDER BY fragment: `(column, descending)`.
 pub fn primary_sort(order_by: &str) -> Option<(String, bool)> {
     let text = strip_order_by(order_by);
@@ -950,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamodb_table_is_named_without_the_region_and_sorted_only_once_its_partition_key_is_fixed() {
+    fn a_dynamodb_table_is_named_without_the_region() {
         let dialect = SqlDialect::for_kind(ConnectionKind::Dynamodb);
         assert!(dialect.partiql && !dialect.cql && !dialect.like_requires_text_cast);
         // `"a"."b"` is an index of a table there: the navigator's one schema (the region) is never written.
@@ -959,13 +917,6 @@ mod tests {
         assert!(validate_fragment(dialect, "WHERE", "a = 1; DROP TABLE t").is_err());
         assert!(validate_fragment(dialect, "WHERE", "a = 1 -- x").is_err());
         assert!(validate_fragment(dialect, "WHERE", "a = $$ ' $$").is_err(), "no dollar quotes");
-
-        for fixed in ["\"pk\" = 'a'", "pk='a' AND n > 1", "n > 1 and \"pk\" = 5", "WHERE pk = 'a' AND (n = 1 OR n = 2)", "\"n\" BETWEEN 1 AND 2 AND \"pk\" = 'a or b'"] {
-            assert!(equates(fixed, "pk"), "{fixed}");
-        }
-        for open in ["", "\"pk\" >= 'a'", "pk <> 'a'", "note = 'pk = 1'", "\"spk\" = 1", "pkx = 1", "\"note\" = 'it''s pk ='", "pk = 'a' OR pk = 'b'", "n = 1 OR pk = 'a' AND m = 2", "NOT pk = 'a'", "(pk = 'a' OR n = 1) AND m = 2", "n = 1 AND m = 2 OR pk = 'a'"] {
-            assert!(!equates(open, "pk"), "{open}");
-        }
     }
 
     #[test]

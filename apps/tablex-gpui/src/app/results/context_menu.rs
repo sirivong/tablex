@@ -1020,7 +1020,10 @@ impl AppRoot {
         let runtime = self.workspace.runtime(tab_id)?;
         let mut keys = runtime.structure_columns.iter().filter(|column| column.primary_key);
         let (partition, sort) = (keys.next()?, keys.next()?);
-        if !crate::sql_table::equates(&tab.applied_where, &partition.name) {
+        // The driver's own rules decide whether the filtered read is a `Query`, the only read DynamoDB orders.
+        let filtered = crate::sql_table::build_table_sql(self.sql_table_dialect(tab), None, &tab.collection, &tab.applied_where, "").ok()?;
+        let prefixed = matches!(sort.data_type.as_str(), "string" | "binary");
+        if !engine_driver_kit::partiql::orders_as_query(&filtered, &partition.name, (&sort.name, prefixed)) {
             return None;
         }
         (0..runtime.grid.column_count()).find(|column| runtime.grid.column_name(*column) == Some(sort.name.as_str()))
