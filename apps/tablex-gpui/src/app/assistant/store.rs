@@ -1392,11 +1392,10 @@ mod tests {
         let body = format!(
             "{},\n\"conversation\":{}}}",
             header.strip_suffix('}').unwrap(),
-            r#"{"scope":{"connection_id":"22222222-2222-4222-8222-222222222222"},"context":{"text":"Active connection id: c","has_schema":false,"skills":true},"messages":[{"role":"user","content":[{"type":"input","text":"/revenue-rules","attached":[{"kind":"skill","name":"revenue-rules","text":"Count paid orders."}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}],"pending_notes":[],"form":{},"effort":null,"drops_reported":false}"#
+            r#"{"scope":{"connection_id":"22222222-2222-4222-8222-222222222222"},"context":{"text":"Active connection id: c","has_schema":false},"messages":[{"role":"user","content":[{"type":"input","text":"/revenue-rules","attached":[{"kind":"skill","name":"revenue-rules","text":"Count paid orders."}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}],"pending_notes":[],"form":{},"effort":null,"drops_reported":false}"#
         );
         plant(&store, CONNECTION, "skill", header, &body);
         let loaded = store.load(CONNECTION, "skill").unwrap();
-        assert!(loaded.conversation.context().unwrap().skills);
         let engine_ai::Message::User { content } = &loaded.conversation.messages()[0] else {
             panic!("a user message");
         };

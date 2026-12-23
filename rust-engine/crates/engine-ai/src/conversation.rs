@@ -35,9 +35,6 @@ pub struct SystemContext {
     pub text: String,
     /// The text includes the schema digest (it is big and gets a cache breakpoint).
     pub has_schema: bool,
-    /// The text lists the user's skills: the conversation's requests offer `load_skill`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skills: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

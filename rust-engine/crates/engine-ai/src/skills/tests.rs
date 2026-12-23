@@ -275,7 +275,7 @@ fn the_list_is_cut_at_its_budget_and_says_how_many_are_left_out() {
         .map(|n| good(&format!("name: s{n}\ndescription: {}", "d".repeat(1000))))
         .collect();
     let text = context_text(&skills).unwrap();
-    assert!(text.starts_with(PARAGRAPH));
+    assert!(text.starts_with(PARAGRAPH) && PARAGRAPH.starts_with(HEADING));
     assert!(text.contains("\n- s2: ddd") && !text.contains("\n- s3: "));
     assert!(text.ends_with("(7 more skills are left out of this list: it is full.)"));
     assert!(text.len() < PARAGRAPH.len() + LIST_BUDGET + 100);

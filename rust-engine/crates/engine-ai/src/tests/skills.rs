@@ -288,6 +288,25 @@ fn a_conversation_from_before_skills_still_reads() {
     assert!(!tool_names(&harness.last_request().json()).contains(&"load_skill".into()));
 }
 
+/// A release without skills that saves the chat writes the block back with what it knows of it.
+#[test]
+fn load_skill_is_offered_from_the_block_itself_after_an_older_release_saved_the_chat() {
+    let mut harness = Harness::new(vec![
+        text_reply("Hi.").into(),
+        tool_reply(&[("t1", "load_skill", r#"{"name":"revenue"}"#)]).into(),
+        text_reply("Done.").into(),
+    ]);
+    let skills = [skill("revenue", "Body.")];
+    run(&mut harness, &skills, "hello", Vec::new());
+    let mut stored = serde_json::to_value(&harness.conversation).unwrap();
+    let context = stored["context"].clone();
+    stored["context"] = json!({"text": context["text"], "has_schema": context["has_schema"]});
+    harness.conversation = serde_json::from_value(stored).unwrap();
+    run(&mut harness, &skills, "revenue?", Vec::new());
+    assert!(tool_names(&harness.last_request().json()).contains(&"load_skill".into()));
+    assert_eq!(last_result(&harness.conversation), ("Body.".into(), false));
+}
+
 // ------------------------------------------------------------------------------ OpenAI wire
 
 fn chunks(chunks: &[Value]) -> Reply {

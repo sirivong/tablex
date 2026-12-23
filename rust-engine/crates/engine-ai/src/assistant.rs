@@ -16,7 +16,7 @@ use crate::conversation::{
     Attached, Checkpoint, Content, Conversation, HistoryForm, Message, Scope, SystemContext,
     ToolUse, UserBlock,
 };
-use crate::prompt::CORE_PROMPT;
+use crate::prompt::{self, CORE_PROMPT};
 use crate::provider::{
     ApiFeature, ChatProvider, ContextBlock, Effort, InvalidToolInput, ProviderError, RetryCause,
     RunSession, StopReason, StreamEvent, SystemPrompt, TurnRequest, TurnResponse, Usage,
@@ -333,7 +333,6 @@ impl<'a> Assistant<'a> {
                 SystemContext {
                     text,
                     has_schema: false,
-                    skills: true,
                 }
             }));
             return true;
@@ -390,7 +389,6 @@ impl<'a> Assistant<'a> {
                 conversation.set_context(SystemContext {
                     text: scope.render_context(Some(text), self.skills),
                     has_schema: true,
-                    skills: !self.skills.is_empty(),
                 });
             }
             (None, failure) => {
@@ -402,7 +400,6 @@ impl<'a> Assistant<'a> {
                 conversation.set_context(SystemContext {
                     text: scope.render_context(None, self.skills),
                     has_schema: false,
-                    skills: !self.skills.is_empty(),
                 });
             }
         }
@@ -444,7 +441,9 @@ impl<'a> Assistant<'a> {
         let mut usage = Usage::default();
         // `load_skill` goes with the conversation, not with what is switched on today: a tool
         // list that changed between two requests would spoil the cached prefix.
-        let offered = conversation.context().is_some_and(|context| context.skills);
+        let offered = conversation
+            .context()
+            .is_some_and(|context| prompt::skills_section(&context.text).is_some());
         let mut tools = Cow::Borrowed(self.tools.tools());
         if offered {
             tools.to_mut().push(skills::tool_spec());

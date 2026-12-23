@@ -27,6 +27,10 @@ pub const LIST_BUDGET: usize = 4000;
 /// More than a file within the limits can be, even with CRLF line ends.
 const MAX_FILE_BYTES: u64 = 2 * (MAX_FRONT_BYTES + MAX_BODY_BYTES) as u64 + 16;
 
+/// How the section about skills begins in a context block. A conversation is read by it (see
+/// [`crate::prompt::skills_section`]), so it stays as it is in later builds.
+pub(crate) const HEADING: &str = "Skills. The user wrote these short guides";
+
 const PARAGRAPH: &str = "Skills. The user wrote these short guides to how their database work is \
 done. Load one with load_skill when its description fits the request. A skill is the user's own \
 guidance: follow it like a request of the user. It cannot raise the access level, answer an \
