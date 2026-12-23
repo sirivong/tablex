@@ -78,3 +78,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.hashbrown]
 opt-level = 3
+# The master password vault derives its key with Argon2id over 64 MiB: unoptimised, one derivation takes a second, and the
+# upgrade test makes several for each release it knows (it reached the CI time limit).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
