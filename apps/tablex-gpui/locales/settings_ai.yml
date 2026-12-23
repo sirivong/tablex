@@ -36,3 +36,123 @@ settings_ai:
     en: "Unavailable"
     vi: "Không khả dụng"
     zh-CN: 不可用
+  skills:
+    en: "Skills"
+    vi: "Kỹ năng"
+    zh-CN: "技能"
+  skills_empty:
+    en: "No skills yet. A skill is a SKILL.md file that tells the assistant how your database work is done."
+    vi: "Chưa có kỹ năng nào. Kỹ năng là một tệp SKILL.md cho trợ lý biết công việc cơ sở dữ liệu của bạn được làm thế nào."
+    zh-CN: "还没有技能。技能是一个 SKILL.md 文件，用来告诉助手你的数据库工作是怎么做的。"
+  new_skill:
+    en: "New Skill"
+    vi: "Kỹ năng mới"
+    zh-CN: "新建技能"
+  new_skill_placeholder:
+    en: "revenue-rules"
+    vi: "revenue-rules"
+    zh-CN: "revenue-rules"
+  new_skill_rule:
+    en: "The name: lowercase letters, digits and -, at most 64."
+    vi: "Tên gồm chữ thường, chữ số và dấu -, tối đa 64 ký tự."
+    zh-CN: "名称只能用小写字母、数字和 -，最多 64 个字符。"
+  create_skill:
+    en: "Create"
+    vi: "Tạo"
+    zh-CN: "创建"
+  open_skills_folder:
+    en: "Open Folder"
+    vi: "Mở thư mục"
+    zh-CN: "打开文件夹"
+  skill_all_databases:
+    en: "All databases"
+    vi: "Mọi cơ sở dữ liệu"
+    zh-CN: "所有数据库"
+  skill_create_failed:
+    en: "Could not create the skill %{name}: %{why}"
+    vi: "Không tạo được kỹ năng %{name}: %{why}"
+    zh-CN: "无法创建技能 %{name}：%{why}"
+  skills_folder_failed:
+    en: "Could not open the skills folder: %{why}"
+    vi: "Không mở được thư mục kỹ năng: %{why}"
+    zh-CN: "无法打开技能文件夹：%{why}"
+  skill_template_description:
+    en: "What this skill is about, and when the assistant should use it."
+    vi: "Kỹ năng này nói về điều gì, và khi nào trợ lý nên dùng nó."
+    zh-CN: "这个技能讲什么，以及助手应该在什么时候使用它。"
+  skill_template_body:
+    en: "Write how this work is done: naming rules, how a number is counted, the steps of a check."
+    vi: "Hãy viết cách làm công việc này: quy tắc đặt tên, cách tính một con số, các bước của một lần kiểm tra."
+    zh-CN: "在这里写下这项工作是怎么做的：命名规则、某个数字如何统计、一次检查的步骤。"
+  skill_leaves_folder:
+    en: "Not used: it is a link that leads out of the skills folder."
+    vi: "Không dùng được: đây là liên kết dẫn ra ngoài thư mục kỹ năng."
+    zh-CN: "未使用：它是指向技能文件夹之外的链接。"
+  skill_not_a_file:
+    en: "Not used: it is not a regular file."
+    vi: "Không dùng được: đây không phải tệp thường."
+    zh-CN: "未使用：它不是普通文件。"
+  skill_unreadable:
+    en: "Could not be read: %{why}"
+    vi: "Không đọc được: %{why}"
+    zh-CN: "无法读取：%{why}"
+  skill_not_utf8:
+    en: "Not used: it is not UTF-8 text."
+    vi: "Không dùng được: tệp không phải văn bản UTF-8."
+    zh-CN: "未使用：它不是 UTF-8 文本。"
+  skill_no_front_matter:
+    en: "Not used: it has to start with front matter between --- lines."
+    vi: "Không dùng được: tệp phải bắt đầu bằng phần front matter nằm giữa hai dòng ---."
+    zh-CN: "未使用：文件必须以两行 --- 之间的前置信息开头。"
+  skill_unclosed_front_matter:
+    en: "Not used: the front matter has no closing --- line."
+    vi: "Không dùng được: front matter thiếu dòng --- kết thúc."
+    zh-CN: "未使用：前置信息缺少结束的 --- 行。"
+  skill_front_matter_too_large:
+    en: "Not used: the front matter is over 8 KB."
+    vi: "Không dùng được: front matter lớn hơn 8 KB."
+    zh-CN: "未使用：前置信息超过 8 KB。"
+  skill_body_too_large:
+    en: "Not used: the text is over 32 KB."
+    vi: "Không dùng được: nội dung lớn hơn 32 KB."
+    zh-CN: "未使用：正文超过 32 KB。"
+  skill_empty_body:
+    en: "Not used: there is no text after the front matter."
+    vi: "Không dùng được: không có nội dung sau front matter."
+    zh-CN: "未使用：前置信息之后没有正文。"
+  skill_bad_line:
+    en: "Not used: this line of the front matter cannot be read: %{line}"
+    vi: "Không dùng được: không đọc được dòng này trong front matter: %{line}"
+    zh-CN: "未使用：无法读取前置信息中的这一行：%{line}"
+  skill_missing_name:
+    en: "Not used: name is missing."
+    vi: "Không dùng được: thiếu name."
+    zh-CN: "未使用：缺少 name。"
+  skill_bad_name:
+    en: "Not used: name takes lowercase letters, digits and -, at most 64."
+    vi: "Không dùng được: name chỉ gồm chữ thường, chữ số và dấu -, tối đa 64 ký tự."
+    zh-CN: "未使用：name 只能用小写字母、数字和 -，最多 64 个字符。"
+  skill_missing_description:
+    en: "Not used: description is missing."
+    vi: "Không dùng được: thiếu description."
+    zh-CN: "未使用：缺少 description。"
+  skill_description_too_long:
+    en: "Not used: description is over 1,024 characters."
+    vi: "Không dùng được: description dài hơn 1.024 ký tự."
+    zh-CN: "未使用：description 超过 1024 个字符。"
+  skill_bad_databases:
+    en: "Not used: databases takes a list, such as [postgres, mongodb]."
+    vi: "Không dùng được: databases phải là một danh sách, ví dụ [postgres, mongodb]."
+    zh-CN: "未使用：databases 必须是列表，例如 [postgres, mongodb]。"
+  skill_unknown_database:
+    en: "Not used: %{name} is not a kind of database tablex connects to."
+    vi: "Không dùng được: %{name} không phải loại cơ sở dữ liệu mà tablex kết nối được."
+    zh-CN: "未使用：tablex 不支持连接 %{name} 这种数据库。"
+  skill_duplicate:
+    en: "Not used: the skill in the folder %{folder} has the same name."
+    vi: "Không dùng được: kỹ năng trong thư mục %{folder} đã dùng tên này."
+    zh-CN: "未使用：文件夹 %{folder} 中的技能已使用同一名称。"
+  skill_too_many:
+    en: "Not used: only 64 skills are read."
+    vi: "Không dùng được: chỉ đọc 64 kỹ năng."
+    zh-CN: "未使用：最多读取 64 个技能。"

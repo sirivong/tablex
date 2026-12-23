@@ -809,6 +809,7 @@ impl AppRoot {
         if self.workspace.activate_tab(tab_id) {
             self.ensure_auto_refresh_task(tab_id, cx);
             self.run_deferred_reconnect_rerun(tab_id, cx);
+            self.settings_skills_stale();
         }
         cx.notify();
     }

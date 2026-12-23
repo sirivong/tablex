@@ -213,6 +213,9 @@ pub(super) struct AssistantUi {
     /// How many `agent-revoke` threads were started (tests).
     #[cfg(test)]
     pub(super) revoke_threads: std::sync::atomic::AtomicUsize,
+    /// A scenario wants the Settings page scrolled to its Skills section.
+    #[cfg(any(test, feature = "ui-scenarios"))]
+    pub(in crate::app) scenario_scroll_skills: bool,
     /// A scenario wants the History menu open on the first paint.
     #[cfg(any(test, feature = "ui-scenarios"))]
     pub(super) scenario_open_history: bool,
@@ -278,6 +281,8 @@ impl AssistantUi {
             scenario_skills: None,
             #[cfg(test)]
             revoke_threads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "ui-scenarios"))]
+            scenario_scroll_skills: false,
             #[cfg(any(test, feature = "ui-scenarios"))]
             scenario_open_history: false,
             #[cfg(any(test, feature = "ui-scenarios"))]

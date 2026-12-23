@@ -981,6 +981,10 @@ impl AppRoot {
             #[cfg(any(test, feature = "ui-scenarios"))]
             Some(crate::ui_scenario::ScenarioKind::SettingsAi) => app.seed_settings_ai_scenario(),
             #[cfg(any(test, feature = "ui-scenarios"))]
+            Some(crate::ui_scenario::ScenarioKind::SettingsAiSkills) => {
+                app.seed_settings_ai_skills_scenario()
+            }
+            #[cfg(any(test, feature = "ui-scenarios"))]
             Some(crate::ui_scenario::ScenarioKind::SettingsAiOllama) => {
                 app.seed_settings_ai_ollama_scenario()
             }

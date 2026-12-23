@@ -331,6 +331,7 @@ impl AppRoot {
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.open_settings_tab();
         self.ensure_settings_page(window, cx);
+        self.settings_skills_stale();
         if let Some(page) = self.settings_ui.page.as_ref() {
             window.focus(&page.focus, cx);
         }
@@ -349,6 +350,14 @@ impl AppRoot {
             return;
         }
         let mut page = SettingsPage::new(&self.settings, window, cx);
+        // Back from the editor a skill was opened in: its file may say something else now.
+        page._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.settings_skills_stale();
+                    this.notify_pane_views(cx);
+                }
+            }));
         if let Some(seed) = self.settings_ui.scenario_seed.take() {
             page.draft = seed.draft;
             page.page = seed.page;
@@ -460,6 +469,27 @@ impl AppRoot {
             page: Page::Section(Section::Ai),
             shortcut_errors: Vec::new(),
         });
+    }
+
+    /// `--ui-scenario settings-ai-skills`: the AI Assistant page scrolled to its Skills section,
+    /// with skills (one switched off) and a file that cannot be used.
+    #[cfg(any(test, feature = "ui-scenarios"))]
+    pub(super) fn seed_settings_ai_skills_scenario(&mut self) {
+        self.seed_settings_ai_scenario();
+        if let Some(seed) = self.settings_ui.scenario_seed.as_mut() {
+            seed.draft.ai.skills_off.insert("slow-query-checklist".into());
+        }
+        self.seed_skills_for_scenario();
+        self.assistant.scenario_scroll_skills = true;
+    }
+
+    #[cfg(any(test, feature = "ui-scenarios"))]
+    pub(super) fn scroll_to_skills_for_scenario(&mut self) {
+        if let Some(page) = self.settings_ui.page.as_ref() {
+            if self.assistant.scenario_scroll_skills {
+                page.scroll.scroll_to_bottom();
+            }
+        }
     }
 
     /// `--ui-scenario settings-ai-ollama`: the AI Assistant page with Ollama selected, a model
@@ -854,6 +884,7 @@ impl AppRoot {
         if target == Page::SshProfiles {
             self.reload_ssh_profiles();
         }
+        self.settings_skills_stale();
         if let Some(page) = self.settings_page_mut() {
             page.recording = None;
             page.page = target;
@@ -1513,6 +1544,9 @@ impl AppRoot {
                         if section == Section::Editor && group == "Format SQL" {
                             content.push(self.render_format_tools_row(cx));
                         }
+                    }
+                    if section == Section::Ai {
+                        content.push(self.render_ai_skills_section(cx));
                     }
                     if section == Section::Query {
                         content.push(self.render_connection_types(cx));

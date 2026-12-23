@@ -6,8 +6,12 @@
 use super::assistant::KeyState;
 use super::*;
 use crate::settings::AiProvider;
+use engine_ai::skills::{self, Library, Reason, Skill};
 use gpui::{Entity, SharedString};
+use gpui_component::dialog::DialogFooter;
 use gpui_component::input::InputState;
+use gpui_component::switch::Switch;
+use std::path::{Path, PathBuf};
 
 const KEY_WIDTH: f32 = 220.0;
 
@@ -19,6 +23,14 @@ pub(super) struct AiPage {
     key_for: AiProvider,
     /// The provider and `models_version` the model picker's items were last loaded at.
     pub(super) models_seen: (AiProvider, u64),
+    /// The skills folder as the Skills section last read it.
+    pub(super) skills: Option<Arc<Library>>,
+    /// The section is to read it again: it was shown again.
+    skills_stale: bool,
+    /// The read under way.
+    skills_reading: Option<gpui::Task<()>>,
+    /// Why "New Skill" or "Open Folder" failed.
+    skills_error: Option<SharedString>,
 }
 
 impl Default for AiPage {
@@ -27,6 +39,10 @@ impl Default for AiPage {
             key_input: None,
             key_for: AiProvider::Anthropic,
             models_seen: (AiProvider::Anthropic, 0),
+            skills: None,
+            skills_stale: false,
+            skills_reading: None,
+            skills_error: None,
         }
     }
 }
@@ -272,7 +288,419 @@ impl AppRoot {
     }
 }
 
+/// The file "New Skill" writes: the front matter filled in as far as it can be, and a line on
+/// what the body is for.
+pub(super) fn skill_template(name: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: >-\n  {}\n# databases: [postgres, mongodb]\n---\n\n{}\n",
+        t!("settings_ai.skill_template_description"),
+        t!("settings_ai.skill_template_body"),
+    )
+}
+
+/// Writes `<dir>/<name>/SKILL.md`, never over a file that is there.
+fn write_skill(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+    let folder = dir.join(name);
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join(skills::FILE_NAME);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?
+        .write_all(text.as_bytes())?;
+    Ok(path)
+}
+
+fn reason_text(reason: &Reason) -> std::borrow::Cow<'static, str> {
+    match reason {
+        Reason::LeavesFolder => t!("settings_ai.skill_leaves_folder"),
+        Reason::NotAFile => t!("settings_ai.skill_not_a_file"),
+        Reason::Unreadable(why) => t!("settings_ai.skill_unreadable", why = why),
+        Reason::NotUtf8 => t!("settings_ai.skill_not_utf8"),
+        Reason::NoFrontMatter => t!("settings_ai.skill_no_front_matter"),
+        Reason::UnclosedFrontMatter => t!("settings_ai.skill_unclosed_front_matter"),
+        Reason::FrontMatterTooLarge => t!("settings_ai.skill_front_matter_too_large"),
+        Reason::BodyTooLarge => t!("settings_ai.skill_body_too_large"),
+        Reason::EmptyBody => t!("settings_ai.skill_empty_body"),
+        Reason::BadLine(line) => t!("settings_ai.skill_bad_line", line = line),
+        Reason::MissingName => t!("settings_ai.skill_missing_name"),
+        Reason::BadName => t!("settings_ai.skill_bad_name"),
+        Reason::MissingDescription => t!("settings_ai.skill_missing_description"),
+        Reason::DescriptionTooLong => t!("settings_ai.skill_description_too_long"),
+        Reason::BadDatabases => t!("settings_ai.skill_bad_databases"),
+        Reason::UnknownDatabase(name) => t!("settings_ai.skill_unknown_database", name = name),
+        Reason::Duplicate(folder) => t!("settings_ai.skill_duplicate", folder = folder),
+        Reason::TooMany => t!("settings_ai.skill_too_many"),
+    }
+}
+
+/// The databases a skill is offered on, as its row says it.
+fn kinds_text(skill: &Skill) -> SharedString {
+    if skill.kinds.is_empty() {
+        return t!("settings_ai.skill_all_databases").into_owned().into();
+    }
+    let names: Vec<&str> = skill.kinds.iter().map(|kind| kind.display_name()).collect();
+    names.join(", ").into()
+}
+
 impl AppRoot {
+    /// The skills may have changed on disk (the section is shown again): read them again the
+    /// next time it is drawn.
+    pub(super) fn settings_skills_stale(&mut self) {
+        if let Some(page) = self.settings_ui.page.as_mut() {
+            page.ai.skills_stale = true;
+        }
+    }
+
+    /// Reads the skills folder off the UI thread; what is shown stays until the answer is in.
+    fn settings_read_skills(&mut self, cx: &mut Context<Self>) {
+        let dir = self.assistant.skills_dir.clone();
+        let read = cx.background_executor().spawn(async move {
+            dir.as_deref().map(skills::load).unwrap_or_default()
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let library = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(page) = this.settings_ui.page.as_mut() {
+                    page.ai.skills = Some(Arc::new(library));
+                    page.ai.skills_reading = None;
+                }
+                #[cfg(any(test, feature = "ui-scenarios"))]
+                this.scroll_to_skills_for_scenario();
+                cx.notify();
+                this.notify_pane_views(cx);
+            });
+        });
+        if let Some(page) = self.settings_ui.page.as_mut() {
+            page.ai.skills_stale = false;
+            page.ai.skills_reading = Some(task);
+        }
+    }
+
+    /// The Skills section of the AI page: each skill with its switch, the files that cannot be
+    /// used with why, and the two buttons. Drawn from what was last read; no file is touched here.
+    pub(super) fn render_ai_skills_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.settings_ui.page.as_ref().is_some_and(|page| {
+            page.ai.skills_stale || (page.ai.skills.is_none() && page.ai.skills_reading.is_none())
+        }) {
+            self.settings_read_skills(cx);
+        }
+        let Some(page) = self.settings_ui.page.as_ref() else {
+            return div().into_any_element();
+        };
+        let library = page.ai.skills.clone();
+        let error = page.ai.skills_error.clone();
+        let off = &page.draft.ai.skills_off;
+        let available = self.assistant.skills_dir.is_some();
+        let empty = library
+            .as_ref()
+            .is_some_and(|library| library.skills.is_empty() && library.problems.is_empty());
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(4.0))
+            .child(
+                Button::new("ai-skills-new")
+                    .debug_selector(|| "ai-skills-new".into())
+                    .label(t!("settings_ai.new_skill"))
+                    .compact()
+                    .disabled(!available)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_skill_dialog(window, cx)
+                    })),
+            )
+            .child(
+                Button::new("ai-skills-folder")
+                    .debug_selector(|| "ai-skills-folder".into())
+                    .label(t!("settings_ai.open_skills_folder"))
+                    .compact()
+                    .disabled(!available)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_skills_folder(cx))),
+            );
+        let line = |selector: String, text: SharedString, color: gpui::Rgba| {
+            div()
+                .debug_selector(move || selector)
+                .px(px(12.0))
+                .py(px(2.0))
+                .text_size(px(12.0))
+                .text_color(color)
+                .child(text)
+        };
+        let rows = library.iter().flat_map(|library| library.skills.iter()).map(|skill| {
+            let name = skill.name.clone();
+            let on = !off.contains(&name);
+            div()
+                .debug_selector({
+                    let name = name.clone();
+                    move || format!("ai-skill-{name}")
+                })
+                .flex()
+                .items_start()
+                .gap(px(16.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme::text())
+                                .child(SharedString::from(name.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme::text_muted())
+                                .line_clamp(3)
+                                .child(SharedString::from(skill.description.clone())),
+                        )
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let name = name.clone();
+                                    move || format!("ai-skill-kinds-{name}")
+                                })
+                                .text_size(px(11.0))
+                                .text_color(theme::text_faint())
+                                .child(kinds_text(skill)),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("ai-skill-switch-{name}")
+                        })
+                        .flex_shrink_0()
+                        .child(
+                            Switch::new(SharedString::from(format!("ai-skill-on-{name}")))
+                                .checked(on)
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    this.settings_switch_skill(&name, *on, cx)
+                                })),
+                        ),
+                )
+        });
+        let rows: Vec<_> = rows.collect();
+        let problems = library.iter().flat_map(|library| library.problems.iter()).map(|problem| {
+            let folder = problem.folder.clone();
+            div()
+                .debug_selector({
+                    let folder = folder.clone();
+                    move || format!("ai-skill-problem-{folder}")
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme::text())
+                        .child(SharedString::from(format!("{folder}/{}", skills::FILE_NAME))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::warning())
+                        .child(SharedString::from(reason_text(&problem.reason).into_owned())),
+                )
+        });
+        div()
+            .debug_selector(|| "ai-skills".into())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme::text_faint())
+                    .child(t!("settings_ai.skills").to_uppercase()),
+            )
+            .child(buttons)
+            .when(empty, |this| {
+                this.child(line(
+                    "ai-skills-empty".into(),
+                    t!("settings_ai.skills_empty").into_owned().into(),
+                    theme::text_muted(),
+                ))
+            })
+            .when_some(error, |this, error| {
+                this.child(line("ai-skills-error".into(), error, theme::danger()))
+            })
+            .children(rows)
+            .children(problems)
+            .into_any_element()
+    }
+
+    /// The switch of one skill: what is kept is the names switched off (in the draft, as the
+    /// page's other rows are, until Apply).
+    fn settings_switch_skill(&mut self, name: &str, on: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.settings_ui.page.as_mut() else {
+            return;
+        };
+        if on {
+            page.draft.ai.skills_off.remove(name);
+        } else {
+            page.draft.ai.skills_off.insert(name.to_owned());
+        }
+        cx.notify();
+        self.notify_pane_views(cx);
+    }
+
+    /// Asks for a name; "Create" writes the template and opens it in the system's editor.
+    fn open_new_skill_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("settings_ai.new_skill_placeholder"))
+        });
+        let focus = input.clone();
+        let root = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let typed = input.read(cx).value();
+            let wrong = !typed.is_empty() && !skills::valid_name(&typed);
+            // True once the name was taken: the dialog closes.
+            let create = {
+                let (input, root) = (input.clone(), root.clone());
+                move |window: &mut Window, cx: &mut gpui::App| {
+                    let name = input.read(cx).value().to_string();
+                    skills::valid_name(&name)
+                        && root
+                            .update(cx, |root, cx| root.create_skill(name, window, cx))
+                            .is_ok()
+                }
+            };
+            let on_enter = create.clone();
+            dialog
+                .title(t!("settings_ai.new_skill"))
+                .w(px(420.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .debug_selector(|| "ai-skill-name".into())
+                                .child(Input::new(&input)),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    if wrong {
+                                        "ai-skill-name-wrong".into()
+                                    } else {
+                                        "ai-skill-name-rule".into()
+                                    }
+                                })
+                                .text_size(px(11.0))
+                                .text_color(if wrong {
+                                    theme::danger()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(t!("settings_ai.new_skill_rule")),
+                        ),
+                )
+                .on_ok(move |_, window, cx| on_enter(window, cx))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("ai-skill-cancel")
+                                .label(t!("common.cancel"))
+                                .compact()
+                                .ghost()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("ai-skill-create")
+                                .debug_selector(|| "ai-skill-create".into())
+                                .label(t!("settings_ai.create_skill"))
+                                .compact()
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    if create(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+        });
+        focus.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn create_skill(&mut self, name: String, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.assistant.skills_dir.clone() else {
+            return;
+        };
+        let text = skill_template(&name);
+        let written = {
+            let name = name.clone();
+            cx.background_executor()
+                .spawn(async move { write_skill(&dir, &name, &text) })
+        };
+        cx.spawn(async move |this, cx| {
+            let written = written.await;
+            let _ = this.update(cx, |this, cx| {
+                let error = match &written {
+                    Ok(path) => {
+                        cx.open_with_system(path);
+                        None
+                    }
+                    Err(why) => Some(SharedString::from(
+                        t!("settings_ai.skill_create_failed", name = name, why = why)
+                            .into_owned(),
+                    )),
+                };
+                this.settings_skills_done(error, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_skills_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.assistant.skills_dir.clone() else {
+            return;
+        };
+        let made = cx.background_executor().spawn(async move {
+            std::fs::create_dir_all(&dir).map(|()| dir)
+        });
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = this.update(cx, |this, cx| {
+                let error = match &made {
+                    Ok(dir) => {
+                        cx.open_with_system(dir);
+                        None
+                    }
+                    Err(why) => Some(SharedString::from(
+                        t!("settings_ai.skills_folder_failed", why = why).into_owned(),
+                    )),
+                };
+                this.settings_skills_done(error, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// After "New Skill" or "Open Folder": shows why it failed, and reads the folder again.
+    fn settings_skills_done(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        if let Some(page) = self.settings_ui.page.as_mut() {
+            page.ai.skills_error = error;
+            page.ai.skills_stale = true;
+        }
+        cx.notify();
+        self.notify_pane_views(cx);
+    }
+
     /// Where conversations are kept, or why they are not.
     pub(super) fn ai_conversations_place(&self) -> String {
         match self.assistant_store() {

@@ -1,6 +1,6 @@
 // The user's skills with real keys and clicks: the composer's `/` list, the message that asks for
-// one and the step of one the model loads. The skills are files in a temporary folder; the user's
-// own are never looked at.
+// one, the step of one the model loads, and the Settings section. The skills are files in a
+// temporary folder; the user's own are never looked at.
 // (Included by `assistant_panel.rs`, whose rig it uses.)
 
 fn skill_file(dir: &std::path::Path, folder: &str, front: &str, body: &str) {
@@ -295,4 +295,105 @@ fn the_used_skill_scenario_shows_the_chip_and_the_step(cx: &mut TestAppContext) 
         item,
         ChatItem::Tool(step) if step.name == "load_skill" && step.state == StepState::Ok
     )));
+}
+
+#[gpui::test]
+fn the_settings_skills_scenario_shows_the_section(cx: &mut TestAppContext) {
+    cx.dispatcher.allow_parking();
+    let (_app, visual) = scenario_app(cx, "settings-ai-skills");
+    wait_chat(visual, "the skills", |visual| shown(visual, "ai-skill-revenue-rules"));
+    assert!(shown(visual, "ai-skill-problem-draft"));
+}
+
+// ---- Settings ----------------------------------------------------------------------------------
+
+fn skills_settings(
+    cx: &mut TestAppContext,
+    dir: std::path::PathBuf,
+) -> (gpui::Entity<AppRoot>, &mut gpui::VisualTestContext) {
+    cx.dispatcher.allow_parking();
+    let (app, visual) = settings_app(cx);
+    app.update(visual, |this, _| this.assistant.skills_dir = Some(dir));
+    open_settings_page(&app, visual);
+    click(visual, "settings-nav-ai".into());
+    (app, visual)
+}
+
+fn wait_shown(visual: &mut gpui::VisualTestContext, selector: &str) {
+    wait_chat(visual, selector, |visual| shown(visual, selector));
+    settle(visual);
+}
+
+#[gpui::test]
+fn the_settings_section_lists_each_skill_with_a_switch_and_each_broken_file(
+    cx: &mut TestAppContext,
+) {
+    let dir = skills_folder();
+    let (app, visual) = skills_settings(cx, dir.path().to_path_buf());
+    wait_shown(visual, "ai-skill-naming-rules");
+    for name in ["revenue-rules", "shard-keys", "switched-off"] {
+        assert!(shown(visual, &format!("ai-skill-{name}")), "{name}");
+        assert!(shown(visual, &format!("ai-skill-kinds-{name}")));
+    }
+    assert!(shown(visual, "ai-skill-problem-draft"));
+    assert!(!shown(visual, "ai-skills-empty"));
+
+    let off = |app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext| {
+        draft_of(app, visual).ai.skills_off.into_iter().collect::<Vec<_>>()
+    };
+    assert!(off(&app, visual).is_empty(), "every skill starts on");
+    click(visual, "ai-skill-switch-naming-rules".into());
+    assert_eq!(off(&app, visual), ["naming-rules"]);
+    click(visual, "settings-apply".into());
+    assert_eq!(
+        applied(&app, visual).ai.skills_off.into_iter().collect::<Vec<_>>(),
+        ["naming-rules"]
+    );
+    click(visual, "ai-skill-switch-naming-rules".into());
+    assert!(off(&app, visual).is_empty());
+
+    // Shown again, the section reads the folder again.
+    skill_file(dir.path(), "added", "name: added\ndescription: New.", "Body.");
+    click(visual, "settings-nav-editor".into());
+    click(visual, "settings-nav-ai".into());
+    wait_shown(visual, "ai-skill-added");
+}
+
+#[gpui::test]
+fn new_skill_writes_a_template_that_reads_and_open_folder_makes_the_folder(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("skills");
+    let (_app, visual) = skills_settings(cx, dir.clone());
+    wait_shown(visual, "ai-skills-empty");
+    assert!(!dir.exists(), "showing the section makes nothing");
+    click(visual, "ai-skills-folder".into());
+    wait_chat(visual, "the folder", |_| dir.is_dir());
+    settle(visual);
+
+    click(visual, "ai-skills-new".into());
+    assert!(shown(visual, "ai-skill-name-rule"));
+    typed(visual, "Bad Name");
+    assert!(shown(visual, "ai-skill-name-wrong"));
+    keys(visual, "enter");
+    assert!(shown(visual, "ai-skill-name-wrong"), "the dialog stays");
+    keys(visual, "secondary-a backspace");
+    typed(visual, "my-skill");
+    click(visual, "ai-skill-create".into());
+    let file = dir.join("my-skill/SKILL.md");
+    wait_shown(visual, "ai-skill-my-skill");
+    assert!(!shown(visual, "ai-skill-name"), "the dialog closed");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let skill = engine_ai::skills::parse(&text, "my-skill").expect("the template is a skill");
+    assert_eq!(skill.name, "my-skill");
+    assert!(skill.kinds.is_empty());
+
+    // Never written over.
+    std::fs::write(&file, "mine").unwrap();
+    click(visual, "ai-skills-new".into());
+    typed(visual, "my-skill");
+    keys(visual, "enter");
+    wait_shown(visual, "ai-skills-error");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
 }
