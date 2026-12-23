@@ -36,6 +36,7 @@ pub use manifest::{
     SQRUFF_TOOL_ID,
 };
 pub use mongo_shell::{MongoShell, OpenCursor, ShellCancel, ShellCommands, ShellHostError, ShellRun};
+pub use os_fs::open_regular_read;
 pub use page::{PageError, PageLease, PageSlice};
 pub use policy::TrustPolicy;
 pub use progress::{

@@ -315,3 +315,36 @@ fn a_body_loses_its_invisible_characters_and_nothing_else() {
         Err(Reason::EmptyBody)
     );
 }
+
+/// What is opened is what is checked: whatever took the file's place after it was looked at is
+/// refused, and a pipe nobody writes to does not hold the read.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_after_it_was_looked_at_is_refused() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    write(&outside, "a", &named("secret"));
+    write(&temp.path().join("skills"), "a", &named("a"));
+    let root = std::fs::canonicalize(temp.path().join("skills")).unwrap();
+    let path = root.join("a").join(FILE_NAME);
+    let real = std::fs::canonicalize(&path).unwrap();
+    assert!(open_inside(&root, &path, &real).is_ok());
+
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+    assert_eq!(open_inside(&root, &path, &real).unwrap_err(), Reason::NotAFile);
+
+    std::fs::remove_file(&path).unwrap();
+    symlink(outside.join("a").join(FILE_NAME), &path).unwrap();
+    assert!(open_inside(&root, &path, &real).is_err(), "a link in the file's place");
+
+    // The folder swapped for a link out: the open goes through it, the second look does not.
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    symlink(outside.join("a"), root.join("a")).unwrap();
+    assert_eq!(
+        open_inside(&root, &path, &real).unwrap_err(),
+        Reason::LeavesFolder
+    );
+}

@@ -63,7 +63,7 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
 /// appears), Windows with `FILE_FLAG_OPEN_REPARSE_POINT`. The opened handle must be a regular
 /// file (checked on the handle, so nothing can be swapped in after a path check), else
 /// `InvalidInput`.
-pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
+pub fn open_regular_read(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

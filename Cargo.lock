@@ -2083,6 +2083,7 @@ name = "engine-ai"
 version = "0.1.0"
 dependencies = [
  "engine-agent",
+ "engine-driver-host",
  "serde",
  "serde_json",
  "tempfile",

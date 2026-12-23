@@ -9,7 +9,8 @@ use crate::conversation::Attached;
 use engine_agent::sanitize::{clean, clean_multiline};
 use engine_agent::{ConnectionKind, ToolSpec};
 use serde_json::json;
-use std::io::Read as _;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -207,27 +208,56 @@ pub fn load(root: &Path) -> Library {
     library
 }
 
+fn unreadable(error: io::Error) -> Reason {
+    Reason::Unreadable(error.kind().to_string())
+}
+
 fn read_file(root: &Path, path: &Path) -> Result<String, Reason> {
-    let unreadable = |error: std::io::Error| Reason::Unreadable(error.kind().to_string());
     let real = std::fs::canonicalize(path).map_err(unreadable)?;
     if !real.starts_with(root) {
         return Err(Reason::LeavesFolder);
     }
-    // Looked at first: opening a pipe would wait for its writer.
-    let meta = std::fs::metadata(&real).map_err(unreadable)?;
-    if !meta.is_file() {
-        return Err(Reason::NotAFile);
+    let file = open_inside(root, path, &real)?;
+    if file.metadata().map_err(unreadable)?.len() > MAX_FILE_BYTES {
+        return Err(Reason::BodyTooLarge);
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(&real)
-        .map_err(unreadable)?
-        .take(MAX_FILE_BYTES + 1)
+    // Bounded again: the file may grow while it is read.
+    file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Reason::BodyTooLarge);
     }
     String::from_utf8(bytes).map_err(|_| Reason::NotUtf8)
+}
+
+/// Opens `real`, which `path` was found to lead to inside `root`, and holds the answer to it:
+/// the open neither follows a link put there since nor waits on a pipe, the handle is a regular
+/// file, and `path` still leads to that very file inside the folder.
+fn open_inside(root: &Path, path: &Path, real: &Path) -> Result<File, Reason> {
+    let file = engine_driver_host::open_regular_read(real).map_err(|error| {
+        // Windows refuses to open a folder at all.
+        if error.kind() == io::ErrorKind::InvalidInput || real.is_dir() {
+            Reason::NotAFile
+        } else {
+            unreadable(error)
+        }
+    })?;
+    let now = std::fs::canonicalize(path).map_err(unreadable)?;
+    if !now.starts_with(root) {
+        return Err(Reason::LeavesFolder);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata().map_err(unreadable)?;
+        let there = std::fs::metadata(&now).map_err(unreadable)?;
+        if (held.dev(), held.ino()) != (there.dev(), there.ino()) {
+            return Err(Reason::Unreadable("it changed while it was read".to_owned()));
+        }
+    }
+    Ok(file)
 }
 
 /// The skill of a file's text. A byte order mark and CRLF line ends are taken as they come.

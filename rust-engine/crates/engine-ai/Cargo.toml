@@ -7,6 +7,9 @@ description = "UI-free AI assistant core for tablex: conversation, provider-neut
 
 [dependencies]
 engine-agent = { path = "../engine-agent" }
+# Its open of a regular file that neither follows a link nor waits on a pipe (already linked
+# through engine-agent).
+engine-driver-host = { path = "../engine-driver-host" }
 serde = { version = "1.0", features = ["derive"] }
 # preserve_order: object keys keep the order the API sent, in every build (the app enables it anyway).
 serde_json = { version = "1.0", features = ["preserve_order"] }
