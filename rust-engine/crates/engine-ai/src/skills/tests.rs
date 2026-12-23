@@ -296,3 +296,22 @@ fn a_block_scalar_keeps_every_character_of_its_lines() {
     let skill = block("  one\n\n    two\n  three").unwrap();
     assert_eq!(skill.description, "one two three");
 }
+
+/// What cannot be seen does not reach the model in a text that counts as the user's request;
+/// Markdown, tabs, code blocks and text of other languages stay as they are.
+#[test]
+fn a_body_loses_its_invisible_characters_and_nothing_else() {
+    let kept = "# Rules\n\n```sql\n\tSELECT  1;\n```\n- Doanh thu tính theo đơn đã trả, e\u{0301}\n- 退款规则\u{3000}全角空格 😀";
+    let hidden = "\u{202E}\u{2066}\u{200B}\u{FEFF}\u{E0041}\u{E007F}\u{0007}";
+    let skill = parse(
+        &format!("---\nname: a\ndescription: d{hidden}e\n---\n{kept}{hidden}\n"),
+        "f",
+    )
+    .unwrap();
+    assert_eq!(&*skill.body, kept);
+    assert_eq!(skill.description, "de");
+    assert_eq!(
+        parse(&format!("---\nname: a\ndescription: d\n---\n{hidden}\n"), "f"),
+        Err(Reason::EmptyBody)
+    );
+}

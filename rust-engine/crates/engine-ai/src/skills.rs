@@ -6,7 +6,7 @@
 //! the form uses), so no YAML parser is linked for it.
 
 use crate::conversation::Attached;
-use engine_agent::sanitize::clean;
+use engine_agent::sanitize::{clean, clean_multiline};
 use engine_agent::{ConnectionKind, ToolSpec};
 use serde_json::json;
 use std::io::Read as _;
@@ -253,10 +253,11 @@ pub fn parse(text: &str, folder: &str) -> Result<Skill, Reason> {
         return Err(Reason::FrontMatterTooLarge);
     }
     let front = front_matter(&text[start..end])?;
-    let body = body.trim_matches('\n');
-    if body.len() > MAX_BODY_BYTES {
+    if body.trim_matches('\n').len() > MAX_BODY_BYTES {
         return Err(Reason::BodyTooLarge);
     }
+    let body = visible(body);
+    let body = body.trim_matches('\n');
     if body.trim().is_empty() {
         return Err(Reason::EmptyBody);
     }
@@ -266,7 +267,10 @@ pub fn parse(text: &str, folder: &str) -> Result<Skill, Reason> {
         return Err(Reason::BadName);
     }
     let description = front.description.ok_or(Reason::MissingDescription)?;
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let description = visible(&description)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if description.is_empty() {
         return Err(Reason::MissingDescription);
     }
@@ -293,6 +297,16 @@ pub fn parse(text: &str, folder: &str) -> Result<Skill, Reason> {
         body: body.into(),
         folder: folder.to_owned(),
     })
+}
+
+/// A skill's text has the standing of a request of the user: what the user cannot see in it goes.
+/// Besides what [`clean_multiline`] drops, that is the tag block, which can spell whole sentences
+/// that only a model reads. Line ends, tabs and the text of every language stay.
+fn visible(text: &str) -> String {
+    clean_multiline(text)
+        .chars()
+        .filter(|ch| !matches!(ch, '\u{E0000}'..='\u{E007F}'))
+        .collect()
 }
 
 /// A kind by its driver id, or by the other name it goes by in a connection string.
