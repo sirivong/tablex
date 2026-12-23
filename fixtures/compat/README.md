@@ -135,6 +135,16 @@ preset, no TLS and no password, as an agent adds it from a URI; three sealed sec
 0.1.19 as the installed tool and `Drivers/v2/last-update-check-app` saying `0.1.24`. Nothing else is new: the `v0.1.23..v0.1.24` diff
 touches no setting, no sidebar field, no session field, no migration and no table (the schema is still 11, `min_reader_version` 5).
 
+From v0.1.25 on: in `tablex.db` eleven connections of the two kinds that release added, one for each way to sign in. Kafka (`db_type`
+`kafka`): no sign-in, `sasl=plain` over a list of bootstrap servers, `scram-sha-256` over TLS with a CA file, `scram-sha-512` over
+servers on different ports with `tls_verify=ca` and `show_internal=true`, and a client certificate with no user. NATS (`db_type`
+`nats`): no sign-in, a user and password (`auth=password`, the other servers in `servers=`), a token (`auth=token`), an NKey seed
+(`auth=nkey`), a credentials file (`auth=creds`, `creds=`, `tls_verify=false`) and a token that is not saved. Six sealed secrets
+(four passwords, the token and the seed), all of the kind `SecretKind::Database`; in the driver store the Kafka 0.1.0 and NATS 0.1.0
+drivers and SQL Server 0.1.3 (0.1.2 the way back), `tablex-mcp` 0.1.20 as the installed tool and `Drivers/v2/last-update-check-app`
+saying `0.1.25`. Nothing else is new: the `v0.1.24..v0.1.25` diff touches no setting, no sidebar field, no session field, no migration
+and no table (the schema is still 11, `min_reader_version` 5; a NATS tab is never saved).
+
 The session of a MongoDB find tab (0.1.22): `mongo-find-query/` is not a release's data dir but the two forms of the part of the session that
 changed. `session-v0.1.21.json` is what 0.1.21 wrote (a find tab with no query of its own), `session-v0.1.22.json` what 0.1.22 writes for a
 find tab with a filter, sort, projection and the query builder's rules (`tabs[].mongo_query`, left out of the file while the tab is what a new
@@ -346,6 +356,20 @@ version 0.1.19 (same 55-byte stub). What the set checks: `the_v0_1_24_set_is_at_
 (`engine-storage`), `assert_connections` and `assert_search_secrets_of_0_1_24` (`engine-connect`),
 `the_elasticsearch_driver_and_the_mcp_tool_of_v0_1_24_are_read_as_installed_...` (`engine-driver-host`), and in `tablex-gpui`
 `the_search_connections_of_v0_1_24_open_in_the_edit_form_and_save_as_they_were`; everything else runs over it through `VERSIONS`.
+
+### v0.1.25 was generated from the v0.1.25 tag
+
+The release went out without a set, so it was made afterwards: the two generators were run on the Linux box in a checkout of the
+`v0.1.25` tag, the engine-connect one with the connections and secrets of 0.1.25 (above) added and `v0.1.25` appended to its
+`VERSIONS`, the app one as it is in the tag. So `tablex.db`, the settings, the sidebar preferences, the session, the audit log,
+`master.vault` and the documents are what that build writes. The vault has a random salt and nonce: do not generate the set a second
+time, edit the files that need it. By hand: `Drivers/v2/` is the v0.1.24 one with the Kafka and NATS 0.1.0 records added (catalog
+installs, made-up digests, ids sorted), the SQL Server record moved to 0.1.3 as a catalog update writes it, the two markers moved on
+and `last-update-check-app` saying `0.1.25`; `tools/tablex-mcp/installed.json` is the v0.1.24 one at version 0.1.20 (same 55-byte
+stub). What the set checks: `the_v0_1_25_set_is_at_the_schema_of_v0_1_24_and_only_holds_more_rows` (`engine-storage`),
+`assert_connections` and `assert_stream_secrets_of_0_1_25` (`engine-connect`), `the_kafka_and_nats_drivers_of_v0_1_25_...`
+(`engine-driver-host`), and in `tablex-gpui` `the_kafka_and_nats_connections_of_v0_1_25_open_in_the_edit_form_and_save_as_they_were`;
+everything else runs over it through `VERSIONS`.
 
 ### v0.1.22 was generated from the 0.1.22 tree, before its tag
 

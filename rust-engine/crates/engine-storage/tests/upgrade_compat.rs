@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
 
 /// Whether a set was written by `first` or later.
 fn since(version: &str, first: &str) -> bool {
@@ -763,4 +763,46 @@ fn the_v0_1_24_set_is_at_the_schema_of_v0_1_23_and_only_holds_more_rows() {
     // The kind is the text `elasticsearch` in `db_type`, for OpenSearch too: no new column.
     let search = before["saved_connections"].iter().filter(|row| format!("{row:?}").contains(r#"Text(\"elasticsearch\")"#)).count();
     assert_eq!(search, 4, "the Elasticsearch and OpenSearch connections");
+}
+
+/// A release that added no migration: its set has the tables and columns of the one before, opens unchanged, and what is new in it
+/// is rows, as many in each table of `added` as it says. Every saved connection and pinned row of the set before is in it.
+fn assert_only_more_rows(older: &str, newer: &str, added: &[(&str, usize)]) -> BTreeMap<String, Rows> {
+    let (_old_dir, old_path) = copy_of(older);
+    let (_dir, path) = copy_of(newer);
+    assert_eq!((user_version(&path), user_version(&old_path)), (app_db::SCHEMA_VERSION, app_db::SCHEMA_VERSION));
+    assert_eq!(app_db::SCHEMA_VERSION, 11, "a migration of {newer} needs a test of its own: the set says it added none");
+    assert_eq!((min_reader_version(&path), min_reader_version(&old_path)), (5, 5), "no migration of {newer} raised the minimum");
+    assert_eq!(columns(&path), columns(&old_path));
+    assert_eq!(schema(&path), schema(&old_path));
+    let new = dump(&path);
+    drop(app_db::open(&path).unwrap());
+    assert_eq!(dump(&path), new, "opening the set changed rows");
+    assert_eq!(min_reader_version(&path), 5);
+
+    let old = dump(&old_path);
+    assert_eq!(new.keys().collect::<Vec<_>>(), old.keys().collect::<Vec<_>>(), "the same tables");
+    for (table, rows) in &old {
+        let more = added.iter().find(|(name, _)| name == table).map_or(0, |(_, count)| *count);
+        assert_eq!(new[table].len(), rows.len() + more, "`{table}`: the number of rows");
+    }
+    for table in ["saved_connections", "pinned_nodes"] {
+        for row in &old[table] {
+            assert!(new[table].contains(row), "`{table}`: {row:?}");
+        }
+    }
+    new
+}
+
+/// How many saved connections hold the text `db_type` in a column.
+fn connections_of(rows: &BTreeMap<String, Rows>, db_type: &str) -> usize {
+    let cell = format!("{:?}", Value::Text(db_type.into()));
+    rows["saved_connections"].iter().filter(|row| row.contains(&cell)).count()
+}
+
+/// 0.1.25: eleven more connections (Kafka and NATS, one for each way to sign in) and six more sealed secrets.
+#[test]
+fn the_v0_1_25_set_is_at_the_schema_of_v0_1_24_and_only_holds_more_rows() {
+    let rows = assert_only_more_rows("v0.1.24", "v0.1.25", &[("saved_connections", 11), ("secrets", 6)]);
+    assert_eq!((connections_of(&rows, "kafka"), connections_of(&rows, "nats")), (5, 6));
 }

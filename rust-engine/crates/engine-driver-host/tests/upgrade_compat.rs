@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
 
 /// The releases whose records say how the install was accepted (`source`, `previousSource`).
-const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
+const WRITES_SOURCE: &[&str] = &["v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
 
 /// The MongoDB record of a set: `(version, previous version, previous source)`. The v0.1.18 to v0.1.21 sets hold 0.2.8, a catalog install over
 /// 0.2.0 (a catalog install too); the sets before hold 0.2.0 over a developer-installed 0.1.0.
 fn mongodb_of(version: &str) -> (&'static str, &'static str, InstallSource) {
-    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22" | "v0.1.23" | "v0.1.24") {
+    if matches!(version, "v0.1.18" | "v0.1.19" | "v0.1.20" | "v0.1.21" | "v0.1.22" | "v0.1.23" | "v0.1.24" | "v0.1.25") {
         ("0.2.8", "0.2.0", InstallSource::Catalog)
     } else {
         ("0.2.0", "0.1.0", InstallSource::Developer)
@@ -644,4 +644,50 @@ fn the_elasticsearch_driver_and_the_mcp_tool_of_v0_1_24_are_read_as_installed_an
     fs::copy(fixture.join("tablex-mcp"), store.executable_path("tablex-mcp").unwrap()).unwrap();
     let record = store.installed("tablex-mcp").unwrap().expect("the tool of 0.1.24 is installed");
     assert_eq!((record.version.as_str(), record.size_bytes, record.installed_at.as_str()), ("0.1.19", 55, "2026-12-22T09:20:00Z"));
+}
+
+/// What the v0.1.25 set holds beside the v0.1.24 one: the Kafka and NATS drivers 0.1.0, the SQL Server driver updated to 0.1.3 (the
+/// 0.1.2 of the sets before is the way back) and `tablex-mcp` 0.1.20 as the installed tool. The format of the records did not change
+/// and the other drivers are the v0.1.24 ones; the update-check marker of the app says `0.1.25`.
+#[test]
+fn the_kafka_and_nats_drivers_of_v0_1_25_are_read_as_installed_and_the_rest_is_the_v0_1_24_set() {
+    let (_temp, base, _old) = rig("v0.1.25", |temp| temp.join("tablex"));
+    let store = InstalledDriverStore::new(&base);
+    let records = store.load_all().unwrap();
+    let (_old_temp, old_base, _) = rig("v0.1.24", |temp| temp.join("tablex"));
+    let before = InstalledDriverStore::new(&old_base).load_all().unwrap();
+    assert_eq!(records.keys().filter(|id| !before.contains_key(*id)).map(String::as_str).collect::<Vec<_>>(), ["kafka", "nats"]);
+    for id in ["kafka", "nats"] {
+        let record = &records[id];
+        assert_eq!((record.version.as_str(), record.previous_version.as_deref(), record.source, record.disabled, record.app_abi_version), ("0.1.0", None, Some(InstallSource::Catalog), false, 2), "{id}");
+        assert_eq!(record.uri_schemes, [id]);
+        assert!(record.path.starts_with(&base) && record.path.is_file());
+    }
+    let mssql = &records["mssql"];
+    assert_eq!((mssql.version.as_str(), mssql.previous_version.as_deref(), mssql.source, mssql.previous_source), ("0.1.3", Some("0.1.2"), Some(InstallSource::Catalog), Some(InstallSource::Catalog)));
+    for (id, old) in before.iter().filter(|(id, _)| *id != "mssql") {
+        let new = &records[id];
+        assert_eq!((&new.version, &new.previous_version, new.source, new.previous_source, new.disabled, &new.uri_schemes), (&old.version, &old.previous_version, old.source, old.previous_source, old.disabled, &old.uri_schemes), "{id}");
+    }
+    // The update of SQL Server can be undone, and a write that touches one record keeps the new ones.
+    let rolled_back = store.rollback("mssql").unwrap();
+    assert_eq!(rolled_back.version, "0.1.2");
+    let after = store.load_all().unwrap();
+    assert_eq!((&after["kafka"], &after["nats"]), (&records["kafka"], &records["nats"]));
+    assert_marker_and_tool("v0.1.25", &base, "0.1.20", "2026-12-23T09:20:00Z");
+}
+
+/// The update-check marker of the app and the installed `tablex-mcp` of a set.
+fn assert_marker_and_tool(version: &str, base: &Path, tool_version: &str, installed_at: &str) {
+    assert_eq!(fs::read_to_string(base.join("Drivers/v2/last-update-check-app")).unwrap(), format!("{}\n", &version[1..]));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/compat").join(version).join("tablex/tools/tablex-mcp");
+    let temp = tempfile::tempdir().unwrap();
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(tools.join("tablex-mcp")).unwrap();
+    let store = engine_driver_host::ToolStore::new(&tools);
+    fs::copy(fixture.join("installed.json"), tools.join("tablex-mcp/installed.json")).unwrap();
+    // The executable is `tablex-mcp.exe` on Windows: the stub is put where the store looks for it.
+    fs::copy(fixture.join("tablex-mcp"), store.executable_path("tablex-mcp").unwrap()).unwrap();
+    let record = store.installed("tablex-mcp").unwrap().expect("the tool of the set is installed");
+    assert_eq!((record.version.as_str(), record.size_bytes, record.installed_at.as_str()), (tool_version, 55, installed_at));
 }

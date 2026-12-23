@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 /// The releases whose fixture sets are checked. Append the version when its fixtures are added.
 /// The data of a release only grows: change no value below once a fixture set holds it, add new
 /// rows (the checks look each expected row up, so a later set may hold more).
-const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"];
+const VERSIONS: &[&str] = &["v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13", "v0.1.14", "v0.1.15", "v0.1.16", "v0.1.17", "v0.1.18", "v0.1.19", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24", "v0.1.25"];
 
 /// The master key of the fixtures' secrets: made up, used only here (base64 of 32 bytes `0x24`).
 const FIXTURE_KEY: &str = "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=";
@@ -414,6 +414,53 @@ fn secrets_v0_1_24() -> Vec<(SecretKind, String, &'static str)> {
     ]
 }
 
+/// What v0.1.25 saves that the releases before did not. Expected in the sets from v0.1.25 on.
+const KAFKA_OPEN: &str = "AAAAAAAA-0000-4000-8000-00000000002B";
+const KAFKA_PLAIN: &str = "AAAAAAAA-0000-4000-8000-00000000002C";
+const KAFKA_SCRAM256: &str = "AAAAAAAA-0000-4000-8000-00000000002D";
+const KAFKA_SCRAM512: &str = "AAAAAAAA-0000-4000-8000-00000000002E";
+const KAFKA_MTLS: &str = "AAAAAAAA-0000-4000-8000-00000000002F";
+const NATS_OPEN: &str = "AAAAAAAA-0000-4000-8000-000000000030";
+const NATS_PASSWORD: &str = "AAAAAAAA-0000-4000-8000-000000000031";
+const NATS_TOKEN: &str = "AAAAAAAA-0000-4000-8000-000000000032";
+const NATS_NKEY: &str = "AAAAAAAA-0000-4000-8000-000000000033";
+const NATS_CREDS: &str = "AAAAAAAA-0000-4000-8000-000000000034";
+const NATS_ASKS: &str = "AAAAAAAA-0000-4000-8000-000000000035";
+
+/// Connections of v0.1.25, one for each way to sign in. Kafka: nobody, `plain` over a list of bootstrap servers, `scram-sha-256` over
+/// TLS with a CA file, `scram-sha-512` over servers on different ports with the chain alone checked and the internal topics listed,
+/// and a client certificate with no user. NATS: nobody, a password (with the other servers of the cluster, over TLS), a token, an
+/// NKey seed, a credentials file (the certificate not checked), and a token that is not saved and is asked for. A token and a seed are
+/// the connection's password with no user in the URI. The options are in the order the connection form writes them.
+fn connections_v0_1_25() -> Vec<SavedConnectionRecord> {
+    vec![
+        record(KAFKA_OPEN, "Dev Kafka", "kafka://kafka-dev.example.com:9092", "kafka", "", false, "", "", "{}"),
+        record(KAFKA_PLAIN, "Orders Kafka", "kafka://app@kafka-1.example.com:9092,kafka-2.example.com:9092/?sasl=plain", "kafka", "#231F20", false, "development", "", "{}"),
+        record(KAFKA_SCRAM256, "Billing Kafka", "kafka://billing@kafka-scram.example.com:9093/?sasl=scram-sha-256&tls=true&ca_cert=%2Fetc%2Fssl%2Fexample-ca.pem", "kafka", "", false, "test", "", "{}"),
+        record(KAFKA_SCRAM512, "Audit Kafka", "kafka://audit@kafka-a.example.com:9094,kafka-b.example.com:9095/?sasl=scram-sha-512&tls=true&tls_verify=ca&show_internal=true", "kafka", "#B91C1C", false, "production", "", "{}"),
+        record(KAFKA_MTLS, "Ledger Kafka (certificate)", "kafka://kafka-mtls.example.com:9093/?tls=true&client_cert=%2Fetc%2Fssl%2Fexample-client.pem&client_key=%2Fetc%2Fssl%2Fexample-client-key.pem", "kafka", "", false, "", "", "{}"),
+        record(NATS_OPEN, "Dev NATS", "nats://nats-dev.example.com:4222", "nats", "", false, "", "", "{}"),
+        record(NATS_PASSWORD, "Events NATS", "nats://app@nats.example.com:4222?auth=password&servers=nats-2.example.com%3A4222%2Cnats-3.example.com%3A4222&secure=true", "nats", "#27AAE1", false, "test", "", "{}"),
+        record(NATS_TOKEN, "Jobs NATS", "nats://nats-token.example.com:4222?auth=token", "nats", "", false, "development", "", "{}"),
+        record(NATS_NKEY, "Edge NATS", "nats://nats-nkey.example.com:4222?auth=nkey", "nats", "#375C93", false, "development", "", "{}"),
+        record(NATS_CREDS, "Fleet NATS", "nats://nats-creds.example.com:4222?auth=creds&creds=%2Fetc%2Fnats%2Fexample.creds&tls_verify=false&secure=true", "nats", "", false, "", "", "{}"),
+        record(NATS_ASKS, "Support NATS", "nats://nats-asks.example.com:4222?auth=token", "nats", "", false, "", "", "{}"),
+    ]
+}
+
+/// The passwords of `KAFKA_PLAIN`, both SCRAM connections and `NATS_PASSWORD`, the token of `NATS_TOKEN` and the seed of `NATS_NKEY`
+/// (made up, and too short to be taken for a real one), each under the connection's own account, all of the kind `SecretKind::Database`.
+fn secrets_v0_1_25() -> Vec<(SecretKind, String, &'static str)> {
+    vec![
+        (SecretKind::Database, KAFKA_PLAIN.into(), "example-kafka-password"),
+        (SecretKind::Database, KAFKA_SCRAM256.into(), "example/scram@pass?word#"),
+        (SecretKind::Database, KAFKA_SCRAM512.into(), "example-scram512-password"),
+        (SecretKind::Database, NATS_PASSWORD.into(), "example-nats-password"),
+        (SecretKind::Database, NATS_TOKEN.into(), "example+nats/token="),
+        (SecretKind::Database, NATS_NKEY.into(), "SUEXAMPLENOTAREALSEED"),
+    ]
+}
+
 /// The secrets a set of `version` holds.
 fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     let mut all = secrets();
@@ -437,6 +484,9 @@ fn secrets_of(version: &str) -> Vec<(SecretKind, String, &'static str)> {
     }
     if since(version, "v0.1.24") {
         all.extend(secrets_v0_1_24());
+    }
+    if since(version, "v0.1.25") {
+        all.extend(secrets_v0_1_25());
     }
     all
 }
@@ -699,6 +749,8 @@ fn generate_fixture_set() {
     connection::upsert_connections_batch(&connections_v0_1_23()).unwrap();
     // Since v0.1.24: Elasticsearch with a password and with an API key, OpenSearch with its preset and as a plain URL.
     connection::upsert_connections_batch(&connections_v0_1_24()).unwrap();
+    // Since v0.1.25: Kafka and NATS, one connection for each way to sign in.
+    connection::upsert_connections_batch(&connections_v0_1_25()).unwrap();
     for (conn, state) in VIEW_STATE {
         view_state::save_state(conn, state).unwrap();
     }
@@ -710,7 +762,7 @@ fn generate_fixture_set() {
         pinned_nodes::pin(&db, conn, node).unwrap();
     }
     let store = secret_store(&db);
-    for (kind, account, value) in secrets_of("v0.1.24") {
+    for (kind, account, value) in secrets_of("v0.1.25") {
         store.write(kind, &account, value).unwrap();
     }
     // Since v0.1.11 (Linux without a keyring): the key in a file of the data dir, chosen once.
@@ -924,6 +976,29 @@ fn assert_connections(version: &str) {
         // The preset is the one key `preset` beside which the driver kind stays.
         let record = loaded.iter().find(|record| record.id == OPENSEARCH).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&record.network_settings_json).unwrap(), serde_json::json!({ "preset": "opensearch" }), "{version}");
+    }
+    if since(version, "v0.1.25") {
+        for expected in connections_v0_1_25() {
+            let found = loaded.iter().find(|record| record.id == expected.id);
+            assert_eq!(found, Some(&expected), "{version}: saved connection {}", expected.name);
+            assert!(records::validate_uri(by_id[expected.id.as_str()].kind, &expected.uri).is_ok(), "{version}: {}", expected.uri);
+            assert_eq!(records::sanitized_uri(&expected.uri).unwrap(), expected.uri, "{version}: {}", expected.uri);
+            assert_eq!(records::public_connection_uri(&expected.uri).unwrap(), expected.uri, "{version}: a shared URL keeps the sign-in and the routing");
+            let saved = &by_id[expected.id.as_str()];
+            let kind = if expected.db_type == "kafka" { ConnectionKind::Kafka } else { ConnectionKind::Nats };
+            assert_eq!((saved.kind, saved.disabled, saved.preset.is_none()), (kind, false, true), "{version}: {}", expected.name);
+            assert!(records::password_option_of_uri(&saved.uri).is_none(), "{version}: {}", saved.uri);
+            assert!(secrets_v0_1_25().iter().all(|(_, _, secret)| !saved.uri.contains(secret)), "{version}: {}", saved.uri);
+            // Only the token that is not saved is asked for before the connect: a connection with no sign-in, a certificate or a
+            // credentials file asks nothing.
+            assert_eq!(saved.expects_password(), expected.id == NATS_ASKS, "{version}: {}", expected.name);
+            assert_eq!(saved.save_password, secrets_v0_1_25().iter().any(|(_, account, _)| *account == expected.id), "{version}: {}", expected.name);
+        }
+        // The servers as written; a path names no database.
+        let endpoint = |id: &str| engine_connect::profile::endpoint_of(&by_id[id].uri);
+        assert_eq!(endpoint(KAFKA_PLAIN).as_deref(), Some("kafka-1.example.com:9092,kafka-2.example.com:9092"), "{version}");
+        assert_eq!(endpoint(KAFKA_SCRAM512).as_deref(), Some("kafka-a.example.com:9094,kafka-b.example.com:9095"), "{version}");
+        assert_eq!(endpoint(NATS_PASSWORD).as_deref(), Some("nats.example.com:4222"), "{version}");
     }
     // A connection of an earlier release states neither a level nor a production database: Default, and none.
     for older in loaded.iter().filter(|record| record.id != GUARDED) {
@@ -1437,6 +1512,41 @@ fn assert_search_secrets_of_0_1_24(version: &str, db: &Path) {
     assert_eq!(store.load(SecretKind::Database, OPENSEARCH_URL).unwrap(), None, "{version}: no password was saved for the plain URL");
 }
 
+/// 0.1.25 (Kafka, NATS): a connection of an earlier release is neither; the v0.1.25 set holds four passwords, one token and one seed,
+/// rows of `secrets` of the usual kind. What the driver is given is built from the saved URI and the stored secret, and saving that
+/// URI again gives the saved one back. Deleting the connection's secrets takes them.
+fn assert_stream_secrets_of_0_1_25(version: &str, db: &Path) {
+    let store = secret_store(db);
+    if !since(version, "v0.1.25") {
+        for expected in connections_v0_1_25() {
+            assert!(connection::get_connection(&expected.id).unwrap().is_none(), "{version}: no connection {}", expected.name);
+            assert_eq!(store.load(SecretKind::Database, &expected.id).unwrap(), None, "{version}");
+        }
+        return;
+    }
+    let secrets = secrets_v0_1_25();
+    for (id, runtime_expected) in [
+        (KAFKA_PLAIN, "kafka://app:example-kafka-password@kafka-1.example.com:9092,kafka-2.example.com:9092/?sasl=plain"),
+        (KAFKA_SCRAM256, "kafka://billing:example%2Fscram%40pass%3Fword%23@kafka-scram.example.com:9093/?sasl=scram-sha-256&tls=true&ca_cert=%2Fetc%2Fssl%2Fexample-ca.pem"),
+        (KAFKA_SCRAM512, "kafka://audit:example-scram512-password@kafka-a.example.com:9094,kafka-b.example.com:9095/?sasl=scram-sha-512&tls=true&tls_verify=ca&show_internal=true"),
+        (NATS_PASSWORD, "nats://app:example-nats-password@nats.example.com:4222?auth=password&servers=nats-2.example.com%3A4222%2Cnats-3.example.com%3A4222&secure=true"),
+        (NATS_TOKEN, "nats://:example+nats%2Ftoken%3D@nats-token.example.com:4222?auth=token"),
+        (NATS_NKEY, "nats://:SUEXAMPLENOTAREALSEED@nats-nkey.example.com:4222?auth=nkey"),
+    ] {
+        let secret = secrets.iter().find(|(_, account, _)| account == id).unwrap().2;
+        let saved = SavedConnection::from_record(&connection::get_connection(id).unwrap().unwrap());
+        assert_eq!(store.load(SecretKind::Database, id).unwrap().as_deref(), Some(secret), "{version}: {id}");
+        let runtime = records::runtime_uri(&saved.uri, secret).unwrap();
+        assert_eq!(runtime, runtime_expected, "{version}: what the driver connects with");
+        assert_eq!(records::sanitized_uri(&runtime).unwrap(), saved.uri, "{version}: a save puts the secret into the store, not the URI");
+        store.delete_all(id).unwrap();
+        assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}");
+    }
+    for id in [KAFKA_OPEN, KAFKA_MTLS, NATS_OPEN, NATS_CREDS, NATS_ASKS] {
+        assert_eq!(store.load(SecretKind::Database, id).unwrap(), None, "{version}: no secret was saved for {id}");
+    }
+}
+
 fn check_version(version: &str) {
     let _turn = serial();
     let (_dir, db) = use_fixture(version);
@@ -1485,4 +1595,5 @@ fn check_version(version: &str) {
     assert_firebird_password_of_0_1_21(version, &db);
     assert_passwords_of_0_1_23(version, &db);
     assert_search_secrets_of_0_1_24(version, &db);
+    assert_stream_secrets_of_0_1_25(version, &db);
 }
