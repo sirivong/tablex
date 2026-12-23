@@ -1176,6 +1176,7 @@ mod tests {
     include!("tests/live_verify_trino.rs");
     include!("tests/live_verify_cassandra.rs");
     include!("tests/live_verify_elasticsearch.rs");
+    include!("tests/live_verify_dynamodb.rs");
     include!("tests/live_verify_kafka.rs");
     include!("tests/live_verify_nats.rs");
     include!("tests/sql_table.rs");

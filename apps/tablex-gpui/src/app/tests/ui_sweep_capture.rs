@@ -475,6 +475,8 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v024-scylladb-form", "new-connection", "sample", |c| sweep_v024_cassandra_dialog(c, "scylladb", true)),
     ("v024-cassandra-sidebar", "connection-tree", "sample", sweep_v024_cassandra_sidebar),
     ("v024-cassandra-grid", "result-grid", "populated", sweep_v024_cassandra_grid),
+    ("connection-dynamodb", "new-connection", "sample", sweep_connection_dynamodb),
+    ("dynamodb-grid", "result-grid", "populated", sweep_dynamodb_grid),
     ("v024-cassandra-editing", "result-grid", "pending-edits", sweep_v024_cassandra_editing),
     ("v024-elasticsearch-picker", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "elasticsearch", false)),
     ("v024-opensearch-picker", "new-connection", "sample", |c| sweep_v024_search_dialog(c, "opensearch", false)),
@@ -5833,6 +5835,97 @@ fn sweep_dashboards(c: &mut SweepCapture, mode: &str) -> Result<(), String> {
     for _ in 0..10 {
         c.settle();
     }
+    c.shot(&name, c.handle)
+}
+
+// ---- DynamoDB ----
+
+/// The DynamoDB form: the picker's tile, then the empty form and one a URL with temporary keys filled (region, access key id,
+/// the secret and the session token masked, profile, endpoint; no TLS or Tunnel tab).
+fn sweep_connection_dynamodb(c: &mut SweepCapture) -> Result<(), String> {
+    let inputs = c.with_app(|this, _, _| this.connection_ui.last_inputs.clone()).ok_or("the connection dialog is not open")?;
+    c.with_app(|_, window, cx| inputs.pick_tile("dynamodb", window, cx));
+    c.settle();
+    let name = c.name.clone();
+    c.shot_all(&format!("{name}-picker"))?;
+    c.with_app(|_, window, cx| inputs.set_step(crate::connection_dialog::ConnectionDialogStep::Config, window, cx));
+    c.settle();
+    c.shot_all(&format!("{name}-empty"))?;
+    c.with_app(|_, window, cx| inputs.uri.update(cx, |state, cx| state.focus(window, cx)));
+    c.settle();
+    c.type_text("dynamodb://ASIAEXAMPLEKEYID:wJalrEXAMPLEKEY@eu-west-1?session_token=FwoGZEXAMPLETOKEN&endpoint=http%3A%2F%2Flocalhost%3A8000");
+    c.shot_all(&name)
+}
+
+/// A DynamoDB table's page: a NULL beside a missing attribute (a dash), a map, sets and bytes, and the footer saying the filter
+/// scanned.
+fn sweep_dynamodb_grid(c: &mut SweepCapture) -> Result<(), String> {
+    use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    c.settle();
+    c.with_app(|this, _, cx| {
+        let saved = this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::POSTGRES_ID)).expect("the fixture connection");
+        saved.kind = crate::connections::ConnectionKind::Dynamodb;
+        saved.name = "DynamoDB shop".into();
+        saved.uri = "dynamodb://ASIAEXAMPLEKEYID@eu-west-1".into();
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+        // The rows without the attribute, as the driver's bitmap says them.
+        let field = |name: &str, data_type: DataType, missing: &str| {
+            let metadata = std::collections::HashMap::from([(engine_driver_api::MISSING_CELLS_METADATA.to_owned(), missing.to_owned())]);
+            Field::new(name, data_type, true).with_metadata(if missing.is_empty() { Default::default() } else { metadata })
+        };
+        let schema = Schema::new(vec![
+            field("customer", DataType::Utf8, ""),
+            field("order", DataType::Utf8, ""),
+            field("note", DataType::Utf8, "0a"),
+            field("total", DataType::Utf8, "08"),
+            field("paid", DataType::Boolean, "04"),
+            field("tags", DataType::Utf8, "04"),
+            field("address", DataType::Utf8, "02"),
+        ]);
+        let text = |values: [Option<&str>; 4]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                text([Some("ann"), Some("ann"), Some("bob"), Some("dee")]),
+                text([Some("1"), Some("2"), Some("1"), Some("7")]),
+                text([None, None, Some("leave at the door"), None]),
+                text([Some("12345678901234567890.5"), Some("0.05"), Some("99.99"), None]),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])),
+                text([Some("[\"gift\",\"new\"]"), Some("[\"new\"]"), None, Some("[1,2,3]")]),
+                text([Some("{\"city\":\"Hue\",\"zip\":53000}"), None, Some("{\"city\":\"Da Nang\"}"), Some("{}")]),
+            ],
+        )
+        .expect("a valid batch");
+        let types = ["string", "decimal", "string", "decimal", "boolean", "set<string>", "map"];
+        let columns = ["customer", "order", "note", "total", "paid", "tags", "address"]
+            .into_iter()
+            .zip(types)
+            .enumerate()
+            .map(|(at, (name, data_type))| engine_driver_api::sql::TableColumn { name: name.into(), data_type: data_type.into(), nullable: at > 1, primary_key: at < 2, ..Default::default() })
+            .collect();
+        let tab = this.active_id();
+        if let Some(target) = this.workspace.tab_mut(tab) {
+            target.database = "eu-west-1".into();
+            target.schema = Some("eu-west-1".into());
+            target.collection = "orders".into();
+            target.title = "orders".into();
+            target.query_mode = Some(crate::query_mode::QueryMode::SqlTable);
+            target.sql = "SELECT * FROM \"orders\"".into();
+            target.table_where = "\"total\" >= 0".into();
+            target.applied_where = "\"total\" >= 0".into();
+        }
+        if let Some(runtime) = this.workspace.runtime_mut(tab) {
+            runtime.structure_columns = columns;
+            runtime.read_note = Some(t!("grid.dynamodb_read_scanned", count = 1200).into_owned());
+        }
+        this.set_active_grid(GridState::new(GridContentSource::Arrow(ArrowGridSource::new(vec![Arc::new(batch)]))));
+        this.reset_active_view();
+        cx.notify();
+    });
+    c.settle();
+    let name = c.name.clone();
     c.shot(&name, c.handle)
 }
 
