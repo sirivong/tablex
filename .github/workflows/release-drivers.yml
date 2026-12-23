@@ -1,7 +1,7 @@
 name: Release Drivers
 
 # Builds, verifies, packages, signs and publishes the driver plugins
-# (postgresql mysql mariadb sqlite mongodb redis clickhouse duckdb mssql oracle db2 firebird trino cassandra elasticsearch kafka nats) with the same
+# (postgresql mysql mariadb sqlite mongodb redis clickhouse duckdb mssql oracle db2 firebird trino cassandra elasticsearch kafka nats dynamodb) with the same
 # scripts dev packaging uses (rust-engine/scripts, see its README.md), and the
 # standalone MCP server `tablex-mcp` (installed from Driver Manager > Tools) and the
 # MongoDB Shell plugin `tablex-mongo-shell` (an add-on of the MongoDB driver, installed
@@ -373,6 +373,19 @@ jobs:
           fi
           python3 scripts/size_report.py --package dbengine-nats --binary "${lib}" --target "${budget}" --markdown >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/size_report.py --package dbengine-nats --binary "${lib}" --target "${budget}" --check
+      # The DynamoDB driver (the JSON API over ureq and rustls, signed in the driver) against its scripts/size-budget.json
+      # entry, the same way.
+      - name: Size of the DynamoDB driver
+        if: matrix.target == 'macos-aarch64' || matrix.target == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.target }}" == linux-x86_64 ]]; then
+            lib=out/libdbengine_dynamodb.so budget=linux-x86_64
+          else
+            lib=out/libdbengine_dynamodb.dylib budget=macos-arm64
+          fi
+          python3 scripts/size_report.py --package dbengine-dynamodb --binary "${lib}" --target "${budget}" --markdown >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/size_report.py --package dbengine-dynamodb --binary "${lib}" --target "${budget}" --check
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dylibs-${{ matrix.target }}
