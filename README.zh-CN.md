@@ -25,6 +25,7 @@
 <img src="https://img.shields.io/badge/Trino-DD00A1?logo=trino&logoColor=white" alt="Trino" />
 <img src="https://img.shields.io/badge/Cassandra-1287B1?logo=apachecassandra&logoColor=white" alt="Cassandra" />
 <img src="https://img.shields.io/badge/ScyllaDB-6CD5E7?logo=scylladb&logoColor=black" alt="ScyllaDB" />
+<img src="https://img.shields.io/badge/DynamoDB-5B6EE1" alt="Amazon DynamoDB" />
 <img src="https://img.shields.io/badge/Elasticsearch-00A7A0?logo=elasticsearch&logoColor=white" alt="Elasticsearch" />
 <img src="https://img.shields.io/badge/OpenSearch-2F81D8?logo=opensearch&logoColor=white" alt="OpenSearch" />
 <img src="https://img.shields.io/badge/Kafka-231F20?logo=apachekafka&logoColor=white" alt="Apache Kafka" />
