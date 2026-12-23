@@ -9,13 +9,13 @@
     "source": "github",
     "subfolder": "packages/mcp-server"
   },
-  "version": "0.1.20",
+  "version": "0.1.21",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@tablex/mcp-server",
-      "version": "0.1.20",
+      "version": "0.1.21",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
