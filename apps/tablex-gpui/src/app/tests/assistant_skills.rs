@@ -397,3 +397,35 @@ fn new_skill_writes_a_template_that_reads_and_open_folder_makes_the_folder(
     wait_shown(visual, "ai-skills-error");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
 }
+
+/// To the start of the composer's line.
+fn to_start(visual: &mut gpui::VisualTestContext) {
+    keys(visual, if cfg!(target_os = "macos") { "cmd-left" } else { "home" });
+}
+
+#[gpui::test]
+fn picking_a_skill_keeps_the_text_behind_the_caret(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    let (app, visual, _armed) = skills_app(cx, vec![], dir.path());
+    typed(visual, "Total revenue last month");
+    to_start(visual);
+    typed(visual, "/");
+    wait_rows(&app, visual, "naming-rules");
+    keys(visual, "enter");
+    assert_eq!(
+        composer_value(&app, visual),
+        "/naming-rules Total revenue last month"
+    );
+    assert_eq!(tokens(&app, visual), [("/naming-rules".to_owned(), 0..13)]);
+
+    // With part of a name typed in front of the old text.
+    keys(visual, &chord("secondary-a"));
+    keys(visual, "backspace");
+    typed(visual, "orders by day");
+    to_start(visual);
+    typed(visual, "/");
+    wait_rows(&app, visual, "naming-rules");
+    typed(visual, "rev");
+    keys(visual, "enter");
+    assert_eq!(composer_value(&app, visual), "/revenue-rules orders by day");
+}

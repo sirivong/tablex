@@ -1433,7 +1433,8 @@ fn rows_of(open: &Open) -> Vec<Row> {
 }
 
 /// The `@` query that starts at `at` (and the rest of its word behind the caret) becomes `token`,
-/// with a space after it.
+/// with a space after it. A `/` query gives up only what was typed, up to the caret: what stands
+/// behind it may be a message that was there first.
 fn replace_query(
     composer: &mut TextareaState,
     at: usize,
@@ -1446,11 +1447,13 @@ fn replace_query(
     if at > cursor || !text.get(at..cursor).is_some_and(|query| query.starts_with(['@', '/'])) {
         return;
     }
-    // A skill's name takes `-`.
-    let dash = text[at..].starts_with('/');
-    let end = text[cursor..]
-        .find(|c: char| !(c.is_alphanumeric() || c == '_' || (dash && c == '-')))
-        .map_or(text.len(), |len| cursor + len);
+    let end = if text[at..].starts_with('/') {
+        cursor
+    } else {
+        text[cursor..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(text.len(), |len| cursor + len)
+    };
     let spaced = text[end..].starts_with(char::is_whitespace);
     if composer
         .replace_range_with_token(at..end, token, window, cx)
