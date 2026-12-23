@@ -338,7 +338,16 @@ impl<'a> Assistant<'a> {
             return true;
         };
         let has_schema = conversation.context().is_some_and(|c| c.has_schema);
-        if !conversation.is_empty() || has_schema {
+        if !conversation.is_empty() {
+            return true;
+        }
+        if has_schema {
+            // A first message that failed left its block: until a turn is kept the skills
+            // listed are the ones of now. The schema summary is not taken again.
+            if let Some(context) = conversation.context() {
+                let text = prompt::with_skills(&context.text, self.skills);
+                conversation.set_context(SystemContext { text, has_schema });
+            }
             return true;
         }
         let mut open = Map::new();

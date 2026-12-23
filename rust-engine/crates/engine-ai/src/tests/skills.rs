@@ -307,6 +307,67 @@ fn load_skill_is_offered_from_the_block_itself_after_an_older_release_saved_the_
     assert_eq!(last_result(&harness.conversation), ("Body.".into(), false));
 }
 
+/// Until a first turn is kept, the list is the one of now: after a failed first message a skill
+/// switched off is gone from it and a first skill added is in it, and the schema is not read again.
+#[test]
+fn a_failed_first_message_leaves_no_stale_list() {
+    let refused = || Reply::error(400, "invalid_request_error", "no").into();
+    for (first, then) in [
+        (vec![skill("revenue", "a"), skill("naming", "b")], vec![skill("naming", "b")]),
+        (vec![skill("revenue", "a")], vec![]),
+        (vec![], vec![skill("naming", "b")]),
+    ] {
+        for scoped in [true, false] {
+            let mut harness = Harness::with(
+                vec![refused(), text_reply("Hi.").into()],
+                Default::default(),
+                Some(AgentAccess::Read),
+                scoped,
+            );
+            let mut assistant =
+                Assistant::new(&harness.provider, &harness.layer, harness.config.clone());
+            assistant.skills = &first;
+            assert!(assistant
+                .run(
+                    &mut harness.conversation,
+                    "hello".into(),
+                    &mut |_: AssistantEvent<'_>| {},
+                    &CancelToken::new(),
+                )
+                .is_err());
+            assert!(harness.conversation.is_empty());
+            let mut assistant =
+                Assistant::new(&harness.provider, &harness.layer, harness.config.clone());
+            assistant.skills = &then;
+            assistant
+                .run(
+                    &mut harness.conversation,
+                    "hello".into(),
+                    &mut |event: AssistantEvent<'_>| {
+                        assert!(
+                            !matches!(event, AssistantEvent::ContextLoaded { .. }),
+                            "the schema is not read again"
+                        );
+                    },
+                    &CancelToken::new(),
+                )
+                .unwrap();
+
+            // The same request a chat that began now would send.
+            let mut fresh = Harness::with(
+                vec![text_reply("Hi.").into()],
+                Default::default(),
+                Some(AgentAccess::Read),
+                scoped,
+            );
+            run(&mut fresh, &then, "hello", Vec::new());
+            let (retried, new) = (harness.last_request().json(), fresh.last_request().json());
+            assert_eq!(retried["system"], new["system"], "scoped {scoped}");
+            assert_eq!(retried["tools"], new["tools"], "scoped {scoped}");
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------ OpenAI wire
 
 fn chunks(chunks: &[Value]) -> Reply {

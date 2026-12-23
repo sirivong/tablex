@@ -122,6 +122,21 @@ pub(crate) fn skills_section(context: &str) -> Option<Range<usize>> {
     Some(start..end)
 }
 
+/// `context` with its section about skills made the one of `skills`. The rest, the schema
+/// summary included, stays as it is.
+pub(crate) fn with_skills(context: &str, skills: &[Skill]) -> String {
+    let at = skills_section(context).unwrap_or_else(|| {
+        let at = context
+            .find(TOOLS_LINE)
+            .map_or(context.len(), |at| at + TOOLS_LINE.len());
+        at..at
+    });
+    let section = skills::context_text(skills)
+        .map(|text| format!("\n\n{text}"))
+        .unwrap_or_default();
+    format!("{}{section}{}", &context[..at.start], &context[at.end..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
