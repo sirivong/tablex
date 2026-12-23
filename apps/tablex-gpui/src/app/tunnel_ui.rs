@@ -554,6 +554,17 @@ fn nats_secret(saved: &SavedConnection) -> Option<NatsAuth> {
         .filter(|auth| matches!(auth, NatsAuth::Token | NatsAuth::NKey))
 }
 
+/// What a prompt before a connect asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypedSecret {
+    /// The connection's password (a NATS token or seed, a DynamoDB secret access key).
+    Password,
+    /// The password of an Oracle connection's wallet.
+    Wallet,
+    /// The session token of DynamoDB temporary keys.
+    SessionToken,
+}
+
 /// Whether the password has to be typed: [`SavedConnection::expects_password`], and a NATS token or seed that is not saved (there
 /// is no user name in its URI to say there is one).
 fn asks_for_password(saved: &SavedConnection) -> bool {
@@ -1105,29 +1116,37 @@ impl AppRoot {
         on_cancel: RootCallback,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.ask_for_typed_password(saved, false, on_connect, on_cancel, cx)
+        self.ask_for_typed_password(saved, TypedSecret::Password, on_connect, on_cancel, cx)
     }
 
-    /// [`Self::ask_for_password`] for the password of an Oracle connection's wallet (`wallet`): the same prompt
-    /// with its own words, kept for this run (and saved, when asked) under the wallet's own name.
+    /// [`Self::ask_for_password`] for another typed secret (`what`): the same prompt with its own words, kept for this run
+    /// under its own name (an Oracle wallet's password also saved, when asked).
     pub(super) fn ask_for_typed_password(
         &mut self,
         saved: &SavedConnection,
-        wallet: bool,
+        what: TypedSecret,
         on_connect: RootCallback,
         on_cancel: RootCallback,
         cx: &mut Context<Self>,
     ) -> bool {
         #[cfg(test)]
-        self.tunnel_ui.opened_dialogs.push(if wallet { "wallet-password" } else { "db-password" });
+        self.tunnel_ui.opened_dialogs.push(match what {
+            TypedSecret::Password => "db-password",
+            TypedSecret::Wallet => "wallet-password",
+            TypedSecret::SessionToken => "session-token",
+        });
         let root = cx.entity().downgrade();
         let saved = saved.clone();
         self.with_ui_window(cx, move |window, cx| {
             let input = cx.new(|cx| InputState::new(window, cx).masked(true));
             let keep = Rc::new(Cell::new(false));
-            let secret = nats_secret(&saved).filter(|_| !wallet);
+            let secret = nats_secret(&saved).filter(|_| what == TypedSecret::Password);
+            // Temporary keys expire in hours: what is typed for them is kept for this run only, so that no half of them is saved.
+            let temporary = saved.kind == ConnectionKind::Dynamodb && crate::connections::uri_has_session_token(&saved.uri);
+            let offers_save = !temporary && engine_connect::key_home::passwords_saved();
             let (title, label) = match secret {
-                _ if wallet => (t!("app_dialogs.wallet_password_required"), t!("app_dialogs.wallet_password_for", p1 = saved.name)),
+                _ if what == TypedSecret::Wallet => (t!("app_dialogs.wallet_password_required"), t!("app_dialogs.wallet_password_for", p1 = saved.name)),
+                _ if what == TypedSecret::SessionToken => (t!("app_dialogs.session_token_required"), t!("app_dialogs.session_token_for", p1 = saved.name)),
                 Some(NatsAuth::Token) => (t!("app_dialogs.token_required"), t!("app_dialogs.token_for", p1 = saved.name)),
                 Some(_) => (t!("app_dialogs.seed_required"), t!("app_dialogs.seed_for", p1 = saved.name)),
                 None => (t!("app_dialogs.password_required"), t!("app_dialogs.password_for", p1 = saved.name)),
@@ -1153,7 +1172,7 @@ impl AppRoot {
                             // "Don't save passwords" was chosen: nothing to offer.
                             div()
                                 .debug_selector(|| "password-prompt-save".into())
-                                .when(engine_connect::key_home::passwords_saved(), |this| {
+                                .when(offers_save, |this| {
                                     this.child(
                                         Checkbox::new("password-prompt-save-box")
                                             .label(ts!("connection_dialog.save_password"))
@@ -1180,10 +1199,10 @@ impl AppRoot {
                         let (saved, keep, on_connect) =
                             (saved.clone(), ok_keep.get(), on_connect.clone());
                         let _ = ok_root.update(cx, |this, cx| {
-                            if wallet {
-                                this.keep_typed_wallet_password(&saved, password.expose(), keep);
-                            } else {
-                                this.keep_typed_password(&saved, password.expose(), keep, cx);
+                            match what {
+                                TypedSecret::Password => this.keep_typed_password(&saved, password.expose(), keep, cx),
+                                TypedSecret::Wallet => this.keep_typed_wallet_password(&saved, password.expose(), keep),
+                                TypedSecret::SessionToken => this.connection_ui.session_passwords.set(&engine_connect::session_passwords::token_key(&saved.id.to_string()), password.expose()),
                             }
                             on_connect(this, cx);
                         });
@@ -1300,7 +1319,7 @@ impl AppRoot {
         let retry_saved = saved.clone();
         self.ask_for_typed_password(
             saved,
-            true,
+            TypedSecret::Wallet,
             Rc::new(move |this, cx| {
                 if !this.attempt_is_current(&connect_key, attempt) {
                     return;
@@ -1347,17 +1366,22 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = saved.id.to_string();
-        if uri_override.is_some()
-            || !asks_for_password(saved)
-            || self.connection_ui.session_passwords.contains(&key)
-        {
+        let password = asks_for_password(saved) && !self.connection_ui.session_passwords.contains(&key);
+        // DynamoDB temporary keys of a connection that saves nothing need their session token typed too, after the secret key.
+        let session_token = saved.kind == ConnectionKind::Dynamodb
+            && !saved.save_password
+            && crate::connections::uri_has_session_token(&saved.uri)
+            && !self.connection_ui.session_passwords.contains(&engine_connect::session_passwords::token_key(&key));
+        if uri_override.is_some() || !(password || session_token) {
             return false;
         }
+        let what = if password { TypedSecret::Password } else { TypedSecret::SessionToken };
         let asked = !self.connection_ui.background_connect && {
             let (connect_key, cancel_key) = (key.clone(), key.clone());
             let (retry_saved, retry_uri) = (saved.clone(), uri_override.clone());
-            self.ask_for_password(
+            self.ask_for_typed_password(
                 saved,
+                what,
                 Rc::new(move |this, cx| {
                     if !this.attempt_is_current(&connect_key, attempt) {
                         return;

@@ -606,7 +606,7 @@ impl ConnectionDialogInputs {
         let nats_client_key = redis_input(window, cx, &form.nats_client_key, t!("connection_dialog.optional_pem_file").into_owned(), false);
         let aws_profile = redis_input(window, cx, &form.aws_profile, t!("connection_dialog.dynamodb_profile_placeholder").into_owned(), false);
         let aws_endpoint = redis_input(window, cx, &form.aws_endpoint, t!("connection_dialog.dynamodb_endpoint_placeholder").into_owned(), false);
-        let aws_session_token = redis_input(window, cx, &form.aws_session_token, t!("connection_dialog.dynamodb_session_token_placeholder").into_owned(), true);
+        let aws_session_token = redis_input(window, cx, &form.aws_session_token, String::new(), true);
         let mut this = Self {
             nats_auth: Rc::new(Cell::new(form.nats_auth)),
             nats_auth_select,
@@ -723,6 +723,7 @@ impl ConnectionDialogInputs {
             scenario_enabled: Rc::new(Cell::new(false)),
         };
         this.apply_kind_placeholders(form.kind, window, cx);
+        this.sync_session_token_placeholder(window, cx);
         let (subscriptions, handler) = this.subscribe_sync(window, cx);
         this._sync_subscriptions = Rc::new(subscriptions);
         this._sync_handler = Some(handler);
@@ -3133,7 +3134,25 @@ impl ConnectionDialogInputs {
     /// A field changed: the URL box spells the fields again (the password as the mask, or as it
     /// is while the eye is open). Not while the fields cannot make a URL (no host, a bad port),
     /// nor for a cluster URL, which the fields do not show.
+    /// A saved session token is for the address it was saved with, and only one that was saved.
+    fn keeps_saved_session_token(&self, cx: &App) -> bool {
+        self.saved_password.as_ref().is_some_and(|saved| crate::connections::uri_has_session_token(&saved.uri) && self.same_server(saved, cx))
+    }
+
+    /// DynamoDB: the token box says that leaving it empty keeps the saved one, when there is one for the address in the fields.
+    fn sync_session_token_placeholder(&self, window: &mut Window, cx: &mut App) {
+        if self.kind.get() != ConnectionKind::Dynamodb {
+            return;
+        }
+        let text: gpui::SharedString = match self.keeps_saved_session_token(cx) {
+            true => t!("connection_dialog.dynamodb_session_token_placeholder").into_owned().into(),
+            false => "".into(),
+        };
+        self.aws_session_token.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+    }
+
     fn sync_url_from_fields(&self, window: &mut Window, cx: &mut App) {
+        self.sync_session_token_placeholder(window, cx);
         let kind = self.kind.get();
         if kind.is_file_database() {
             return;
@@ -6485,6 +6504,24 @@ mod tests {
         paste_in(cx, &inputs.uri, "postgresql://alice@db.example.com/shop?sslmode=disable");
         type_in(cx, &inputs.database, "orders");
         assert_eq!(text_of(cx, &inputs.uri), "postgresql://alice@db.example.com/orders?sslmode=disable");
+    }
+
+    /// "The saved one is kept" is said only when a token is saved for the address the fields spell.
+    #[gpui::test]
+    fn the_token_box_says_a_saved_token_stays_only_for_the_address_it_was_saved_with(cx: &mut TestAppContext) {
+        cx.dispatcher.allow_parking();
+        let keys = ConnectionFormState { kind: ConnectionKind::Dynamodb, host: "eu-west-1".into(), username: "AKIDEXAMPLE".into(), password: "s3cret".into(), use_uri: false, ..Default::default() };
+        let (without, _) = saved_form(keys.clone());
+        let (temporary, _) = saved_form(ConnectionFormState { aws_temporary: true, aws_session_token: "a-token".into(), ..keys });
+        for (form, hinted) in [(ConnectionFormState::new(ConnectionKind::Dynamodb), false), (without, false), (temporary, true)] {
+            let (cx, inputs) = open_form(cx, form);
+            settle_dialog(cx);
+            assert_eq!(cx.read(|app| inputs.keeps_saved_session_token(app)), hinted);
+            if hinted {
+                type_in(cx, &inputs.host, "us-east-1");
+                assert!(!cx.read(|app| inputs.keeps_saved_session_token(app)), "another region, another token");
+            }
+        }
     }
 
     /// The DynamoDB tile's form: a region instead of a host and port, the access key and secret, the session token only for

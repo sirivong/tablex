@@ -888,12 +888,35 @@ fn a_dynamodb_session_token_is_saved_as_a_secret_and_never_in_the_saved_connecti
     let stored = save_wallet_form(&mut again, Some(&stored), &keys, true);
     assert_eq!(keys.load(SecretKind::SessionToken, &stored.id).unwrap().as_deref(), Some("the-token"));
 
+    // Nothing that leaves the app carries the token: not the export, a copy in the sidebar, or a copied URL.
+    let record = engine_storage::connection::get_connection(&stored.id).unwrap().unwrap();
+    let export = String::from_utf8(engine_connect::records::export_connection_configs_with(std::slice::from_ref(&record), &|_| Ok(None)).unwrap()).unwrap();
+    let copy = engine_connect::records::duplicate_record(&record, &uuid::Uuid::new_v4().to_string(), 2.0).unwrap();
+    let saved = SavedConnection::from_record(&record);
+    let copied = |item| crate::app::connection_menu::copy_info(&saved, item, |_| Some("secret-key".into())).unwrap();
+    use crate::app::connection_menu::CopyInfo;
+    for text in [export, copy.uri, copied(CopyInfo::ConnectionUrl)] {
+        assert!(!text.contains("the-token") && !text.contains("session_token") && !text.contains("secret-key"), "{text}");
+    }
+    // The one copy that asks for the secret gives the secret key, not the token.
+    assert!(!copied(CopyInfo::ConnectionUrlWithPassword).contains("the-token"));
+
     // Long-lived keys now: the token goes with the switch.
     let mut lasting = ConnectionFormState::from_saved(&SavedConnection::from_record(&stored));
     (lasting.aws_temporary, lasting.password) = (false, "secret-key".into());
     let stored = save_wallet_form(&mut lasting, Some(&stored), &keys, true);
     assert!(!stored.uri.contains("session_token"), "{}", stored.uri);
     assert_eq!(keys.load(SecretKind::SessionToken, &stored.id).unwrap(), None);
+
+    // A profile instead of a key: the saved secret key goes, whether or not the hidden box still holds it.
+    for held in ["secret-key", ""] {
+        keys.save(SecretKind::Database, &stored.id, "secret-key").unwrap();
+        let mut profile = ConnectionFormState::from_saved(&SavedConnection::from_record(&stored));
+        (profile.username, profile.aws_profile, profile.password, profile.use_uri) = (String::new(), "work".into(), held.into(), false);
+        let switched = save_wallet_form(&mut profile, Some(&stored), &keys, true);
+        assert!(switched.uri.contains("profile=work"), "{}", switched.uri);
+        assert_eq!(keys.load(SecretKind::Database, &switched.id).unwrap(), None, "held {held:?}");
+    }
 }
 
 #[test]

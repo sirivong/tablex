@@ -52,6 +52,14 @@ app_dialogs:
     en: "Password for %{p1}"
     vi: "Mật khẩu của %{p1}"
     zh-CN: "%{p1} 的密码"
+  session_token_required:
+    en: "Session token required"
+    vi: "Cần session token"
+    zh-CN: 需要会话令牌
+  session_token_for:
+    en: "Session token for %{p1}"
+    vi: "Session token của %{p1}"
+    zh-CN: "%{p1} 的会话令牌"
   token_required:
     en: "Token required"
     vi: "Cần token"

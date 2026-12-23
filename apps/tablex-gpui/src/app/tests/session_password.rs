@@ -911,3 +911,44 @@ fn a_nats_user_without_a_password_is_saved_and_edited_as_a_password_login(cx: &m
     assert_eq!((stored.name.as_str(), stored.uri.as_str(), stored.save_password), ("Renamed NATS", record.uri.as_str(), false));
     assert_eq!(keys.writes(), 0);
 }
+
+/// DynamoDB temporary keys of a connection that saves nothing: after a relaunch both the secret key and the session token are
+/// asked for, one after the other, and neither offers to be saved.
+#[gpui::test]
+fn a_dynamodb_connection_with_temporary_keys_asks_for_the_secret_key_and_then_the_session_token(cx: &mut TestAppContext) {
+    let mut rig = PasswordRig::new(cx, Some(SERVER_PASSWORD));
+    let id = uuid::Uuid::new_v4();
+    let mut form = ConnectionFormState {
+        id: Some(id),
+        name: format!("Table {id}"),
+        kind: ConnectionKind::Dynamodb,
+        uri: "dynamodb://ASIAEXAMPLE@eu-west-1?session_token=".into(),
+        use_uri: true,
+        save_password: false,
+        ..Default::default()
+    };
+    form.parse_uri_fields();
+    let saved = SavedConnection::from_record(&form.to_record(1.0, None).unwrap());
+    rig.app.update(rig.visual, |this, cx| {
+        this.saved_connections.push(saved);
+        this.navigator.set_connections(this.saved_connections.clone());
+        this.sync_sidebar_connections(cx);
+    });
+    rig.key = id.to_string();
+    rig.connect();
+    for typed in ["the-secret-key", "the-session-token"] {
+        rig.wait_dialog("password-prompt-input");
+        assert!(!rig.rendered("password-prompt-save-box"));
+        rig.visual.simulate_input(typed);
+        rig.visual.simulate_keystrokes("enter");
+        settle(rig.visual);
+    }
+    let (dialogs, secret, token) = rig.app.read_with(rig.visual, |this, _| {
+        let session = &this.connection_ui.session_passwords;
+        let secret = session.get(&rig.key).map(|secret| secret.expose().to_owned());
+        let token = session.get(&engine_connect::session_passwords::token_key(&rig.key)).map(|secret| secret.expose().to_owned());
+        (this.tunnel_ui.opened_dialogs.clone(), secret, token)
+    });
+    assert_eq!(dialogs.iter().filter(|name| matches!(**name, "db-password" | "session-token")).collect::<Vec<_>>(), [&"db-password", &"session-token"]);
+    assert_eq!((secret.as_deref(), token.as_deref()), (Some("the-secret-key"), Some("the-session-token")));
+}
