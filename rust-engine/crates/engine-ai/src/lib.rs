@@ -7,6 +7,7 @@
 //!   same transport, parser and retry.
 //! * [`conversation`]: the append-only [`Conversation`], persisted as JSON.
 //! * [`assistant`]: [`Assistant::run`], the tool loop over the agent [`engine_agent::ToolLayer`].
+//! * [`skills`]: the user's `SKILL.md` files, read and checked (the one place here that reads files).
 //!
 //! No HTTP client, no async runtime, no UI. The API key is read from a [`KeySource`] when a request
 //! is built and appears in no error, event, `Debug` output or log of this crate.
@@ -18,6 +19,7 @@ pub mod key;
 pub mod openai;
 pub mod prompt;
 pub mod provider;
+pub mod skills;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

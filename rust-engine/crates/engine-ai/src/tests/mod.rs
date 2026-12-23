@@ -8,3 +8,4 @@ mod polish;
 mod reasoning;
 mod request;
 mod secrets;
+mod skills;

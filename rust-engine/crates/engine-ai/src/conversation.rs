@@ -35,6 +35,9 @@ pub struct SystemContext {
     pub text: String,
     /// The text includes the schema digest (it is big and gets a cache breakpoint).
     pub has_schema: bool,
+    /// The text lists the user's skills: the conversation's requests offer `load_skill`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +83,9 @@ pub enum Attached {
         size: u64,
         text: String,
     },
+    /// A skill the user asked for by name (`/name`): `text` is its body as sent, with the line
+    /// that says whose it is.
+    Skill { name: String, text: String },
     /// An image. `data` (base64) is sent and never stored: a stored conversation keeps the name,
     /// and once read back sends a line saying an image was there.
     Image {
@@ -117,7 +123,9 @@ impl Attached {
             _ => None,
         };
         let content = match self {
-            Self::Tables { text, .. } | Self::File { text, .. } => Part::Text(text.into()),
+            Self::Tables { text, .. } | Self::File { text, .. } | Self::Skill { text, .. } => {
+                Part::Text(text.into())
+            }
             Self::Image {
                 media_type,
                 data: Some(data),
@@ -666,6 +674,14 @@ impl Conversation {
         // Only before the first turn is committed: afterwards the prefix is frozen.
         if self.messages.is_empty() {
             self.context = Some(context);
+        }
+    }
+
+    /// The same for a chat without a connection, whose block holds the skills alone: with none
+    /// it has no block.
+    pub(crate) fn replace_context(&mut self, context: Option<SystemContext>) {
+        if self.messages.is_empty() {
+            self.context = context;
         }
     }
 

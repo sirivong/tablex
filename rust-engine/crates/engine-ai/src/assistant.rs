@@ -13,17 +13,19 @@
 //!   run's: the statement timeout of one call expires only that call.
 
 use crate::conversation::{
-    Attached, Checkpoint, Content, Conversation, HistoryForm, Message, SystemContext, ToolUse,
-    UserBlock,
+    Attached, Checkpoint, Content, Conversation, HistoryForm, Message, Scope, SystemContext,
+    ToolUse, UserBlock,
 };
 use crate::prompt::CORE_PROMPT;
 use crate::provider::{
     ApiFeature, ChatProvider, ContextBlock, Effort, InvalidToolInput, ProviderError, RetryCause,
     RunSession, StopReason, StreamEvent, SystemPrompt, TurnRequest, TurnResponse, Usage,
 };
+use crate::skills::{self, Skill, LOAD_SKILL};
 use engine_agent::sanitize::clean;
-use engine_agent::{CancelToken, ToolLayer, ToolOutcome};
+use engine_agent::{CancelToken, ToolLayer, ToolOutcome, ToolSpec};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
@@ -210,6 +212,9 @@ pub struct Assistant<'a> {
     provider: &'a dyn ChatProvider,
     tools: &'a ToolLayer,
     pub config: AssistantConfig,
+    /// The skills the user has switched on that fit this chat's connection. They are listed in
+    /// the context of a conversation that starts now, and `load_skill` answers from them.
+    pub skills: &'a [Skill],
 }
 
 struct Answer {
@@ -254,6 +259,7 @@ impl<'a> Assistant<'a> {
             provider,
             tools,
             config,
+            skills: &[],
         }
     }
 
@@ -323,6 +329,13 @@ impl<'a> Assistant<'a> {
         cancel: &CancelToken,
     ) -> bool {
         let Some(scope) = conversation.scope().cloned() else {
+            conversation.replace_context(skills::context_text(self.skills).map(|text| {
+                SystemContext {
+                    text,
+                    has_schema: false,
+                    skills: true,
+                }
+            }));
             return true;
         };
         let has_schema = conversation.context().is_some_and(|c| c.has_schema);
@@ -375,8 +388,9 @@ impl<'a> Assistant<'a> {
                     tables_total: count("tables_total"),
                 });
                 conversation.set_context(SystemContext {
-                    text: scope.render_context(Some(text)),
+                    text: scope.render_context(Some(text), self.skills),
                     has_schema: true,
+                    skills: !self.skills.is_empty(),
                 });
             }
             (None, failure) => {
@@ -386,8 +400,9 @@ impl<'a> Assistant<'a> {
                 );
                 on_event(AssistantEvent::ContextUnavailable { reason: &reason });
                 conversation.set_context(SystemContext {
-                    text: scope.render_context(None),
+                    text: scope.render_context(None, self.skills),
                     has_schema: false,
+                    skills: !self.skills.is_empty(),
                 });
             }
         }
@@ -427,6 +442,13 @@ impl<'a> Assistant<'a> {
     ) -> Result<RunSummary, AssistantError> {
         let mut rounds = 0;
         let mut usage = Usage::default();
+        // `load_skill` goes with the conversation, not with what is switched on today: a tool
+        // list that changed between two requests would spoil the cached prefix.
+        let offered = conversation.context().is_some_and(|context| context.skills);
+        let mut tools = Cow::Borrowed(self.tools.tools());
+        if offered {
+            tools.to_mut().push(skills::tool_spec());
+        }
         let undo = |conversation: &mut Conversation, checkpoint: &mut Option<Checkpoint>| {
             if let Some(checkpoint) = checkpoint.take() {
                 conversation.restore(checkpoint);
@@ -437,7 +459,7 @@ impl<'a> Assistant<'a> {
                 undo(conversation, &mut checkpoint);
                 break DoneReason::Cancelled;
             }
-            let turn = match self.stream_turn(conversation, session, on_event, cancel) {
+            let turn = match self.stream_turn(conversation, session, &tools, on_event, cancel) {
                 Ok(turn) => turn,
                 Err(ProviderError::Cancelled) => {
                     undo(conversation, &mut checkpoint);
@@ -498,7 +520,9 @@ impl<'a> Assistant<'a> {
             let calls: Vec<ToolUse<'_>> = view.tool_uses().collect();
             let call_count = calls.len();
             let results = (call_count > 0)
-                .then(|| self.answer_calls(&calls, &stop, &invalid_tool_inputs, on_event, cancel));
+                .then(|| {
+                    self.answer_calls(&calls, offered, &stop, &invalid_tool_inputs, on_event, cancel)
+                });
             match results {
                 Some(results) => conversation.push_tool_round(content, results),
                 None => conversation.push_assistant(content),
@@ -543,6 +567,7 @@ impl<'a> Assistant<'a> {
         &self,
         conversation: &mut Conversation,
         session: &RunSession,
+        tools: &[ToolSpec],
         on_event: &mut dyn FnMut(AssistantEvent<'_>),
         cancel: &CancelToken,
     ) -> Result<TurnResponse, ProviderError> {
@@ -558,7 +583,7 @@ impl<'a> Assistant<'a> {
                             cacheable: context.has_schema,
                         }),
                     },
-                    tools: self.tools.tools(),
+                    tools,
                     messages: conversation.messages(),
                     history: conversation.form(),
                 };
@@ -640,6 +665,7 @@ impl<'a> Assistant<'a> {
     fn answer_calls(
         &self,
         calls: &[ToolUse<'_>],
+        offered: bool,
         stop: &StopReason,
         invalid: &[InvalidToolInput],
         on_event: &mut dyn FnMut(AssistantEvent<'_>),
@@ -658,7 +684,7 @@ impl<'a> Assistant<'a> {
                         ),
                     )
                 } else {
-                    self.answer(call, stop, invalid, cancel)
+                    self.answer(call, offered, stop, invalid, cancel)
                 };
                 on_event(AssistantEvent::ToolResult {
                     id: call.id,
@@ -678,6 +704,7 @@ impl<'a> Assistant<'a> {
     fn answer(
         &self,
         call: &ToolUse<'_>,
+        offered: bool,
         stop: &StopReason,
         invalid: &[InvalidToolInput],
         cancel: &CancelToken,
@@ -715,6 +742,10 @@ impl<'a> Assistant<'a> {
         if cancel.is_cancelled() {
             return Answer::error("agent.cancelled", "Cancelled before this tool call ran.");
         }
+        // Answered here: it is no agent tool, asks nothing and touches no database.
+        if call.name == LOAD_SKILL && offered {
+            return self.load_skill(call.input);
+        }
         match self.call(cancel, call.name, call.input.clone()) {
             Ok(outcome) => {
                 let content = outcome.to_text();
@@ -732,5 +763,29 @@ impl<'a> Assistant<'a> {
             }
             Err(panicked) => Answer::error(&panicked.code, &panicked.message),
         }
+    }
+
+    fn load_skill(&self, input: &Value) -> Answer {
+        let name = input.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(skill) = self.skills.iter().find(|skill| skill.name == name) {
+            return Answer {
+                content: skill.body.to_string(),
+                is_error: false,
+                summary: format!("ok, {} bytes", skill.body.len()),
+            };
+        }
+        let available: Vec<&str> = self.skills.iter().map(|skill| skill.name.as_str()).collect();
+        let available = if available.is_empty() {
+            "none".to_owned()
+        } else {
+            available.join(", ")
+        };
+        Answer::error(
+            "assistant.skill_unavailable",
+            &format!(
+                "No skill named {} can be loaded in this chat. Available: {available}.",
+                Scope::quote(name)
+            ),
+        )
     }
 }

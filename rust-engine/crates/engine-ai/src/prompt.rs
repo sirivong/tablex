@@ -2,6 +2,7 @@
 //! context block that is rendered once and then frozen in the conversation.
 
 use crate::conversation::Scope;
+use crate::skills::{self, Skill};
 use engine_agent::sanitize::{clean_name, name_form, MAX_NAME_CHARS};
 
 /// The first system block. Constant: no time, no ids, nothing per user, so it is cached.
@@ -61,9 +62,10 @@ impl Scope {
         name_form(&clean_name(name, MAX_NAME_CHARS))
     }
 
-    /// The second system block: which connection the conversation is about and, when it could be
-    /// taken, the schema digest of it (which the tool layer has already cleaned).
-    pub(crate) fn render_context(&self, schema: Option<&str>) -> String {
+    /// The second system block: which connection the conversation is about, the user's skills
+    /// when there are any and, when it could be taken, the schema digest of it (which the tool
+    /// layer has already cleaned).
+    pub(crate) fn render_context(&self, schema: Option<&str>, skills: &[Skill]) -> String {
         let mut text = format!("Active connection id: {}", Self::quote(&self.connection_id));
         if let Some(database) = &self.database {
             text.push_str(&format!("\nDatabase: {}", Self::quote(database)));
@@ -72,6 +74,10 @@ impl Scope {
             text.push_str(&format!("\nSchema: {}", Self::quote(schema_name)));
         }
         text.push_str("\nPass this connection id to the tools.");
+        if let Some(skills) = skills::context_text(skills) {
+            text.push_str("\n\n");
+            text.push_str(&skills);
+        }
         match schema {
             Some(digest) => {
                 text.push_str(
