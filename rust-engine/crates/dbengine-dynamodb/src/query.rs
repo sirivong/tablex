@@ -7,7 +7,8 @@
 //!   from there. An offset with no kept position is reached by reading and dropping the rows before
 //!   it, only while it is still a row number: once a page of the statement held fewer rows than
 //!   asked, or on a filtered read this connection keeps nothing of, the position is lost and the call
-//!   says so instead of skipping rows. `payload.next_token` goes on from a token a page gave, with that statement only.
+//!   says so instead of skipping rows. `payload.next_token` goes on from a token a page gave, with that statement, in that
+//!   region and endpoint only.
 //! * **A call reads a bounded amount.** With a filter, at most [`FILTERED_REQUESTS`] requests (1 MiB
 //!   each) however few items matched; any page stops at [`PAGE_BYTES`] or [`MAX_REQUESTS`]. A page
 //!   that stopped there is `truncated` and may hold fewer rows than asked, even none.
@@ -60,18 +61,20 @@ pub(crate) struct Resume {
     pub skip: usize,
 }
 
-/// What ties a token to its statement: a position of one read would skip rows of another without a word.
-fn fingerprint(statement: &str) -> String {
-    Sha256::digest(statement.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+/// What ties a token to its statement and to where it read (`scope`: region and endpoint): a position of one read would
+/// skip rows of another without a word.
+fn fingerprint(scope: &str, statement: &str) -> String {
+    let digest = Sha256::new().chain_update(scope).chain_update([0]).chain_update(statement).finalize();
+    digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Resume {
-    fn token(&self, statement: &str) -> String {
-        let text = json!({"s": self.start, "k": self.skip, "q": fingerprint(statement)}).to_string();
+    fn token(&self, scope: &str, statement: &str) -> String {
+        let text = json!({"s": self.start, "k": self.skip, "q": fingerprint(scope, statement)}).to_string();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
     }
 
-    fn from_token(token: &str, statement: &str) -> Result<Self, &'static str> {
+    fn from_token(token: &str, scope: &str, statement: &str) -> Result<Self, &'static str> {
         let odd = "next_token is not one a page gave";
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).map_err(|_| odd)?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| odd)?;
@@ -82,8 +85,8 @@ impl Resume {
             })
         };
         let resume = resume().ok_or(odd)?;
-        if value["q"].as_str() != Some(fingerprint(statement).as_str()) {
-            return Err("next_token goes with the statement that gave it: send that statement again as it was, or read the first page without next_token");
+        if value["q"].as_str() != Some(fingerprint(scope, statement).as_str()) {
+            return Err("next_token goes with the statement and connection that gave it: send that statement again as it was, or read the first page without next_token");
         }
         Ok(resume)
     }
@@ -315,7 +318,7 @@ fn write_failed(error: DdbError) -> BackendError {
 }
 
 /// What a request will run, decided before anything is sent.
-fn checked(request: &QueryRequest) -> Result<(statement::Parsed, Option<Resume>), BackendError> {
+fn checked(request: &QueryRequest, scope: &str) -> Result<(statement::Parsed, Option<Resume>), BackendError> {
     let sql = parse_request(request)?;
     let parsed = statement::parse(sql).map_err(|(code, message)| Area::Query.error(code, message))?;
     let statement = &parsed.statement;
@@ -334,12 +337,14 @@ fn checked(request: &QueryRequest) -> Result<(statement::Parsed, Option<Resume>)
             "only a read can be paged; this statement runs once, at offset 0",
         ));
     }
-    let token = match request.payload.get("next_token").and_then(Value::as_str) {
-        None => None,
-        Some(token) if statement.is_read() => {
-            Some(Resume::from_token(token, &parsed.text).map_err(|message| refused("query.bad_request", message))?)
+    let token = match request.payload.get("next_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) if statement.is_read() => {
+            Some(Resume::from_token(token, scope, &parsed.text).map_err(|message| refused("query.bad_request", message))?)
         }
-        Some(_) => return Err(refused("query.bad_request", "next_token goes with a read")),
+        Some(Value::String(_)) => return Err(refused("query.bad_request", "next_token goes with a read")),
+        // Read as "no token", it would answer with the first page again.
+        Some(_) => return Err(refused("query.bad_request", "next_token is the text a page gave")),
     };
     Ok((parsed, token))
 }
@@ -349,7 +354,7 @@ pub(crate) fn open_query(
     request: &QueryRequest,
     operation: &mut OperationGuard<'_>,
 ) -> Result<QueryOutput<Option<PageData>>, BackendError> {
-    let (parsed, token) = checked(request)?;
+    let (parsed, token) = checked(request, &connection.client.scope())?;
     connection.check_open(Area::Query)?;
     let guard = connection.lock(Area::Query)?;
     let active = operation.activate(guard)?;
@@ -567,7 +572,7 @@ fn read(
         }
     }
     if let Some(more) = &window.more {
-        metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token(text));
+        metadata.insert(NEXT_TOKEN_METADATA.to_owned(), more.token(&client.scope(), text));
     }
     if let Some(plan) = &planned {
         let summary = json!({
@@ -665,8 +670,10 @@ mod tests {
         }
     }
 
+    const SCOPE: &str = "us-east-1\nhttps://dynamodb.us-east-1.amazonaws.com/";
+
     fn code(payload: Value, offset: u64) -> String {
-        checked(&request(offset, payload)).expect_err("a refusal").code.unwrap().into_owned()
+        checked(&request(offset, payload), SCOPE).expect_err("a refusal").code.unwrap().into_owned()
     }
 
     #[test]
@@ -680,10 +687,10 @@ mod tests {
         assert_eq!(code(json!({"sql": "SELECT * FROM t", "next_token": "!"}), 0), "query.bad_request");
         assert_eq!(code(json!({"sql": "  "}), 0), "query.bad_request");
         for sql in ["SELECT * FROM t", "SHOW TABLES", "DESCRIBE t"] {
-            assert!(checked(&request(5, json!({"sql": sql, "read_only": true}))).is_ok(), "{sql}");
+            assert!(checked(&request(5, json!({"sql": sql, "read_only": true})), SCOPE).is_ok(), "{sql}");
         }
-        assert!(checked(&request(0, json!({"sql": "INSERT INTO t VALUE {'pk':'a'}"}))).is_ok());
-        assert!(checked(&request(0, json!({"sql": "DELETE FROM t WHERE pk='a'", "confirmed": true}))).is_ok());
+        assert!(checked(&request(0, json!({"sql": "INSERT INTO t VALUE {'pk':'a'}"})), SCOPE).is_ok());
+        assert!(checked(&request(0, json!({"sql": "DELETE FROM t WHERE pk='a'", "confirmed": true})), SCOPE).is_ok());
     }
 
     /// The list the agent tools are tested against too.
@@ -691,7 +698,7 @@ mod tests {
     fn every_text_of_the_shared_list_is_guarded() {
         let cases: &[(&str, &str)] = include!("../../engine-driver-kit/tests/data/partiql_guard.rs");
         for &(sql, class) in cases {
-            let run = |payload: Value| checked(&request(0, payload)).map(|_| ()).map_err(|error| error.code.unwrap().into_owned());
+            let run = |payload: Value| checked(&request(0, payload), "").map(|_| ()).map_err(|error| error.code.unwrap().into_owned());
             let read_only = run(json!({"sql": sql, "read_only": true, "confirmed": true}));
             let unconfirmed = run(json!({"sql": sql}));
             let confirmed = run(json!({"sql": sql, "confirmed": true}));
@@ -718,16 +725,25 @@ mod tests {
     }
 
     #[test]
-    fn a_token_is_the_position_it_was_made_of_and_goes_with_its_statement() {
+    fn a_token_is_the_position_it_was_made_of_and_goes_with_its_statement_and_scope() {
         for resume in [Resume::default(), Resume { start: Some(json!({"pk": {"S": "a"}})), skip: 3 }, Resume { start: Some(json!("t")), skip: 0 }] {
-            assert_eq!(Resume::from_token(&resume.token("SELECT 1"), "SELECT 1"), Ok(resume.clone()));
-            assert!(Resume::from_token(&resume.token("SELECT 1"), "SELECT 2").is_err_and(|message| message.contains("statement that gave it")));
+            let token = resume.token(SCOPE, "SELECT 1");
+            assert_eq!(Resume::from_token(&token, SCOPE, "SELECT 1"), Ok(resume.clone()));
+            // Another statement, another region and another endpoint.
+            for (scope, statement) in [(SCOPE, "SELECT 2"), ("eu-west-1\nhttps://dynamodb.us-east-1.amazonaws.com/", "SELECT 1"), ("us-east-1\nhttp://localhost:8000/", "SELECT 1")] {
+                assert!(Resume::from_token(&token, scope, statement).is_err_and(|message| message.contains("that gave it")), "{scope} {statement}");
+            }
         }
-        assert!(Resume::from_token("e30", "SELECT 1").is_err_and(|message| message.contains("not one a page gave")));
+        assert!(Resume::from_token("e30", SCOPE, "SELECT 1").is_err_and(|message| message.contains("not one a page gave")));
         // The text of the parsed statement is what counts: a `;` or a comment around it changes nothing.
-        let token = Resume::default().token("SELECT * FROM t");
-        assert!(checked(&request(0, json!({"sql": " -- again\n SELECT * FROM t ;", "next_token": token}))).is_ok());
+        let token = Resume::default().token(SCOPE, "SELECT * FROM t");
+        assert!(checked(&request(0, json!({"sql": " -- again\n SELECT * FROM t ;", "next_token": token})), SCOPE).is_ok());
         assert_eq!(code(json!({"sql": "SELECT * FROM u", "next_token": token}), 0), "query.bad_request");
+        // What is no text is not taken for no token.
+        for token in [json!(1), json!(true), json!([]), json!({})] {
+            assert_eq!(code(json!({"sql": "SELECT * FROM t", "next_token": token}), 0), "query.bad_request", "{token}");
+        }
+        assert!(checked(&request(0, json!({"sql": "SELECT * FROM t", "next_token": null})), SCOPE).is_ok_and(|(_, token)| token.is_none()));
     }
 
     #[test]

@@ -327,6 +327,11 @@ impl Client {
         &self.region
     }
 
+    /// Where this client reads from: its region and endpoint.
+    pub(crate) fn scope(&self) -> String {
+        format!("{}\n{}", self.region, self.url)
+    }
+
     /// Runs `operation` (`Scan`, `PutItem` ...) with `body`.
     pub(crate) fn call(&self, operation: &str, body: &Value, retry: Retry, cancelled: &dyn Fn() -> bool) -> Result<Reply, DdbError> {
         let body = body.to_string();
