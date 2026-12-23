@@ -602,17 +602,18 @@ fn live_verify_dynamodb_pages_a_filter_that_stops_early(cx: &mut TestAppContext)
     assert_eq!(search_cells(&rig, "sk"), ["2"]);
 }
 
-/// Selects all in the insert editor's JSON, lets `change` rewrite it the way a user would, and confirms the dialog. Whether it closed.
-fn ddb_retype(rig: &mut SqlRig<'_>, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> bool {
+/// Selects all in the insert editor's JSON, lets `rewrite` change its text (`None`: leave it as it opened) and confirms the
+/// dialog. Whether it closed.
+fn ddb_rewrite(rig: &mut SqlRig<'_>, rewrite: impl FnOnce(&str) -> Option<String>) -> bool {
     settle(rig.visual);
     let editor = rig.visual.debug_bounds("document-editor").expect("the insert editor is open");
     rig.visual.simulate_click(editor.center(), Default::default());
     rig.visual.simulate_keystrokes("secondary-a secondary-c");
     let text = rig.visual.read_from_clipboard().and_then(|item| item.text()).expect("the editor's text");
-    let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
-    change(&mut object);
-    rig.visual.write_to_clipboard(gpui::ClipboardItem::new_string(serde_json::to_string_pretty(&object).unwrap()));
-    rig.visual.simulate_keystrokes("secondary-a secondary-v");
+    if let Some(rewritten) = rewrite(&text) {
+        rig.visual.write_to_clipboard(gpui::ClipboardItem::new_string(rewritten));
+        rig.visual.simulate_keystrokes("secondary-a secondary-v");
+    }
     settle(rig.visual);
     // Enter in the editor is a new line: the dialog's own button, under the editor's right end, confirms.
     let editor = rig.visual.debug_bounds("document-editor").expect("the insert editor is open");
@@ -623,6 +624,22 @@ fn ddb_retype(rig: &mut SqlRig<'_>, change: impl FnOnce(&mut serde_json::Map<Str
         }
     }
     rig.visual.debug_bounds("document-editor").is_none()
+}
+
+/// [`ddb_rewrite`] by members. A rewrite through `serde_json` respells numbers, so a test that only adds members to a draft
+/// uses [`ddb_type_first`].
+fn ddb_retype(rig: &mut SqlRig<'_>, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> bool {
+    ddb_rewrite(rig, |text| {
+        let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"));
+        let shown = object.clone();
+        change(&mut object);
+        (object != shown).then(|| serde_json::to_string_pretty(&object).unwrap())
+    })
+}
+
+/// Types `members` at the head of the draft's object, as the keys of a copy are.
+fn ddb_type_first(rig: &mut SqlRig<'_>, members: &str) -> bool {
+    ddb_rewrite(rig, |text| Some(text.replacen('{', &format!("{{\n  {members},"), 1)))
 }
 
 fn ddb_clone(rig: &mut SqlRig<'_>, row: usize) {
@@ -1028,4 +1045,64 @@ fn live_verify_dynamodb_offers_the_sort_only_where_it_runs(cx: &mut TestAppConte
         }
     }
     assert!(wrong.is_empty(), "offered and run differ: {wrong:?}");
+}
+
+/// A draft confirmed unchanged writes the values the row held, whatever they read like: a copy of staged edits and a new row
+/// filled in the grid, on the server.
+#[gpui::test]
+#[ignore = "needs TABLEX_TEST_DYNAMODB_URI (a DynamoDB Local of its own that may create tables)"]
+fn live_verify_dynamodb_a_draft_confirmed_unchanged_keeps_every_value(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let Some(uri) = vc_uri("TABLEX_TEST_DYNAMODB_URI") else { return };
+    let table = vc_name("cf_ddb");
+    let _cleanup = DynamoCleanup(uri.clone(), table.clone());
+    ddb_make(&uri, &table);
+    ddb_call(&uri, "PutItem", &json!({"TableName": table, "Item": {"pk": {"S": "c"}, "sk": {"N": "1"}, "big": {"N": "1E+100"}, "n": {"N": "1"}, "s": {"S": "x"}, "t": {"S": "y"},
+        "b": {"B": "Cv8="}, "set": {"SS": ["a"]}, "map": {"M": {"k": {"N": "0.1000000000000000000001"}}}}}));
+    // What the server holds, in its own spelling of the numbers.
+    let original = ddb_item(&uri, &table, "c", 1);
+    let mut rig = nav_rig(cx, ConnectionKind::Dynamodb, DYNAMODB_DRIVER, &uri);
+    let tab = rig.tab;
+    ddb_open(&mut rig, "us-east-1", &table);
+    rig.rerun_table("\"pk\" = 'c'", "");
+    let row = ddb_row(&rig, "c", "1");
+    let (n, s, t) = (ca_column(&mut rig, "n"), ca_column(&mut rig, "s"), ca_column(&mut rig, "t"));
+    for (column, typed) in [(n, "+8"), (s, "007"), (t, "null")] {
+        rig.edit_cell(row, column, typed);
+    }
+    ddb_clone(&mut rig, row);
+    assert!(ddb_type_first(&mut rig, r#""pk": "c", "sk": 2"#));
+    ddb_discard(&mut rig);
+    // Discarding drops the staged copy too: take it again from the edited row, and apply.
+    for (column, typed) in [(n, "+8"), (s, "007"), (t, "null")] {
+        rig.edit_cell(row, column, typed);
+    }
+    ddb_clone(&mut rig, row);
+    assert!(ddb_type_first(&mut rig, r#""pk": "c", "sk": 2"#));
+    rig.app.update(rig.visual, |this, cx| this.stage_empty_sql_insert(tab, cx));
+    settle(rig.visual);
+    // The new row is the staged one with no value yet (the other is the copy).
+    let staged = rig.app.read_with(rig.visual, |this, _| {
+        let runtime = this.workspace.runtime(tab).unwrap();
+        this.active_grid().staged_rows().iter().copied().find(|row| runtime.staged_insert_at(*row).is_some_and(|(_, request)| request.values.is_empty())).expect("the new row")
+    });
+    let (pk, sk) = (ca_column(&mut rig, "pk"), ca_column(&mut rig, "sk"));
+    for (column, typed) in [(pk, "c"), (sk, "3"), (n, ".5"), (s, "5"), (t, " true ")] {
+        rig.edit_cell(staged, column, typed);
+    }
+    rig.app.update_in(rig.visual, |this, window, cx| {
+        let index = this.workspace.runtime(tab).unwrap().staged_inserts().position(|request| request.values.iter().any(|(name, value)| name == "sk" && *value == MutationValue::Number("3".into()))).expect("the new row");
+        this.open_staged_sql_insert_editor(tab, index, window, cx)
+    });
+    assert!(ddb_retype(&mut rig, |_| {}));
+    ddb_apply(&mut rig);
+    assert_eq!(rig.detail_error(), None, "{:?}", rig.log_text());
+    let copy = ddb_item(&uri, &table, "c", 2);
+    assert_eq!((&copy["n"], &copy["s"], &copy["t"]), (&json!({"N": "8"}), &json!({"S": "007"}), &json!({"S": "null"})), "{copy}");
+    for name in ["big", "b", "set", "map"] {
+        assert_eq!(copy[name], original[name], "{name}: {copy}");
+    }
+    let new = ddb_item(&uri, &table, "c", 3);
+    assert_eq!(new["n"]["N"].as_str().and_then(|n| n.parse::<f64>().ok()), Some(0.5), "{new}");
+    assert_eq!((&new["s"], &new["t"]), (&json!({"S": "5"}), &json!({"S": " true "})), "{new}");
 }
