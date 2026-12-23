@@ -416,11 +416,17 @@ fn the_statements_are_the_ones_the_agent_tool_runs() {
     for kind in kinds {
         let agent_kind = engine_agent::ConnectionKind::from_driver_id(kind.driver_id()).expect("the agent has every SQL kind");
         for (is_view, column) in [(false, None), (true, None), (false, Some("total")), (true, Some("total"))] {
-            let ours = Subject { kind, place: "shop".into(), name: "orders".into(), is_view, column: column.map(str::to_owned) };
-            let theirs = agent::Subject { kind: agent_kind, place: "shop".into(), name: "orders".into(), is_view, column: column.map(str::to_owned) };
+            for (place, name) in [("shop", "orders"), ("cửa hàng", "Đặng")] {
+            let ours = Subject { kind, place: place.into(), name: name.into(), is_view, column: column.map(str::to_owned) };
+            let theirs = agent::Subject { kind: agent_kind, place: place.into(), name: name.into(), is_view, column: column.map(str::to_owned) };
             let ours: Vec<(String, Option<String>)> = queries(&ours).into_iter().map(|query| (query.sql, query.gap.map(|gap| format!("{gap:?}")))).collect();
             let theirs: Vec<(String, Option<String>)> = agent::queries(&theirs).unwrap().into_iter().map(|query| (query.sql, query.gap.map(|gap| format!("{gap:?}")))).collect();
-            assert_eq!(ours, theirs, "{kind:?} view={is_view} column={column:?}");
+            assert_eq!(ours, theirs, "{kind:?} view={is_view} column={column:?} {name}");
+            if kind == ConnectionKind::Mssql && name == "Đặng" && column.is_some() {
+                let all: String = ours.iter().map(|(sql, _)| sql.as_str()).collect();
+                assert!(all.contains("TABLE_NAME = N'Đặng'") && all.contains("TABLE_SCHEMA = N'cửa hàng'") && !all.contains("= 'Đ") && !all.contains("NN'"), "{all}");
+            }
+            }
         }
     }
 }

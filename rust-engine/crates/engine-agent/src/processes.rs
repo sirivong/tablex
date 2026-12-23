@@ -125,13 +125,20 @@ pub(crate) fn literal(name: &str) -> Result<String, AgentError> {
     Ok(format!("'{name}'"))
 }
 
+/// [`literal`] as `kind` reads it: SQL Server converts a literal without `N` to the database's code page, where what that
+/// page lacks becomes `?`.
+pub(crate) fn literal_of(kind: ConnectionKind, name: &str) -> Result<String, AgentError> {
+    let quoted = literal(name)?;
+    Ok(if kind == ConnectionKind::Mssql && !name.is_ascii() { format!("N{quoted}") } else { quoted })
+}
+
 /// The comment a Trino list starts with, so that its own row is told from the others.
 pub(crate) const TRINO_MARKER: &str = "/*tablex:process-list*/";
 
 /// The statement that lists the sessions of `kind` (at most [`MAX_PROCESSES`] rows are read by the
 /// caller), optionally only those of `database`. `None` for a kind that has no SQL list.
 pub(crate) fn list_sql(kind: ConnectionKind, database: Option<&str>) -> Result<Option<String>, AgentError> {
-    let database = database.map(literal).transpose()?;
+    let database = database.map(|name| literal_of(kind, name)).transpose()?;
     let rejects = || AgentError::invalid("`database` filters the sessions of PostgreSQL, MySQL, MariaDB, SQL Server and ClickHouse connections only");
     Ok(Some(match kind {
         ConnectionKind::PostgreSql => format!(
@@ -618,6 +625,8 @@ mod tests {
         assert!(list_sql(ConnectionKind::Firebird, Some("x")).is_err());
         assert!(list_sql(ConnectionKind::Trino, Some("x")).is_err());
         assert!(list_sql(ConnectionKind::Mssql, Some("x")).unwrap().unwrap().contains("DB_NAME(s.database_id) = 'x'"));
+        assert!(list_sql(ConnectionKind::Mssql, Some("東京")).unwrap().unwrap().contains("DB_NAME(s.database_id) = N'東京'"));
+        assert!(list_sql(ConnectionKind::PostgreSql, Some("東京")).unwrap().unwrap().contains("datname = '東京'"));
     }
 
     #[test]

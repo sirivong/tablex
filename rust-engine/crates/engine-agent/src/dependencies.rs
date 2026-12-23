@@ -22,7 +22,7 @@
 
 use crate::error::AgentError;
 use crate::ports::ConnectionKind;
-use crate::processes::literal;
+use crate::processes::literal_of;
 use engine_driver_api::sql::{TableForeignKey, TableProperties};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -136,6 +136,7 @@ fn double_quote(name: &str) -> String {
 /// Every statement that answers `subject`, in the order they run. A name that cannot be put in a
 /// string literal safely (a quote, a backslash, a control character) is refused.
 pub fn queries(subject: &Subject) -> Result<Vec<Query>, AgentError> {
+    let literal = |text: &str| literal_of(subject.kind, text);
     let (place, name) = (literal(&subject.place)?, literal(&subject.name)?);
     let like = literal(&format!("%{}%", subject.name))?;
     let column = subject.column.as_deref().map(literal).transpose()?;
