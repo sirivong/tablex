@@ -446,3 +446,21 @@ fn the_list_holds_every_skill_the_folder_may_have(cx: &mut TestAppContext) {
     keys(visual, "enter");
     assert_eq!(composer_value(&app, visual), "/s63 ");
 }
+
+#[gpui::test]
+fn reset_section_and_reset_to_defaults_switch_every_skill_on_again(cx: &mut TestAppContext) {
+    let dir = skills_folder();
+    let (app, visual) = skills_settings(cx, dir.path().to_path_buf());
+    wait_shown(visual, "ai-skill-naming-rules");
+    for button in ["settings-reset-section-ai", "settings-reset-defaults"] {
+        click(visual, "ai-skill-switch-naming-rules".into());
+        assert_eq!(draft_of(&app, visual).ai.skills_off.len(), 1);
+        click(visual, button.into());
+        assert!(draft_of(&app, visual).ai.skills_off.is_empty(), "{button}");
+    }
+    // Another section's reset leaves them.
+    click(visual, "ai-skill-switch-naming-rules".into());
+    click(visual, "settings-nav-editor".into());
+    click(visual, "settings-reset-section-editor".into());
+    assert_eq!(draft_of(&app, visual).ai.skills_off.len(), 1);
+}

@@ -776,6 +776,10 @@ impl AppRoot {
     pub(super) fn settings_reset_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if let Some(page) = self.settings_page_mut() {
             registry::reset_section(&mut page.draft, section);
+            if section == Section::Ai {
+                // No row of the registry: the Skills section's switches go back on with the rest.
+                page.draft.ai.skills_off.clear();
+            }
             if section == Section::Query {
                 page.draft.connection_types = ConnectionType::builtins();
                 page.type_editor = None;
@@ -791,6 +795,7 @@ impl AppRoot {
     pub(super) fn settings_reset_defaults(&mut self, cx: &mut Context<Self>) {
         if let Some(page) = self.settings_page_mut() {
             registry::reset_all(&mut page.draft);
+            page.draft.ai.skills_off.clear();
             page.draft.shortcuts.clear();
             page.shortcut_errors.clear();
             page.recording = None;
