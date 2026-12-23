@@ -26,8 +26,10 @@ use engine_driver_api::sql::{
     SchemaObjectKind, SchemaObjectRef, SchemaObjectSource, SqlColumnNode, SqlObjectRef,
     TableColumn, TableProperties,
 };
+use crate::dynamodb::{self, PageMarks};
 use engine_driver_api::{
-    CancelRequest, Capability, NavigatorRequest, QueryRequest, SqlDialectInfo,
+    CancelRequest, Capability, NavigatorRequest, QueryRequest, SqlDialectInfo, MISSING_CELLS_METADATA, NEXT_TOKEN_METADATA,
+    READ_SUMMARY_METADATA,
 };
 use engine_driver_host::{DriverHandle, DriverSession, LoaderError, SharedDriverSession};
 use engine_driver_kit::sql::SqlLexOptions;
@@ -241,11 +243,33 @@ impl DriverSessionAdapter {
         ))
     }
 
+    /// What a DynamoDB page says beside its cells: the metadata of its Arrow columns.
+    fn page_marks(&self, page: &engine_driver_api::QueryPage) -> Result<PageMarks, AgentError> {
+        let unreadable = |error: &dyn std::fmt::Display| AgentError::driver("query.malformed", format!("the page of the driver cannot be read: {error}"), false);
+        let lease = self
+            .session
+            .lock()
+            .map_err(|_| AgentError::Internal("driver session lock poisoned".into()))?
+            .acquire_arrow_page(page.page_id, 0, page.row_count)
+            .map_err(|error| unreadable(&error))?;
+        // SAFETY: a lease of the driver's own Arrow export, validated on the way in and owned here alone.
+        let imported = unsafe { lease.into_record_batch() }.map_err(|error| unreadable(&error))?;
+        let mut marks = PageMarks::default();
+        for field in imported.batch.schema().fields() {
+            let metadata = field.metadata();
+            marks.missing.push(metadata.get(MISSING_CELLS_METADATA).map_or_else(Vec::new, |hex| dynamodb::bitmap(hex)));
+            marks.next_token = marks.next_token.or_else(|| metadata.get(NEXT_TOKEN_METADATA).cloned());
+            marks.read = marks.read.or_else(|| metadata.get(READ_SUMMARY_METADATA).and_then(|text| serde_json::from_str(text).ok()));
+        }
+        Ok(marks)
+    }
+
     /// Reads the rows of an open page into a collector, in chunks.
     fn read_rows(
         &self,
         page: &engine_driver_api::QueryPage,
         collector: &mut RowCollector,
+        marks: Option<&PageMarks>,
     ) -> Result<(), AgentError> {
         let columns = collector.column_count() as u64;
         let mut session = self
@@ -259,13 +283,14 @@ impl DriverSessionAdapter {
                 .render_cell_batch(page.page_id, start, count, 0, columns)
                 .map_err(map_error)?;
             let mut cells = (0..batch.cell_count()).map(|index| batch.cell(index));
-            for _ in 0..count {
+            for index in 0..count {
                 let mut row = Vec::with_capacity(columns as usize);
-                for _ in 0..columns {
+                for column in 0..columns as usize {
                     let cell = cells.next().flatten().ok_or_else(|| {
                         AgentError::Internal("the driver returned a short cell batch".into())
                     })?;
-                    row.push(cell.text);
+                    let missing = marks.is_some_and(|marks| marks.is_missing(start + index, column));
+                    row.push(if missing { dynamodb::MISSING.into() } else { cell.text });
                 }
                 if collector.push_row(row).is_break() {
                     return Ok(());
@@ -366,6 +391,7 @@ impl DriverSessionAdapter {
                 let _ = handle.cancel_operation(connection_id, &CancelRequest { operation_id });
             })
         };
+        let sql = (self.kind == ConnectionKind::Dynamodb).then(|| payload["sql"].as_str().map(str::to_owned)).flatten();
         let query = serde_json::to_string(&QueryRequest {
             kind: kind.into(),
             operation_id,
@@ -390,12 +416,13 @@ impl DriverSessionAdapter {
         }
         let mut collector =
             RowCollector::new(page_columns(&page), row_limit, limits);
-        let read = self.read_rows(&page, &mut collector);
+        let marks = (self.kind == ConnectionKind::Dynamodb).then(|| self.page_marks(&page)).transpose();
+        let read = marks.and_then(|marks| self.read_rows(&page, &mut collector, marks.as_ref()).map(|()| marks));
         // Release regardless of the read outcome.
         if let Ok(mut session) = self.session.lock() {
             let _ = session.release_page(page.page_id);
         }
-        read?;
+        let marks = read?;
         let affected = page
             .columns
             .is_empty()
@@ -403,6 +430,10 @@ impl DriverSessionAdapter {
             .flatten();
         let mut result = collector.finish(page.flags.truncated, affected);
         result.read_only_enforced = read_only;
+        if let Some(marks) = marks {
+            let text = sql.unwrap_or_default();
+            dynamodb::annotate(&mut result, &text, marks, page.row_count);
+        }
         Ok(result)
     }
 }
@@ -608,6 +639,9 @@ impl Session for DriverSessionAdapter {
         };
         if request.confirmed {
             payload["confirmed"] = json!(true);
+        }
+        if let (ConnectionKind::Dynamodb, Some(token)) = (self.kind, &request.limits.page_token) {
+            payload["next_token"] = json!(token);
         }
         if read_only {
             payload["read_only"] = json!(true);

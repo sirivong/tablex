@@ -91,7 +91,7 @@ const DDL_KINDS: [&str; 12] = [
     "index",
     "collection",
 ];
-const KINDS: [&str; 17] = [
+const KINDS: [&str; 18] = [
     "postgresql",
     "mysql",
     "mariadb",
@@ -109,6 +109,7 @@ const KINDS: [&str; 17] = [
     "elasticsearch",
     "kafka",
     "nats",
+    "dynamodb",
 ];
 
 fn name_item() -> Value {
@@ -178,7 +179,7 @@ fn statement_output() -> Value {
             (
                 "rows",
                 array(
-                    array(json!({"type": "string"}), "One row of cell texts (NULL for SQL NULL)."),
+                    array(json!({"type": "string"}), "One row of cell texts (NULL for SQL NULL; on DynamoDB MISSING for an attribute the item does not have, which is not NULL)."),
                     "Result rows. Cells over the cell limit end with a [truncated, N bytes in total] marker.",
                 ),
             ),
@@ -189,13 +190,29 @@ fn statement_output() -> Value {
                 string_enum(&["row_limit", "byte_limit"], "Why the result was cut."),
             ),
             ("cells_truncated", integer("Cells that were cut.")),
-            ("affected_rows", integer("Rows changed by a write.")),
+            ("affected_rows", integer("Rows changed by a write; left out when the server does not say (a DynamoDB DELETE).")),
             ("row_limit", integer("The row limit that applied.")),
             (
                 "read_only_enforced",
                 boolean("The database ran the statement read-only, so a hidden write would have failed. False for writes, Redis and drivers without that support."),
             ),
             ("elapsed_ms", integer("Time the statement took.")),
+            ("next_token", string("DynamoDB: send it as `next_token` with the same statement to read on.")),
+            (
+                "read",
+                object(
+                    vec![
+                        ("operation", string_enum(&["query", "scan"], "How DynamoDB read.")),
+                        ("index", string("The index read, if one was.")),
+                        ("filtered", boolean("Items were dropped after they were read.")),
+                        ("scanned", integer("Items DynamoDB read.")),
+                        ("returned", integer("Items that matched.")),
+                        ("stopped_early", boolean("The read stopped at its bound before the page was full.")),
+                    ],
+                    &["operation", "filtered", "scanned", "returned", "stopped_early"],
+                ),
+            ),
+            ("notes", names("DynamoDB: what the rows alone do not tell (a scan, a read that stopped early, MISSING cells).")),
         ],
         &["columns", "rows", "row_count", "truncated", "cells_truncated", "row_limit", "read_only_enforced", "elapsed_ms"],
     )
@@ -411,6 +428,17 @@ macro_rules! execute_query_mongo_text {
         with an empty filter and aggregate with $out or $merge are dangerous (refused unless `dangerous` is true). \
         runCommand and createUser are never run: the user runs them in the tablex app. `database` is the \
         database to run in (db.getSiblingDB overrides it; `use` switches nothing); no other JavaScript runs."
+    };
+}
+
+macro_rules! execute_query_dynamodb_text {
+    () => {
+        " On a DynamoDB connection the statement is one PartiQL SELECT, INSERT, UPDATE or DELETE (no LIMIT and no EXPLAIN; \
+        double quotes around names), or SHOW TABLES, DESCRIBE <table> or DROP TABLE <table>. An INSERT is \
+        INSERT INTO \"t\" VALUE {'pk': 'a'}; UPDATE and DELETE name the whole key. DELETE and DROP TABLE are \
+        dangerous. A SELECT without = on the partition key of the table or of an index reads the whole table (a \
+        Scan): the result's `read` and `notes` say so, and when a read stopped early. A result with more rows has \
+        `next_token`: send it back with the same statement. An attribute an item does not have is MISSING, not NULL."
     };
 }
 
@@ -704,6 +732,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 ("statement", string("One SQL statement, or one MongoDB shell command on a MongoDB connection.")),
                 database("Database to run in."),
                 ("row_limit", integer("Rows to return (default 200, at most 1000).")),
+                ("next_token", string("DynamoDB only: the `next_token` of the result before, with the same statement, reads on.")),
                 ("dangerous", boolean("Ask the user to approve a dangerous statement.")),
                 ("lock_timeout_secs", integer(LOCK_TIMEOUT_TEXT)),
                 ("timeout_secs", integer(TIMEOUT_TEXT)),
@@ -722,11 +751,12 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                     concat!(
                         execute_query_text!(),
                         execute_query_mongo_text!(),
+                        execute_query_dynamodb_text!(),
                         " With `transaction_id` the statement runs inside that transaction: a change is \
                         approved one statement at a time and is NOT committed until commit_transaction."
                     )
                 } else {
-                    concat!(execute_query_text!(), execute_query_mongo_text!())
+                    concat!(execute_query_text!(), execute_query_mongo_text!(), execute_query_dynamodb_text!())
                 },
                 input_schema: object(properties, &["connection_id", "statement"]),
                 output_schema: statement_output(),
@@ -806,7 +836,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                             string_enum(&["committed", "rolled_back"], "How the transaction of `use_transaction` ended."),
                         ),
                         ("changes", integer("Write statements that took effect (none when the transaction was rolled back).")),
-                        ("affected_rows", integer("Rows changed by those statements; present when `changes` is above zero.")),
+                        ("affected_rows", integer("Rows changed by those statements; present when `changes` is above zero and every count is known (DynamoDB does not say how many items a DELETE removed).")),
                         ("elapsed_ms", integer("Time the script took.")),
                     ],
                     &["statement_count", "statements", "skipped", "ok", "changes", "elapsed_ms"],
@@ -819,7 +849,7 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
             description: "Show the execution plan of one SQL statement (EXPLAIN, never ANALYZE; the statement \
                 is not executed). Needs access `read` or more. Pass the statement without EXPLAIN. On Oracle the server \
                 writes the plan into PLAN_TABLE, so there it needs access `read_write` and the user's approval; \
-                SQL Server and Db2 have no plan statement an agent may run (the call is refused).",
+                SQL Server, Db2, Firebird, Elasticsearch, Kafka and DynamoDB have no plan statement an agent may run (the call is refused).",
             input_schema: object(
                 vec![
                     connection.clone(),
@@ -1184,6 +1214,8 @@ fn spec_for(tool: ToolName, transactions: bool) -> ToolSpec {
                 sslmode, authSource); give the password as `password`, which is saved in the \
                 credential store (without it the connection has none saved and tablex asks for it \
                 when connecting). SSH tunnels, proxies and certificate files cannot be set up here. \
+                DynamoDB takes a `uri` only, dynamodb://ACCESS_KEY_ID@region, with the secret access key as \
+                `password`; an AWS profile, another endpoint and temporary keys are set up in the app. \
                 `connection_type` is the id or name of one of the user's connection types (default \
                 development). The new connection has no access setting of its own: what you may do on \
                 it is what the user's settings give its type (see `agent_access` in the answer, often \
@@ -2513,6 +2545,7 @@ mod tests {
                     statement: "s".into(),
                     database: Some("d".into()),
                     row_limit: Some(1),
+                    next_token: Some("t".into()),
                     dangerous: Some(true),
                     transaction_id: Some("tx-1".into()),
                     lock_timeout_secs: Some(5),

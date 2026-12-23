@@ -68,6 +68,9 @@ pub(super) fn classify(raw: &str, server: ConnectionKind) -> Kind {
     if server == ConnectionKind::Elasticsearch {
         return classify_search(&lower);
     }
+    if server == ConnectionKind::Dynamodb {
+        return classify_dynamodb(&lower);
+    }
     // ClickHouse `Array(x)`, PostgreSQL / DuckDB `x[]` (also `x[3]`), PostgreSQL's catalog name `_int4`.
     if let Some(inner) = lower.strip_prefix("array(").and_then(|rest| rest.strip_suffix(')')) {
         return Kind::Array(Box::new(classify(&text[6..6 + inner.len()], server)));
@@ -176,6 +179,23 @@ fn classify_search(lower: &str) -> Kind {
         "double" | "scaled_float" => Kind::Float64,
         "date" | "datetime" | "date_nanos" | "timestamp" => Kind::DateTimeTz,
         "binary" => Kind::Bytes,
+        _ => Kind::Other,
+    }
+}
+
+/// DynamoDB's types as the driver labels them: a number is exact decimal text, a map a JSON object, a list and a set
+/// arrays; `mixed` and `null` name no one type.
+fn classify_dynamodb(lower: &str) -> Kind {
+    match lower {
+        "string" => Kind::Text,
+        "decimal" => Kind::Decimal,
+        "boolean" => Kind::Bool,
+        "binary" => Kind::Bytes,
+        "map" => Kind::Json,
+        "list" => Kind::Array(Box::new(Kind::Json)),
+        "set<string>" => Kind::Array(Box::new(Kind::Text)),
+        "set<decimal>" => Kind::Array(Box::new(Kind::Decimal)),
+        "set<binary>" => Kind::Array(Box::new(Kind::Bytes)),
         _ => Kind::Other,
     }
 }
@@ -626,6 +646,10 @@ mod tests {
         assert_eq!(kind("date (utc)", Elasticsearch), Kind::DateTimeTz);
         assert_eq!(kind("geo_point (read-only)", Elasticsearch), Kind::Other);
         assert_eq!(kind("nested (read-only)", Elasticsearch), Kind::Other);
+        assert_eq!(kind("decimal", Dynamodb), Kind::Decimal);
+        assert_eq!(kind("set<string>", Dynamodb), Kind::Array(Box::new(Kind::Text)));
+        assert_eq!(kind("map", Dynamodb), Kind::Json);
+        assert_eq!(kind("mixed", Dynamodb), Kind::Other);
         // Cassandra: the labels of the driver after the type, `frozen<..>`, `list<..>` and `set<..>` as arrays, a map as JSON.
         assert_eq!(kind("timestamp (utc)", Cassandra), Kind::DateTimeTz);
         assert_eq!(kind("counter (read-only)", Cassandra), Kind::Int { bits: 64, unsigned: false });

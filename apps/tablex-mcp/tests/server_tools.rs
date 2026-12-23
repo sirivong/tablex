@@ -28,6 +28,7 @@ fn table(rows: Vec<Vec<&str>>) -> QueryResult {
         row_limit: 100,
         read_only_enforced: true,
         elapsed_ms: 1,
+        paging: Default::default(),
     }
 }
 

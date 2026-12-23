@@ -532,6 +532,7 @@ impl Session for FakeSession {
             row_limit,
             read_only_enforced: false,
             elapsed_ms: 1,
+            paging: Default::default(),
         })
     }
 

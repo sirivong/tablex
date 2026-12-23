@@ -907,6 +907,9 @@ pub struct ExecuteQueryRequest {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_limit: Option<usize>,
+    /// DynamoDB: the `next_token` of the result before, with the same statement, reads on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token: Option<String>,
     /// Set to ask for a dangerous statement (DROP, TRUNCATE, ALTER ... DROP,
     /// DELETE or UPDATE without WHERE, ...) to be put to the user. Without it
     /// such statements are refused; some front ends (the MCP server on a

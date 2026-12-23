@@ -258,7 +258,8 @@ fn catalog_sql(kind: ConnectionKind, database: &str, schema: Option<&str>, table
         | ConnectionKind::Cassandra
         | ConnectionKind::Elasticsearch
         | ConnectionKind::Kafka
-        | ConnectionKind::Nats => return None,
+        | ConnectionKind::Nats
+        | ConnectionKind::Dynamodb => return None,
     })
 }
 
@@ -586,7 +587,8 @@ impl ToolLayer {
                     name: name.clone(),
                 };
                 match slot.session.describe_table(&table) {
-                    Ok(description) => {
+                    Ok(mut description) => {
+                        crate::dynamodb::keep_allowed(kind, info.effective_access(), &mut description);
                         search.tables_searched += 1;
                         for column in &description.columns {
                             search.add(schema, &name, Some((&column.name, &column.data_type)), column.comment.as_deref());
@@ -603,6 +605,13 @@ impl ToolLayer {
         }
         if !describes {
             search.notes.push("topics have no declared columns: only their names were searched".into());
+        }
+        if kind == ConnectionKind::Dynamodb {
+            search.notes.push(if info.effective_access() >= AgentAccess::Read {
+                "attributes that are no key come from a sample of up to 100 items of each table: one that only some items have can be missing".into()
+            } else {
+                "only the key attributes were searched: the others are read from items, which needs access `read`".to_owned()
+            });
         }
         if skipped > 0 {
             search.unsearched(format!(

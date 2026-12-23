@@ -32,6 +32,9 @@ impl ToolLayer {
                 "object_dependencies is not applicable to Redis: keys have no definitions that refer to each other".into(),
             ));
         }
+        if kind == ConnectionKind::Dynamodb {
+            return Err(AgentError::Unsupported(crate::dynamodb::NO_DEPENDENCIES.into()));
+        }
         if request.name.trim().is_empty() {
             return Err(AgentError::invalid("`name` is the table, view or collection; list_tables names them"));
         }

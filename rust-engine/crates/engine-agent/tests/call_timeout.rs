@@ -82,6 +82,7 @@ impl Rig {
                 row_limit: request.row_limit,
                 read_only_enforced: request.read_only,
                 elapsed_ms: 0,
+                paging: Default::default(),
             })
         })));
     }
@@ -230,6 +231,7 @@ fn slow_statements(rig: &Rig) {
             row_limit: request.row_limit,
             read_only_enforced: request.read_only,
             elapsed_ms: 0,
+            paging: Default::default(),
         })
     })));
 }
@@ -299,6 +301,7 @@ fn a_cancel_between_the_last_statement_and_the_commit_rolls_the_script_back() {
             row_limit: request.row_limit,
             read_only_enforced: false,
             elapsed_ms: 0,
+            paging: Default::default(),
         })
     })));
     let args = json!({"connection_id": ID, "script": "INSERT INTO t VALUES ('first'); INSERT INTO t VALUES ('last')", "use_transaction": true});
@@ -327,6 +330,7 @@ fn a_commit_refused_before_it_is_sent_is_not_in_the_audit_line() {
             row_limit: request.row_limit,
             read_only_enforced: false,
             elapsed_ms: 0,
+            paging: Default::default(),
         })
     })));
     let outcome = rig.call("execute_batch", json!({"script": "INSERT INTO t VALUES ('last')", "use_transaction": true}));

@@ -566,6 +566,8 @@ struct Trace {
     longest_timeout: Option<u64>,
     /// The part of every string cell this call asked for (`cell_char_offset`, `cell_char_limit`).
     window: Option<crate::limits::CellWindow>,
+    /// The `next_token` of the call (DynamoDB).
+    page_token: Option<String>,
     /// The caller (see [`ToolLayer::call_as`]).
     owner: String,
     /// The pinned session the call runs in: its id (for the audit line), and that session-state
@@ -2143,6 +2145,7 @@ impl ToolLayer {
     /// `database`, else the connection's only one.
     fn resolve_database(&self, slot: &OpenSession, database: Option<String>) -> Result<String, AgentError> {
         if let Some(database) = database {
+            self.check_region(slot, Some(&database))?;
             return Ok(database);
         }
         let page = slot.session.list_nodes(
@@ -2158,6 +2161,22 @@ impl ToolLayer {
                 "`database` is required; call list_namespaces to see the databases",
             )),
         }
+    }
+
+    /// DynamoDB: the one database of a connection is its region, and the driver reads no name of it. Another `database`
+    /// would pass the allowed-databases and production checks under a name the call never runs in.
+    fn check_region(&self, slot: &OpenSession, database: Option<&str>) -> Result<(), AgentError> {
+        let Some(database) = database.filter(|_| slot.info.kind == ConnectionKind::Dynamodb) else {
+            return Ok(());
+        };
+        let region = self.resolve_database(slot, None)?;
+        if database == region {
+            return Ok(());
+        }
+        Err(AgentError::invalid(format!(
+            "a DynamoDB connection has one database, its region `{}`: leave `database` out",
+            clean_name(&region, MAX_NAME_CHARS)
+        )))
     }
 
     fn require_sql(slot: &OpenSession, tool: ToolName) -> Result<(), AgentError> {
@@ -2260,6 +2279,9 @@ impl ToolLayer {
         let (info, _) = self.authorize(ToolName::ListRoutines, &request.connection_id)?;
         let slot = self.open_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::ListRoutines)?;
+        if slot.info.kind == ConnectionKind::Dynamodb {
+            return Err(AgentError::Unsupported(crate::dynamodb::NO_ROUTINES.into()));
+        }
         let (database, schema) = self.resolve_namespace(&slot, request.database, request.schema)?;
         let kind = request.kind.object_kind();
         let page = slot.session.list_routines(&RoutineQuery {
@@ -2300,6 +2322,9 @@ impl ToolLayer {
         let (info, _) = self.authorize(ToolName::GetRoutineSource, &request.connection_id)?;
         let slot = self.open_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::GetRoutineSource)?;
+        if slot.info.kind == ConnectionKind::Dynamodb {
+            return Err(AgentError::Unsupported(crate::dynamodb::NO_ROUTINES.into()));
+        }
         let reference = match (request.reference, request.kind, request.name) {
             (Some(reference), None, None)
                 if request.database.is_none()
@@ -2359,7 +2384,7 @@ impl ToolLayer {
         trace: &mut Trace,
     ) -> Result<DescribeTableResult, AgentError> {
         Self::check_not_cancelled(cancel)?;
-        let (info, _) = self.authorize(ToolName::DescribeTable, &request.connection_id)?;
+        let (info, access) = self.authorize(ToolName::DescribeTable, &request.connection_id)?;
         let slot = self.open_slot(&info, trace)?;
         if slot.info.language == Language::Mongo {
             return self.describe_mongo_collection(request, &info, &slot, cancel, trace);
@@ -2371,6 +2396,8 @@ impl ToolLayer {
             schema,
             name: request.table,
         })?;
+        crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
+        crate::dynamodb::mark_sampled(slot.info.kind, &mut description);
         description.sanitize_with(&slot.masks);
         description.cap_ddl(self.limits.max_ddl_bytes);
         Ok(description)
@@ -2476,6 +2503,7 @@ impl ToolLayer {
                 name: name.clone(),
             }) {
                 Ok(mut description) => {
+                    crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
                     description.sanitize_with(&slot.masks);
                     description.cap_ddl(self.limits.max_ddl_bytes);
                     described.push(description);
@@ -2488,16 +2516,23 @@ impl ToolLayer {
                 Err(_) => undescribed.push(name),
             }
         }
-        Ok(build_schema_context(
+        // DynamoDB's digest starts with what of it comes from a sample; that line is part of the budget.
+        let note = if slot.info.kind == ConnectionKind::Dynamodb { crate::dynamodb::schema_note(access) } else { "" };
+        let cost = if note.is_empty() { 0 } else { self.estimator.estimate(note) };
+        let mut context = build_schema_context(
             &ContextInput {
                 label: &label,
                 dialect: slot.info.kind.driver_id(),
                 tables: &described,
                 undescribed: &undescribed,
-                budget,
+                budget: budget.saturating_sub(cost),
             },
             self.estimator.as_ref(),
-        ))
+        );
+        context.text.insert_str(0, note);
+        context.estimated_tokens += cost;
+        context.budget = budget;
+        Ok(context)
     }
 
     fn execute_query(
@@ -2547,6 +2582,7 @@ impl ToolLayer {
         }
         Self::require_sql(&slot, ToolName::ExecuteQuery)?;
         Self::require_locked_file_access(&slot, ToolName::ExecuteQuery)?;
+        self.check_region(&slot, request.database.as_deref())?;
         if transaction.is_some() {
             Self::check_transaction_database(&slot, request.database.as_deref())?;
         }
@@ -2569,6 +2605,19 @@ impl ToolLayer {
         if transaction.is_some() {
             Self::check_in_transaction(slot.info.kind, &classified)?;
             Self::treat_function_calls_as_changes(slot.info.kind, &lex, &request.statement, &mut classified);
+        }
+        if slot.info.kind == ConnectionKind::Dynamodb {
+            crate::dynamodb::check(&request.statement, &classified)?;
+        }
+        if let Some(token) = &request.next_token {
+            if slot.info.kind != ConnectionKind::Dynamodb {
+                return Err(AgentError::invalid("`next_token` is for DynamoDB connections; leave it out"));
+            }
+            if classified.class != StatementClass::Read {
+                return Err(AgentError::invalid("`next_token` goes with the read that gave it, not with a change"));
+            }
+            self.check_length(token)?;
+            trace.page_token = Some(token.clone());
         }
         self.run_policy_checked(
             ToolName::ExecuteQuery,
@@ -2659,6 +2708,10 @@ impl ToolLayer {
             ));
         }
         Self::require_locked_file_access(&slot, ToolName::ExecuteBatch)?;
+        if in_transaction && slot.info.kind == ConnectionKind::Dynamodb {
+            return Err(AgentError::Unsupported(crate::dynamodb::NO_TRANSACTION.into()));
+        }
+        self.check_region(&slot, request.database.as_deref())?;
         if in_transaction {
             Self::check_transaction_database(&slot, request.database.as_deref())?;
         }
@@ -2715,6 +2768,9 @@ impl ToolLayer {
         let mut plan = Vec::with_capacity(parts.len());
         for (at, (text, mut classified)) in parts.iter().zip(classes).enumerate() {
             let number = at + 1;
+            if slot.info.kind == ConnectionKind::Dynamodb {
+                crate::dynamodb::check(text, &classified).map_err(|error| Self::in_script(error, number))?;
+            }
             if in_transaction {
                 Self::check_in_transaction(slot.info.kind, &classified)
                     .map_err(|error| Self::in_script(error, number))?;
@@ -2885,6 +2941,8 @@ impl ToolLayer {
         let mut failed = 0;
         let mut changes = 0;
         let mut affected = 0u64;
+        // DynamoDB does not say how many items a DELETE removed: the script's total is then unknown, not zero.
+        let mut uncounted = false;
         let mut stop: Option<AgentError> = None;
         for (at, (text, classified, is_write)) in plan.iter().enumerate() {
             // A token of its own, cancelled with the call's: a statement that runs out of time
@@ -2918,6 +2976,7 @@ impl ToolLayer {
                     if *is_write {
                         changes += 1;
                         affected += result.affected_rows.unwrap_or(0);
+                        uncounted |= slot.info.kind == ConnectionKind::Dynamodb && result.affected_rows.is_none() && result.columns.is_empty();
                     }
                     statements.push(BatchStatement {
                         index: at + 1,
@@ -2983,7 +3042,7 @@ impl ToolLayer {
                 .map(|result| result.row_count as u64)
                 .sum()
         };
-        trace.rows = Some(total_rows);
+        trace.rows = (changes == 0 || !uncounted).then_some(total_rows);
         Ok(ExecuteBatchResult {
             statement_count: plan.len(),
             statements,
@@ -2991,7 +3050,7 @@ impl ToolLayer {
             ok: failed == 0 && skipped == 0,
             transaction: outcome_transaction,
             changes,
-            affected_rows: (changes > 0).then_some(affected),
+            affected_rows: (changes > 0 && !uncounted).then_some(affected),
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
@@ -3081,6 +3140,9 @@ impl ToolLayer {
         let (slot, _pinned) = self.session_slot(&info, trace)?;
         Self::require_sql(&slot, ToolName::ExplainQuery)?;
         Self::require_locked_file_access(&slot, ToolName::ExplainQuery)?;
+        if slot.info.kind == ConnectionKind::Dynamodb {
+            return Err(AgentError::Unsupported(crate::dynamodb::NO_EXPLAIN.into()));
+        }
         if matches!(slot.info.kind, ConnectionKind::Mssql | ConnectionKind::Db2 | ConnectionKind::Firebird | ConnectionKind::Elasticsearch | ConnectionKind::Kafka) {
             return Err(AgentError::Unsupported(format!(
                 "explain_query is not available on {} connections: {}",
@@ -4109,15 +4171,16 @@ impl ToolLayer {
             && !mysql_transaction
             && !cql_list;
         let windowed;
-        let limits = match trace.window {
-            Some(window) => {
+        let limits = match (trace.window, &trace.page_token) {
+            (None, None) => limits,
+            (window, token) => {
                 windowed = Limits {
-                    cell_window: Some(window),
+                    cell_window: window,
+                    page_token: token.clone(),
                     ..limits.clone()
                 };
                 &windowed
             }
-            None => limits,
         };
         let timeout = trace.timeout.unwrap_or_else(|| info.statement_timeout(limits));
         let watchdog = Watchdog::arm(cancel, timeout);
@@ -4183,7 +4246,8 @@ impl ToolLayer {
                     column.name = clean_name(&column.name, MAX_NAME_CHARS);
                     column.data_type = clean(&column.data_type, MAX_NAME_CHARS);
                 }
-                trace.rows = Some(result.affected_rows.unwrap_or(result.row_count as u64));
+                let uncounted = is_write && slot.info.kind == ConnectionKind::Dynamodb && result.affected_rows.is_none() && result.columns.is_empty();
+                trace.rows = (!uncounted).then(|| result.affected_rows.unwrap_or(result.row_count as u64));
                 Ok(result)
             }
             Err(error) => {
@@ -4604,6 +4668,9 @@ impl ToolLayer {
     /// Why a connection cannot have a transaction, whatever its access.
     fn transactions_unsupported(info: &ConnectionInfo) -> Option<&'static str> {
         const ONLY: &str = "transactions are available on PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, Db2 and Firebird connections";
+        if info.kind == ConnectionKind::Dynamodb {
+            return Some(crate::dynamodb::NO_TRANSACTION);
+        }
         if !info.kind.supports_transactions() {
             return Some(ONLY);
         }
@@ -4729,6 +4796,9 @@ impl ToolLayer {
                 "this query cannot be judged to be a read, so it is not run from here; call with run false to put it in the editor and let the user run it".into(),
             ));
         };
+        if kind == ConnectionKind::Dynamodb {
+            crate::dynamodb::check(query, &classified)?;
+        }
         match check_statement(access, &classified, false, "query")? {
             Need::Nothing => Ok(()),
             Need::Approval { .. } => Err(AgentError::WriteRefused(format!(

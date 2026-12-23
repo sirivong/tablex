@@ -2960,10 +2960,7 @@ mod tests {
     /// A kind added to `records::ConnectionKind` must be added to
     /// `engine_agent::ConnectionKind` (classification, read-only scope, explain, transactions,
     /// blocked functions), or listed here so that leaving it out is a decision, not an oversight.
-    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[(
-        ConnectionKind::Dynamodb,
-        "the agent tools do not judge PartiQL or the table commands yet: they come with the DynamoDB screens of the app",
-    )];
+    const NOT_SERVED_BY_AGENTS: &[(ConnectionKind, &str)] = &[];
 
     #[test]
     fn every_connection_kind_of_the_app_is_served_by_the_agent_tools_or_listed_as_unsupported() {

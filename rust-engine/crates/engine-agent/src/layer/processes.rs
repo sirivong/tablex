@@ -466,6 +466,7 @@ impl ToolLayer {
                 row_limit: 0,
                 read_only_enforced: false,
                 elapsed_ms: 0,
+                paging: Default::default(),
             }
         } else {
             match self.run_own_statement_in(&info, &slot, &statement, node_target.as_deref(), 5, true, cancel) {

@@ -57,6 +57,11 @@ impl ToolLayer {
         }
         Self::require_sql(&slot, ToolName::GetDdl)?;
         let kind = wanted.unwrap_or(DdlKind::Table);
+        if slot.info.kind == ConnectionKind::Dynamodb && !matches!(kind, DdlKind::Table | DdlKind::Index) {
+            return Err(AgentError::Unsupported(
+                "DynamoDB has tables and their indexes only: get_ddl takes kind `table` (the CreateTable request as JSON) or `index`".into(),
+            ));
+        }
         if kind == DdlKind::Collection {
             return Err(AgentError::invalid("`collection` is for MongoDB connections; use table, view, index, function, ..."));
         }
@@ -124,7 +129,9 @@ impl ToolLayer {
                 slot.masks.redact(&slot.session.routine_source(&reference)?)
             }
         };
-        Ok(finish(self, kind, name, clean_multiline(&ddl), "sql", note))
+        // DynamoDB's is comment lines over the JSON of its CreateTable request.
+        let format = if slot.info.kind == ConnectionKind::Dynamodb { "json" } else { "sql" };
+        Ok(finish(self, kind, name, clean_multiline(&ddl), format, note))
     }
 
     fn get_ddl_mongo(

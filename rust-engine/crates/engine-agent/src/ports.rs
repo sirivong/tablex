@@ -44,13 +44,15 @@ pub enum ConnectionKind {
     Kafka,
     /// NATS (driver id `nats`): JetStream streams, Key-Value buckets and Object stores, and core publish/request.
     Nats,
+    /// Amazon DynamoDB (driver id `dynamodb`): PartiQL and a few table commands over the tables of one region.
+    Dynamodb,
 }
 
 impl ConnectionKind {
     /// Every kind, in declaration order. The test that walks the app's own connection kinds
     /// (`engine-connect`) maps each of them to one of these, so a kind added to the app cannot be
     /// forgotten here.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::PostgreSql,
         Self::MySql,
         Self::MariaDb,
@@ -68,6 +70,7 @@ impl ConnectionKind {
         Self::Elasticsearch,
         Self::Kafka,
         Self::Nats,
+        Self::Dynamodb,
     ];
 
     pub const fn driver_id(self) -> &'static str {
@@ -89,6 +92,7 @@ impl ConnectionKind {
             Self::Elasticsearch => "elasticsearch",
             Self::Kafka => "kafka",
             Self::Nats => "nats",
+            Self::Dynamodb => "dynamodb",
         }
     }
 
@@ -111,6 +115,7 @@ impl ConnectionKind {
             "elasticsearch" => Self::Elasticsearch,
             "kafka" => Self::Kafka,
             "nats" => Self::Nats,
+            "dynamodb" => Self::Dynamodb,
             _ => return None,
         })
     }
@@ -131,7 +136,8 @@ impl ConnectionKind {
             | Self::Trino
             | Self::Cassandra
             | Self::Elasticsearch
-            | Self::Kafka => Language::Sql,
+            | Self::Kafka
+            | Self::Dynamodb => Language::Sql,
             Self::Redis => Language::Redis,
             Self::MongoDb => Language::Mongo,
             // Read and changed through `nats_read` and `nats_write`: no statement text.
@@ -157,6 +163,8 @@ impl ConnectionKind {
             Self::Trino => SqlLexOptions::trino(),
             Self::Cassandra => SqlLexOptions::cassandra(),
             Self::Elasticsearch => SqlLexOptions::elasticsearch(),
+            // PartiQL: `'..'` text and `".."` names with doubled quotes, no escapes, `--` and `/* */` comments, as Trino reads them.
+            Self::Dynamodb => SqlLexOptions::trino(),
             // Quotes and comments as the Kafka language writes them: `'..'` text, `"..` names, `--` and `/* */` comments.
             Self::Kafka => SqlLexOptions::postgres(),
             Self::MongoDb | Self::Redis | Self::Nats => return None,
@@ -166,7 +174,7 @@ impl ConnectionKind {
     /// The engine keeps a transaction on the one session that began it, so `begin_transaction`
     /// can give an agent a session of its own (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL
     /// Server, Oracle, Db2, Firebird). ClickHouse, MongoDB and Redis have none that fits, nor has Trino (a transaction
-    /// is the client's, and many connectors take none), Cassandra (CQL has no transaction), Elasticsearch and OpenSearch (a request is one atomic call) or Kafka (a command is one request).
+    /// is the client's, and many connectors take none), Cassandra (CQL has no transaction), Elasticsearch and OpenSearch (a request is one atomic call), Kafka (a command is one request) or DynamoDB (no interactive transaction).
     pub const fn supports_transactions(self) -> bool {
         matches!(
             self,
@@ -202,6 +210,7 @@ impl ConnectionKind {
             Self::Elasticsearch => "Elasticsearch",
             Self::Kafka => "Kafka",
             Self::Nats => "NATS",
+            Self::Dynamodb => "DynamoDB",
         }
     }
 }

@@ -152,6 +152,10 @@ pub fn classify_sql(sql: &str, kind: ConnectionKind, options: &SqlLexOptions) ->
     if kind == ConnectionKind::Kafka {
         return crate::kafka::classify(sql);
     }
+    // PartiQL and DynamoDB's table commands are read by the driver's own parser (`engine_driver_kit::partiql`).
+    if kind == ConnectionKind::Dynamodb {
+        return crate::dynamodb::classify(sql, routines::split(sql, kind, options).ranges.len());
+    }
     // DuckDB rewrites some Unicode spaces to ASCII ones before it reads the text, and the lexer
     // takes them for word bytes: the text is judged as DuckDB reads it, and an agent never needs
     // such a character in code, so a text that has one is refused (it can only hide what the

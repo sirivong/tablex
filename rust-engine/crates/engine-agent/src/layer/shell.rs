@@ -242,6 +242,7 @@ fn documents_result(found: MongoDocumentsResult, read_only: bool, affected_rows:
         row_limit: found.limit,
         read_only_enforced: read_only,
         elapsed_ms: found.elapsed_ms,
+        paging: Default::default(),
     }
 }
 
@@ -303,6 +304,7 @@ fn execute(target: &mongo::Target<'_>, prepared: &Prepared) -> Result<QueryResul
                 row_limit: 1,
                 read_only_enforced: true,
                 elapsed_ms: counted.elapsed_ms,
+                paging: Default::default(),
             })
         }
         Kind::Reply(pick) => {

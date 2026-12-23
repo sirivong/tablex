@@ -58,6 +58,7 @@ pub(crate) fn not_available(kind: ConnectionKind) -> Option<&'static str> {
         ConnectionKind::Nats => Some(
             "a NATS server reports its load on its monitoring endpoint (`/varz`, HTTP), not through the protocol: `nats_read` with kind `info` has the server and JetStream usage",
         ),
+        ConnectionKind::Dynamodb => Some(crate::dynamodb::NO_STATS),
         _ => None,
     }
 }
@@ -539,6 +540,7 @@ mod tests {
             row_limit: 100,
             read_only_enforced: true,
             elapsed_ms: 1,
+            paging: Default::default(),
         }
     }
 

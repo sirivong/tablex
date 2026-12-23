@@ -35,6 +35,8 @@ pub struct Limits {
     /// The part of every string cell to return instead of its start (`cell_char_offset` and
     /// `cell_char_limit` of the statement tools); set for one call, never by a front end.
     pub cell_window: Option<CellWindow>,
+    /// DynamoDB: where the read of this call goes on (`next_token` of `execute_query`); set for one call, like the window.
+    pub page_token: Option<String>,
 }
 
 /// Which characters of a cell a call asks for, to read one long value in pieces.
@@ -97,6 +99,7 @@ impl Default for Limits {
             max_context_tables: 400,
             max_ddl_bytes: 8 * 1024,
             cell_window: None,
+            page_token: None,
         }
     }
 }
@@ -231,6 +234,7 @@ impl RowCollector {
             row_limit: self.row_limit,
             read_only_enforced: false,
             elapsed_ms: 0,
+            paging: Default::default(),
         }
     }
 }

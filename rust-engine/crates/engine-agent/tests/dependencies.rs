@@ -24,6 +24,7 @@ fn table_of(rows: Vec<Vec<&str>>) -> QueryResult {
         row_limit: 100,
         read_only_enforced: true,
         elapsed_ms: 1,
+        paging: Default::default(),
     }
 }
 
@@ -234,8 +235,9 @@ fn every_kind_of_connection_answers_or_says_why_not() {
             }
             // The fake has no `listCollections` script.
             ConnectionKind::MongoDb => assert_ne!(code(&outcome), "ok", "{kind:?}"),
-            // NATS has no tables: the tools of a SQL connection say they are not for it.
-            ConnectionKind::Nats => assert_eq!(code(&outcome), "agent.unsupported", "{kind:?}"),
+            // NATS has no tables: the tools of a SQL connection say they are not for it. DynamoDB has nothing that refers
+            // to a table.
+            ConnectionKind::Nats | ConnectionKind::Dynamodb => assert_eq!(code(&outcome), "agent.unsupported", "{kind:?}"),
             _ => assert_eq!(code(&outcome), "ok", "{kind:?}: {outcome:?}"),
         }
     }

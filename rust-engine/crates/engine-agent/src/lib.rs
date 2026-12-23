@@ -43,6 +43,7 @@ pub mod context;
 pub mod dependencies;
 pub mod driver_session;
 mod duckdb;
+mod dynamodb;
 pub mod elasticsearch;
 pub mod kafka;
 pub mod error;

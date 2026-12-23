@@ -14,7 +14,7 @@ impl ToolLayer {
         trace: &mut Trace,
     ) -> Result<GenerateCodeResult, AgentError> {
         Self::check_not_cancelled(cancel)?;
-        let (info, _) = self.authorize(ToolName::GenerateCode, &request.connection_id)?;
+        let (info, access) = self.authorize(ToolName::GenerateCode, &request.connection_id)?;
         let slot = self.open_slot(&info, trace)?;
         match slot.info.language {
             Language::Sql => {}
@@ -38,6 +38,7 @@ impl ToolLayer {
         trace.statement = Some(format!("{} as {}", clean_name(&request.table, MAX_NAME_CHARS), request.language.id()));
         let comment = self.table_comment(&slot, &database, &schema, &request.table);
         let mut description = slot.session.describe_table(&TableRef { database: database.clone(), schema: schema.clone(), name: request.table.clone() })?;
+        crate::dynamodb::keep_allowed(slot.info.kind, access, &mut description);
         description.sanitize_with(&slot.masks);
         if description.columns.is_empty() {
             return Err(AgentError::Unsupported(format!(

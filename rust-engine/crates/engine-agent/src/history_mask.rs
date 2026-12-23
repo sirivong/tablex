@@ -3,6 +3,7 @@
 //! and `CONFIG SET requirepass`, `ACL SETUSER` password rules, MongoDB `createUser` / `updateUser` `pwd`, and the SQL account
 //! statements (`CREATE|ALTER USER|ROLE|LOGIN ... PASSWORD '..'`, `IDENTIFIED BY '..'`, `SET PASSWORD`), and the
 //! password and API key strings in the JSON body of an Elasticsearch or OpenSearch console request.
+//! DynamoDB's PartiQL has no account or sign-in statement, so it has no password literal of its own.
 //! The statement stays readable and runnable-looking: the literal becomes `'***'`.
 
 use engine_driver_kit::sql::{tokens, SqlLexOptions, SqlToken, SqlTokenKind};

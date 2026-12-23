@@ -66,7 +66,7 @@ pub(crate) fn is_production_write(
     }
     let mut targets = Targets::default();
     // The endpoint of an Elasticsearch connection ends in a path prefix, not a database: the cluster is the database.
-    let own = if matches!(info.kind, ConnectionKind::Elasticsearch | ConnectionKind::Kafka) { None } else { endpoint_database(info.endpoint.as_deref()) };
+    let own = if matches!(info.kind, ConnectionKind::Elasticsearch | ConnectionKind::Kafka | ConnectionKind::Dynamodb) { None } else { endpoint_database(info.endpoint.as_deref()) };
     targets.add(current.or(own).or(listed));
     if language == Language::Sql {
         for statement in statements {
@@ -144,6 +144,10 @@ pub(crate) fn named_databases(sql: &str, kind: ConnectionKind, lex: Option<&SqlL
     // an unknown one.
     // A Kafka command names a topic or a group, never a database: the cluster is the one database.
     if kind == ConnectionKind::Kafka {
+        return;
+    }
+    // PartiQL names tables and indexes, never a database: the region of the connection is the one database.
+    if kind == ConnectionKind::Dynamodb {
         return;
     }
     if kind == ConnectionKind::Elasticsearch {

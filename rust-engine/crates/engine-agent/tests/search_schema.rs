@@ -165,6 +165,7 @@ fn catalog_rows(rows: &[[&str; 6]], truncated: bool) -> QueryResult {
         row_limit: rows.len(),
         read_only_enforced: true,
         elapsed_ms: 1,
+        paging: Default::default(),
     }
 }
 

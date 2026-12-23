@@ -235,6 +235,8 @@ fn table(kind: ConnectionKind) -> &'static [Pattern] {
         ConnectionKind::Kafka => &[],
         // No SQL at all: a NATS connection is read and changed through `nats_read` and `nats_write`.
         ConnectionKind::Nats => &[],
+        // PartiQL has no function that reaches anything but the item it is applied to (`dynamodb` judges the text).
+        ConnectionKind::Dynamodb => &[],
         ConnectionKind::ClickHouse => CLICKHOUSE,
         ConnectionKind::PostgreSql => POSTGRESQL,
         ConnectionKind::MySql | ConnectionKind::MariaDb => MYSQL,
