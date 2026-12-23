@@ -35,6 +35,7 @@ pub(super) mod properties;
 pub(super) mod properties_edit;
 pub(super) mod query_result;
 pub(super) mod record_view;
+pub(super) mod related_rows;
 pub(super) mod running;
 pub(super) mod snapshot;
 pub(super) mod sticky;

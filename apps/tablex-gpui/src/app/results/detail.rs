@@ -22,6 +22,8 @@ pub(in crate::app) struct DetailUiState {
     pub(in crate::app) binary: super::binary_view::BinaryViewState,
     /// The Map view of a geometry value (see `map::value`).
     pub(in crate::app) geo: super::map::GeoValueState,
+    /// The Row tab's "Related rows" (see `related_rows`).
+    pub(in crate::app) related: super::related_rows::RelatedRows,
 }
 
 /// The image a Base64 value is viewed as: made from the cell's text once, not on every frame.

@@ -163,6 +163,10 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Where this draw shows the panel (not when it is in a window or a Value tab drawn on its own).
+        if detail && !(results && self.cell_detail_in_tab(tab_id)) {
+            self.sync_related_rows(tab_id, cx);
+        }
         let Some(tab) = self.workspace.tab(tab_id) else {
             return;
         };

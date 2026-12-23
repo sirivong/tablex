@@ -111,6 +111,9 @@ impl AppRoot {
         props.fk_columns = columns;
         props.tables.remove(&crate::columns_panel::PropertiesTab::ForeignKeys);
         props.tables.remove(&crate::columns_panel::PropertiesTab::References);
+        if let Some(view) = self.tab_views.get_mut(&tab_id) {
+            view.detail_ui.related.invalidate();
+        }
     }
 
     /// A key was declared or removed on `connection`: the tabs of that connection take the new row key and foreign keys.

@@ -1279,6 +1279,7 @@ mod tests {
     include!("tests/driver_contention.rs");
     include!("tests/sql_driver.rs");
     include!("tests/fk_nav.rs");
+    include!("tests/related_rows.rs");
     include!("tests/value_compare.rs");
     include!("tests/value_delta.rs");
     include!("tests/view_as.rs");

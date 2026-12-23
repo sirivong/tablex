@@ -920,6 +920,30 @@ grid:
     en: Show Referencing Rows
     vi: Xem các dòng tham chiếu tới
     zh-CN: 显示引用此行的行
+  related_rows:
+    en: Related rows
+    vi: Dòng liên quan
+    zh-CN: 相关行
+  related_rows_one:
+    en: 1 row
+    vi: 1 dòng
+    zh-CN: 1 行
+  related_rows_many:
+    en: "%{count} rows"
+    vi: "%{count} dòng"
+    zh-CN: "%{count} 行"
+  related_rows_counting:
+    en: Counting…
+    vi: Đang đếm…
+    zh-CN: 正在计数…
+  related_rows_timeout:
+    en: "Timed out after %{seconds} s"
+    vi: "Quá thời gian chờ %{seconds} giây"
+    zh-CN: "超过 %{seconds} 秒超时"
+  related_rows_unsaved:
+    en: Apply the new row to see its related rows
+    vi: Áp dụng dòng mới để xem các dòng liên quan
+    zh-CN: 应用新行后即可查看相关行
   fk_via:
     en: "%{table} (%{columns}) via %{name}"
     vi: "%{table} (%{columns}) qua %{name}"

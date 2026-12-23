@@ -380,6 +380,7 @@ impl AppRoot {
                     .when(view == crate::cell_detail::RowView::Tree, |this| this.px(px(12.0)))
                     .child(body),
             )
+            .children(self.render_related_rows(tab_id, cx))
             .into_any_element()
     }
 
