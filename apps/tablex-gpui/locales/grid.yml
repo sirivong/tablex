@@ -1292,3 +1292,19 @@ grid:
     en: At least one column stays visible
     vi: Luôn giữ lại ít nhất một cột
     zh-CN: 至少保留một列可见
+  null_share:
+    en: "%{percent} null"
+    vi: "%{percent} null"
+    zh-CN: "%{percent} 空值"
+  null_share_tooltip:
+    en: "%{percent} of the %{count} loaded rows are NULL"
+    vi: "%{percent} trong %{count} dòng đã tải là NULL"
+    zh-CN: "已加载的 %{count} 行中有 %{percent} 为 NULL"
+  null_share_tooltip_one:
+    en: "The 1 loaded row is NULL"
+    vi: "1 dòng đã tải là NULL"
+    zh-CN: "已加载的 1 行为 NULL"
+  null_share_tooltip_profile:
+    en: "%{action} (column menu) counts the whole table"
+    vi: "%{action} (menu cột) đếm cả bảng"
+    zh-CN: "“%{action}”（列菜单）统计整张表"

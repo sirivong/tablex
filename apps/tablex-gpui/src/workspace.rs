@@ -296,6 +296,8 @@ pub struct TabRuntime {
     pub pending_sql_rows: Vec<PendingSqlRow>,
     pub sql_apply_running: bool,
     pending_cell_values: HashMap<CellPosition, Arc<str>>,
+    /// Bumped whenever a staged cell's text is set or removed, which every change of a staged edit does.
+    staged_revision: u64,
     pub column_width_overrides: HashMap<usize, (String, f32)>,
     pub pending_deleted_rows: HashSet<usize>,
     /// Rows a partial Apply committed while other changes stay staged: they
@@ -413,6 +415,7 @@ impl Default for TabRuntime {
             pending_sql_rows: Vec::new(),
             sql_apply_running: false,
             pending_cell_values: HashMap::new(),
+            staged_revision: 0,
             column_width_overrides: HashMap::new(),
             pending_deleted_rows: HashSet::new(),
             applied_rows: None,
@@ -643,15 +646,22 @@ impl TabRuntime {
     }
 
     pub fn set_pending_cell_text(&mut self, position: CellPosition, text: Arc<str>) {
+        self.staged_revision += 1;
         self.pending_cell_values.insert(position, text);
     }
 
     pub fn remove_pending_cell_text(&mut self, position: CellPosition) {
+        self.staged_revision += 1;
         self.pending_cell_values.remove(&position);
     }
 
     pub fn clear_pending_cell_texts(&mut self) {
+        self.staged_revision += 1;
         self.pending_cell_values.clear();
+    }
+
+    pub fn staged_revision(&self) -> u64 {
+        self.staged_revision
     }
 }
 

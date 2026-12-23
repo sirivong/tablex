@@ -152,6 +152,16 @@ impl ArrowGridSource {
         }
     }
 
+    /// NULL cells per column, from each array's validity (constant time per batch; a mixed SQLite
+    /// column and a dictionary with null values are read cell by cell).
+    pub fn null_counts(&self) -> Vec<usize> {
+        (0..self.column_names.len())
+            .map(|column| {
+                self.batches.iter().filter_map(|batch| batch.columns().get(column)).map(|array| array_null_count(array.as_ref())).sum()
+            })
+            .collect()
+    }
+
     /// The typed record batches the page holds (shared, not copied): charts read the numbers from them.
     pub fn batches(&self) -> &[Arc<RecordBatch>] {
         &self.batches
@@ -601,6 +611,16 @@ fn array_cell_is_null(array: &dyn Array, row: usize) -> bool {
             _ => array.is_null(row)
         ),
         _ => array.is_null(row),
+    }
+}
+
+/// How many cells of `array` [`array_cell_is_null`] says are NULL.
+fn array_null_count(array: &dyn Array) -> usize {
+    match array.data_type() {
+        DataType::Null => array.len(),
+        DataType::Union(_, _) => (0..array.len()).filter(|row| array_cell_is_null(array, *row)).count(),
+        DataType::Dictionary(_, _) => array.logical_null_count(),
+        _ => array.null_count(),
     }
 }
 
@@ -2424,6 +2444,14 @@ pub(crate) mod tests {
         assert!(by_class.contains(&(Some(CellClass::Blob), Some(&b"\x01\xff"[..]))), "{by_class:?}");
         assert!(by_class.contains(&(Some(CellClass::InvalidUtf8Text), Some(&b"\xff\xfe"[..]))));
         assert!(by_class.iter().filter(|(class, _)| matches!(class, Some(CellClass::Text | CellClass::Integer | CellClass::Real))).all(|(_, bytes)| bytes.is_none()));
+    }
+
+    #[test]
+    fn a_mixed_column_counts_the_cells_it_draws_as_null() {
+        let mixed = mixed_column();
+        let drawn = (0..mixed.len()).filter(|row| array_cell_is_null(mixed.as_ref(), *row)).count();
+        assert!(drawn > 0);
+        assert_eq!(array_null_count(mixed.as_ref()), drawn);
     }
 
     pub(crate) fn mixed_column() -> arrow_array::ArrayRef {

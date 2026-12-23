@@ -470,6 +470,11 @@ fn a_view_is_profiled_too_and_the_grid_header_menu_profiles_one_column(cx: &mut 
     // A data tab of the table: the header menu of the age column.
     oa_open_table_tab(&mut rig, "people");
     wait_until(rig.visual, "the grid header", |visual| visual.debug_bounds("grid-header-cell-2").is_some());
+    // The header's NULL share of the loaded rows points at Profile Column for the whole table.
+    let tooltip = rig.app.read_with(rig.visual, |this, _| {
+        this.av().grid_ui.null_shares.as_ref().and_then(|shares| shares.get(2)).expect("age has a NULL").tooltip.to_string()
+    });
+    assert_eq!(tooltip, "20% of the 5 loaded rows are NULL\nProfile Column (column menu) counts the whole table");
     let header = rig.visual.debug_bounds("grid-header-cell-2").expect("the age header is painted");
     rig.visual.simulate_event(gpui::MouseDownEvent { button: MouseButton::Right, position: header.center(), modifiers: Default::default(), click_count: 1, first_mouse: false });
     settle(rig.visual);

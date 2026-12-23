@@ -22,6 +22,7 @@ pub(super) struct GridDisplay {
     pub(super) null_text: SharedString,
     pub(super) right_align_numbers: bool,
     pub(super) show_row_numbers: bool,
+    pub(super) show_null_share: bool,
     /// `None`: inherit the interface font.
     pub(super) font_family: Option<SharedString>,
     pub(super) font_size: f32,
@@ -53,6 +54,7 @@ impl GridDisplay {
             null_text: SharedString::from(results.null_text.clone()),
             right_align_numbers: results.right_align_numbers,
             show_row_numbers: results.show_row_numbers,
+            show_null_share: results.show_null_share,
             font_family: Some(settings.appearance.grid_font.clone())
                 .filter(|font| !font.is_empty())
                 .map(SharedString::from),

@@ -1013,6 +1013,15 @@ settings:
           en: Show the row number gutter.
           vi: Hiện cột số thứ tự dòng.
           zh-CN: 显示行号边栏。
+      show_null_share:
+        title:
+          en: Show NULL share in headers
+          vi: Hiện tỷ lệ NULL ở tiêu đề cột
+          zh-CN: 在表头显示 NULL 占比
+        description:
+          en: Beside each column's type, how many of the loaded rows are NULL. Nothing is shown for a column without one.
+          vi: Cạnh kiểu của mỗi cột, tỷ lệ NULL trong các dòng đã tải. Cột không có NULL thì không hiện gì.
+          zh-CN: 在每列类型旁显示已加载行中 NULL 的比例。没有 NULL 的列不显示。
       column_width_default:
         title:
           en: Default column width

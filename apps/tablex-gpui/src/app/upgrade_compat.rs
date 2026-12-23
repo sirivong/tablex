@@ -2060,6 +2060,7 @@ fn the_files_of_v0_1_9_load_with_every_value_and_the_settings_added_since_read_a
             "editor.vim_ctrl_keys",
             "editor.vim_ignore_case",
             "editor.vim_smart_case",
+            "results.show_null_share",
             "results.datetime_zone",
             "results.export_xlsx_sql_sheet",
             "results.export_xlsx_comment_headers",

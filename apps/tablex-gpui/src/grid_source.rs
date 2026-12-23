@@ -21,6 +21,16 @@ impl From<BsonGridSource> for GridContentSource {
     }
 }
 
+impl GridContentSource {
+    /// NULL cells per column over the whole page (a document's missing field is not one).
+    pub fn null_counts(&self) -> Vec<usize> {
+        match self {
+            Self::Arrow(source) => source.null_counts(),
+            Self::Bson(source) => source.null_counts(),
+        }
+    }
+}
+
 impl GridSource for GridContentSource {
     fn row_count(&self) -> usize {
         match self {

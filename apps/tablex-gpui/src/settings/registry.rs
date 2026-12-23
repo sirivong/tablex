@@ -973,6 +973,12 @@ fn build_registry() -> Vec<SettingDescriptor> {
             |s, v| s.results.auto_size_columns = v,
             d,
         ),
+        toggle(
+            place!("results.show_null_share", Results, "Columns", "Show NULL share in headers", "Beside each column's type, how many of the loaded rows are NULL. Nothing is shown for a column without one."),
+            |s| s.results.show_null_share,
+            |s, v| s.results.show_null_share = v,
+            d,
+        ),
         choice(
             place!("results.boolean_display", Results, "Formats", "Booleans", "Show boolean values as text or as a checkbox."),
             |s| s.results.boolean_display,

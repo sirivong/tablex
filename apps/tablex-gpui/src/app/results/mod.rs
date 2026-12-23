@@ -26,6 +26,7 @@ pub(super) mod json_view;
 pub(super) mod map;
 pub(super) mod mongo;
 pub(super) mod mutations;
+pub(super) mod null_share;
 pub(super) mod pinning;
 pub(super) mod placement;
 pub(super) mod plan;
@@ -176,6 +177,8 @@ pub(super) struct GridUiState {
     pub(super) selection_stats: Option<(footer::SelectionStatsKey, crate::selection_stats::SelectionStats)>,
     /// Resolved header type labels for the tab's result (see `column_type`).
     pub(super) column_types: Option<column_type::ColumnTypeLabels>,
+    /// The NULL share of each column's loaded rows (see `null_share`); `None` when the setting is off.
+    pub(super) null_shares: Option<null_share::NullShares>,
     /// By source column, the zone a date-time column is shown moved to (see `apply_time_display`);
     /// `None` when no column is moved.
     pub(in crate::app) zone_marks: Option<std::rc::Rc<Vec<Option<super::column_time::ZoneMark>>>>,
@@ -203,6 +206,7 @@ impl Default for GridUiState {
             column_tints: std::collections::HashMap::new(),
             selection_stats: None,
             column_types: None,
+            null_shares: None,
             zone_marks: None,
             find: find::FindState::default(),
         }

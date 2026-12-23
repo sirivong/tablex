@@ -1574,6 +1574,7 @@ impl AppRoot {
         super::surface::GRID_RENDERS.with(|renders| *renders.borrow_mut().entry(tab_id).or_default() += 1);
         // Header type labels resolve once per result/catalog change.
         self.sync_column_type_labels(tab_id);
+        self.sync_null_shares(tab_id);
         // Re-run an open find when the page or visible columns changed.
         self.sync_find_with_grid(tab_id, cx);
         let grid_focus = self.view_mut(tab_id).grid_focus(cx);
@@ -1707,6 +1708,7 @@ impl AppRoot {
                         .and_then(|edge| edge.shift(&layout.widths, column));
                     let column_type = view.header_column_type(source_column);
                     let type_color = grid_column_type_color(&column_type);
+                    let null_share = view.grid_ui.null_shares.as_ref().and_then(|shares| shares.get(source_column));
                     let resize_handle = div()
                         .id(("grid-column-resize", column))
                         .absolute()
@@ -1843,20 +1845,13 @@ impl AppRoot {
                                 Some(mark) => Some(format!("{column_type}\n{}", mark.tooltip()).into()),
                                 None => (column_type.len() > 10).then(|| column_type.clone()),
                             };
-                            under_sticky(&view.grid_horizontal_scroll, edge_shift, div()
-                                .id(("grid-header-type", column))
+                            let type_label = div()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(10.0))
                                 .text_color(type_color)
-                                .when_some(tooltip_text, |this, text| {
-                                    this.tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(text.clone())
-                                            .build(window, cx)
-                                    })
-                                })
+                                .debug_selector(move || format!("grid-header-type-{column}"))
                                 .map(|this| match zone_mark {
                                     None => this.child(column_type),
                                     // The zone the values are moved to, so a converted display is
@@ -1874,6 +1869,34 @@ impl AppRoot {
                                                 .text_color(theme::accent())
                                                 .child(format!("→ {}", mark.zone)),
                                         ),
+                                });
+                            // The NULL share takes only the room the type leaves (basis 0), so it
+                            // gives way first in a narrow column; the line stays one line high.
+                            let type_line = match null_share {
+                                None => type_label,
+                                Some(share) => div().flex().min_w_0().overflow_hidden().whitespace_nowrap().child(type_label).child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_color(theme::text_faint())
+                                        .debug_selector(move || format!("grid-header-null-{column}"))
+                                        .child(share.label.clone()),
+                                ),
+                            };
+                            let share_tooltip = null_share.map(|share| share.tooltip.clone());
+                            under_sticky(&view.grid_horizontal_scroll, edge_shift, type_line
+                                .id(("grid-header-type", column))
+                                .text_size(px(10.0))
+                                .when(tooltip_text.is_some() || share_tooltip.is_some(), |this| {
+                                    this.tooltip(move |window, cx| {
+                                        let text: gpui::SharedString = match (&tooltip_text, &share_tooltip) {
+                                            (Some(type_text), Some(share)) => format!("{type_text}\n{share}").into(),
+                                            (text, share) => text.as_ref().or(share.as_ref()).cloned().unwrap_or_default(),
+                                        };
+                                        gpui_component::tooltip::Tooltip::new(text).build(window, cx)
+                                    })
                                 }))
                         })
                         .child(resize_handle)

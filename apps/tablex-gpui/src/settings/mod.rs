@@ -714,6 +714,8 @@ pub struct Results {
     pub null_text: String,
     pub right_align_numbers: bool,
     pub show_row_numbers: bool,
+    /// The share of NULLs of the loaded rows beside each column's type in the grid header.
+    pub show_null_share: bool,
     pub column_width_default: u32,
     pub column_width_min: u32,
     pub column_width_max: u32,
@@ -769,6 +771,7 @@ impl Default for Results {
             null_text: "NULL".into(),
             right_align_numbers: true,
             show_row_numbers: true,
+            show_null_share: true,
             column_width_default: 160,
             column_width_min: 60,
             column_width_max: 480,
@@ -1264,6 +1267,7 @@ mod tests {
     fn modified_values_round_trip() {
         let mut settings = Settings::default();
         settings.results.null_text = "∅".into();
+        settings.results.show_null_share = false;
         settings.results.page_size = 1000;
         settings.editor.run_scope = RunScope::Current;
         settings.navigation.restore_tabs = RestoreTabs::Pinned;
@@ -1283,6 +1287,7 @@ mod tests {
         }"#;
         let settings: Settings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.results.null_text, "-");
+        assert!(settings.results.show_null_share, "a file from before the setting has it on");
         assert!(settings.editor.soft_wrap);
         // Everything not mentioned keeps its default.
         assert_eq!(settings.results.page_size, Results::default().page_size);

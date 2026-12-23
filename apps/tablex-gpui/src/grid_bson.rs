@@ -222,6 +222,33 @@ impl BsonGridSource {
     }
 }
 
+impl BsonGridSource {
+    /// BSON nulls per column, each document walked once. A missing field is not a NULL.
+    pub fn null_counts(&self) -> Vec<usize> {
+        let by_field: HashMap<&str, usize> = self.columns.iter().enumerate().map(|(index, column)| (column.name.as_str(), index)).collect();
+        let mut counts = vec![0; self.columns.len()];
+        // The first of a repeated key is the cell's value: `seen` holds the row that already had it.
+        let mut seen = vec![usize::MAX; self.columns.len()];
+        for row in 0..self.row_count {
+            let Some(slice) = self.raw_slice(row) else {
+                continue;
+            };
+            let Ok(document) = RawDocument::from_bytes(slice.as_bytes()) else {
+                continue;
+            };
+            for (key, value) in document.iter().map_while(Result::ok) {
+                if let Some(&column) = by_field.get(key) {
+                    if seen[column] != row {
+                        seen[column] = row;
+                        counts[column] += usize::from(matches!(value, RawBsonRef::Null));
+                    }
+                }
+            }
+        }
+        counts
+    }
+}
+
 impl GridSource for BsonGridSource {
     fn row_count(&self) -> usize {
         self.row_count
