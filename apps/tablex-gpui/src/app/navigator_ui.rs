@@ -2275,6 +2275,7 @@ impl AppRoot {
                             }
                             _ => row_glyph(&row, provider_kind, provider_icon, object_kind),
                         };
+                        let carded = this.quick_preview_row(&row.id);
                         let mut element = div()
                             .id(("nav-row", index))
                             .group(navigator_status::ROW_GROUP)
@@ -2391,19 +2392,17 @@ impl AppRoot {
                             );
                         }
                         element = element.hover(move |style| style.bg(row_hover));
-                        // A table, view, materialized view, connection, MongoDB collection or Redis key: hovering it for a moment shows its
-                        // card (see `quick_preview`), the same card Space shows.
-                        if this.quick_preview_row(&row.id) {
-                            if stats_row {
-                                let hover_id = row.id.clone();
-                                element = element.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.ensure_table_stats(&hover_id, cx);
-                                    }
-                                }));
-                            }
-                            let (preview_root, preview_id) = (menu_root.clone(), row.id.clone());
-                            element = element.tooltip(move |_, cx| quick_preview::QuickPreviewCard::show(preview_root.clone(), preview_id.clone(), cx).into());
+                        // A table, view, materialized view, connection, MongoDB collection or Redis key: resting on it shows its card
+                        // beside the tree (see `quick_preview`), the same card Space shows.
+                        if carded {
+                            let hover_id = row.id.clone();
+                            element = element.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                                // The estimates of a table are asked for as the pointer arrives, to be there with the card.
+                                if stats_row && *hovered {
+                                    this.ensure_table_stats(&hover_id, cx);
+                                }
+                                this.hover_quick_preview(index, &hover_id, *hovered, window, cx);
+                            }));
                         }
                         // The Partitions folder of a table says how the table is partitioned.
                         if matches!(row.id, NavigatorNodeId::TableFolder { folder: crate::navigator::TableFolder::Partitions, .. }) {
@@ -3677,6 +3676,9 @@ impl AppRoot {
                     cx.stop_propagation();
                 }
             }))
+            // The pointer's card goes on a press (a click, a right click, the start of a drag) and on a scroll.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.close_hover_preview(cx)))
+            .on_scroll(cx.listener(|this, _, _, cx| this.close_hover_preview(cx)))
             .child(toolbar_transfer)
             .child(search_bar)
             .children(

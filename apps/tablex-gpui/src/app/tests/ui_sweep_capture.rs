@@ -514,6 +514,8 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v019-hover-connection", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "connection")),
     ("v019-hover-mongo-collection", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "mongo")),
     ("v019-hover-redis-key", "redis", "sample", |c| sweep_v019_hover_card(c, "redis")),
+    ("v019-hover-table-comments", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "table-comments")),
+    ("v019-hover-bottom-row", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "bottom-row")),
     ("v019-run-split-button-sql", "connection-tree", "sample", |c| sweep_v019_run_split(c, true)),
     ("v019-db2-explain", "result-grid", "sample", sweep_db2_explain),
     ("v019-db2-processes", "connection-tree", "sample", sweep_db2_processes),
@@ -5135,8 +5137,9 @@ fn sweep_v018b_quick_preview(c: &mut SweepCapture, space: bool) -> Result<(), St
     c.shot(&name, c.handle)
 }
 
-/// The hover card of a connection row (a production connection, connected, with a route), of a MongoDB collection (the fixture server's
-/// stats and indexes) or of a Redis key (the fixture server's key info).
+/// The hover card of a connection row (a production connection, connected), of a MongoDB collection (the fixture server's stats and
+/// indexes), of a Redis key (the fixture server's key info), of a SQL table with long names and comments, or of the lowest row with a
+/// card that the window shows.
 fn sweep_v019_hover_card(c: &mut SweepCapture, subject: &str) -> Result<(), String> {
     c.settle();
     let id = c.with_app(|this, _, cx| {
@@ -5156,6 +5159,28 @@ fn sweep_v019_hover_card(c: &mut SweepCapture, subject: &str) -> Result<(), Stri
                     this.sessions.finish_connect(mongo, generation, Ok(()));
                 }
                 this.navigator.visible_rows().into_iter().find(|row| row.label == "fixture_collection_00").map(|row| row.id).unwrap_or(NavigatorNodeId::Connection { connection: mongo.into() })
+            }
+            "table-comments" | "bottom-row" => {
+                this.seed_connection_tree_scenario();
+                this.navigator.toggle_expansion(&NavigatorNodeId::Connection { connection: crate::ui_fixture::MONGO_ID.into() });
+                let orders = NavigatorNodeId::Object { connection: crate::ui_fixture::POSTGRES_ID.into(), database: "warehouse".into(), schema: "public".into(), object: "orders".into() };
+                if subject == "table-comments" {
+                    let mut properties = crate::ui_fixture_properties::table_properties(crate::ui_scenario::FixtureKind::Sample, crate::ui_fixture::POSTGRES_ID, "public", "orders").expect("the fixture table");
+                    for column in &mut properties.columns {
+                        if column.name == "status" {
+                            column.comment = Some("Lifecycle state of the order: new, paid, packed, shipped, delivered, returned or cancelled by the customer".into());
+                        }
+                        if column.name == "payload" {
+                            column.name = "payload_of_the_checkout_request_as_received".into();
+                        }
+                    }
+                    this.quick_preview_seed(&orders, properties);
+                    orders
+                } else {
+                    // Rows of 28 px below the tree's top: the last one of an 860 px window.
+                    let visible = ((860.0 - SWEEP_TREE_TOP) / SWEEP_ROW_HEIGHT) as usize - 1;
+                    this.navigator.visible_rows().into_iter().take(visible).filter(|row| this.quick_preview_row(&row.id)).last().map_or(orders, |row| row.id)
+                }
             }
             _ => {
                 let database = NavigatorNodeId::Provider { connection: crate::ui_fixture::REDIS_ID.into(), node: "database:0".into() };

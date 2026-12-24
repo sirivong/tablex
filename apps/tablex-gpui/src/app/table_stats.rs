@@ -427,6 +427,7 @@ impl AppRoot {
                 .collect();
             self.table_stats.entries.insert(key, StatsEntry { stamp, state: StatsState::Ready(fixture_stats(&names)) });
             // The rows show them now (the sidebar replays its last frame unless it is told).
+            self.refresh_quick_preview_stats(cx);
             cx.notify();
             return;
         }
@@ -454,6 +455,7 @@ impl AppRoot {
                         Ok(found) => StatsState::Ready(found),
                         Err(_) => StatsState::Failed,
                     };
+                    this.refresh_quick_preview_stats(cx);
                     cx.notify();
                 }
             });
