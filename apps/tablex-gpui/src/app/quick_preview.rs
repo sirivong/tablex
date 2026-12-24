@@ -412,10 +412,13 @@ fn render_columns(properties: &TableProperties, shown: usize, keys_only: bool, w
         .into_any_element()
 }
 
+/// Builds the card with the first `shown` of its list entries.
+type BuildCard = Box<dyn Fn(usize, &Window, &gpui::App) -> gpui::Stateful<gpui::Div>>;
+
 /// A card with as many of its list entries as `height` holds: it lays the card out to know, and `build(shown)` counts the rest
 /// in its "and N more" line, so nothing is cut and nothing scrolls.
 struct Fitted {
-    build: Box<dyn Fn(usize, &Window, &gpui::App) -> gpui::Stateful<gpui::Div>>,
+    build: BuildCard,
     entries: usize,
     /// The card's widest, which a trial layout is given (without a definite width text is measured unwrapped), and its tallest.
     width: Pixels,
