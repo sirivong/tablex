@@ -1,0 +1,11 @@
+    Changes since drivers-v2026.12.23:
+    - New drivers:
+        - DynamoDB 0.1.0: Added the Amazon DynamoDB driver (for tablex 0.1.26), tested with DynamoDB Local so far
+    - AI Assistant / MCP (tablex-mcp 0.1.21):
+        - Added DynamoDB connections
+        - Added search_schema, which finds tables and columns by keyword
+        - Added update_connection, to change the user name or password of saved connections
+        - Added timeout_secs for a statement or a plan
+        - Fixed SQL Server names outside ASCII being lost in dependencies and the process list
+    - Databases:
+        - Other drivers: Unchanged; install and update them in Driver Manager
