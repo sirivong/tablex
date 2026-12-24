@@ -3,9 +3,10 @@
 //! and a Redis key have a card of facts too (see `quick_facts`), shown, cached and dropped the same way.
 //!
 //! * resting the pointer on such a row for a moment (the tooltip delay) shows the card beside the tree, level with the row. It is
-//!   shown when its answer is there ([`WAIT`] at most without one), and goes when the pointer leaves those rows, on a press, a
-//!   scroll, a key press and when the window loses the focus. With a card open, another row takes its place without the delay.
-//!   The setting `navigation.show_hover_details` turns this off;
+//!   shown when its answer is there ([`WAIT`] at most without one). The pointer can go onto it: it stays while the pointer is on
+//!   it or on a row with a card, and goes [`GRACE`] after it left both, or at once on a press outside it, a scroll, a key press
+//!   and when the window loses the focus. With a card open, another row takes its place once the pointer is still on it
+//!   ([`SETTLE`]), so rows crossed on the way to the card do not. The setting `navigation.show_hover_details` turns this off;
 //! * Space on the selected row shows it next to the tree, stays while the selection moves (it follows an arrow key to the next row that
 //!   has one), and Space again, Esc, or a selection that has none closes it.
 //!
@@ -37,10 +38,12 @@ const MAX_COLUMNS: usize = 16;
 const CACHE: usize = 16;
 /// How long the pointer rests on a row before its card is read: the tooltip delay.
 const DELAY: Duration = Duration::from_millis(500);
-/// With a card open: how long the pointer stays on another row before that row is read, so a sweep reads nothing.
+/// With a card open: how long the pointer is still on another row before that row's card takes its place, so a sweep reads nothing.
 const SETTLE: Duration = Duration::from_millis(100);
 /// How long a read may take before the card shows without its answer.
 const WAIT: Duration = Duration::from_millis(300);
+/// How long the card stays once the pointer has left it and the rows: the time to get from one to the other.
+const GRACE: Duration = Duration::from_millis(200);
 /// The card is no taller than this, nor than the window: it lists fewer entries instead.
 const MAX_HEIGHT: f32 = 420.0;
 /// The height of a line of the card.
@@ -142,6 +145,9 @@ struct Hover {
     next: Option<(NavigatorNodeId, Entity<QuickPreviewCard>)>,
     /// The rest before the read, then the limit before the card shows without its answer.
     wait: Option<Task<()>>,
+    /// The pointer left the card and the rows: the card goes when this ends.
+    grace: Option<Task<()>>,
+    on_card: bool,
     /// A key press and the window losing the focus close the card.
     closers: Vec<Subscription>,
 }
@@ -163,6 +169,8 @@ enum Phase {
 }
 
 pub(in crate::app) struct QuickPreviewCard {
+    /// Told where the pointer is: on the card, or pressing outside it.
+    root: WeakEntity<AppRoot>,
     /// `schema.table`, a connection's name, `database.collection`, a key.
     title: String,
     /// The card of a table, not of facts.
@@ -479,9 +487,19 @@ impl QuickPreviewCard {
         room.min(px(widest)).max(px(MIN_WIDTH))
     }
 
-    /// The card with the first `shown` of its list entries.
-    fn draw(&self, shown: usize, window: &Window) -> gpui::Stateful<gpui::Div> {
-        let frame = frame(self.max_width(window)).id("quick-preview");
+    /// The card with the first `shown` of its list entries; `card` is this one's id.
+    fn draw(&self, card: EntityId, shown: usize, window: &Window) -> gpui::Stateful<gpui::Div> {
+        let (hover_root, press_root) = (self.root.clone(), self.root.clone());
+        // The card takes the mouse: what lies under it gets no hover, click or scroll through it.
+        let frame = frame(self.max_width(window))
+            .id("quick-preview")
+            .occlude()
+            .on_hover(move |hovered, _, cx| {
+                let _ = hover_root.update(cx, |root, cx| root.hover_quick_preview_card(card, *hovered, cx));
+            })
+            .on_mouse_down_out(move |_, _, cx| {
+                let _ = press_root.update(cx, |root, cx| root.close_hover_preview(cx));
+            });
         let header = || {
             column()
                 .gap(px(2.0))
@@ -506,9 +524,9 @@ impl Render for QuickPreviewCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         CARD_RENDERS.with(|renders| renders.set(renders.get() + 1));
-        let card = cx.entity();
+        let (card, id) = (cx.entity(), cx.entity_id());
         let fitted = Fitted {
-            build: Box::new(move |shown, window, cx| card.read(cx).draw(shown, window)),
+            build: Box::new(move |shown, window, cx| card.read(cx).draw(id, shown, window)),
             entries: self.entries(),
             width: self.max_width(window),
             height: px(MAX_HEIGHT).min(window.viewport_size().height - px(2.0 * GAP)),
@@ -582,18 +600,17 @@ impl AppRoot {
     }
 
     /// Starts the read of the row `id` for `card`: a table's columns from what is loaded when there is any, else on the driver's session;
-    /// a connection's facts at once; a collection's or a key's off the UI thread. `None`: the row has no card, or it needs a read of
-    /// the server and `may_read` is off.
-    fn quick_preview_read(&mut self, id: NavigatorNodeId, card: WeakEntity<QuickPreviewCard>, may_read: bool, cx: &mut Context<Self>) -> Option<Started> {
+    /// a connection's facts at once; a collection's or a key's off the UI thread. `None`: the row has no card.
+    fn quick_preview_read(&mut self, id: NavigatorNodeId, card: WeakEntity<QuickPreviewCard>, cx: &mut Context<Self>) -> Option<Started> {
         match &id {
-            NavigatorNodeId::Object { .. } => self.table_preview_read(id, card, may_read, cx),
+            NavigatorNodeId::Object { .. } => self.table_preview_read(id, card, cx),
             NavigatorNodeId::Connection { connection } => self.connection_facts(connection).map(|facts| Started::Facts(Arc::new(facts))),
             NavigatorNodeId::Provider { .. } => {
                 if let Some(target) = self.mongo_node_target(&id).filter(|target| target.collection.is_some()) {
-                    return self.mongo_preview_read(id, target, card, may_read, cx);
+                    return Some(self.mongo_preview_read(id, target, card, cx));
                 }
                 let Some(RedisTarget::Key { connection, db, key_raw, display, .. }) = self.redis_node_target(&id) else { return None };
-                self.redis_preview_read(id, (connection, db, key_raw, display), card, may_read, cx)
+                Some(self.redis_preview_read(id, (connection, db, key_raw, display), card, cx))
             }
             _ => None,
         }
@@ -623,21 +640,18 @@ impl AppRoot {
     }
 
     /// The card of a MongoDB collection or view: `listCollections`, `collStats` and the indexes, on the connection's session.
-    fn mongo_preview_read(&mut self, id: NavigatorNodeId, target: MongoNodeTarget, card: WeakEntity<QuickPreviewCard>, may_read: bool, cx: &mut Context<Self>) -> Option<Started> {
+    fn mongo_preview_read(&mut self, id: NavigatorNodeId, target: MongoNodeTarget, card: WeakEntity<QuickPreviewCard>, cx: &mut Context<Self>) -> Started {
         let key = self.facts_key(&id, &target.connection);
         if let Some(facts) = lru_get(&mut self.quick_preview.facts, &key) {
-            return Some(Started::Facts(facts));
-        }
-        if !may_read {
-            return None;
+            return Started::Facts(facts);
         }
         let (database, collection) = (target.database.clone(), target.collection.clone().unwrap_or_default());
         let mut source = match self.mongo_preview_source(&target, &collection) {
             Ok(source) => source,
-            Err(error) => return Some(Started::Failed(error)),
+            Err(error) => return Started::Failed(error),
         };
         let work = cx.background_executor().spawn(async move { smol::unblock(move || quick_facts::read_collection(&mut *source, &database, &collection)).await });
-        Some(self.spawn_facts(key, work, card, cx))
+        self.spawn_facts(key, work, card, cx)
     }
 
     fn mongo_preview_source(&self, target: &MongoNodeTarget, collection: &str) -> Result<Box<dyn MongoSource>, String> {
@@ -654,31 +668,27 @@ impl AppRoot {
     }
 
     /// The card of a Redis key: the `redis.key_info` read of the key tab (never the value), on the connection's session.
-    fn redis_preview_read(&mut self, id: NavigatorNodeId, (connection, db, key_raw, display): (String, String, String, String), card: WeakEntity<QuickPreviewCard>, may_read: bool, cx: &mut Context<Self>) -> Option<Started> {
+    fn redis_preview_read(&mut self, id: NavigatorNodeId, (connection, db, key_raw, display): (String, String, String, String), card: WeakEntity<QuickPreviewCard>, cx: &mut Context<Self>) -> Started {
         let key = self.facts_key(&id, &connection);
         if let Some(facts) = lru_get(&mut self.quick_preview.facts, &key) {
-            return Some(Started::Facts(facts));
-        }
-        // The fixture answers at once.
-        if !may_read && self.scenario_ui.service.is_none() {
-            return None;
+            return Started::Facts(facts);
         }
         let no_key = || t!("redis.the_server_returned_no_key").into_owned();
         #[cfg(test)]
         if let Some(read) = self.quick_preview.redis_info.clone() {
             let work = cx.background_executor().spawn(async move { read(&key_raw).and_then(|info| info.ok_or_else(no_key)).map(|info| quick_facts::redis_facts(&display, &db, &info)) });
-            return Some(self.spawn_facts(key, work, card, cx));
+            return self.spawn_facts(key, work, card, cx);
         }
         if let Some(service) = self.scenario_ui.service.as_ref() {
             let name = crate::redis::decode_key(&key_raw).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-            return Some(match service.fixture().redis().ok_or_else(no_key).and_then(|redis| redis.key_info(db.parse().unwrap_or(0), &name)) {
+            return match service.fixture().redis().ok_or_else(no_key).and_then(|redis| redis.key_info(db.parse().unwrap_or(0), &name)) {
                 Ok(info) => Started::Facts(Arc::new(quick_facts::redis_facts(&display, &db, &info))),
                 Err(error) => Started::Failed(error),
-            });
+            };
         }
         let prepared = match self.begin_driver_query(&connection) {
             Ok(prepared) => prepared,
-            Err(error) => return Some(Started::Failed(error.to_string())),
+            Err(error) => return Started::Failed(error.to_string()),
         };
         let request = engine_driver_api::QueryRequest {
             kind: crate::redis::KIND_KEY_INFO.into(),
@@ -699,11 +709,11 @@ impl AppRoot {
             })
             .await
         });
-        Some(self.spawn_facts(key, work, card, cx))
+        self.spawn_facts(key, work, card, cx)
     }
 
     /// The columns of a table, view or materialized view (see [`Self::quick_preview_read`]).
-    fn table_preview_read(&mut self, id: NavigatorNodeId, card: WeakEntity<QuickPreviewCard>, may_read: bool, cx: &mut Context<Self>) -> Option<Started> {
+    fn table_preview_read(&mut self, id: NavigatorNodeId, card: WeakEntity<QuickPreviewCard>, cx: &mut Context<Self>) -> Option<Started> {
         let NavigatorNodeId::Object { connection, database, schema, object } = &id else { return None };
         let key = PropertiesKey {
             connection: connection.clone(),
@@ -725,9 +735,6 @@ impl AppRoot {
                 Ok(properties) => Started::Ready(Arc::new(properties)),
                 Err(error) => Started::Failed(error),
             });
-        }
-        if !may_read {
-            return None;
         }
         let work = match self.spawn_describe_reading(&key, read_items, cx) {
             Ok(work) => work,
@@ -776,13 +783,14 @@ impl AppRoot {
     }
 
     fn pin_quick_preview(&mut self, id: NavigatorNodeId, cx: &mut Context<Self>) {
-        let card = self.new_quick_preview_card(&id, true, cx);
+        let card = self.new_quick_preview_card(&id, cx);
         self.quick_preview.pinned = card.map(|card| (id, card));
     }
 
-    /// The card of the row `id`, its read started. `None`: the row has none, or it needs a read of the server and `may_read` is off.
-    fn new_quick_preview_card(&mut self, id: &NavigatorNodeId, may_read: bool, cx: &mut Context<Self>) -> Option<Entity<QuickPreviewCard>> {
+    /// The card of the row `id`, its read started. `None`: the row has none.
+    fn new_quick_preview_card(&mut self, id: &NavigatorNodeId, cx: &mut Context<Self>) -> Option<Entity<QuickPreviewCard>> {
         let card = QuickPreviewCard {
+            root: cx.weak_entity(),
             title: self.quick_preview_title(id),
             table: matches!(id, NavigatorNodeId::Object { .. }),
             keys_only: self.keys_only_preview(id),
@@ -792,7 +800,7 @@ impl AppRoot {
             _load: None,
         };
         let card = cx.new(|_| card);
-        let started = self.quick_preview_read(id.clone(), card.downgrade(), may_read, cx)?;
+        let started = self.quick_preview_read(id.clone(), card.downgrade(), cx)?;
         let stats = self.quick_preview_stats(id);
         card.update(cx, |card, _| {
             card.stats = stats;
@@ -828,18 +836,14 @@ impl AppRoot {
                 hover.over = None;
                 hover.next = None;
                 hover.wait = None;
-                // The row the pointer went to may report after the one it left: close only when none did.
-                cx.defer_in(window, |this, _, cx| {
-                    if this.quick_preview.hover.over.is_none() {
-                        this.close_hover_preview(cx);
-                    }
-                });
+                self.leave_hover_preview(cx);
             }
             return;
         }
         hover.over = Some((index, id.clone()));
         hover.next = None;
         hover.wait = None;
+        hover.grace = None;
         if hover.closers.is_empty() {
             let root = cx.weak_entity();
             hover.closers = vec![
@@ -857,23 +861,72 @@ impl AppRoot {
                 }),
             ];
         }
-        if self.quick_preview.pinned_row() == Some(id) {
-            // Space's card of this row is there already.
-            if self.quick_preview.hover.shown.take().is_some() {
-                cx.notify();
-            }
-        } else if self.quick_preview.hover.shown.as_ref().is_some_and(|(shown, _)| shown == id) {
-        } else if self.quick_preview.hover.shown.is_none() {
+        if hover.shown.as_ref().is_some_and(|(shown, _)| shown == id) {
+            return;
+        }
+        if hover.shown.is_some() {
+            self.await_hover_preview(SETTLE, cx);
+        } else if self.quick_preview.pinned_row() != Some(id) {
             self.await_hover_preview(DELAY, cx);
-        } else if let Some(card) = self.new_quick_preview_card(id, false, cx) {
-            // A card is open and this one needs no read: it takes its place.
-            self.show_hover_preview(id.clone(), card, cx);
-        } else {
+        }
+    }
+
+    /// The pointer is on neither a row with a card nor, perhaps, the card: one that is shown stays for [`GRACE`].
+    fn leave_hover_preview(&mut self, cx: &mut Context<Self>) {
+        let hover = &self.quick_preview.hover;
+        if hover.shown.is_none() {
+            self.close_hover_preview(cx);
+        } else if !hover.on_card && hover.over.is_none() {
+            self.quick_preview.hover.grace = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(GRACE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.quick_preview.hover.on_card && this.quick_preview.hover.over.is_none() {
+                        this.close_hover_preview(cx);
+                    }
+                });
+            }));
+        }
+    }
+
+    /// The pointer came to, or left, the card `card`; only the pointer's own card cares.
+    fn hover_quick_preview_card(&mut self, card: EntityId, hovered: bool, cx: &mut Context<Self>) {
+        let hover = &mut self.quick_preview.hover;
+        if !hover.shown.as_ref().is_some_and(|(_, shown)| shown.entity_id() == card) {
+            return;
+        }
+        hover.on_card = hovered;
+        if hovered {
+            // It got there: the rows it crossed on the way take no place.
+            hover.grace = None;
+            hover.wait = None;
+            hover.next = None;
+        } else if hover.over.is_none() {
+            self.leave_hover_preview(cx);
+        }
+    }
+
+    /// The pointer moved on the tree: a row that waits to take an open card's place waits until the pointer is still.
+    pub(in crate::app) fn move_over_quick_preview_rows(&mut self, cx: &mut Context<Self>) {
+        let hover = &self.quick_preview.hover;
+        if hover.shown.is_some() && hover.wait.is_some() && hover.next.is_none() {
             self.await_hover_preview(SETTLE, cx);
         }
     }
 
-    /// After `rest` on the row, reads its card; one that has no answer [`WAIT`] later shows without it.
+    /// Takes the pointer's card and what it waits for away, remembering where the pointer is: the row
+    /// under it has Space's card already.
+    fn hide_hover_preview(&mut self, cx: &mut Context<Self>) {
+        let hover = &mut self.quick_preview.hover;
+        hover.wait = None;
+        hover.next = None;
+        hover.grace = None;
+        hover.on_card = false;
+        if hover.shown.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// After `rest` on the row, its card takes the place; one that has no answer [`WAIT`] later shows without it.
     fn await_hover_preview(&mut self, rest: Duration, cx: &mut Context<Self>) {
         self.quick_preview.hover.wait = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(rest).await;
@@ -897,7 +950,15 @@ impl AppRoot {
             self.close_hover_preview(cx);
             return false;
         }
-        let Some(card) = self.new_quick_preview_card(&id, true, cx) else { return false };
+        // Space's card of this row is there already.
+        if self.quick_preview.pinned_row() == Some(&id) {
+            self.hide_hover_preview(cx);
+            return false;
+        }
+        let Some(card) = self.new_quick_preview_card(&id, cx) else {
+            self.quick_preview.hover.wait = None;
+            return false;
+        };
         let waiting = matches!(card.read(cx).phase, Phase::Loading);
         if waiting {
             self.quick_preview.hover.next = Some((id, card));
@@ -923,6 +984,7 @@ impl AppRoot {
         let hover = &mut self.quick_preview.hover;
         hover.next = None;
         hover.wait = None;
+        hover.on_card = false;
         hover.shown = Some((id, card));
         cx.notify();
     }

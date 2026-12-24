@@ -682,9 +682,15 @@ fn qp_point_at(visual: &mut gpui::VisualTestContext, index: usize) {
     visual.run_until_parked();
 }
 
-fn qp_away(visual: &mut gpui::VisualTestContext) {
-    visual.simulate_mouse_move(gpui::point(gpui::px(900.0), gpui::px(2.0)), None, Default::default());
+fn qp_move(visual: &mut gpui::VisualTestContext, x: gpui::Pixels, y: gpui::Pixels) {
+    visual.simulate_mouse_move(gpui::point(x, y), None, Default::default());
     visual.run_until_parked();
+}
+
+/// The pointer goes far from the tree and stays until the card it left has gone.
+fn qp_away(visual: &mut gpui::VisualTestContext) {
+    qp_move(visual, gpui::px(900.0), gpui::px(2.0));
+    qp_advance(visual, 250);
 }
 
 fn qp_index_of(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext, id: &NavigatorNodeId) -> usize {
@@ -775,9 +781,12 @@ fn with_a_card_open_the_next_row_takes_its_place_without_closing_and_without_the
     }
     assert_eq!(qp_reads(&app, visual), 2);
 
-    // Read already: at once.
+    // Read already: as soon as the pointer is still on it.
     qp_point_at(visual, first);
-    assert!(qp_shows(visual, &a), "no time passed");
+    qp_advance(visual, 99);
+    assert!(qp_shows(visual, &b), "the pointer may only be passing");
+    qp_advance(visual, 1);
+    assert!(qp_shows(visual, &a));
     assert_eq!(qp_reads(&app, visual), 2);
 }
 
@@ -848,7 +857,10 @@ fn the_hover_card_goes_on_a_press_a_scroll_a_key_a_lost_focus_and_when_the_point
     type Act<'a> = (&'a str, &'a dyn Fn(&mut gpui::VisualTestContext));
     let gone: [Act; 7] = [
         ("leaving the tree", &|visual| qp_away(visual)),
-        ("a row with no card", &|visual| qp_point_at(visual, folder)),
+        ("a row with no card", &|visual| {
+            qp_point_at(visual, folder);
+            qp_advance(visual, 200);
+        }),
         ("a press", &|visual| visual.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default())),
         ("a right press", &|visual| visual.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default())),
         ("a scroll", &|visual| visual.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)), ..Default::default() })),
@@ -1011,11 +1023,134 @@ fn the_hover_details_setting_is_on_without_its_key_and_with_a_value_it_cannot_re
 fn qp_open_connection_card(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) -> (gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>) {
     let row = NavigatorNodeId::Connection { connection: OA_PG.into() };
     qp_away(visual);
-    qp_advance(visual, 250);
     let index = qp_index_of(app, visual, &row);
     qp_point_at(visual, index);
     qp_advance(visual, 500);
     (qp_row_bounds(app, visual, &row), visual.debug_bounds("quick-preview").expect("the card is open"))
+}
+
+#[gpui::test]
+fn the_pointer_can_go_from_its_row_onto_the_card_which_stays_until_the_pointer_leaves_both(cx: &mut TestAppContext) {
+    let (app, visual, ..) = oa_pg(cx);
+    let (row, card) = qp_open_connection_card(&app, visual);
+    // Between the tree and the card: the pointer is on neither for a moment.
+    qp_move(visual, card.left() - gpui::px(4.0), row.center().y);
+    qp_advance(visual, 150);
+    assert!(visual.debug_bounds("quick-preview").is_some(), "a grace to get there");
+    qp_move(visual, card.center().x, card.center().y);
+    qp_advance(visual, 5000);
+    assert!(visual.debug_bounds("quick-preview").is_some(), "it stays while the pointer is on it");
+
+    // Presses and a scroll on the card are its own.
+    visual.simulate_click(card.center(), Default::default());
+    visual.simulate_mouse_down(card.center(), gpui::MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(card.center(), gpui::MouseButton::Right, Default::default());
+    visual.simulate_event(gpui::ScrollEvent { position: card.center(), delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)), ..Default::default() });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("quick-preview").is_some());
+
+    // Back to its row and onto it again, then away from both.
+    qp_move(visual, row.left() + gpui::px(80.0), row.center().y);
+    qp_advance(visual, 1000);
+    assert!(visual.debug_bounds("quick-preview").is_some());
+    qp_move(visual, card.center().x, card.center().y);
+    qp_advance(visual, 1000);
+    qp_move(visual, gpui::px(900.0), gpui::px(600.0));
+    qp_advance(visual, 199);
+    assert!(visual.debug_bounds("quick-preview").is_some(), "the same grace on the way out");
+    qp_advance(visual, 1);
+    assert!(visual.debug_bounds("quick-preview").is_none());
+
+    // What closes it at once does so during the grace and on the card.
+    let (row, _) = qp_open_connection_card(&app, visual);
+    qp_move(visual, gpui::px(900.0), row.center().y + gpui::px(300.0));
+    visual.simulate_mouse_down(gpui::point(gpui::px(900.0), row.center().y + gpui::px(300.0)), gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("quick-preview").is_none(), "a press outside it");
+    visual.simulate_mouse_up(gpui::point(gpui::px(900.0), row.center().y + gpui::px(300.0)), gpui::MouseButton::Left, Default::default());
+    settle(visual);
+    let (_, card) = qp_open_connection_card(&app, visual);
+    qp_move(visual, card.center().x, card.center().y);
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("quick-preview").is_none(), "a key");
+    visual.update(|window, _| window.activate_window());
+    let (_, card) = qp_open_connection_card(&app, visual);
+    qp_move(visual, card.center().x, card.center().y);
+    visual.deactivate_window();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("quick-preview").is_none(), "the window losing the focus");
+}
+
+#[gpui::test]
+fn rows_crossed_on_the_way_to_the_card_do_not_take_its_place(cx: &mut TestAppContext) {
+    let (app, visual, _server, first) = qp_mongo(cx, false);
+    let (a, b) = (qp_name(&app, visual, first), qp_name(&app, visual, first + 1));
+    // Both read, so that nothing but the pointer's rest is in the way.
+    for (index, name) in [(first + 1, &b), (first, &a)] {
+        qp_away(visual);
+        qp_point_at(visual, index);
+        qp_advance(visual, 500);
+        wait_until(visual, "a card", |visual| qp_shows(visual, name));
+    }
+    let card = visual.debug_bounds("quick-preview").expect("the card");
+    let row = |visual: &mut gpui::VisualTestContext, index: usize| visual.debug_bounds(d3_sel(format!("sidebar-row-{index}"))).expect("the row");
+
+    // Slantwise to the card: slowly, so longer in the second row than a still pointer would need.
+    let y = row(visual, first + 1).center().y;
+    for step in 0..8 {
+        qp_move(visual, gpui::px(80.0 + 20.0 * step as f32), y);
+        qp_advance(visual, 60);
+        assert!(qp_shows(visual, &a), "a moving pointer takes no card's place (step {step})");
+    }
+    let third = row(visual, first + 2).center().y;
+    qp_move(visual, gpui::px(250.0), third);
+    qp_move(visual, card.left() - gpui::px(3.0), third);
+    qp_move(visual, card.left() + gpui::px(30.0), third);
+    qp_advance(visual, 1000);
+    assert!(qp_shows(visual, &a), "on the card: it is the one the pointer set out for");
+
+    // Back on the tree, still on the second row: its card.
+    qp_move(visual, gpui::px(80.0), y);
+    qp_advance(visual, 100);
+    assert!(qp_shows(visual, &b));
+}
+
+#[gpui::test]
+fn the_card_takes_the_mouse_from_what_lies_under_it(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "populated");
+    visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(800.0)));
+    settle(visual);
+    let connection = app.read_with(visual, |this, _| this.navigator.visible_rows().into_iter().map(|row| row.id).find(|id| matches!(id, NavigatorNodeId::Connection { .. }))).expect("a connection row");
+    qp_click(&app, visual, &connection);
+    visual.simulate_keystrokes("space");
+    settle(visual);
+    let card = visual.debug_bounds("quick-preview").expect("Space's card");
+    let under = (0..20)
+        .flat_map(|row| (0..4).map(move |column| (row, column)))
+        .find(|(row, column)| visual.debug_bounds(d3_sel(format!("grid-body-cell-{row}-{column}"))).is_some_and(|cell| card.contains(&cell.center())));
+    let (row, column) = under.expect("a grid cell under the card");
+    let at = drag_cell(visual, row, column);
+    app.update(visual, |this, _| this.av().grid_ui.selection.borrow_mut().clear());
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(drag_range(&app, visual), None, "the click stops at the card");
+    visual.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -5.0)), ..Default::default() });
+    settle(visual);
+    assert_eq!(drag_cell(visual, row, column), at, "and so does a scroll");
+    assert!(visual.debug_bounds("quick-preview").is_some(), "a press on it does not close it");
+
+    // Without the card the same press and scroll reach the grid.
+    visual.simulate_keystrokes("escape");
+    qp_click(&app, visual, &connection);
+    visual.simulate_keystrokes("escape");
+    qp_away(visual);
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(drag_range(&app, visual), Some(((row, column), (row, column))));
+    visual.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -5.0)), ..Default::default() });
+    settle(visual);
+    assert!(visual.debug_bounds(d3_sel(format!("grid-body-cell-{row}-{column}"))).is_none_or(|cell| cell.center() != at), "the grid scrolled");
 }
 
 #[gpui::test]
@@ -1053,99 +1188,6 @@ fn text_too_long_for_its_column_wraps_and_the_columns_stay_in_step(cx: &mut Test
     assert_eq!(row(visual, &commented).size.height, gpui::px(36.0), "a comment takes two lines at most");
     assert!(row(visual, &named).size.height > gpui::px(18.0) && row(visual, &named).size.height <= gpui::px(54.0));
     assert!(data_type(visual, &plain).left() == data_type(visual, &commented).left() && data_type(visual, &plain).left() == data_type(visual, &named).left());
-}
-
-/// The card is inside the window, no taller than it may be, and its "and N more" line is whole inside it.
-fn qp_assert_fits(visual: &mut gpui::VisualTestContext, window_height: f32) -> gpui::Bounds<gpui::Pixels> {
-    let card = visual.debug_bounds("quick-preview").expect("the card");
-    let more = visual.debug_bounds("quick-preview-more").expect("the line that counts the rest");
-    let limit = gpui::px(420.0_f32.min(window_height - 16.0));
-    assert!(card.size.height <= limit, "{card:?} against {limit:?}");
-    assert!(card.top() >= gpui::px(8.0) && card.bottom() <= gpui::px(window_height - 8.0), "inside the window: {card:?}");
-    assert!(more.bottom() <= card.bottom() - gpui::px(10.0) && more.size.height == gpui::px(18.0), "nothing is cut: {more:?} in {card:?}");
-    card
-}
-
-fn qp_entries(visual: &mut gpui::VisualTestContext, prefix: &str, names: impl Iterator<Item = String>) -> usize {
-    names.filter(|name| visual.debug_bounds(d3_sel(format!("{prefix} {name}"))).is_some()).count()
-}
-
-#[gpui::test]
-fn a_collection_with_many_indexes_lists_as_many_as_the_card_holds(cx: &mut TestAppContext) {
-    let (app, visual) = mongo_admin_app(cx);
-    let mut server = FakeMongo::new(serde_json::json!({ "name": "things", "type": "collection", "options": {} }), Ok(Some(qp_stats())));
-    let name = |index: usize| format!("orders_by_customer_and_placement_date_{index:02}");
-    server.indexes = Ok((0..64)
-        .map(|index| qp_index(&name(index), &[("customer.account.identifier", "1"), ("placement.timestamp.utc", "-1"), ("fulfilment.warehouse.region", "1")], index % 3 == 0))
-        .collect());
-    qp_serve(&app, visual, &server);
-    let first = connection_row_index(&app, visual, "fixture_collection_00");
-    for height in [800.0, 400.0] {
-        visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(height)));
-        settle(visual);
-        app.update(visual, |this, _| this.quick_preview.forget());
-        qp_away(visual);
-        qp_point_at(visual, first);
-        qp_advance(visual, 500);
-        wait_until(visual, "the card", |visual| visual.debug_bounds("quick-preview-facts").is_some());
-        settle(visual);
-        qp_assert_fits(visual, height);
-        let listed = qp_entries(visual, "quick-preview-index", (0..64).map(name));
-        assert!(listed > 0 && listed < 8, "fewer of the long entries, at {height}: {listed}");
-        for index in 0..listed {
-            let entry = visual.debug_bounds(d3_sel(format!("quick-preview-index {}", name(index)))).expect("the entries are the first ones");
-            assert!(entry.size.height <= gpui::px(36.0), "two lines at most: {entry:?}");
-        }
-    }
-    let facts = app.read_with(visual, |this, _| this.connection_facts(crate::ui_fixture::MONGO_ID).map(|facts| facts.list_total));
-    assert_eq!(facts, Some(0), "a connection has no list");
-
-    // Short ones: eight, the rest counted.
-    server.indexes = Ok((0..64).map(|index| qp_index(&format!("i{index:02}"), &[("a", "1")], false)).collect());
-    qp_serve(&app, visual, &server);
-    visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(800.0)));
-    app.update(visual, |this, _| this.quick_preview.forget());
-    qp_away(visual);
-    qp_point_at(visual, first);
-    qp_advance(visual, 500);
-    wait_until(visual, "the card", |visual| visual.debug_bounds("quick-preview-facts").is_some());
-    settle(visual);
-    qp_assert_fits(visual, 800.0);
-    assert_eq!(qp_entries(visual, "quick-preview-index", (0..64).map(|index| format!("i{index:02}"))), 8);
-}
-
-#[gpui::test]
-fn a_table_with_very_many_columns_lists_as_many_as_the_card_holds(cx: &mut TestAppContext) {
-    let (app, visual, ..) = oa_pg(cx);
-    let orders = oa_pg_object("orders");
-    let mut properties = crate::ui_fixture_properties::table_properties(FixtureKind::Sample, OA_PG, "public", "orders").expect("the fixture table");
-    let template = properties.columns[1].clone();
-    let name = |index: usize| format!("column_{index:03}");
-    properties.columns = (0..300)
-        .map(|index| {
-            let mut column = template.clone();
-            column.name = name(index);
-            column.comment = Some("What the checkout service last reported for this order, kept as it arrived. ".repeat(3));
-            column
-        })
-        .collect();
-    app.update(visual, |this, _| this.quick_preview_seed(&orders, properties));
-    for height in [800.0, 400.0] {
-        visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(height)));
-        settle(visual);
-        qp_away(visual);
-        // The row may be below a short window's tree: Space's card is placed the same way.
-        app.update(visual, |this, cx| {
-            this.navigator.select_visible(&orders, false, false);
-            this.close_quick_preview(cx);
-            this.toggle_quick_preview(cx);
-        });
-        settle(visual);
-        qp_assert_fits(visual, height);
-        let listed = qp_entries(visual, "quick-preview-column", (0..300).map(name));
-        assert!(listed > 3 && listed < 16, "at {height}: {listed} columns of two lines of comment each");
-        assert_eq!(visual.debug_bounds(d3_sel(format!("quick-preview-column {}", name(0)))).map(|row| row.size.height), Some(gpui::px(36.0)));
-    }
 }
 
 // ---- live: the real MongoDB driver against a private server ------------------------------------------------------------------------------

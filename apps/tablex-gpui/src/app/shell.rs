@@ -768,6 +768,8 @@ impl Render for AppRoot {
             .when_some(self.shell.idle_focus.as_ref(), |this, (handle, _)| {
                 this.child(div().absolute().size_0().track_focus(handle).debug_selector(|| "app-idle-focus".into()))
             })
+            // The pointer's card goes on a scroll; one over the card itself does not come this far.
+            .on_scroll(cx.listener(|this, _, _, cx| this.close_hover_preview(cx)))
             // Global Cmd-S: the dialog itself silently ignores non-SQL tabs,
             // so this never hijacks keystrokes from unrelated inputs.
             .on_action(cx.listener(|this, _: &SaveActiveSql, window, cx| {

@@ -696,6 +696,7 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         // The pointer's card: a hover opens it, a press or a scroll on the pane closes it (see `quick_preview`).
         "hover_quick_preview",
         "close_hover_preview",
+        "move_over_quick_preview_rows",
         "has_object_entries",
         "import_foreign_connections",
         "import_sidebar_config_file",

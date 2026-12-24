@@ -3697,9 +3697,9 @@ impl AppRoot {
                     cx.stop_propagation();
                 }
             }))
-            // The pointer's card goes on a press (a click, a right click, the start of a drag) and on a scroll.
+            // A press on the tree (a click, a right click, the start of a drag) drops the pointer's card, shown or to come.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.close_hover_preview(cx)))
-            .on_scroll(cx.listener(|this, _, _, cx| this.close_hover_preview(cx)))
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.move_over_quick_preview_rows(cx)))
             .child(toolbar_transfer)
             .child(search_bar)
             .children(
