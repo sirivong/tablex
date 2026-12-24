@@ -151,8 +151,8 @@ keys (`session_token=` without a value in the saved URI, the token a sealed secr
 profile of the AWS files with no key, and an access key with another `endpoint=`; their four sealed secrets; a second assistant
 conversation with a mention (a table's definition, one not included), a text file, an image (its name only), a skill asked for by name and
 one left out, a `load_skill` call with its result, the section about skills in the context block and `form.images_left_out_before`; a
-DynamoDB table tab of the session with the filter modes `is-missing` and `is-not-missing`; in `settings.json` `ai.skills_off` (one name)
-and `results.show_null_share` (off); `skills/revenue-rules/SKILL.md` in the data dir; in the driver store the DynamoDB 0.1.0 driver,
+DynamoDB table tab of the session with the filter modes `is-missing` and `is-not-missing`; in `settings.json` `ai.skills_off` (one name),
+`results.show_null_share` (off) and `navigation.show_hover_details` (off); `skills/revenue-rules/SKILL.md` in the data dir; in the driver store the DynamoDB 0.1.0 driver,
 `tablex-mcp` 0.1.21 as the installed tool and the marker saying `0.1.26`. The schema did not change (still 11, `min_reader_version` 5),
 nor did the sidebar preferences. An older tablex does not read every new value: it lists a DynamoDB connection as disabled, cannot
 open the second conversation, and sets a session with one of the two filter modes aside.

@@ -36,7 +36,7 @@
 //! * `navigator_ui` (`NavigatorUiState`): the drag-over drop target, the open row-problem popover.
 //! * `saved_connections`: the connection records the rows and the settings menu read.
 //! * `connection_policy`: each connection's type (the badge and the tint of its row).
-//! * `settings`: `navigation.show_table_stats` and the connection types.
+//! * `settings`: `navigation.show_table_stats`, `navigation.show_hover_details` and the connection types.
 //! * `table_stats`: the row and size estimates shown at a table row's edge.
 //! * `tunnel_ui`: the live tunnels (the SSH / Proxy badge of a connection).
 //!

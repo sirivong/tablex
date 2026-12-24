@@ -2153,6 +2153,7 @@ fn the_files_of_v0_1_9_load_with_every_value_and_the_settings_added_since_read_a
             "navigation.group_by_driver",
             "navigation.restore_tree_state",
             "navigation.show_table_stats",
+            "navigation.show_hover_details",
             "navigation.partitions_under_table",
         ]
     );
@@ -2286,8 +2287,9 @@ fn saved_record(db: &rusqlite::Connection, id: &str) -> engine_storage::connecti
     .unwrap_or_else(|error| panic!("{id}: {error}"))
 }
 
-/// What 0.1.26 added to `settings.json`: the share of NULLs in grid headers (on by default, off in the set) and the skills switched
-/// off (written only when there are any). The sets before have neither and read the share as on and no skill as off.
+/// What 0.1.26 added to `settings.json`: the share of NULLs in grid headers and the details shown when hovering the sidebar (both
+/// on by default, off in the set) and the skills switched off (written only when there are any). The sets before have none of them
+/// and read the two as on and no skill as off.
 #[test]
 fn the_settings_of_v0_1_26_hold_the_null_share_and_the_skills_switched_off() {
     for version in VERSIONS {
@@ -2301,9 +2303,11 @@ fn the_settings_of_v0_1_26_hold_the_null_share_and_the_skills_switched_off() {
             let new: Value = serde_json::from_slice(&store::encode(&loaded).unwrap()).unwrap();
             assert_eq!(new["ai"]["skills_off"], json!(["slow-query-checklist"]), "{version}");
             assert_eq!(new["results"]["show_null_share"], json!(false), "{version}");
+            assert!(!loaded.navigation.show_hover_details, "{version}");
+            assert_eq!(new["navigation"]["show_hover_details"], json!(false), "{version}");
         } else {
-            assert!(old["ai"].get("skills_off").is_none() && old["results"].get("show_null_share").is_none(), "{version}");
-            assert_eq!((off, loaded.results.show_null_share), (vec![], true), "{version}");
+            assert!(old["ai"].get("skills_off").is_none() && old["results"].get("show_null_share").is_none() && old["navigation"].get("show_hover_details").is_none(), "{version}");
+            assert_eq!((off, loaded.results.show_null_share, loaded.navigation.show_hover_details), (vec![], true, true), "{version}");
         }
     }
 }

@@ -1237,6 +1237,12 @@ fn build_registry() -> Vec<SettingDescriptor> {
             d,
         ),
         toggle(
+            place!("navigation.show_hover_details", Navigation, "Sidebar", "Show details when hovering the sidebar", "Resting the pointer on a connection, table, collection or key shows its details beside the sidebar. Space shows them either way."),
+            |s| s.navigation.show_hover_details,
+            |s, v| s.navigation.show_hover_details = v,
+            d,
+        ),
+        toggle(
             place!("navigation.partitions_under_table", Navigation, "Sidebar", "Show partitions under their table", "PostgreSQL lists the partitions of a partitioned table in its Partitions folder, not among the tables."),
             |s| s.navigation.partitions_under_table,
             |s, v| s.navigation.partitions_under_table = v,

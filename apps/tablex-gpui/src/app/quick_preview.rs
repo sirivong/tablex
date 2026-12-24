@@ -4,7 +4,8 @@
 //!
 //! * resting the pointer on such a row for a moment (the tooltip delay) shows the card beside the tree, level with the row. It is
 //!   shown when its answer is there ([`WAIT`] at most without one), and goes when the pointer leaves those rows, on a press, a
-//!   scroll, a key press and when the window loses the focus. With a card open, another row takes its place without the delay;
+//!   scroll, a key press and when the window loses the focus. With a card open, another row takes its place without the delay.
+//!   The setting `navigation.show_hover_details` turns this off;
 //! * Space on the selected row shows it next to the tree, stays while the selection moves (it follows an arrow key to the next row that
 //!   has one), and Space again, Esc, or a selection that has none closes it.
 //!

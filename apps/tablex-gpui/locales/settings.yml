@@ -1482,6 +1482,15 @@ settings:
           en: Table rows show an estimate of their rows and size, read from the server's catalog once per folder.
           vi: Các dòng bảng hiện ước tính số dòng và dung lượng, đọc từ danh mục của máy chủ một lần cho mỗi thư mục.
           zh-CN: 表所在行显示其行数和大小的估计值，每个文件夹从服务器目录读取一次。
+      show_hover_details:
+        title:
+          en: Show details when hovering the sidebar
+          vi: Hiện chi tiết khi rê chuột trên thanh bên
+          zh-CN: 悬停侧边栏时显示详情
+        description:
+          en: Resting the pointer on a connection, table, collection or key shows its details beside the sidebar. Space shows them either way.
+          vi: Giữ con trỏ trên một kết nối, bảng, collection hoặc key sẽ hiện chi tiết của nó cạnh thanh bên. Phím Space luôn hiện được chi tiết.
+          zh-CN: 将指针停在连接、表、集合或键上时，在侧边栏旁显示其详情。无论是否开启，按空格键都能显示。
       partitions_under_table:
         title:
           en: Show partitions under their table

@@ -111,6 +111,7 @@
     "group_by_driver": true,
     "restore_tree_state": false,
     "show_table_stats": true,
+    "show_hover_details": false,
     "partitions_under_table": false
   },
   "ai": {

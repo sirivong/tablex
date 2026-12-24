@@ -957,6 +957,56 @@ fn estimates_that_arrive_late_redraw_the_card_that_is_open(cx: &mut TestAppConte
     assert!(qp_card_renders() > renders);
 }
 
+#[gpui::test]
+fn with_the_setting_off_resting_on_a_row_shows_nothing_and_reads_nothing_but_space_still_opens_the_card(cx: &mut TestAppContext) {
+    let (app, visual, _server, first) = qp_mongo(cx, false);
+    tools_save_settings(&app, visual, |settings| settings.navigation.show_hover_details = false);
+    settle(visual);
+    let name = qp_name(&app, visual, first);
+    hover_row(visual, first);
+    assert!(visual.debug_bounds("quick-preview").is_none(), "no card");
+    assert_eq!(qp_reads(&app, visual), 0, "and no read");
+    assert!(!ns_has(visual, "sidebar-tooltip-name fixture_collection_00".into()), "a name that fits needs no tooltip");
+    let collection = qp_collection(&app, visual);
+    qp_click(&app, visual, &collection);
+    visual.simulate_keystrokes("space");
+    wait_until(visual, "Space's card", |visual| qp_shows(visual, &name));
+    visual.simulate_keystrokes("escape");
+
+    // A name the sidebar cuts is said whole.
+    let long = "a_connection_with_a_name_far_wider_than_the_sidebar_can_hold".to_owned();
+    app.update(visual, |this, cx| {
+        this.saved_connections.iter_mut().find(|saved| saved.matches_id(crate::ui_fixture::MONGO_ID)).unwrap().name = long.clone();
+        let saved = this.saved_connections.to_vec();
+        this.navigator.set_connections(saved);
+        cx.notify();
+    });
+    settle(visual);
+    let index = qp_index_of(&app, visual, &NavigatorNodeId::Connection { connection: crate::ui_fixture::MONGO_ID.into() });
+    qp_away(visual);
+    hover_row(visual, index);
+    assert!(visual.debug_bounds("quick-preview").is_none());
+    assert!(ns_has(visual, format!("sidebar-tooltip-name {long}")), "the plain tooltip has the whole name");
+
+    // Back on, at once.
+    tools_save_settings(&app, visual, |settings| settings.navigation.show_hover_details = true);
+    qp_away(visual);
+    hover_row(visual, index);
+    assert!(visual.debug_bounds("quick-preview-facts").is_some());
+}
+
+#[test]
+fn the_hover_details_setting_is_on_without_its_key_and_with_a_value_it_cannot_read() {
+    let read = |json: &str| serde_json::from_str::<crate::settings::Settings>(json).expect("the file still loads").navigation;
+    assert!(read("{}").show_hover_details);
+    assert!(read(r#"{"navigation":{"single_click_opens":true}}"#).show_hover_details);
+    assert!(!read(r#"{"navigation":{"show_hover_details":false}}"#).show_hover_details);
+    let odd = read(r#"{"navigation":{"show_hover_details":"sometimes","single_click_opens":true}}"#);
+    assert!(odd.show_hover_details && odd.single_click_opens, "the rest of the file is kept");
+    let found = crate::settings::registry::registry().iter().filter(|setting| setting.matches("hovering")).map(|setting| setting.id).collect::<Vec<_>>();
+    assert!(found.contains(&"navigation.show_hover_details"), "{found:?}");
+}
+
 // ---- live: the real MongoDB driver against a private server ------------------------------------------------------------------------------
 //
 //   TABLEX_TEST_MONGO_URI=mongodb://127.0.0.1:<port> cargo nextest run -p tablex-gpui live_mongodb_the_collection_card --run-ignored all

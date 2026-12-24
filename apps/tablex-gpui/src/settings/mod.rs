@@ -872,6 +872,10 @@ pub struct Navigation {
     pub restore_tree_state: bool,
     /// Table rows show an estimate of their rows and size (read lazily, one catalog query per folder).
     pub show_table_stats: bool,
+    /// Resting the pointer on a connection, table, collection or key of the sidebar shows its details in a card. Off: no card
+    /// and no read (Space still opens it).
+    #[serde(deserialize_with = "on_unless_false")]
+    pub show_hover_details: bool,
     /// PostgreSQL lists the partitions of a partitioned table under it (its Partitions folder) and not among the tables.
     pub partitions_under_table: bool,
 }
@@ -892,9 +896,15 @@ impl Default for Navigation {
             group_by_driver: false,
             restore_tree_state: true,
             show_table_stats: false,
+            show_hover_details: true,
             partitions_under_table: true,
         }
     }
+}
+
+/// A switch that is on unless the file says `false`: a value this build cannot read never costs the file.
+fn on_unless_false<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool().unwrap_or(true))
 }
 
 /// What is kept for one provider: its model and its address.

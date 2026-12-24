@@ -2276,6 +2276,15 @@ impl AppRoot {
                             _ => row_glyph(&row, provider_kind, provider_icon, object_kind),
                         };
                         let carded = this.quick_preview_row(&row.id);
+                        let hover_details = this.settings.navigation.show_hover_details;
+                        let name: gpui::SharedString = if navigator::NavigatorState::is_load_more(&row.id) {
+                            t!("sidebar.load_more").into_owned().into()
+                        } else {
+                            row_label(&row).into()
+                        };
+                        // With the hover card off, a row that would have one says its whole name when the row cuts it.
+                        let measured = (carded && !hover_details).then(|| gpui::StyledText::new(name.clone()));
+                        let cut_name = measured.as_ref().map(|text| (text.layout().clone(), name.clone()));
                         let mut element = div()
                             .id(("nav-row", index))
                             .group(navigator_status::ROW_GROUP)
@@ -2301,10 +2310,9 @@ impl AppRoot {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(if navigator::NavigatorState::is_load_more(&row.id) {
-                                        t!("sidebar.load_more").into_owned()
-                                    } else {
-                                        row_label(&row)
+                                    .child(match measured {
+                                        Some(text) => text.into_any_element(),
+                                        None => name.into_any_element(),
                                     }),
                             );
                         // A connection with a colour wears it as a thin bar on its left edge (out of the flow: nothing moves).
@@ -2394,7 +2402,7 @@ impl AppRoot {
                         element = element.hover(move |style| style.bg(row_hover));
                         // A table, view, materialized view, connection, MongoDB collection or Redis key: resting on it shows its card
                         // beside the tree (see `quick_preview`), the same card Space shows.
-                        if carded {
+                        if carded && hover_details {
                             let hover_id = row.id.clone();
                             element = element.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                                 // The estimates of a table are asked for as the pointer arrives, to be there with the card.
@@ -2403,6 +2411,19 @@ impl AppRoot {
                                 }
                                 this.hover_quick_preview(index, &hover_id, *hovered, window, cx);
                             }));
+                        }
+                        if let Some((layout, name)) = cut_name {
+                            element = element.tooltip(move |window, cx| {
+                                if layout.text() == name.as_ref() {
+                                    return cx.new(|_| gpui::EmptyView).into();
+                                }
+                                let name = name.clone();
+                                Tooltip::element(move |_, _| {
+                                    let selector = format!("sidebar-tooltip-name {name}");
+                                    div().debug_selector(move || selector.clone()).child(name.clone())
+                                })
+                                .build(window, cx)
+                            });
                         }
                         // The Partitions folder of a table says how the table is partitioned.
                         if matches!(row.id, NavigatorNodeId::TableFolder { folder: crate::navigator::TableFolder::Partitions, .. }) {
