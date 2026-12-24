@@ -32,10 +32,6 @@ quick_preview:
     en: "On"
     vi: "Bật"
     zh-CN: 开
-  state_off:
-    en: "Off"
-    vi: "Tắt"
-    zh-CN: 关
   conn_driver:
     en: Driver
     vi: Driver

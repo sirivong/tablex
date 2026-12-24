@@ -29,6 +29,17 @@ pub(super) struct Fact {
     pub(super) value: String,
     /// The environment of a connection, drawn as its badge before the value.
     pub(super) tag: Option<ConnectionType>,
+    /// A count or a size: numbers that follow each other line up on the right.
+    pub(super) numeric: bool,
+}
+
+/// An entry of a card's list.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ListItem {
+    pub(super) name: String,
+    pub(super) detail: String,
+    /// What is worth seeing at a glance (a unique index, a TTL).
+    pub(super) marks: Vec<String>,
 }
 
 /// What a card lists.
@@ -38,9 +49,9 @@ pub(super) struct Facts {
     /// The logo of a connection's database type.
     pub(super) kind: Option<ConnectionKind>,
     pub(super) rows: Vec<Fact>,
-    /// A list under the rows (the indexes of a collection): its heading, its `(name, detail)` entries and the line that counts the rest.
+    /// A list under the rows (the indexes of a collection): its heading, its entries and the line that counts the rest.
     pub(super) list_heading: Option<String>,
-    pub(super) list: Vec<(String, String)>,
+    pub(super) list: Vec<ListItem>,
     pub(super) list_more: Option<String>,
     /// What could not be read, one line each.
     pub(super) notes: Vec<String>,
@@ -52,7 +63,11 @@ impl Facts {
     }
 
     fn row(&mut self, label: impl Into<String>, value: impl Into<String>) {
-        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None });
+        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None, numeric: false });
+    }
+
+    fn number(&mut self, label: impl Into<String>, value: impl Into<String>) {
+        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None, numeric: true });
     }
 
     /// The value of the row called `label`.
@@ -65,17 +80,13 @@ impl Facts {
     #[cfg(test)]
     pub(super) fn text(&self) -> String {
         let rows = self.rows.iter().map(|row| format!("{} {}", row.label, row.value));
-        let list = self.list.iter().map(|(name, detail)| format!("{name} {detail}"));
+        let list = self.list.iter().map(|item| format!("{} {} {}", item.name, item.detail, item.marks.join(" ")));
         std::iter::once(self.title.clone()).chain(rows).chain(list).chain(self.notes.iter().cloned()).collect::<Vec<_>>().join("\n")
     }
 }
 
 fn yes_no(on: bool) -> String {
     if on { t!("quick_preview.answer_yes") } else { t!("quick_preview.answer_no") }.into_owned()
-}
-
-fn off() -> String {
-    t!("quick_preview.state_off").into_owned()
 }
 
 /// `12,840`.
@@ -123,22 +134,22 @@ impl AppRoot {
         };
         facts.row(t!("quick_preview.conn_driver"), driver_text);
         if let Some(ty) = effective.connection_type.clone() {
-            facts.rows.push(Fact { label: t!("quick_preview.conn_environment").into_owned(), value: ty.name.clone(), tag: Some(ty) });
+            facts.rows.push(Fact { label: t!("quick_preview.conn_environment").into_owned(), value: ty.name.clone(), tag: Some(ty), numeric: false });
         }
         if let Some(group) = self.connection_group_path(&key) {
             facts.row(t!("quick_preview.conn_group"), group);
         }
         if !saved.kind.is_file_database() {
             let route = self.route_settings_of(saved);
-            let ssh = if route.enabled {
+            // What is off says nothing and is left out; read only and agent access always show, for safety.
+            if route.enabled {
                 let port = Some(route.port.trim()).filter(|port| !port.is_empty() && *port != "22").map(|port| format!(":{port}")).unwrap_or_default();
                 let jumps = if route.jumps.is_empty() { String::new() } else { format!(" · {}", t!("tunnel_route.jump_other", count = route.jumps.len())) };
-                format!("{}@{}{port}{jumps}", route.user.trim(), route.host.trim())
-            } else {
-                off()
-            };
-            facts.row(t!("quick_preview.conn_ssh"), ssh);
-            facts.row(t!("quick_preview.conn_proxy"), if route.proxy.enabled { route.proxy.describe() } else { off() });
+                facts.row(t!("quick_preview.conn_ssh"), format!("{}@{}{port}{jumps}", route.user.trim(), route.host.trim()));
+            }
+            if route.proxy.enabled {
+                facts.row(t!("quick_preview.conn_proxy"), route.proxy.describe());
+            }
             if let Some(tls) = tls_text(saved) {
                 facts.row(t!("quick_preview.conn_tls"), tls);
             }
@@ -219,28 +230,21 @@ impl AppRoot {
     }
 }
 
-/// TLS of a connection: on or off, and the mode its driver names. `None` for a file database.
+/// TLS of a connection when it is on, with the mode its driver names. `None` when it is off, and for a file database.
 fn tls_text(saved: &SavedConnection) -> Option<String> {
     use crate::connection_tls::{TlsFamily, TlsMode};
     if saved.kind.is_file_database() {
         return None;
     }
     let form = crate::connection_form::ConnectionFormState::from_saved(saved);
-    Some(match TlsFamily::of(saved.kind) {
+    match TlsFamily::of(saved.kind) {
         Some(family) => match form.tls.mode {
-            TlsMode::Disable => off(),
-            TlsMode::Default => family.label(TlsMode::Default).to_owned(),
-            mode => t!("quick_preview.conn_tls_on", mode = family.label(mode)).into_owned(),
+            TlsMode::Disable => None,
+            TlsMode::Default => Some(family.label(TlsMode::Default).to_owned()),
+            mode => Some(t!("quick_preview.conn_tls_on", mode = family.label(mode)).into_owned()),
         },
-        None => {
-            let secure = form.secure || uri_option_on(&saved.uri, "tls");
-            if secure {
-                t!("quick_preview.state_on").into_owned()
-            } else {
-                off()
-            }
-        }
-    })
+        None => (form.secure || uri_option_on(&saved.uri, "tls")).then(|| t!("quick_preview.state_on").into_owned()),
+    }
 }
 
 /// Whether the URI's query says `name=true` (or `1`).
@@ -333,25 +337,28 @@ fn mongo_facts(database: &str, collection: &str, reads: MongoReads) -> Result<Fa
     }
     if let Some(stats) = stats {
         if let Some(count) = whole(&stats["count"]) {
-            facts.row(t!("quick_preview.mongo_documents"), grouped(count));
+            facts.number(t!("quick_preview.mongo_documents"), grouped(count));
         }
         for (label, field) in [(t!("quick_preview.mongo_data_size"), "size"), (t!("quick_preview.mongo_storage_size"), "storageSize"), (t!("quick_preview.mongo_avg_size"), "avgObjSize")] {
             if let Some(bytes) = whole(&stats[field]) {
-                facts.row(label, format_bytes(bytes));
+                facts.number(label, format_bytes(bytes));
             }
         }
     }
-    if let Some(capped) = capped {
+    // The flags are said only when they are true.
+    if capped == Some(true) {
         let limit = stats.and_then(|stats| whole(&stats["maxSize"])).or_else(|| options.and_then(|options| whole(&options["size"])));
-        let value = match limit.filter(|_| capped) {
+        let value = match limit {
             Some(limit) => t!("quick_preview.mongo_capped_max", size = format_bytes(limit)).into_owned(),
-            None => yes_no(capped),
+            None => yes_no(true),
         };
         facts.row(t!("quick_preview.mongo_capped"), value);
     }
-    if entry.is_some() {
-        facts.row(t!("quick_preview.mongo_time_series_flag"), yes_no(kind == "timeseries" || options.is_some_and(|options| options["timeseries"].is_object())));
-        facts.row(t!("quick_preview.mongo_validator"), yes_no(options.is_some_and(|options| options["validator"].is_object())));
+    if kind == "timeseries" || options.is_some_and(|options| options["timeseries"].is_object()) {
+        facts.row(t!("quick_preview.mongo_time_series_flag"), yes_no(true));
+    }
+    if options.is_some_and(|options| options["validator"].is_object()) {
+        facts.row(t!("quick_preview.mongo_validator"), yes_no(true));
     }
     match &reads.stats {
         Some(Err(error)) => facts.notes.push(t!("quick_preview.mongo_stats_unreadable", reason = error).into_owned()),
@@ -361,7 +368,7 @@ fn mongo_facts(database: &str, collection: &str, reads: MongoReads) -> Result<Fa
     match &reads.indexes {
         Some(Ok(indexes)) => {
             facts.list_heading = Some(t!("quick_preview.mongo_indexes", count = indexes.len()).into_owned());
-            facts.list = indexes.iter().take(MAX_INDEXES).map(|info| (info.name.clone(), super::mongo_index_tree::detail(info))).collect();
+            facts.list = indexes.iter().take(MAX_INDEXES).map(index_item).collect();
             if indexes.len() > MAX_INDEXES {
                 facts.list_more = Some(t!("quick_preview.mongo_more_indexes", count = indexes.len() - MAX_INDEXES).into_owned());
             }
@@ -370,6 +377,14 @@ fn mongo_facts(database: &str, collection: &str, reads: MongoReads) -> Result<Fa
         None => {}
     }
     Ok(facts)
+}
+
+/// An index on the card: the keys and flags the Indexes folder says, with unique and TTL set apart.
+fn index_item(info: &MongoIndexInfo) -> ListItem {
+    let unique = info.unique.then(|| t!("sidebar.mongo_index_unique").into_owned());
+    let ttl = info.ttl_seconds.map(|seconds| t!("sidebar.mongo_index_ttl", seconds = seconds).into_owned());
+    let detail = super::mongo_index_tree::detail(&MongoIndexInfo { unique: false, ttl_seconds: None, ..info.clone() });
+    ListItem { name: info.name.clone(), detail, marks: unique.into_iter().chain(ttl).collect() }
 }
 
 /// The answers of the scenario fixture's MongoDB server (no driver session in a scenario): the same replies a server gives, so the card
@@ -428,19 +443,19 @@ pub(super) fn redis_facts(display: &str, db: &str, info: &KeyInfo) -> Facts {
             None => t!("redis.no_expiry").into_owned(),
         },
     );
+    if let Some(encoding) = &info.encoding {
+        facts.row(t!("quick_preview.redis_encoding"), encoding.clone());
+    }
     if let Some(length) = info.length {
         let elements = match info.key_type() {
             Some(KeyType::String) => t!("redis.bytes", length = length, s = crate::i18n::inflect(length, "", "s")).into_owned(),
             Some(key_type) => crate::redis::count_label(length, key_type),
             None => t!("redis.items", length = length).into_owned(),
         };
-        facts.row(t!("quick_preview.redis_elements"), elements);
-    }
-    if let Some(encoding) = &info.encoding {
-        facts.row(t!("quick_preview.redis_encoding"), encoding.clone());
+        facts.number(t!("quick_preview.redis_elements"), elements);
     }
     match info.memory.and_then(|bytes| u64::try_from(bytes).ok()) {
-        Some(bytes) => facts.row(t!("quick_preview.redis_memory"), format_bytes(bytes)),
+        Some(bytes) => facts.number(t!("quick_preview.redis_memory"), format_bytes(bytes)),
         None => facts.notes.push(t!("quick_preview.redis_memory_unavailable").into_owned()),
     }
     facts

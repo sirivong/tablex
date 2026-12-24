@@ -252,14 +252,15 @@ fn render_facts(facts: &Facts) -> gpui::AnyElement {
             .flex_col()
             .text_size(px(11.5))
             .child(div().h(px(18.0)).text_color(theme::text_muted()).child(heading.clone()))
-            .children(facts.list.iter().map(|(name, detail)| {
+            .children(facts.list.iter().map(|item| {
+                let detail = std::iter::once(&item.detail).chain(&item.marks).cloned().collect::<Vec<_>>().join(" \u{00B7} ");
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .h(px(18.0))
-                    .child(div().w(px(150.0)).flex_shrink_0().truncate().child(name.clone()))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(theme::text_faint()).child(detail.clone()))
+                    .child(div().w(px(150.0)).flex_shrink_0().truncate().child(item.name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(theme::text_faint()).child(detail))
             }))
             .children(facts.list_more.as_ref().map(|more| div().text_size(px(11.0)).text_color(theme::text_faint()).child(more.clone())))
     });

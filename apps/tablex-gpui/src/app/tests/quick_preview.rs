@@ -292,8 +292,6 @@ fn hovering_a_connection_row_shows_its_card_and_space_toggles_it_with_no_secret_
         ("Host", "db.example.test:6543"),
         ("User", "app"),
         ("Database", "shop"),
-        ("SSH tunnel", "Off"),
-        ("Proxy", "Off"),
         ("TLS", "On · require"),
         ("Read only", "No"),
         ("Agent access", "Off"),
@@ -303,6 +301,7 @@ fn hovering_a_connection_row_shows_its_card_and_space_toggles_it_with_no_secret_
         assert_eq!(facts.value(label), Some(value), "{label} in {}", facts.text());
     }
     assert_eq!(facts.value("Connected since"), Some(crate::app::quick_facts::connected_since_text(since).as_str()));
+    assert!(facts.value("SSH tunnel").is_none() && facts.value("Proxy").is_none(), "what is off is left out: {}", facts.text());
     assert!(facts.value("Driver").is_some_and(|driver| driver.contains("postgres")), "{}", facts.text());
     assert!(!facts.text().contains("s3cr3t-pass") && !facts.text().to_lowercase().contains("password"), "{}", facts.text());
     assert_eq!(qp_reads(&app, visual), 0, "a connection card reads nothing from the server");
@@ -342,15 +341,16 @@ fn a_mongodb_collection_card_lists_the_stats_the_indexes_and_the_flags_and_is_ca
         ("Data size", "3.0 MB"),
         ("Storage size", "1.5 MB"),
         ("Average document size", "245 B"),
-        ("Capped", "No"),
-        ("Time-series", "No"),
         ("Validator", "Yes"),
     ] {
         assert_eq!(facts.value(label), Some(value), "{label} in {}", facts.text());
     }
+    assert!(facts.value("Capped").is_none() && facts.value("Time-series").is_none(), "flags that are false are left out: {}", facts.text());
     assert_eq!(facts.list_heading.as_deref(), Some("Indexes (2)"));
-    assert_eq!(facts.list.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["_id_", "email_1"]);
-    assert!(facts.list[1].1.contains("email:1") && facts.list[1].1.contains("unique"), "{:?}", facts.list);
+    assert_eq!(facts.list.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["_id_", "email_1"]);
+    assert!(facts.list[0].marks.is_empty(), "{:?}", facts.list);
+    assert!(facts.list[1].detail.contains("email:1") && !facts.list[1].detail.contains("unique"), "{:?}", facts.list);
+    assert_eq!(facts.list[1].marks, ["unique"], "a unique index is marked");
     assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     assert!(visual.debug_bounds("quick-preview-list").is_some() && visual.debug_bounds("quick-preview-facts").is_some());
     assert_eq!(qp_reads(&app, visual), 1);
@@ -694,8 +694,9 @@ fn live_mongodb_the_collection_card_reads_stats_indexes_and_a_view(cx: &mut Test
     assert_eq!(collection.value("Type"), Some("Collection"), "{}", collection.text());
     assert_eq!(collection.value("Documents"), Some("3"), "{}", collection.text());
     assert!(collection.value("Data size").is_some() && collection.value("Storage size").is_some(), "{}", collection.text());
-    assert_eq!(collection.value("Validator"), Some("No"));
-    assert_eq!(collection.list.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["_id_", "name_1"], "{:?}", collection.list);
+    assert!(collection.value("Validator").is_none(), "{}", collection.text());
+    assert_eq!(collection.list.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["_id_", "name_1"], "{:?}", collection.list);
+    assert_eq!(collection.list[1].marks, ["unique"]);
     assert!(collection.notes.is_empty(), "{:?}", collection.notes);
     let view = view.expect("the view card");
     assert_eq!((view.value("Type"), view.value("View on"), view.value("Pipeline")), (Some("View"), Some("things"), Some("1 stage")), "{}", view.text());
