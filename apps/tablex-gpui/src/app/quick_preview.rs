@@ -153,6 +153,8 @@ struct Hover {
     /// The pointer left the card and the rows: the card goes when this ends.
     grace: Option<Task<()>>,
     on_card: bool,
+    /// The pointer is on a row's warning triangle, whose tooltip wins over the card.
+    on_problem: bool,
     /// A key press and the window losing the focus close the card.
     closers: Vec<Subscription>,
 }
@@ -866,7 +868,7 @@ impl AppRoot {
                 }),
             ];
         }
-        if hover.shown.as_ref().is_some_and(|(shown, _)| shown == id) {
+        if hover.on_problem || hover.shown.as_ref().is_some_and(|(shown, _)| shown == id) {
             return;
         }
         if hover.shown.is_some() {
@@ -918,9 +920,25 @@ impl AppRoot {
         }
     }
 
-    /// Takes the pointer's card and what it waits for away, remembering where the pointer is: the row
-    /// under it has Space's card already.
-    fn hide_hover_preview(&mut self, cx: &mut Context<Self>) {
+    /// The pointer came to, or left, a row's warning triangle: no card comes while it is there.
+    pub(in crate::app) fn hover_row_problem(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let hover = &mut self.quick_preview.hover;
+        hover.on_problem = hovered;
+        if hovered {
+            hover.wait = None;
+            hover.next = None;
+        } else if let Some((_, id)) = &hover.over {
+            match &hover.shown {
+                Some((shown, _)) if shown == id => {}
+                Some(_) => self.await_hover_preview(SETTLE, cx),
+                None => self.await_hover_preview(DELAY, cx),
+            }
+        }
+    }
+
+    /// Takes the pointer's card and what it waits for away, remembering where the pointer is: a row's warning tooltip shows, or
+    /// the row under the pointer has Space's card already.
+    pub(in crate::app) fn hide_hover_preview(&mut self, cx: &mut Context<Self>) {
         let hover = &mut self.quick_preview.hover;
         hover.wait = None;
         hover.next = None;

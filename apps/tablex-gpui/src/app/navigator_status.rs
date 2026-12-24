@@ -228,12 +228,15 @@ impl AppRoot {
             })
             .content(move |_, _, _| problem_panel(index, connection, another_user, &target, &root));
         // The tooltip sits on a wrapper: the button's own one is text only,
-        // and the tests read this one through its selector.
+        // and the tests read this one through its selector. It wins over the row's card (see `quick_preview`).
+        let tip_root = cx.weak_entity();
         div()
             .id(("nav-problem-tip", index))
             .flex_shrink_0()
             .mr(px(6.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.hover_row_problem(*hovered, cx)))
             .tooltip(move |window, cx| {
+                let _ = tip_root.update(cx, |this, cx| this.hide_hover_preview(cx));
                 let summary = summary.clone();
                 Tooltip::element(move |_, _| {
                     let selector = format!("sidebar-problem-tooltip {summary}");

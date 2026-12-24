@@ -699,6 +699,8 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         "hover_quick_preview",
         "close_hover_preview",
         "move_over_quick_preview_rows",
+        "hide_hover_preview",
+        "hover_row_problem",
         // With the card off: which names the tree cut when it was last laid out.
         "watch_cut_name",
         "has_object_entries",
@@ -817,6 +819,8 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
     let event_time = |name: &str| EVENT_TIME.contains(&name);
     let mut read = std::collections::BTreeSet::new();
     let mut scanned = std::collections::BTreeSet::new();
+    // Every method the render and its helpers name: an event's handler may hang on an element a helper draws.
+    let mut called = std::collections::BTreeSet::new();
     let mut queue = vec![("render_navigator".to_owned(), render.clone())];
     while let Some((owner, code)) = queue.pop() {
         let (fields, methods) = receivers(&code);
@@ -830,6 +834,7 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
             read.insert(field);
         }
         for method in methods {
+            called.insert(method.clone());
             if NOT_APPROOT.contains(&method.as_str()) || event_time(&method) {
                 continue;
             }
@@ -850,7 +855,7 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         assert!(scanned.contains(*helper), "DRAW_HELPERS lists `{helper}`, which the draw does not reach (drop it from the list)");
     }
     for name in EVENT_TIME {
-        assert!(render.contains(&format!(".{name}(")), "EVENT_TIME lists `{name}`, which the render does not call (drop it)");
+        assert!(render.contains(&format!(".{name}(")) || called.contains(*name), "EVENT_TIME lists `{name}`, which the render does not call (drop it)");
     }
 
     // 2b. The state the pane draws holds no interior mutability: a `Cell`, `RefCell`, `Rc`, lock or atomic in it can be
