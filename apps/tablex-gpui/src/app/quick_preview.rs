@@ -289,10 +289,10 @@ fn render_facts(facts: &Facts) -> AnyElement {
                     .flex()
                     .gap(px(10.0))
                     .child(column().flex_shrink_0().max_w(px(180.0)).children(facts.list.iter().map(|item| cell().child(cut(item.name.clone())))))
-                    .child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_faint()).children(facts.list.iter().map(|item| cell().child(cut(item.detail.clone())))))
+                    .child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).children(facts.list.iter().map(|item| cell().child(cut(item.detail.clone())))))
                     .when(marked, |this| this.child(column().flex_shrink_0().children(facts.list.iter().map(|item| cell().gap(px(4.0)).children(item.marks.iter().map(mark)))))),
             )
-            .children(facts.list_more.as_ref().map(|more| div().text_size(px(11.0)).text_color(theme::text_faint()).child(more.clone())))
+            .children(facts.list_more.as_ref().map(|more| div().text_size(px(11.0)).text_color(theme::text_muted()).child(more.clone())))
     });
     column()
         .gap(px(6.0))
@@ -323,19 +323,19 @@ fn render_columns(properties: &TableProperties, keys_only: bool) -> AnyElement {
         })))
         .child(column().flex_shrink_0().max_w(px(180.0)).children(shown.iter().map(|column| cell().child(cut(column.name.clone())))))
         .child(column().flex_shrink_0().max_w(px(140.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(cut(column.data_type.clone())))))
-        .child(column().flex_shrink_0().text_size(px(10.0)).text_color(theme::text_faint()).children(shown.iter().map(|column| cell().child(if column.nullable { "NULL" } else { "NOT NULL" }))))
+        .child(column().flex_shrink_0().text_size(px(10.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(if column.nullable { "NULL" } else { "NOT NULL" }))))
         .when(commented, |this| {
-            this.child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_faint()).children(shown.iter().map(|column| cell().child(cut(column.comment.clone().unwrap_or_default())))))
+            this.child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(cut(column.comment.clone().unwrap_or_default())))))
         });
     column()
         .debug_selector(|| "quick-preview-columns".into())
         .text_size(px(11.5))
         .child(table)
         .when(keys_only, |this| {
-            this.child(div().debug_selector(|| "quick-preview-keys-only".into()).text_size(px(11.0)).text_color(theme::text_faint()).child(t!("quick_preview.keys_only")))
+            this.child(div().debug_selector(|| "quick-preview-keys-only".into()).text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.keys_only")))
         })
         .when(properties.columns.len() > shown.len(), |this| {
-            this.child(div().text_size(px(11.0)).text_color(theme::text_faint()).child(t!("quick_preview.more_columns", count = properties.columns.len() - shown.len())))
+            this.child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.more_columns", count = properties.columns.len() - shown.len())))
         })
         .when(properties.columns.is_empty(), |this| this.child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.no_columns"))))
         .into_any_element()
