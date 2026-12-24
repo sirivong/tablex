@@ -2283,8 +2283,10 @@ impl AppRoot {
                             row_label(&row).into()
                         };
                         // With the hover card off, a row that would have one says its whole name when the row cuts it.
-                        let measured = (carded && !hover_details).then(|| gpui::StyledText::new(name.clone()));
-                        let cut_name = measured.as_ref().map(|text| (text.layout().clone(), name.clone()));
+                        let (cut_name, name_watch) = match (carded && !hover_details).then(|| this.watch_cut_name(index, name.clone())) {
+                            Some((cut, watch)) => (cut.then(|| name.clone()), Some(watch)),
+                            None => (None, None),
+                        };
                         let mut element = div()
                             .id(("nav-row", index))
                             .group(navigator_status::ROW_GROUP)
@@ -2310,10 +2312,8 @@ impl AppRoot {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(match measured {
-                                        Some(text) => text.into_any_element(),
-                                        None => name.into_any_element(),
-                                    }),
+                                    .child(name)
+                                    .when_some(name_watch, |label, watch| label.relative().child(watch.absolute().top_0().left_0().size_full())),
                             );
                         // A connection with a colour wears it as a thin bar on its left edge (out of the flow: nothing moves).
                         if let (NavigatorNodeId::Connection { .. }, Some(color)) = (&row.id, tint) {
@@ -2412,11 +2412,8 @@ impl AppRoot {
                                 this.hover_quick_preview(index, &hover_id, *hovered, window, cx);
                             }));
                         }
-                        if let Some((layout, name)) = cut_name {
+                        if let Some(name) = cut_name {
                             element = element.tooltip(move |window, cx| {
-                                if layout.text() == name.as_ref() {
-                                    return cx.new(|_| gpui::EmptyView).into();
-                                }
                                 let name = name.clone();
                                 Tooltip::element(move |_, _| {
                                     let selector = format!("sidebar-tooltip-name {name}");

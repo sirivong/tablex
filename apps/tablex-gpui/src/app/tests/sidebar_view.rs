@@ -616,6 +616,8 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         "sidebar_epoch",
         // The pane's own search field: a GPUI entity, its changes reach the pane through GPUI.
         "search_field",
+        // Which names were cut (`watch_cut_name`): a change notifies the pane itself.
+        "quick_preview",
         // Which namespaces had their partitioned tables read (`partition_set_missing`): the answer reaches the pane as the
         // Partitions folder the navigator lists.
         "partitions",
@@ -697,6 +699,8 @@ fn the_state_the_sidebar_draws_is_only_written_through_the_watch() {
         "hover_quick_preview",
         "close_hover_preview",
         "move_over_quick_preview_rows",
+        // With the card off: which names the tree cut when it was last laid out.
+        "watch_cut_name",
         "has_object_entries",
         "import_foreign_connections",
         "import_sidebar_config_file",

@@ -978,7 +978,12 @@ fn with_the_setting_off_resting_on_a_row_shows_nothing_and_reads_nothing_but_spa
     hover_row(visual, first);
     assert!(visual.debug_bounds("quick-preview").is_none(), "no card");
     assert_eq!(qp_reads(&app, visual), 0, "and no read");
-    assert!(!ns_has(visual, "sidebar-tooltip-name fixture_collection_00".into()), "a name that fits needs no tooltip");
+    // A tooltip refreshes the window when it opens, even an empty one: a name that fits has none to open.
+    qp_away(visual);
+    qp_point_at(visual, first);
+    let renders = crate::app::navigator_ui::sidebar_renders();
+    qp_advance(visual, 1000);
+    assert_eq!(crate::app::navigator_ui::sidebar_renders(), renders, "a name that fits has no tooltip");
     let collection = qp_collection(&app, visual);
     qp_click(&app, visual, &collection);
     visual.simulate_keystrokes("space");

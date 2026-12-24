@@ -16,6 +16,9 @@
 //! answer is not applied. Every SQL driver that describes tables is covered; a driver that does not gets no card. A connection's card reads
 //! nothing from the server; a collection's and a key's are read like a table's.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +98,8 @@ pub(super) struct QuickPreviewState {
     /// The card Space opened: its row and the card.
     pinned: Option<(NavigatorNodeId, Entity<QuickPreviewCard>)>,
     hover: Hover,
+    /// The rows (by place) whose names the tree cuts, as last laid out: with the hover card off they get a plain tooltip.
+    cut_rows: Rc<RefCell<HashMap<usize, SharedString>>>,
     /// Descriptions and facts asked of the driver (tests count them).
     #[cfg(test)]
     pub(super) reads: usize,
@@ -924,6 +929,35 @@ impl AppRoot {
         if hover.shown.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Whether the row at `index` cuts `name`, as last laid out, and what keeps that answer: an element laid over the label that
+    /// draws nothing. A change redraws the tree, to attach the plain tooltip or take it away.
+    pub(super) fn watch_cut_name(&self, index: usize, name: SharedString) -> (bool, gpui::Canvas<()>) {
+        let rows = Rc::clone(&self.quick_preview.cut_rows);
+        let cut = rows.borrow().get(&index) == Some(&name);
+        let watch = gpui::canvas(
+            move |bounds, window, cx| {
+                let size = f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
+                let cuts = text_width(window, size, &name) > bounds.size.width + px(0.5);
+                let changed = match (cuts, rows.borrow().get(&index)) {
+                    (true, known) => known != Some(&name),
+                    (false, known) => known.is_some(),
+                };
+                if changed {
+                    if cuts {
+                        rows.borrow_mut().insert(index, name);
+                    } else {
+                        rows.borrow_mut().remove(&index);
+                    }
+                    // A notify from inside a draw is not heard.
+                    let view = window.current_view();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        (cut, watch)
     }
 
     /// After `rest` on the row, its card takes the place; one that has no answer [`WAIT`] later shows without it.
