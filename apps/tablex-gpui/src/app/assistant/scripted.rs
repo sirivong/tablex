@@ -78,6 +78,9 @@ pub struct Scripted {
     pub fallback: Mutex<Option<String>>,
     /// Pause after each streamed text piece (a model that takes its time).
     pub pace: Mutex<Duration>,
+    /// Stops before the text piece of this number until the sender speaks (or is gone).
+    #[cfg(test)]
+    pub hold: Mutex<Option<(usize, Receiver<()>)>>,
 }
 
 impl Scripted {
@@ -167,7 +170,13 @@ impl ChatProvider for Scripted {
                         content.push(json!({"type": "thinking", "thinking": reasoning.concat(), "signature": "sig"}));
                     }
                     let pace = *self.pace.lock().unwrap();
-                    for piece in &text {
+                    #[cfg(test)]
+                    let mut hold = self.hold.lock().unwrap().take();
+                    for (_at, piece) in text.iter().enumerate() {
+                        #[cfg(test)]
+                        if let Some((_, gate)) = hold.take_if(|(before, _)| *before == _at) {
+                            let _ = gate.recv();
+                        }
                         on_event(StreamEvent::TextDelta(piece));
                         if !pace.is_zero() {
                             std::thread::sleep(pace);

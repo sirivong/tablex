@@ -202,6 +202,7 @@ fn a_streamed_block_waits_in_a_placeholder_as_tall_as_the_chart(cx: &mut TestApp
         .chunks(5)
         .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
         .collect();
+    let middle = deltas.len() / 2;
     cx.dispatcher.allow_parking();
     let (app, visual) = assistant_app(cx);
     let armed = arm(
@@ -216,6 +217,9 @@ fn a_streamed_block_waits_in_a_placeholder_as_tall_as_the_chart(cx: &mut TestApp
         true,
     );
     *armed.provider.pace.lock().unwrap() = Duration::from_millis(8);
+    // The stream stops in the middle of the block until a frame has shown it, however slow the machine draws.
+    let (seen, gate) = std::sync::mpsc::channel();
+    *armed.provider.hold.lock().unwrap() = Some((middle, gate));
     open_dock(&app, visual);
     visual.simulate_input("draw it");
     visual.simulate_keystrokes("enter");
@@ -228,6 +232,7 @@ fn a_streamed_block_waits_in_a_placeholder_as_tall_as_the_chart(cx: &mut TestApp
         );
         if let Some(place) = place_in_row(visual, "assistant-chart-placeholder") {
             frames.push((false, place));
+            let _ = seen.send(());
         }
         if let Some(place) = place_in_row(visual, "assistant-chart-bar") {
             frames.push((true, place));
