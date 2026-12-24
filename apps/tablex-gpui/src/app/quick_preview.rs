@@ -270,15 +270,12 @@ fn render_facts(facts: &Facts) -> AnyElement {
     let logo = facts.kind.and_then(super::navigator_ui::connection_brand_asset).map(|asset| crate::brand_logo::brand_logo(asset, 16.0));
     let header = div().flex().items_center().gap(px(6.0)).children(logo).child(name_line(facts.title.clone()));
     let labels = column().flex_shrink_0().max_w(px(180.0)).text_color(theme::text_muted()).children(facts.rows.iter().map(|row| cell().child(cut(row.label.clone()))));
-    // Each value beside its label; numbers that follow each other line up on the right.
-    let values = column().min_w_0().children(facts.rows.chunk_by(|a, b| a.numeric == b.numeric).map(|run| {
-        column().when(run.iter().any(|row| row.numeric), |this| this.self_start().items_end()).children(run.iter().map(|row| {
-            let selector = format!("quick-preview-fact {}", row.label);
-            cell()
-                .debug_selector(move || selector.clone())
-                .children(row.tag.as_ref().map(|ty| super::connection_policy::type_badge(ty, "quick-preview-type-badge".into())))
-                .child(cut(row.value.clone()))
-        }))
+    let values = column().min_w_0().children(facts.rows.iter().map(|row| {
+        let selector = format!("quick-preview-fact {}", row.label);
+        cell()
+            .debug_selector(move || selector.clone())
+            .children(row.tag.as_ref().map(|ty| super::connection_policy::type_badge(ty, "quick-preview-type-badge".into())))
+            .child(cut(row.value.clone()))
     }));
     let list = facts.list_heading.as_ref().map(|heading| {
         let marked = facts.list.iter().any(|item| !item.marks.is_empty());

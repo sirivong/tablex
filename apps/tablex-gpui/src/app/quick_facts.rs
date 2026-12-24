@@ -29,8 +29,6 @@ pub(super) struct Fact {
     pub(super) value: String,
     /// The environment of a connection, drawn as its badge before the value.
     pub(super) tag: Option<ConnectionType>,
-    /// A count or a size: numbers that follow each other line up on the right.
-    pub(super) numeric: bool,
 }
 
 /// An entry of a card's list.
@@ -63,11 +61,7 @@ impl Facts {
     }
 
     fn row(&mut self, label: impl Into<String>, value: impl Into<String>) {
-        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None, numeric: false });
-    }
-
-    fn number(&mut self, label: impl Into<String>, value: impl Into<String>) {
-        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None, numeric: true });
+        self.rows.push(Fact { label: label.into(), value: value.into(), tag: None });
     }
 
     /// The value of the row called `label`.
@@ -134,7 +128,7 @@ impl AppRoot {
         };
         facts.row(t!("quick_preview.conn_driver"), driver_text);
         if let Some(ty) = effective.connection_type.clone() {
-            facts.rows.push(Fact { label: t!("quick_preview.conn_environment").into_owned(), value: ty.name.clone(), tag: Some(ty), numeric: false });
+            facts.rows.push(Fact { label: t!("quick_preview.conn_environment").into_owned(), value: ty.name.clone(), tag: Some(ty) });
         }
         if let Some(group) = self.connection_group_path(&key) {
             facts.row(t!("quick_preview.conn_group"), group);
@@ -337,11 +331,11 @@ fn mongo_facts(database: &str, collection: &str, reads: MongoReads) -> Result<Fa
     }
     if let Some(stats) = stats {
         if let Some(count) = whole(&stats["count"]) {
-            facts.number(t!("quick_preview.mongo_documents"), grouped(count));
+            facts.row(t!("quick_preview.mongo_documents"), grouped(count));
         }
         for (label, field) in [(t!("quick_preview.mongo_data_size"), "size"), (t!("quick_preview.mongo_storage_size"), "storageSize"), (t!("quick_preview.mongo_avg_size"), "avgObjSize")] {
             if let Some(bytes) = whole(&stats[field]) {
-                facts.number(label, format_bytes(bytes));
+                facts.row(label, format_bytes(bytes));
             }
         }
     }
@@ -452,10 +446,10 @@ pub(super) fn redis_facts(display: &str, db: &str, info: &KeyInfo) -> Facts {
             Some(key_type) => crate::redis::count_label(length, key_type),
             None => t!("redis.items", length = length).into_owned(),
         };
-        facts.number(t!("quick_preview.redis_elements"), elements);
+        facts.row(t!("quick_preview.redis_elements"), elements);
     }
     match info.memory.and_then(|bytes| u64::try_from(bytes).ok()) {
-        Some(bytes) => facts.number(t!("quick_preview.redis_memory"), format_bytes(bytes)),
+        Some(bytes) => facts.row(t!("quick_preview.redis_memory"), format_bytes(bytes)),
         None => facts.notes.push(t!("quick_preview.redis_memory_unavailable").into_owned()),
     }
     facts
