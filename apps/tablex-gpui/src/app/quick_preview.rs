@@ -41,6 +41,10 @@ const DELAY: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(100);
 /// How long a read may take before the card shows without its answer.
 const WAIT: Duration = Duration::from_millis(300);
+/// The card is no taller than this, nor than the window: it lists fewer entries instead.
+const MAX_HEIGHT: f32 = 420.0;
+/// The height of a line of the card.
+const LINE: f32 = 18.0;
 /// Between the tree and the card, and the card and the window's edge.
 const GAP: f32 = 8.0;
 /// The card is as wide as what it says, within these: the facts, and the columns with their comments.
@@ -230,18 +234,32 @@ fn key_flag(text: &'static str, color: gpui::Rgba) -> gpui::Div {
     div().w(px(16.0)).text_size(px(9.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(text)
 }
 
-/// One line of a column of the card: the fixed height keeps the columns in step.
+/// One cell of a row of the card: as tall as its text, a line at least.
 fn cell() -> gpui::Div {
-    div().h(px(18.0)).flex_shrink_0().flex().items_center().gap(px(6.0))
+    div().min_h(px(LINE)).flex().items_start().gap(px(6.0))
 }
 
-/// Text that ends in an ellipsis when its column is narrower.
-fn cut(text: impl Into<SharedString>) -> gpui::Div {
-    div().min_w_0().truncate().child(text.into())
+/// Text that wraps to at most `lines` lines, the last one ending in an ellipsis.
+fn wrapped(text: impl Into<SharedString>, lines: usize) -> gpui::Div {
+    div().min_w_0().line_clamp(lines).text_ellipsis().child(text.into())
 }
 
 fn column() -> gpui::Div {
     div().flex().flex_col()
+}
+
+/// The width of `text` on one line, at `size`, in the interface font.
+fn text_width(window: &Window, size: f32, text: &str) -> Pixels {
+    let line = SharedString::from(text.lines().next().unwrap_or_default().to_owned());
+    let run = gpui::TextRun { len: line.len(), font: window.text_style().font(), color: gpui::Hsla::default(), background_color: None, underline: None, strikethrough: None };
+    window.text_system().shape_line(line, px(size), &[run], None).width
+}
+
+/// The width of a column of the card: its widest text, `cap` at most. Every row's cell is set to it, so the columns stay in
+/// step when a row wraps.
+fn column_width<'a>(window: &Window, size: f32, cap: f32, texts: impl Iterator<Item = &'a str>) -> Pixels {
+    let widest = texts.map(|text| text_width(window, size, text)).fold(px(0.0), Pixels::max);
+    (widest.ceil() + px(1.0)).min(px(cap))
 }
 
 /// The card's frame: width, padding, border and shadow, the same for every kind.
@@ -258,105 +276,220 @@ fn frame(max_width: Pixels) -> gpui::Div {
         .rounded(px(6.0))
         .shadow_md()
         .text_size(px(12.0))
+        .line_height(px(LINE))
         .text_color(theme::text())
 }
 
 fn name_line(name: String) -> gpui::Div {
-    cut(name.clone()).debug_selector(move || format!("sidebar-tooltip-name {name}")).font_weight(gpui::FontWeight::SEMIBOLD)
+    wrapped(name.clone(), 2).debug_selector(move || format!("sidebar-tooltip-name {name}")).font_weight(gpui::FontWeight::SEMIBOLD)
 }
 
-/// The card of a connection, a collection or a key: its name (and the logo of a connection's type), the facts, the list, the notes.
-fn render_facts(facts: &Facts) -> AnyElement {
+/// The card of a connection, a collection or a key: its name (and the logo of a connection's type), the facts, the first `shown`
+/// entries of its list, the notes.
+fn render_facts(facts: &Facts, shown: usize, window: &Window) -> AnyElement {
     let logo = facts.kind.and_then(super::navigator_ui::connection_brand_asset).map(|asset| crate::brand_logo::brand_logo(asset, 16.0));
-    let header = div().flex().items_center().gap(px(6.0)).children(logo).child(name_line(facts.title.clone()));
-    let labels = column().flex_shrink_0().max_w(px(180.0)).text_color(theme::text_muted()).children(facts.rows.iter().map(|row| cell().child(cut(row.label.clone()))));
-    let values = column().min_w_0().children(facts.rows.iter().map(|row| {
+    let header = div().flex().items_start().gap(px(6.0)).children(logo).child(name_line(facts.title.clone()));
+    let label_width = column_width(window, 11.5, 180.0, facts.rows.iter().map(|row| row.label.as_str()));
+    let rows = facts.rows.iter().map(|row| {
         let selector = format!("quick-preview-fact {}", row.label);
-        cell()
-            .debug_selector(move || selector.clone())
-            .children(row.tag.as_ref().map(|ty| super::connection_policy::type_badge(ty, "quick-preview-type-badge".into())))
-            .child(cut(row.value.clone()))
-    }));
+        let label = format!("quick-preview-label {}", row.label);
+        div()
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .child(cell().debug_selector(move || label.clone()).flex_shrink_0().w(label_width).text_color(theme::text_muted()).child(wrapped(row.label.clone(), 2)))
+            .child(
+                cell()
+                    .debug_selector(move || selector.clone())
+                    .min_w_0()
+                    .children(row.tag.as_ref().map(|ty| super::connection_policy::type_badge(ty, "quick-preview-type-badge".into())))
+                    .child(wrapped(row.value.clone(), 3)),
+            )
+    });
     let list = facts.list_heading.as_ref().map(|heading| {
-        let marked = facts.list.iter().any(|item| !item.marks.is_empty());
+        let items = &facts.list[..shown.min(facts.list.len())];
+        let marked = items.iter().any(|item| !item.marks.is_empty());
+        let name_width = column_width(window, 11.5, 180.0, items.iter().map(|item| item.name.as_str()));
+        // A mark is its text, its padding and its border; a gap between two.
+        let marks_width = items
+            .iter()
+            .map(|item| item.marks.iter().map(|mark| text_width(window, 10.0, mark).ceil() + px(11.0)).fold(px(0.0), |sum, width| sum + width + px(4.0)))
+            .fold(px(0.0), Pixels::max);
         let mark = |text: &String| div().px(px(4.0)).rounded(px(3.0)).border_1().border_color(theme::border()).text_size(px(10.0)).text_color(theme::text_muted()).child(text.clone());
         column()
             .debug_selector(|| "quick-preview-list".into())
             .text_size(px(11.5))
             .child(cell().text_color(theme::text_muted()).child(heading.clone()))
-            .child(
+            .children(items.iter().map(|item| {
+                let selector = format!("quick-preview-index {}", item.name);
                 div()
+                    .debug_selector(move || selector.clone())
                     .flex()
+                    .items_start()
                     .gap(px(10.0))
-                    .child(column().flex_shrink_0().max_w(px(180.0)).children(facts.list.iter().map(|item| cell().child(cut(item.name.clone())))))
-                    .child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).children(facts.list.iter().map(|item| cell().child(cut(item.detail.clone())))))
-                    .when(marked, |this| this.child(column().flex_shrink_0().children(facts.list.iter().map(|item| cell().gap(px(4.0)).children(item.marks.iter().map(mark)))))),
-            )
-            .children(facts.list_more.as_ref().map(|more| div().text_size(px(11.0)).text_color(theme::text_muted()).child(more.clone())))
+                    .child(cell().flex_shrink_0().w(name_width).child(wrapped(item.name.clone(), 2)))
+                    .child(cell().flex_grow(1.0).min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).child(wrapped(item.detail.clone(), 2)))
+                    .when(marked, |this| this.child(cell().flex_shrink_0().w(marks_width).gap(px(4.0)).children(item.marks.iter().map(mark))))
+            }))
+            .when(facts.list_total > items.len(), |this| {
+                let more = t!("quick_preview.mongo_more_indexes", count = facts.list_total - items.len()).into_owned();
+                this.child(div().debug_selector(|| "quick-preview-more".into()).text_size(px(11.0)).text_color(theme::text_muted()).child(more))
+            })
     });
     column()
         .gap(px(6.0))
         .child(header)
-        .child(div().debug_selector(|| "quick-preview-facts".into()).flex().gap(px(12.0)).text_size(px(11.5)).child(labels).child(values))
+        .child(column().debug_selector(|| "quick-preview-facts".into()).text_size(px(11.5)).children(rows))
         .children(list)
         // A note wraps rather than widening the card for itself.
         .children(facts.notes.iter().map(|note| div().debug_selector(|| "quick-preview-note".into()).max_w(px(320.0)).text_size(px(11.0)).text_color(theme::text_muted()).child(note.clone())))
         .into_any_element()
 }
 
-/// The columns of a table: flag, name, type, null and, when any column has one, the comment.
-fn render_columns(properties: &TableProperties, keys_only: bool) -> AnyElement {
+fn null_text(nullable: bool) -> &'static str {
+    if nullable {
+        "NULL"
+    } else {
+        "NOT NULL"
+    }
+}
+
+/// The first `shown` columns of a table: flag, name, type, null and, when any of them has one, the comment.
+fn render_columns(properties: &TableProperties, shown: usize, keys_only: bool, window: &Window) -> AnyElement {
     let foreign: std::collections::HashSet<&str> = properties.foreign_keys.iter().flatten().flat_map(|key| key.columns.iter().map(String::as_str)).collect();
-    let shown = &properties.columns[..properties.columns.len().min(MAX_COLUMNS)];
+    let shown = &properties.columns[..shown.min(properties.columns.len())];
     let commented = shown.iter().any(|column| column.comment.as_deref().is_some_and(|comment| !comment.is_empty()));
-    let table = div()
-        .flex()
-        .gap(px(8.0))
-        .child(column().flex_shrink_0().children(shown.iter().map(|column| {
-            cell().child(if column.primary_key {
-                key_flag("PK", theme::accent())
-            } else if foreign.contains(column.name.as_str()) {
-                key_flag("FK", theme::text_muted())
-            } else {
-                key_flag("", theme::text_muted())
-            })
-        })))
-        .child(column().flex_shrink_0().max_w(px(180.0)).children(shown.iter().map(|column| cell().child(cut(column.name.clone())))))
-        .child(column().flex_shrink_0().max_w(px(140.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(cut(column.data_type.clone())))))
-        .child(column().flex_shrink_0().text_size(px(10.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(if column.nullable { "NULL" } else { "NOT NULL" }))))
-        .when(commented, |this| {
-            this.child(column().min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).children(shown.iter().map(|column| cell().child(cut(column.comment.clone().unwrap_or_default())))))
-        });
+    let name_width = column_width(window, 11.5, 180.0, shown.iter().map(|column| column.name.as_str()));
+    let type_width = column_width(window, 11.5, 140.0, shown.iter().map(|column| column.data_type.as_str()));
+    let null_width = column_width(window, 10.0, 80.0, shown.iter().map(|column| null_text(column.nullable)));
+    let rows = shown.iter().map(|column| {
+        let flag = if column.primary_key {
+            key_flag("PK", theme::accent())
+        } else if foreign.contains(column.name.as_str()) {
+            key_flag("FK", theme::text_muted())
+        } else {
+            key_flag("", theme::text_muted())
+        };
+        let (row, data_type) = (format!("quick-preview-column {}", column.name), format!("quick-preview-type {}", column.name));
+        div()
+            .debug_selector(move || row.clone())
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(cell().flex_shrink_0().child(flag))
+            .child(cell().flex_shrink_0().w(name_width).child(wrapped(column.name.clone(), 2)))
+            .child(cell().debug_selector(move || data_type.clone()).flex_shrink_0().w(type_width).text_color(theme::text_muted()).child(wrapped(column.data_type.clone(), 2)))
+            .child(cell().flex_shrink_0().w(null_width).text_size(px(10.0)).text_color(theme::text_muted()).child(null_text(column.nullable)))
+            .when(commented, |this| this.child(cell().min_w_0().text_size(px(11.0)).text_color(theme::text_muted()).child(wrapped(column.comment.clone().unwrap_or_default(), 2))))
+    });
     column()
         .debug_selector(|| "quick-preview-columns".into())
         .text_size(px(11.5))
-        .child(table)
+        .children(rows)
         .when(keys_only, |this| {
             this.child(div().debug_selector(|| "quick-preview-keys-only".into()).text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.keys_only")))
         })
         .when(properties.columns.len() > shown.len(), |this| {
-            this.child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.more_columns", count = properties.columns.len() - shown.len())))
+            let more = t!("quick_preview.more_columns", count = properties.columns.len() - shown.len()).into_owned();
+            this.child(div().debug_selector(|| "quick-preview-more".into()).text_size(px(11.0)).text_color(theme::text_muted()).child(more))
         })
         .when(properties.columns.is_empty(), |this| this.child(div().text_size(px(11.0)).text_color(theme::text_muted()).child(t!("quick_preview.no_columns"))))
         .into_any_element()
 }
 
-impl Render for QuickPreviewCard {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
-        CARD_RENDERS.with(|renders| renders.set(renders.get() + 1));
+/// A card with as many of its list entries as `height` holds: it lays the card out to know, and `build(shown)` counts the rest
+/// in its "and N more" line, so nothing is cut and nothing scrolls.
+struct Fitted {
+    build: Box<dyn Fn(usize, &Window, &gpui::App) -> gpui::Stateful<gpui::Div>>,
+    entries: usize,
+    /// The card's widest, which a trial layout is given (without a definite width text is measured unwrapped), and its tallest.
+    width: Pixels,
+    height: Pixels,
+    card: Option<AnyElement>,
+}
+
+impl gpui::Element for Fitted {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut gpui::App) -> (gpui::LayoutId, ()) {
+        let room = gpui::size(gpui::AvailableSpace::Definite(self.width), gpui::AvailableSpace::MaxContent);
+        let fits = |shown: usize, window: &mut Window, cx: &mut gpui::App| (self.build)(shown, window, cx).into_any_element().layout_as_root(room, window, cx).height <= self.height;
+        let mut shown = self.entries;
+        if !fits(shown, window, cx) {
+            // The most entries that fit, by halves: a card is laid out a handful of times, once for each change of it.
+            let (mut most, mut over) = (0, shown);
+            while over - most > 1 {
+                let half = most + (over - most) / 2;
+                if fits(half, window, cx) {
+                    most = half;
+                } else {
+                    over = half;
+                }
+            }
+            shown = most;
+        }
+        let mut card = (self.build)(shown, window, cx);
+        // In a window with no room even for the card without entries.
+        if shown == 0 {
+            card = card.max_h(self.height).overflow_hidden();
+        }
+        let mut card = card.into_any_element();
+        let layout = card.request_layout(window, cx);
+        self.card = Some(card);
+        (layout, ())
+    }
+
+    fn prepaint(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: gpui::Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut gpui::App) {
+        if let Some(card) = &mut self.card {
+            card.prepaint(window, cx);
+        }
+    }
+
+    fn paint(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: gpui::Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut gpui::App) {
+        if let Some(card) = &mut self.card {
+            card.paint(window, cx);
+        }
+    }
+}
+
+impl QuickPreviewCard {
+    /// How many entries its list has to show: the columns of a table, the indexes of a collection.
+    fn entries(&self) -> usize {
+        match &self.phase {
+            Phase::Facts(facts) => facts.list.len(),
+            Phase::Ready(properties) => properties.columns.len().min(MAX_COLUMNS),
+            Phase::Loading | Phase::Failed(_) => 0,
+        }
+    }
+
+    /// The widest this card may be, where it is in `window`.
+    fn max_width(&self, window: &Window) -> Pixels {
         let widest = if matches!(self.phase, Phase::Ready(_)) { COLUMNS_WIDTH } else { FACTS_WIDTH };
         // What is left beside the tree; with less than the narrowest card, snapping to the window moves it left.
         let room = window.viewport_size().width - self.at.x - px(GAP);
-        let frame = frame(room.min(px(widest)).max(px(MIN_WIDTH)));
+        room.min(px(widest)).max(px(MIN_WIDTH))
+    }
+
+    /// The card with the first `shown` of its list entries.
+    fn draw(&self, shown: usize, window: &Window) -> gpui::Stateful<gpui::Div> {
+        let frame = frame(self.max_width(window)).id("quick-preview");
         let header = || {
             column()
                 .gap(px(2.0))
                 .child(name_line(self.title.clone()))
-                .children(self.stats.iter().map(|line| cut(line.clone()).text_size(px(11.0)).text_color(theme::text_muted())))
+                .children(self.stats.iter().map(|line| wrapped(line.clone(), 2).text_size(px(11.0)).text_color(theme::text_muted())))
         };
-        let card = match &self.phase {
-            Phase::Facts(facts) => frame.child(render_facts(facts)),
+        match &self.phase {
+            Phase::Facts(facts) => frame.child(render_facts(facts, shown, window)),
             Phase::Loading => {
                 let text = if self.table { t!("quick_preview.loading") } else { t!("quick_preview.loading_facts") };
                 frame.child(header()).child(div().debug_selector(|| "quick-preview-loading".into()).text_size(px(11.0)).text_color(theme::text_muted()).child(text))
@@ -364,10 +497,25 @@ impl Render for QuickPreviewCard {
             Phase::Failed(error) => frame
                 .child(header())
                 .child(div().debug_selector(|| "quick-preview-error".into()).max_w(px(320.0)).text_size(px(11.0)).text_color(theme::danger()).child(error.clone())),
-            Phase::Ready(properties) => frame.child(header()).child(render_columns(properties, self.keys_only)),
+            Phase::Ready(properties) => frame.child(header()).child(render_columns(properties, shown, self.keys_only, window)),
+        }
+    }
+}
+
+impl Render for QuickPreviewCard {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        CARD_RENDERS.with(|renders| renders.set(renders.get() + 1));
+        let card = cx.entity();
+        let fitted = Fitted {
+            build: Box::new(move |shown, window, cx| card.read(cx).draw(shown, window)),
+            entries: self.entries(),
+            width: self.max_width(window),
+            height: px(MAX_HEIGHT).min(window.viewport_size().height - px(2.0 * GAP)),
+            card: None,
         };
         // The view covers the window, so that it can be cached; only the card in it takes room.
-        div().size_full().child(gpui::deferred(gpui::anchored().position(self.at).snap_to_window_with_margin(px(GAP)).child(card)).with_priority(3))
+        div().size_full().child(gpui::deferred(gpui::anchored().position(self.at).snap_to_window_with_margin(px(GAP)).child(fitted)).with_priority(3))
     }
 }
 
@@ -385,8 +533,7 @@ impl AppRoot {
         self.quick_preview.reads
     }
 
-    /// The description the next card of the table `id` finds as read a moment ago (captures).
-    #[cfg(feature = "bench")]
+    /// The description the next card of the table `id` finds as read a moment ago (tests and captures).
     pub(in crate::app) fn quick_preview_seed(&mut self, id: &NavigatorNodeId, properties: TableProperties) {
         let NavigatorNodeId::Object { connection, database, schema, object } = id else { return };
         let session = self.driver_runtime.connection_ids.get(connection).copied().unwrap_or(0);

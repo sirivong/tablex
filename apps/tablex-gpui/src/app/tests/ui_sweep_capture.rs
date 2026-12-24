@@ -516,6 +516,7 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v019-hover-redis-key", "redis", "sample", |c| sweep_v019_hover_card(c, "redis")),
     ("v019-hover-table-comments", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "table-comments")),
     ("v019-hover-bottom-row", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "bottom-row")),
+    ("v019-hover-many-indexes", "connection-tree", "sample", |c| sweep_v019_hover_card(c, "many-indexes")),
     ("v019-run-split-button-sql", "connection-tree", "sample", |c| sweep_v019_run_split(c, true)),
     ("v019-db2-explain", "result-grid", "sample", sweep_db2_explain),
     ("v019-db2-processes", "connection-tree", "sample", sweep_db2_processes),
@@ -5138,11 +5139,11 @@ fn sweep_v018b_quick_preview(c: &mut SweepCapture, space: bool) -> Result<(), St
 }
 
 /// The hover card of a connection row (a production connection, connected), of a MongoDB collection (the fixture server's stats and
-/// indexes), of a Redis key (the fixture server's key info), of a SQL table with long names and comments, or of the lowest row with a
-/// card that the window shows.
+/// indexes), of one with 64 indexes, of a Redis key (the fixture server's key info), of a SQL table with long names and comments, or of
+/// the lowest row with a card that the window shows.
 fn sweep_v019_hover_card(c: &mut SweepCapture, subject: &str) -> Result<(), String> {
     c.settle();
-    let id = c.with_app(|this, _, cx| {
+    let id = c.with_app(|this, window, cx| {
         let id = match subject {
             "connection" => {
                 this.seed_connection_tree_scenario();
@@ -5152,7 +5153,27 @@ fn sweep_v019_hover_card(c: &mut SweepCapture, subject: &str) -> Result<(), Stri
                 this.driver_runtime.server_versions.insert(pg.into(), 160_002);
                 NavigatorNodeId::Connection { connection: pg.into() }
             }
-            "mongo" => {
+            "mongo" | "many-indexes" => {
+                if subject == "many-indexes" {
+                    let indexes: Vec<_> = (0..64)
+                        .map(|index| {
+                            let long = index % 3 == 1;
+                            crate::mongo_admin::MongoIndexInfo {
+                                name: if long { format!("orders_by_customer_and_placement_date_{index:02}") } else { format!("index_{index:02}") },
+                                keys: if long {
+                                    vec![("customer.account.identifier".into(), "1".into()), ("placement.timestamp.utc".into(), "-1".into()), ("fulfilment.warehouse.region".into(), "1".into())]
+                                } else {
+                                    vec![(format!("field_{index:02}"), "1".into())]
+                                },
+                                unique: index % 4 == 0,
+                                sparse: false,
+                                ttl_seconds: (index % 5 == 2).then_some(3600),
+                                partial_filter: None,
+                            }
+                        })
+                        .collect();
+                    this.quick_preview.mongo_source = Some(Arc::new(move || Box::new(crate::app::quick_facts::FixtureMongo { indexes: Ok(indexes.clone()) })));
+                }
                 this.seed_connection_tree_scenario();
                 let mongo = crate::ui_fixture::MONGO_ID;
                 if let Some(generation) = this.sessions.begin_connect(mongo) {
@@ -5177,8 +5198,8 @@ fn sweep_v019_hover_card(c: &mut SweepCapture, subject: &str) -> Result<(), Stri
                     this.quick_preview_seed(&orders, properties);
                     orders
                 } else {
-                    // Rows of 28 px below the tree's top: the last one of an 860 px window.
-                    let visible = ((860.0 - SWEEP_TREE_TOP) / SWEEP_ROW_HEIGHT) as usize - 1;
+                    // Rows of 28 px below the tree's top: the last one the window shows whole.
+                    let visible = ((f32::from(window.viewport_size().height) - SWEEP_TREE_TOP) / SWEEP_ROW_HEIGHT) as usize - 1;
                     this.navigator.visible_rows().into_iter().take(visible).filter(|row| this.quick_preview_row(&row.id)).last().map_or(orders, |row| row.id)
                 }
             }

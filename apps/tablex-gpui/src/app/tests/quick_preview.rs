@@ -1007,6 +1007,147 @@ fn the_hover_details_setting_is_on_without_its_key_and_with_a_value_it_cannot_re
     assert!(found.contains(&"navigation.show_hover_details"), "{found:?}");
 }
 
+/// The card of the connection row, open, with the row's and the card's bounds.
+fn qp_open_connection_card(app: &gpui::Entity<AppRoot>, visual: &mut gpui::VisualTestContext) -> (gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>) {
+    let row = NavigatorNodeId::Connection { connection: OA_PG.into() };
+    qp_away(visual);
+    qp_advance(visual, 250);
+    let index = qp_index_of(app, visual, &row);
+    qp_point_at(visual, index);
+    qp_advance(visual, 500);
+    (qp_row_bounds(app, visual, &row), visual.debug_bounds("quick-preview").expect("the card is open"))
+}
+
+#[gpui::test]
+fn text_too_long_for_its_column_wraps_and_the_columns_stay_in_step(cx: &mut TestAppContext) {
+    let (app, visual, ..) = oa_pg(cx);
+    let long = format!("{}.example.test", "a-very-long-host-label".repeat(5));
+    app.update(visual, |this, cx| {
+        this.saved_connections.iter_mut().find(|saved| saved.matches_id(OA_PG)).unwrap().uri = format!("postgres://app@{long}:5432/shop");
+        cx.notify();
+    });
+    settle(visual);
+    let (_, card) = qp_open_connection_card(&app, visual);
+    let (label, value) = (visual.debug_bounds("quick-preview-label Host").unwrap(), visual.debug_bounds("quick-preview-fact Host").unwrap());
+    assert!(value.size.height > gpui::px(18.0) && value.size.height <= gpui::px(54.0), "two or three lines: {value:?}");
+    assert!(value.right() <= card.right() && label.top() == value.top(), "inside the card, beside its label: {label:?} {value:?} {card:?}");
+    let (user, type_value) = (visual.debug_bounds("quick-preview-fact User").unwrap(), visual.debug_bounds("quick-preview-fact Type").unwrap());
+    assert!(user.size.height == gpui::px(18.0) && user.left() == value.left() && type_value.left() == value.left(), "one column of values: {user:?} {type_value:?} {value:?}");
+    assert!(user.top() >= value.bottom(), "the next row starts below the wrapped one");
+
+    // A table: a long column name and a long comment, each on more lines, the columns still in step.
+    let orders = oa_pg_object("orders");
+    let mut properties = crate::ui_fixture_properties::table_properties(FixtureKind::Sample, OA_PG, "public", "orders").expect("the fixture table");
+    properties.columns[1].comment = Some("Lifecycle state of the order, as the checkout service last reported it. ".repeat(3));
+    properties.columns[2].name = "payload_of_the_checkout_request_as_received_from_the_shop".into();
+    let (plain, commented, named) = (properties.columns[0].name.clone(), properties.columns[1].name.clone(), properties.columns[2].name.clone());
+    app.update(visual, |this, _| this.quick_preview_seed(&orders, properties));
+    qp_away(visual);
+    let index = qp_index_of(&app, visual, &orders);
+    hover_row(visual, index);
+    let card = visual.debug_bounds("quick-preview").expect("the table card");
+    let row = |visual: &mut gpui::VisualTestContext, name: &str| visual.debug_bounds(d3_sel(format!("quick-preview-column {name}"))).unwrap_or_else(|| panic!("{name}"));
+    let data_type = |visual: &mut gpui::VisualTestContext, name: &str| visual.debug_bounds(d3_sel(format!("quick-preview-type {name}"))).unwrap_or_else(|| panic!("{name}"));
+    assert!(card.size.width <= gpui::px(520.0));
+    assert_eq!(row(visual, &plain).size.height, gpui::px(18.0));
+    assert_eq!(row(visual, &commented).size.height, gpui::px(36.0), "a comment takes two lines at most");
+    assert!(row(visual, &named).size.height > gpui::px(18.0) && row(visual, &named).size.height <= gpui::px(54.0));
+    assert!(data_type(visual, &plain).left() == data_type(visual, &commented).left() && data_type(visual, &plain).left() == data_type(visual, &named).left());
+}
+
+/// The card is inside the window, no taller than it may be, and its "and N more" line is whole inside it.
+fn qp_assert_fits(visual: &mut gpui::VisualTestContext, window_height: f32) -> gpui::Bounds<gpui::Pixels> {
+    let card = visual.debug_bounds("quick-preview").expect("the card");
+    let more = visual.debug_bounds("quick-preview-more").expect("the line that counts the rest");
+    let limit = gpui::px(420.0_f32.min(window_height - 16.0));
+    assert!(card.size.height <= limit, "{card:?} against {limit:?}");
+    assert!(card.top() >= gpui::px(8.0) && card.bottom() <= gpui::px(window_height - 8.0), "inside the window: {card:?}");
+    assert!(more.bottom() <= card.bottom() - gpui::px(10.0) && more.size.height == gpui::px(18.0), "nothing is cut: {more:?} in {card:?}");
+    card
+}
+
+fn qp_entries(visual: &mut gpui::VisualTestContext, prefix: &str, names: impl Iterator<Item = String>) -> usize {
+    names.filter(|name| visual.debug_bounds(d3_sel(format!("{prefix} {name}"))).is_some()).count()
+}
+
+#[gpui::test]
+fn a_collection_with_many_indexes_lists_as_many_as_the_card_holds(cx: &mut TestAppContext) {
+    let (app, visual) = mongo_admin_app(cx);
+    let mut server = FakeMongo::new(serde_json::json!({ "name": "things", "type": "collection", "options": {} }), Ok(Some(qp_stats())));
+    let name = |index: usize| format!("orders_by_customer_and_placement_date_{index:02}");
+    server.indexes = Ok((0..64)
+        .map(|index| qp_index(&name(index), &[("customer.account.identifier", "1"), ("placement.timestamp.utc", "-1"), ("fulfilment.warehouse.region", "1")], index % 3 == 0))
+        .collect());
+    qp_serve(&app, visual, &server);
+    let first = connection_row_index(&app, visual, "fixture_collection_00");
+    for height in [800.0, 400.0] {
+        visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(height)));
+        settle(visual);
+        app.update(visual, |this, _| this.quick_preview.forget());
+        qp_away(visual);
+        qp_point_at(visual, first);
+        qp_advance(visual, 500);
+        wait_until(visual, "the card", |visual| visual.debug_bounds("quick-preview-facts").is_some());
+        settle(visual);
+        qp_assert_fits(visual, height);
+        let listed = qp_entries(visual, "quick-preview-index", (0..64).map(name));
+        assert!(listed > 0 && listed < 8, "fewer of the long entries, at {height}: {listed}");
+        for index in 0..listed {
+            let entry = visual.debug_bounds(d3_sel(format!("quick-preview-index {}", name(index)))).expect("the entries are the first ones");
+            assert!(entry.size.height <= gpui::px(36.0), "two lines at most: {entry:?}");
+        }
+    }
+    let facts = app.read_with(visual, |this, _| this.connection_facts(crate::ui_fixture::MONGO_ID).map(|facts| facts.list_total));
+    assert_eq!(facts, Some(0), "a connection has no list");
+
+    // Short ones: eight, the rest counted.
+    server.indexes = Ok((0..64).map(|index| qp_index(&format!("i{index:02}"), &[("a", "1")], false)).collect());
+    qp_serve(&app, visual, &server);
+    visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(800.0)));
+    app.update(visual, |this, _| this.quick_preview.forget());
+    qp_away(visual);
+    qp_point_at(visual, first);
+    qp_advance(visual, 500);
+    wait_until(visual, "the card", |visual| visual.debug_bounds("quick-preview-facts").is_some());
+    settle(visual);
+    qp_assert_fits(visual, 800.0);
+    assert_eq!(qp_entries(visual, "quick-preview-index", (0..64).map(|index| format!("i{index:02}"))), 8);
+}
+
+#[gpui::test]
+fn a_table_with_very_many_columns_lists_as_many_as_the_card_holds(cx: &mut TestAppContext) {
+    let (app, visual, ..) = oa_pg(cx);
+    let orders = oa_pg_object("orders");
+    let mut properties = crate::ui_fixture_properties::table_properties(FixtureKind::Sample, OA_PG, "public", "orders").expect("the fixture table");
+    let template = properties.columns[1].clone();
+    let name = |index: usize| format!("column_{index:03}");
+    properties.columns = (0..300)
+        .map(|index| {
+            let mut column = template.clone();
+            column.name = name(index);
+            column.comment = Some("What the checkout service last reported for this order, kept as it arrived. ".repeat(3));
+            column
+        })
+        .collect();
+    app.update(visual, |this, _| this.quick_preview_seed(&orders, properties));
+    for height in [800.0, 400.0] {
+        visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(height)));
+        settle(visual);
+        qp_away(visual);
+        // The row may be below a short window's tree: Space's card is placed the same way.
+        app.update(visual, |this, cx| {
+            this.navigator.select_visible(&orders, false, false);
+            this.close_quick_preview(cx);
+            this.toggle_quick_preview(cx);
+        });
+        settle(visual);
+        qp_assert_fits(visual, height);
+        let listed = qp_entries(visual, "quick-preview-column", (0..300).map(name));
+        assert!(listed > 3 && listed < 16, "at {height}: {listed} columns of two lines of comment each");
+        assert_eq!(visual.debug_bounds(d3_sel(format!("quick-preview-column {}", name(0)))).map(|row| row.size.height), Some(gpui::px(36.0)));
+    }
+}
+
 // ---- live: the real MongoDB driver against a private server ------------------------------------------------------------------------------
 //
 //   TABLEX_TEST_MONGO_URI=mongodb://127.0.0.1:<port> cargo nextest run -p tablex-gpui live_mongodb_the_collection_card --run-ignored all

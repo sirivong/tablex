@@ -18,7 +18,7 @@ use crate::mongo_admin::MongoIndexInfo;
 use crate::redis::{KeyInfo, KeyType};
 
 /// Indexes the card lists; the rest is counted.
-const MAX_INDEXES: usize = 12;
+const MAX_INDEXES: usize = 8;
 /// The longest reason a note quotes.
 const REASON_LIMIT: usize = 140;
 
@@ -47,10 +47,10 @@ pub(super) struct Facts {
     /// The logo of a connection's database type.
     pub(super) kind: Option<ConnectionKind>,
     pub(super) rows: Vec<Fact>,
-    /// A list under the rows (the indexes of a collection): its heading, its entries and the line that counts the rest.
+    /// A list under the rows (the indexes of a collection): its heading, its first entries and how many there are in all.
     pub(super) list_heading: Option<String>,
     pub(super) list: Vec<ListItem>,
-    pub(super) list_more: Option<String>,
+    pub(super) list_total: usize,
     /// What could not be read, one line each.
     pub(super) notes: Vec<String>,
 }
@@ -363,9 +363,7 @@ fn mongo_facts(database: &str, collection: &str, reads: MongoReads) -> Result<Fa
         Some(Ok(indexes)) => {
             facts.list_heading = Some(t!("quick_preview.mongo_indexes", count = indexes.len()).into_owned());
             facts.list = indexes.iter().take(MAX_INDEXES).map(index_item).collect();
-            if indexes.len() > MAX_INDEXES {
-                facts.list_more = Some(t!("quick_preview.mongo_more_indexes", count = indexes.len() - MAX_INDEXES).into_owned());
-            }
+            facts.list_total = indexes.len();
         }
         Some(Err(error)) => facts.notes.push(t!("quick_preview.mongo_indexes_unreadable", reason = error).into_owned()),
         None => {}
