@@ -1481,13 +1481,53 @@ fn agg_output_beside(visual: &mut gpui::VisualTestContext, id: u64) -> bool {
 }
 
 #[gpui::test]
+fn each_stage_output_keeps_its_own_view(cx: &mut TestAppContext) {
+    use crate::app::aggregate::view::AggregateResultView as Shown;
+    let (app, visual) = agg_stages_app(cx);
+    agg_resize_tall(visual, 2000.0);
+    let tab = active_tab(&app, visual);
+    let ids = agg_stage_ids(&app, visual);
+    let views = |visual: &gpui::VisualTestContext| app.read_with(visual, |this, _| ids.iter().map(|id| this.stage_view(tab, *id)).collect::<Vec<_>>());
+    agg_click(visual, &format!("agg-stage-view-table-{}", ids[1]));
+    assert_eq!(views(visual)[..2], [Shown::List, Shown::Table], "the other card keeps its view");
+    assert!(agg_bounds(visual, format!("agg-stage-table-{}", ids[1])).is_some() && agg_bounds(visual, format!("agg-stage-table-{}", ids[0])).is_none());
+    agg_click(visual, &format!("agg-stage-view-json-{}", ids[0]));
+    assert_eq!(views(visual)[..2], [Shown::Json, Shown::Table]);
+}
+
+#[gpui::test]
+fn the_wheel_over_a_card_nobody_clicked_scrolls_the_stage_list(cx: &mut TestAppContext) {
+    use crate::app::aggregate::view::AggregateResultView;
+    for (view, inner) in [
+        (AggregateResultView::List, "body"),
+        (AggregateResultView::List, "docs"),
+        (AggregateResultView::Json, "docs"),
+        (AggregateResultView::Table, "docs"),
+    ] {
+        let (app, visual, ids) = agg_long_stages_app(cx);
+        agg_show_stage_view(&app, visual, view);
+        app.update(visual, |this, cx| {
+            let tab = this.workspace.active_tab().unwrap().id;
+            this.select_stage_output(tab, ids[1], cx);
+        });
+        settle(visual);
+        let at = agg_bounds(visual, format!("agg-stage-{inner}-{}", ids[0])).expect("the first card's area").center();
+        let top = agg_list_top(visual, ids[0]);
+        agg_gesture(visual, at, -15.0, 4);
+        assert!(top - agg_list_top(visual, ids[0]) > 30.0, "{view:?} {inner}: the list scrolled");
+        let scrolled = if inner == "body" { agg_stage_editor_scrolled(&app, visual, ids[0]) } else { agg_sample_scrolled(&app, visual, ids[0]) };
+        assert_eq!(scrolled, 0.0, "{view:?} {inner}: the small area stayed");
+    }
+}
+
+#[gpui::test]
 fn the_stage_outputs_switch_between_list_json_and_table_in_every_card(cx: &mut TestAppContext) {
     use crate::app::aggregate::view::AggregateResultView as Shown;
     let (app, visual) = agg_stages_app(cx);
     agg_resize_tall(visual, 2000.0);
     let tab = active_tab(&app, visual);
     let ids = agg_stage_ids(&app, visual);
-    let shown = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| app.read_with(visual, |this, _| this.stage_view(tab));
+    let shown = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| app.read_with(visual, |this, _| this.stage_view(tab, ids[0]));
 
     // List is the first view: the documents as cards of a tree, no table, no JSON.
     assert_eq!(shown(&app, visual), Shown::List);
@@ -1497,8 +1537,9 @@ fn the_stage_outputs_switch_between_list_json_and_table_in_every_card(cx: &mut T
     }
     assert!(visual.debug_bounds("agg-tree-row").is_some());
 
-    // Table, picked in the second card, is the view of all of them.
-    agg_click(visual, &format!("agg-stage-view-table-{}", ids[1]));
+    for id in &ids {
+        agg_click(visual, &format!("agg-stage-view-table-{id}"));
+    }
     assert_eq!(shown(&app, visual), Shown::Table);
     for id in &ids {
         assert!(agg_bounds(visual, format!("agg-stage-table-{id}")).is_some(), "card {id} shows a table");
@@ -1519,7 +1560,9 @@ fn the_stage_outputs_switch_between_list_json_and_table_in_every_card(cx: &mut T
     assert_eq!(rows[1][column("nullable")].as_deref(), Some("present"));
 
     // JSON: the sample as one read-only document in each card.
-    agg_click(visual, &format!("agg-stage-view-json-{}", ids[0]));
+    for id in &ids {
+        agg_click(visual, &format!("agg-stage-view-json-{id}"));
+    }
     assert_eq!(shown(&app, visual), Shown::Json);
     for id in &ids {
         assert!(agg_bounds(visual, format!("agg-stage-json-{id}")).is_some(), "card {id} shows JSON");
@@ -1532,7 +1575,9 @@ fn the_stage_outputs_switch_between_list_json_and_table_in_every_card(cx: &mut T
     });
 
     // And back to List.
-    agg_click(visual, &format!("agg-stage-view-list-{}", ids[2]));
+    for id in &ids {
+        agg_click(visual, &format!("agg-stage-view-list-{id}"));
+    }
     assert_eq!(shown(&app, visual), Shown::List);
     assert!(visual.debug_bounds("agg-tree-row").is_some() && agg_bounds(visual, format!("agg-stage-json-{}", ids[0])).is_none());
 }
@@ -1563,17 +1608,17 @@ fn focus_mode_shows_the_input_and_the_output_in_the_chosen_view_without_a_place_
     agg_resize_tall(visual, 2000.0);
     let tab = active_tab(&app, visual);
     let ids = agg_stage_ids(&app, visual);
-    agg_click(visual, &format!("agg-stage-view-table-{}", ids[0]));
+    agg_click(visual, &format!("agg-stage-view-table-{}", ids[1]));
     app.update(visual, |this, cx| this.aggregate_focus_stage(tab, Some(ids[1]), cx));
     agg_flush(visual);
     assert!(visual.debug_bounds("agg-focus").is_some());
-    // The output of the focused stage and its input (the output of the stage before it) are tables.
+    // The output of the focused stage and its input (the output of the stage before it) are in that stage's view.
     assert!(agg_bounds(visual, format!("agg-stage-table-{}", ids[1])).is_some(), "the output");
     assert!(agg_bounds(visual, format!("agg-focus-input-table-{}", ids[1])).is_some(), "the input");
     assert!(agg_bounds(visual, format!("agg-stage-view-{}", ids[1])).is_some(), "the output has the view switch");
     assert!(agg_bounds(visual, format!("agg-stage-view-{}", ids[0])).is_none(), "the input has none");
     assert!(agg_bounds(visual, format!("agg-stage-place-btn-{}", ids[1])).is_none(), "the focus view lays its panes out itself");
-    // Its switch is the tab's: JSON here is JSON in the cards.
+    // Its switch changes both panes.
     agg_click(visual, &format!("agg-stage-view-json-{}", ids[1]));
     assert!(agg_bounds(visual, format!("agg-stage-json-{}", ids[1])).is_some() && agg_bounds(visual, format!("agg-focus-input-json-{}", ids[1])).is_some());
 }
@@ -1584,7 +1629,7 @@ fn a_table_is_filled_again_with_the_sample_that_an_edit_brings(cx: &mut TestAppC
     agg_resize_tall(visual, 2000.0);
     let tab = active_tab(&app, visual);
     let ids = agg_stage_ids(&app, visual);
-    agg_click(visual, &format!("agg-stage-view-table-{}", ids[0]));
+    agg_click(visual, &format!("agg-stage-view-table-{}", ids[2]));
     let (_, before) = agg_stage_slot_texts(&app, visual, ids[2]);
     assert_eq!(before.len(), 5, "$limit: 5");
     // An edit sends new previews; the table shows the sample that arrives.
@@ -1702,7 +1747,7 @@ fn the_stage_outputs_open_in_a_window_that_follows_the_selected_stage_and_closes
     assert!(agg_bounds(&mut other, format!("agg-stage-title-{}", ids[1])).is_some());
     assert!(other.debug_bounds("agg-tree-row").is_some(), "the documents, as a list");
 
-    // The view switch of the window is the tab's view.
+    // The view switch of the window is the shown stage's.
     agg_click(&mut other, &format!("agg-stage-view-table-{}", ids[1]));
     assert!(agg_bounds(&mut other, format!("agg-stage-table-{}", ids[1])).is_some(), "a table in the window");
     assert!(other.debug_bounds("agg-stage-cell").is_some());
@@ -1712,6 +1757,8 @@ fn the_stage_outputs_open_in_a_window_that_follows_the_selected_stage_and_closes
     settle(&mut other);
     assert!(agg_bounds(&mut other, format!("agg-stage-pane-{}", ids[0])).is_some(), "now the first stage");
     assert!(agg_bounds(&mut other, format!("agg-stage-pane-{}", ids[1])).is_none());
+    assert!(agg_bounds(&mut other, format!("agg-stage-table-{}", ids[0])).is_none(), "in its own view, the list");
+    agg_click(&mut other, &format!("agg-stage-view-table-{}", ids[0]));
     assert!(agg_bounds(&mut other, format!("agg-stage-table-{}", ids[0])).is_some());
     // The button of a card does the same.
     agg_click(visual, &format!("agg-stage-window-show-{}", ids[2]));
@@ -2382,6 +2429,11 @@ fn a_scroll_gesture_that_began_on_the_stage_list_keeps_scrolling_it_under_an_out
 #[gpui::test]
 fn a_scroll_gesture_that_begins_on_a_stage_editor_scrolls_the_editor(cx: &mut TestAppContext) {
     let (app, visual, ids) = agg_long_stages_app(cx);
+    app.update(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        this.select_stage_output(tab, ids[0], cx);
+    });
+    settle(visual);
     let body = agg_bounds(visual, format!("agg-stage-body-{}", ids[0])).expect("first editor");
     let at = body.center();
     let top_before = agg_list_top(visual, ids[0]);
@@ -2410,6 +2462,11 @@ fn agg_stage_output_scrolled(
 #[gpui::test]
 fn a_scroll_gesture_over_a_stage_output_scrolls_the_output_and_not_the_list(cx: &mut TestAppContext) {
     let (app, visual, ids) = agg_long_stages_app(cx);
+    app.update(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        this.select_stage_output(tab, ids[0], cx);
+    });
+    settle(visual);
     let docs = agg_bounds(visual, format!("agg-stage-docs-{}", ids[0])).expect("the sample's documents");
     let at = docs.center();
     let top_before = agg_list_top(visual, ids[0]);
@@ -2747,7 +2804,7 @@ fn agg_sample_scrolled(app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestCon
     app.read_with(visual, |this, cx| {
         let tab = this.workspace.active_tab().unwrap().id;
         let slot = this.aggregate_ui.tab(tab).unwrap().slot(super::aggregate::SlotKey::Stage(stage)).unwrap();
-        match this.stage_view(tab) {
+        match this.stage_view(tab, stage) {
             AggregateResultView::List => -f32::from(slot.list_scroll.0.borrow().base_handle.offset().y),
             AggregateResultView::Json => {
                 -f32::from(slot.json.as_ref().expect("the JSON view").state.read(cx).scroll_offset().y)
@@ -2762,9 +2819,12 @@ fn agg_show_stage_view(
     visual: &mut gpui::VisualTestContext,
     view: crate::app::aggregate::view::AggregateResultView,
 ) {
+    let ids = agg_stage_ids(app, visual);
     app.update(visual, |this, cx| {
         let tab = this.workspace.active_tab().unwrap().id;
-        this.set_stage_view(tab, view, cx);
+        for id in ids {
+            this.set_stage_view(tab, id, view, cx);
+        }
     });
     settle(visual);
     settle(visual);
@@ -2885,6 +2945,11 @@ fn a_gesture_over_a_long_sample_scrolls_it_and_the_next_one_at_its_end_scrolls_t
     ] {
         let (app, visual, ids) = agg_long_stages_app(cx);
         agg_show_stage_view(&app, visual, view);
+        app.update(visual, |this, cx| {
+            let tab = this.workspace.active_tab().unwrap().id;
+            this.select_stage_output(tab, ids[0], cx);
+        });
+        settle(visual);
         let at = agg_bounds(visual, format!("agg-stage-{inner}-{}", ids[0])).expect("the first card's area").center();
         let inner_scrolled = |app: &gpui::Entity<AppRoot>, visual: &gpui::VisualTestContext| {
             if inner == "body" {
@@ -3197,7 +3262,12 @@ fn agg_editor_scrolls_after_a_held_gesture(cx: &mut TestAppContext, end: AggGest
     }
     visual.cx.executor().advance_clock(Duration::from_secs(1));
     settle(visual);
-    // A new gesture on the second card's editor.
+    // A new gesture on the editor of the second card, which was clicked.
+    app.update(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        this.select_stage_output(tab, ids[1], cx);
+    });
+    settle(visual);
     let body = agg_bounds(visual, format!("agg-stage-body-{}", ids[1])).expect("the second card's editor");
     let window_height = visual.update(|window, _| window.viewport_size().height);
     let over = gpui::point(body.center().x, body.center().y.min(window_height - gpui::px(40.0)));
@@ -3470,6 +3540,11 @@ fn a_click_while_momentum_packets_go_on_registers(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_new_gesture_right_after_a_held_one_keeps_its_first_packet(cx: &mut TestAppContext) {
     let (app, visual, ids, at) = agg_gesture_held_over_a_table(cx);
+    app.update(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        this.select_stage_output(tab, ids[1], cx);
+    });
+    settle(visual);
     let (top, rows) = (agg_list_top(visual, ids[0]), agg_table_scrolled(&app, visual, ids[1]).0);
     agg_held_packet(visual, at, agg_pixels(-40.0), gpui::TouchPhase::Started);
     assert!(agg_table_scrolled(&app, visual, ids[1]).0 - rows >= 40.0, "the table under the pointer took it");
@@ -3489,6 +3564,11 @@ fn a_lift_with_a_delta_scrolls_the_list_and_releases_the_gesture(cx: &mut TestAp
     assert!((top - agg_list_top(visual, ids[0]) - 20.0).abs() < 0.5, "the list moved by the lift's delta");
     assert_eq!(agg_table_scrolled(&app, visual, ids[1]), (0.0, 0.0), "the table did not");
     visual.cx.executor().advance_clock(Duration::from_secs(1));
+    settle(visual);
+    app.update(visual, |this, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        this.select_stage_output(tab, ids[1], cx);
+    });
     settle(visual);
     let body = agg_bounds(visual, format!("agg-stage-body-{}", ids[1])).expect("the second card's editor");
     let window_height = visual.update(|window, _| window.viewport_size().height);

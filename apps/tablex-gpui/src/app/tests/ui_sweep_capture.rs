@@ -270,6 +270,9 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("command-palette-cai-dat", "showcase", "showcase", sweep_palette_cai_dat),
     ("sidebar-active-only", "connection-tree", "states", sweep_sidebar_active_only),
     ("sidebar-link-editor", "connection-tree", "sample", sweep_sidebar_link_editor),
+    ("v028-query-error", "result-grid", "error", |c| sweep_v028_query_error(c, false)),
+    ("v028-query-error-details", "result-grid", "error", |c| sweep_v028_query_error(c, true)),
+    ("v028-stage-views", "mongo-grid", "sample", sweep_v028_stage_views),
     ("sidebar-narrow", "connection-tree", "sample", sweep_sidebar_narrow),
     ("navigator-bulk-menu", "connection-tree", "sample", |c| sweep_navigator_menu(c, NavigatorMenu::Bulk)),
     ("navigator-bulk-menu-mysql", "connection-tree", "sample", |c| sweep_navigator_menu(c, NavigatorMenu::BulkMysql)),
@@ -1784,6 +1787,36 @@ fn sweep_schema_dialog(c: &mut SweepCapture, drop: bool) -> Result<(), String> {
     c.settle();
     let name = c.name.clone();
     c.shot_all(&name)
+}
+
+/// A replica set nobody answers for: the title, the hosts, the buttons, and the driver's text folded or not. The
+/// lightning of the sidebar search is on.
+fn sweep_v028_query_error(c: &mut SweepCapture, details: bool) -> Result<(), String> {
+    let name = c.name.clone();
+    const ERROR: &str = "driver rejected the request: query.failed: Kind: Server selection timeout: No available servers. Topology: { Type: ReplicaSetNoPrimary, Set Name: rs0, Max Set Version: 2, Servers: [ { Address: db1.example.com:27017, Type: Unknown, Error: Kind: I/O error: timed out, labels: {}, source: None, server response: None }, { Address: db2.example.com:27017, Type: Unknown, Error: Kind: I/O error: timed out, labels: {}, source: None, server response: None } ] }, labels: {}, source: None, server response: None";
+    c.with_app(|this, _, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        let run = this.workspace.runtime_mut(tab).unwrap().query.begin().unwrap();
+        this.apply_query_result(tab, run, Err(ERROR.into()));
+        this.view_mut(tab).grid_ui.error_details = details;
+        this.set_sidebar_local_search(true, cx);
+        cx.notify();
+    });
+    c.settle();
+    c.shot(&name, c.handle)
+}
+
+/// Two stages, each with a view of its own.
+fn sweep_v028_stage_views(c: &mut SweepCapture) -> Result<(), String> {
+    let name = c.name.clone();
+    sweep_v021_stage_output(c, 1900.0, "table", "auto")?;
+    c.with_app(|this, _, cx| {
+        let tab = this.workspace.active_tab().unwrap().id;
+        let first = this.aggregate_draft(tab).and_then(|draft| draft.stages.first().map(|stage| stage.id)).unwrap();
+        this.set_stage_view(tab, first, crate::app::aggregate::view::AggregateResultView::Json, cx);
+    });
+    c.settle();
+    c.shot(&format!("{name}-mixed"), c.handle)
 }
 
 fn sweep_sidebar_link_editor(c: &mut SweepCapture) -> Result<(), String> {
@@ -4557,7 +4590,9 @@ fn sweep_v021_stage_output(c: &mut SweepCapture, width: f32, view: &str, place: 
         _ => StagePlace::Auto,
     };
     c.with_app(|this, _, cx| {
-        this.set_stage_view(tab, view, cx);
+        for id in this.aggregate_draft(tab).map(|draft| draft.stages.iter().map(|stage| stage.id).collect::<Vec<_>>()).unwrap_or_default() {
+            this.set_stage_view(tab, id, view, cx);
+        }
         this.select_stage_output(tab, second, cx);
         this.set_stage_place(tab, place, cx);
     });

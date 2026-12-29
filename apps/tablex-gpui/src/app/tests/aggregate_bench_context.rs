@@ -186,7 +186,11 @@ fn open_aggregate_window(cx: &mut gpui::BenchAppContext<'_, '_>, case: AgCase) -
     cx.settle();
     let handle: gpui::AnyWindowHandle = handle.into();
     if case.table {
-        app.update(cx, |this, cx| this.set_stage_view(tab_id, crate::app::aggregate::view::AggregateResultView::Table, cx));
+        app.update(cx, |this, cx| {
+            for id in this.aggregate_draft(tab_id).map(|draft| draft.stages.iter().map(|stage| stage.id).collect::<Vec<_>>()).unwrap_or_default() {
+                this.set_stage_view(tab_id, id, crate::app::aggregate::view::AggregateResultView::Table, cx);
+            }
+        });
         cx.settle();
     }
     if case.ran {

@@ -264,9 +264,10 @@ pub(super) struct TabUi {
     pub(super) output: OutputPane,
     /// The Text preview was off screen when the tab last drew (see `sync_aggregate_preview`).
     preview_unseen: bool,
-    /// How the stage cards show their outputs (all cards of the tab): the view, the place, and the place to go back
-    /// to when the window of the outputs closes (see `stage_output`).
-    pub(super) stage_view: view::AggregateResultView,
+    /// The view each stage's output shows; a stage not in here shows the List.
+    pub(super) stage_views: HashMap<u64, view::AggregateResultView>,
+    /// Where the stage cards show their outputs (all cards of the tab), and the place to go back to when the
+    /// window of the outputs closes (see `stage_output`).
     pub(super) stage_place: stage_output::StagePlace,
     pub(super) stage_return: stage_output::StagePlace,
     /// The stage last clicked or edited: the one the window of the outputs shows.
@@ -707,6 +708,7 @@ impl AppRoot {
         }
         ui.stages.retain(|id, _| live.contains(id));
         ui.stage_previews.retain(|id, _| live.contains(id));
+        ui.stage_views.retain(|id, _| live.contains(id));
         ui.collapsed.retain(|id| live.contains(id));
         for stage in &draft.stages {
             let Some(editors) = ui.stages.get(&stage.id) else {

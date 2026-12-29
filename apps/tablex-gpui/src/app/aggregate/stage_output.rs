@@ -1,8 +1,8 @@
 //! What a stage card shows of its output besides the documents themselves: the view (List, JSON, Table) and the
 //! place (beside the editor, below it, or one window with the output of the selected stage).
 //!
-//! Both are per Aggregate tab (`TabUi::stage_view`, `TabUi::stage_place`) and apply to every card of it, as the
-//! Results header's view switch and place menu do for the Run output. Nothing here is saved: like the Results
+//! The view is each stage's own (`TabUi::stage_views`); the place is per Aggregate tab (`TabUi::stage_place`) and
+//! applies to every card of it, as the Results header's place menu does for the Run output. Nothing here is saved: like the Results
 //! place of a tab, a new session starts at List and Auto.
 //!
 //! The Table is gpui-component's `DataTable` (rows and columns are virtualized) over the cells of the sample,
@@ -207,9 +207,10 @@ impl TableDelegate for SampleTable {
 /// Wheel packets further apart than this belong to two gestures (the scroll areas' own momentum hold).
 const GESTURE_GAP: Duration = Duration::from_millis(250);
 
-/// The wheel gesture over the stage list while Table samples are shown. Once it has moved the list, the list
-/// keeps it: `DataTable` takes any wheel its rows can use, whoever holds the gesture, so a sample would stop the
-/// list as it passes under the pointer.
+/// The wheel gesture over the stage list. A gesture that starts over a card the user has not clicked is the
+/// list's: its small editor and sample would else stop the list wherever the pointer rests. In the clicked card
+/// they scroll. Once a gesture has moved the list, the list keeps it: `DataTable` takes any wheel its rows can
+/// use, whoever holds the gesture, so a sample would stop the list as it passes under the pointer.
 #[derive(Default)]
 pub(in crate::app) struct StageGesture {
     /// The window and time of the last packet.
@@ -217,6 +218,10 @@ pub(in crate::app) struct StageGesture {
     /// Where the list was when the gesture started.
     from: Cell<gpui::Pixels>,
     held: Cell<bool>,
+    /// The gesture started outside the clicked card.
+    outside: Cell<bool>,
+    /// Where the clicked card was painted, if the list shows it.
+    clicked: Cell<Option<gpui::Bounds<gpui::Pixels>>>,
 }
 
 /// Where the list is, without the overshoot a packet leaves until the next layout.
@@ -233,12 +238,29 @@ impl StageGesture {
         if event.touch_phase == TouchPhase::Started || !going_on {
             self.from.set(top);
             self.held.set(false);
+            self.outside.set(self.clicked.get().is_none_or(|card| !card.contains(&event.position)));
         } else if top != self.from.get() {
             self.held.set(true);
         }
         self.last.set(Some((window, now)));
         self.held.get()
     }
+
+    /// Whether the list takes a packet of a gesture that has not moved it: one that goes up or down and started
+    /// outside the clicked card. A table's columns still scroll sideways, and a list that shows whole has no use for it.
+    fn takes(&self, delta: gpui::Point<gpui::Pixels>, list: &ScrollHandle) -> bool {
+        self.outside.get() && list.max_offset().y > px(0.0) && delta.y.abs() >= delta.x.abs()
+    }
+
+    /// The list is drawn anew: the clicked card says where it is when it is painted.
+    pub(super) fn forget_clicked(&self) {
+        self.clicked.set(None);
+    }
+}
+
+/// In the clicked card: notes where it is, for the gestures that start on it.
+pub(super) fn mark_clicked_card(gesture: Rc<StageGesture>) -> impl IntoElement {
+    gpui::canvas(move |bounds, _, _| gesture.clicked.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full()
 }
 
 /// Under the stage list's content and painted before the list's bounce, so it hears each wheel packet first. A
@@ -257,7 +279,7 @@ pub(super) fn hold_stage_gesture(gesture: Rc<StageGesture>, list: ScrollHandle, 
                 let held = gesture.observe(event, &list, window_id, cx.background_executor().now());
                 let delta = event.delta.pixel_delta(window.line_height());
                 // A packet that moves nothing goes on: the bounce has to see the lift.
-                if !held || delta == gpui::Point::default() {
+                if delta == gpui::Point::default() || !(held || gesture.takes(delta, &list)) {
                     return;
                 }
                 // Vertical only: a sideways packet of the held gesture goes nowhere.
@@ -289,9 +311,9 @@ pub(in crate::app) struct SampleTableView {
 }
 
 impl AppRoot {
-    /// The view the stage outputs of `tab_id` show.
-    pub(in crate::app) fn stage_view(&self, tab_id: u64) -> AggregateResultView {
-        self.aggregate_ui.tab(tab_id).map(|ui| ui.stage_view).unwrap_or_default()
+    /// The view the output of stage `stage_id` shows.
+    pub(in crate::app) fn stage_view(&self, tab_id: u64, stage_id: u64) -> AggregateResultView {
+        self.aggregate_ui.tab(tab_id).and_then(|ui| ui.stage_views.get(&stage_id).copied()).unwrap_or_default()
     }
 
     /// Where the stage outputs of `tab_id` show.
@@ -309,11 +331,11 @@ impl AppRoot {
             .or_else(|| draft.stages.first().map(|stage| stage.id))
     }
 
-    pub(in crate::app) fn set_stage_view(&mut self, tab_id: u64, view: AggregateResultView, cx: &mut Context<Self>) {
+    pub(in crate::app) fn set_stage_view(&mut self, tab_id: u64, stage_id: u64, view: AggregateResultView, cx: &mut Context<Self>) {
         let ui = self.aggregate_ui.tab_mut(tab_id);
-        ui.stage_view = view;
+        ui.stage_views.insert(stage_id, view);
         // What the other views made is not kept: a viewer or a table is made when its view is shown.
-        for slot in ui.stage_previews.values_mut().chain(ui.input.iter_mut()) {
+        if let Some(slot) = ui.stage_previews.get_mut(&stage_id) {
             if view != AggregateResultView::Json {
                 slot.json = None;
             }
@@ -331,10 +353,8 @@ impl AppRoot {
             return;
         }
         ui.selected_stage = Some(stage_id);
-        // Only the Window place shows which stage is selected (and the window shows its output).
-        if ui.stage_place == StagePlace::Window {
-            cx.notify();
-        }
+        // The window shows its output, and the wheel may now scroll inside its card (`hold_stage_gesture`).
+        cx.notify();
     }
 
     /// Moves the stage outputs of `tab_id` to `place`. Picking Window again brings its window to the front.
@@ -385,7 +405,7 @@ impl AppRoot {
         if controls == StageControls::None {
             return None;
         }
-        let current = self.stage_view(tab_id);
+        let current = self.stage_view(tab_id, stage_id);
         let views = [
             (AggregateResultView::List, "list", tstatic!("aggregate.view_list")),
             (AggregateResultView::Json, "json", tstatic!("aggregate.json")),
@@ -409,7 +429,7 @@ impl AppRoot {
                 .on_click(move |selected, _, app| {
                     if let Some((view, _, _)) = selected.first().and_then(|index| views.get(*index)) {
                         let view = *view;
-                        let _ = root.update(app, |this, cx| this.set_stage_view(tab_id, view, cx));
+                        let _ = root.update(app, |this, cx| this.set_stage_view(tab_id, stage_id, view, cx));
                     }
                 }),
         );

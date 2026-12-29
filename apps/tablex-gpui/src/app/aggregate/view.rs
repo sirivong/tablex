@@ -1529,9 +1529,9 @@ impl AppRoot {
             ),
         );
         // What gpui-component's `overflow_y_scrollbar` builds, with the scroll position kept here: holding a
-        // gesture over Table samples moves the list itself. Only that view has tables.
-        let hold = (self.stage_view(tab_id) == AggregateResultView::Table)
-            .then(|| stage_output::hold_stage_gesture(gesture, scroll.clone(), window.current_view()));
+        // gesture over the cards moves the list itself.
+        gesture.forget_clicked();
+        let hold = stage_output::hold_stage_gesture(gesture, scroll.clone(), window.current_view());
         let area = div()
             .id(("agg-stages", tab_id))
             .size_full()
@@ -1547,7 +1547,7 @@ impl AppRoot {
             .flex()
             .flex_col()
             .child(probe)
-            .children(hold)
+            .child(hold)
             // The bounce is what keeps a gesture that began on the list with it while a card's editor or
             // output passes under the cursor; it is off by default outside macOS, iOS and Android.
             .child(gpui_base::ScrollBounce::new(("agg-stages-bounce", tab_id), &scroll, area).enabled(true))
@@ -1849,7 +1849,7 @@ impl AppRoot {
                     .debug_selector(move || format!("{prefix}-empty-{stage_id}"))
                     .into_any_element(),
                 PreviewStatus::Ready => {
-                    let documents = match self.stage_view(tab_id) {
+                    let documents = match self.stage_view(tab_id, stage_id) {
                         AggregateResultView::List => {
                             let rows = rows.unwrap_or_default();
                             self.render_aggregate_tree(tab_id, key, rows, "agg-stage-tree", true, cx)
@@ -2003,6 +2003,11 @@ impl AppRoot {
         let target_drag_over = |style: gpui::StyleRefinement, _: &StageDrag, _: &mut Window, _: &mut gpui::App| {
             style.bg(theme::accent_surface())
         };
+        let clicked = self
+            .aggregate_ui
+            .tab(tab_id)
+            .filter(|ui| ui.selected_stage == Some(stage_id))
+            .map(|ui| std::rc::Rc::clone(&ui.stages_gesture));
         div()
             .id(("agg-stage", stage_id))
             .debug_selector(move || format!("agg-stage-{stage_id}"))
@@ -2023,6 +2028,8 @@ impl AppRoot {
                     this.aggregate_move_stage(tab_id, drag.stage_id, stage_id, window, cx);
                 }
             }))
+            .relative()
+            .children(clicked.map(stage_output::mark_clicked_card))
             .child(controls)
             .children(body_row)
             .into_any_element()
