@@ -434,6 +434,7 @@ fn manifest_v1_and_v2_both_parse() {
         ("sql", DriverCategory::Sql),
         ("nosql", DriverCategory::Nosql),
         ("key_value", DriverCategory::KeyValue),
+        ("message_queue", DriverCategory::MessageQueue),
     ] {
         assert_eq!(
             serde_json::from_str::<DriverCategory>(&format!("\"{text}\"")).unwrap(),

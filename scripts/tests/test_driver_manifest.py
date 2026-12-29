@@ -391,7 +391,7 @@ class SchemaV2Tests(unittest.TestCase):
         expected = {
             "postgresql": "sql", "mysql": "sql", "mariadb": "sql", "sqlite": "sql",
             "mongodb": "nosql", "redis": "key_value", "clickhouse": "analytics", "duckdb": "analytics", "mssql": "sql",
-            "oracle": "sql", "db2": "sql", "firebird": "sql", "trino": "analytics", "cassandra": "nosql", "elasticsearch": "nosql", "kafka": "nosql", "nats": "nosql", "dynamodb": "nosql", "spanner": "sql",
+            "oracle": "sql", "db2": "sql", "firebird": "sql", "trino": "analytics", "cassandra": "nosql", "elasticsearch": "nosql", "kafka": "message_queue", "nats": "message_queue", "dynamodb": "nosql", "spanner": "sql",
         }
         self.assertEqual({k: v[0] for k, v in dm.DRIVER_META.items()}, expected)
         for driver, category in expected.items():

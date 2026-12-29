@@ -15,7 +15,7 @@ catalog after it, so a stale or frozen one cannot be served for ever; hosts that
 field ignore it), drivers, tools. Entry: id, displayName, version, appAbiVersion,
 uriSchemes, features, license, sourceRepo, teamId, artifacts[{target, arch,
 url, sha256, sizeBytes}], and the v2 catalog fields category (sql | nosql |
-analytics | key_value), description, minAppVersion, releaseNotesUrl,
+analytics | key_value | message_queue), description, minAppVersion, releaseNotesUrl,
 publishedAt.
 
 Targets: macos-aarch64 | macos-x86_64 | macos-universal | linux-x86_64 |
@@ -107,7 +107,7 @@ CATALOG_EXPIRY_WARNING_DAYS = 45
 SCHEMA_VERSION = 2
 DEFAULT_SOURCE_REPO = "https://github.com/tablex-org/tablex"
 DEFAULT_MIN_APP_VERSION = "0.1.0"
-CATEGORIES = ("sql", "nosql", "analytics", "key_value")
+CATEGORIES = ("sql", "nosql", "analytics", "key_value", "message_queue")
 # Tools the host knows: id -> (kind, display name, description, drivers it must require). The host
 # ignores any other id, and a kind that does not belong to the id.
 TOOL_META = {
@@ -161,8 +161,8 @@ DRIVER_META = {
     "trino": ("analytics", "Trino over its HTTP client protocol, with TLS and password or no authentication."),
     "cassandra": ("nosql", "Apache Cassandra and ScyllaDB over the CQL native protocol, with TLS and password authentication."),
     "elasticsearch": ("nosql", "Elasticsearch and OpenSearch over their REST API, with SQL and search requests, TLS, password or API key."),
-    "kafka": ("nosql", "Apache Kafka over its wire protocol, with topics, messages, consumer groups and brokers, TLS and SASL PLAIN or SCRAM."),
-    "nats": ("nosql", "NATS and JetStream: streams, key-value buckets, object stores, publish, request and live subscriptions, with TLS, password, token, NKey or credentials file."),
+    "kafka": ("message_queue", "Apache Kafka over its wire protocol, with topics, messages, consumer groups and brokers, TLS and SASL PLAIN or SCRAM."),
+    "nats": ("message_queue", "NATS and JetStream: streams, key-value buckets, object stores, publish, request and live subscriptions, with TLS, password, token, NKey or credentials file."),
     "dynamodb": ("nosql", "Amazon DynamoDB over its API, with PartiQL, table browsing and conditional edits, access keys or an AWS profile."),
     "spanner": ("sql", "Google Cloud Spanner over its REST API, in the GoogleSQL and PostgreSQL dialects, with a service account key or gcloud application default credentials."),
 }

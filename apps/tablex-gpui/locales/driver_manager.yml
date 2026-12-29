@@ -52,6 +52,10 @@ driver_manager:
     en: "Analytics"
     vi: "Phân tích"
     zh-CN: 分析型
+  filter_message_queues:
+    en: "Message queues"
+    vi: "Hàng đợi tin nhắn"
+    zh-CN: 消息队列
   filter_other:
     en: "Other"
     vi: "Khác"

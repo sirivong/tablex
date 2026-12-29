@@ -2012,7 +2012,7 @@ fn the_driver_manager_renders_in_vietnamese_and_keeps_its_layout(cx: &mut TestAp
     }
     // The chips, the step of a running install and the badges are words of the Vietnamese interface.
     let chips: Vec<String> = DriverFilter::CHIPS.iter().map(|filter| filter.label().into_owned()).collect();
-    assert_eq!(chips, ["Tất cả", "Đã cài", "Cập nhật", "SQL", "NoSQL", "Phân tích", "Key-Value", "Công cụ"]);
+    assert_eq!(chips, ["Tất cả", "Đã cài", "Cập nhật", "SQL", "NoSQL", "Phân tích", "Key-Value", "Hàng đợi tin nhắn", "Công cụ"]);
     assert_eq!(InstallState::Queued.step_label(), "Đang chờ");
     assert_eq!(InstallState::Loading.step_label(), "Đang nạp driver");
     assert_eq!(t!("driver_manager.action_install"), "Cài đặt");

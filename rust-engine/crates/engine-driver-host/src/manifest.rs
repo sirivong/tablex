@@ -90,6 +90,7 @@ pub enum DriverCategory {
     Nosql,
     Analytics,
     KeyValue,
+    MessageQueue,
     #[serde(other)]
     Other,
 }

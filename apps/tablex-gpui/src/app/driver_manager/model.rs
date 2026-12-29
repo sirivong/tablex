@@ -494,11 +494,15 @@ fn chip_for_feature(feature: &str) -> Option<&'static str> {
     })
 }
 
-/// The manifest's category, else a guess from the URI schemes.
+/// The manifest's category, else a guess from the URI schemes. The message queues go by their scheme first:
+/// drivers published before the category existed say `nosql`.
 pub(in crate::app) fn category_for(
     declared: Option<DriverCategory>,
     schemes: &[String],
 ) -> Option<DriverCategory> {
+    if schemes.iter().any(|scheme| matches!(scheme.to_ascii_lowercase().as_str(), "kafka" | "nats")) {
+        return Some(DriverCategory::MessageQueue);
+    }
     if let Some(category) = declared.filter(|category| *category != DriverCategory::Other) {
         return Some(category);
     }
@@ -611,7 +615,7 @@ pub(in crate::app) enum DriverFilter {
 }
 
 impl DriverFilter {
-    pub(in crate::app) const CHIPS: [Self; 8] = [
+    pub(in crate::app) const CHIPS: [Self; 9] = [
         Self::All,
         Self::Installed,
         Self::Updates,
@@ -619,6 +623,7 @@ impl DriverFilter {
         Self::Category(DriverCategory::Nosql),
         Self::Category(DriverCategory::Analytics),
         Self::Category(DriverCategory::KeyValue),
+        Self::Category(DriverCategory::MessageQueue),
         Self::Tools,
     ];
 
@@ -631,6 +636,7 @@ impl DriverFilter {
             Self::Category(DriverCategory::Nosql) => "NoSQL".into(),
             Self::Category(DriverCategory::Analytics) => t!("driver_manager.filter_analytics"),
             Self::Category(DriverCategory::KeyValue) => "Key-Value".into(),
+            Self::Category(DriverCategory::MessageQueue) => t!("driver_manager.filter_message_queues"),
             Self::Category(DriverCategory::Other) => t!("driver_manager.filter_other"),
             Self::Tools => t!("driver_manager.filter_tools"),
         }
@@ -645,6 +651,7 @@ impl DriverFilter {
             Self::Category(DriverCategory::Nosql) => "driver-filter-nosql",
             Self::Category(DriverCategory::Analytics) => "driver-filter-analytics",
             Self::Category(DriverCategory::KeyValue) => "driver-filter-key-value",
+            Self::Category(DriverCategory::MessageQueue) => "driver-filter-message-queues",
             Self::Category(DriverCategory::Other) => "driver-filter-other",
             Self::Tools => "driver-filter-tools",
         }
@@ -1106,6 +1113,16 @@ mod tests {
         let mut model = CatalogModel::default();
         model.rebuild(&catalog, &records, &crate::drivers::current_target());
         model
+    }
+
+    #[test]
+    fn kafka_and_nats_are_message_queues_whatever_an_older_catalog_says() {
+        for scheme in ["kafka", "nats"] {
+            for declared in [Some(DriverCategory::Nosql), Some(DriverCategory::Other), None] {
+                assert_eq!(category_for(declared, &[scheme.to_owned()]), Some(DriverCategory::MessageQueue), "{scheme}");
+            }
+        }
+        assert_eq!(category_for(Some(DriverCategory::Nosql), &["mongodb".to_owned()]), Some(DriverCategory::Nosql));
     }
 
     #[test]
