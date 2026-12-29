@@ -1261,6 +1261,7 @@ impl AppRoot {
         let long = descriptor.description_text().chars().count() > LONG_TEXT;
         div()
             .id(SharedString::from(format!("setting-row-{id}")))
+            .group(format!("setting-row-{id}"))
             .debug_selector(move || format!("setting-{id}"))
             .flex()
             // Too narrow for the text and its control side by side: the control goes under the text, which then
@@ -1306,6 +1307,8 @@ impl AppRoot {
                             )
                             .when(not_default, |this| {
                                 this.child(
+                                    // Shown while the pointer is on the row: one on every changed row is too much to look at.
+                                    div().opacity(0.0).group_hover(format!("setting-row-{id}"), |style| style.opacity(1.0)).child(
                                     Button::new(SharedString::from(format!("setting-reset-{id}")))
                                         .debug_selector(move || format!("setting-reset-{id}"))
                                         .icon(Icon::empty().path("icons/undo-2.svg").size(px(12.0)))
@@ -1315,7 +1318,7 @@ impl AppRoot {
                                         .tooltip(t!("settings.reset_to_default"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.settings_reset_one(id, cx);
-                                        })),
+                                        }))),
                                 )
                             })
                             .when(breadcrumb, |this| {
@@ -2748,6 +2751,7 @@ impl AppRoot {
         };
         div()
             .id(SharedString::from(format!("shortcut-row-{id}")))
+            .group(format!("shortcut-row-{id}"))
             .debug_selector(move || format!("shortcut-{id}"))
             .flex()
             .flex_wrap()
@@ -2792,6 +2796,8 @@ impl AppRoot {
                             )
                             .when(not_default && def.editable, |this| {
                                 this.child(
+                                    // Shown while the pointer is on the row: one on every changed row is too much to look at.
+                                    div().opacity(0.0).group_hover(format!("shortcut-row-{id}"), |style| style.opacity(1.0)).child(
                                     Button::new(SharedString::from(format!("shortcut-reset-{id}")))
                                         .debug_selector(move || format!("shortcut-reset-{id}"))
                                         .icon(Icon::empty().path("icons/undo-2.svg").size(px(12.0)))
@@ -2801,7 +2807,7 @@ impl AppRoot {
                                         .tooltip(t!("settings.reset_to_default"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.shortcut_reset(id, cx);
-                                        })),
+                                        }))),
                                 )
                             })
                             .when(show_category, |this| this.child(
