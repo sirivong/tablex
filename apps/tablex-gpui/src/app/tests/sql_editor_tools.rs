@@ -295,13 +295,15 @@ fn a_format_that_fails_moves_the_caret_to_the_place_and_underlines_it(cx: &mut T
     let tab = rig.tab(ConnectionKind::Postgres, original);
     sql_select(&mut rig, tab, 0..0);
     let before = sql_notes(&mut rig);
+    let editor = sql_editor(&rig, tab);
     rig.visual.simulate_keystrokes(&sql_chord("editor.format_sql"));
+    // The formatter runs on a thread of its own.
+    wait_until(rig.visual, "the format's answer", |visual| !diagnostics_of(&editor, visual).is_empty());
     settle(rig.visual);
     assert_eq!(sql_text(&rig, tab), original, "the text is as it was");
     let at = original.find("'abc").unwrap();
     assert_eq!(cursor_at(&rig, tab), at, "the caret is on the unclosed string");
     assert_eq!(sql_notes(&mut rig), before + 1);
-    let editor = sql_editor(&rig, tab);
     let found = diagnostics_of(&editor, rig.visual);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].0, at..original.len());
