@@ -692,3 +692,61 @@ fn a_database_sort_on_a_lost_connection_stays_offered_and_reconnects(cx: &mut Te
     });
     assert_eq!(first.as_deref(), Some("5"), "sorted by id, descending, on the new session");
 }
+
+/// A MongoDB replica set that stops answering while a collection is open (a VPN that dropped): the tab says so in
+/// plain words, offers to reconnect, and shows its documents again once the server is back.
+///
+///   docker run -d --name tablex-recover-mongo -p 127.0.0.1:27975:27975 mongo:8.0 --replSet rs0 --port 27975 --bind_ip_all
+///   docker exec tablex-recover-mongo mongosh --port 27975 --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27975"}]})'
+///   TABLEX_RECOVER_MONGO_NAME=tablex-recover-mongo TABLEX_RECOVER_MONGO_URI='mongodb://127.0.0.1:27975/?replicaSet=rs0&serverSelectionTimeoutMS=3000&connectTimeoutMS=2000'
+#[gpui::test]
+#[ignore = "needs TABLEX_RECOVER_MONGO_NAME / TABLEX_RECOVER_MONGO_URI (container tablex-recover-mongo)"]
+fn live_a_replica_set_that_stops_answering_is_said_plainly_and_comes_back(cx: &mut TestAppContext) {
+    let (Ok(name), Ok(uri)) = (std::env::var("TABLEX_RECOVER_MONGO_NAME"), std::env::var("TABLEX_RECOVER_MONGO_URI")) else { return };
+    let mut rig = recovery_rig_of(cx, ConnectionKind::Mongodb, ("dbengine-mongo", "abi-v2"), &uri, &["mongodb"]);
+    let mut seed = rig.handle.connect(&serde_json::json!({ "uri": uri }).to_string()).map(crate::app::accounts::DriverCatalog::of_session).expect("a second connection");
+    let _ = seed.mongo_admin_command(serde_json::json!({"drop": "tablex_recover"}), false, None);
+    seed.mongo_admin_command(serde_json::json!({"insert": "tablex_recover", "documents": [{"n": 1}, {"n": 2}, {"n": 3}]}), false, None).expect("seeded");
+    let key = rig.key.clone();
+    let tab = rig.app.update(rig.visual, |this, cx| {
+        let (tab, _) = this.workspace.open_or_activate_collection_tab(&key, "admin", "tablex_recover");
+        this.run_active_tab_query(cx);
+        tab
+    });
+    rig.tab = tab;
+    // Real seconds: the driver waits out its own timeouts.
+    let wait = |rig: &mut SqlRig<'_>, label: &str, done: &dyn Fn(&mut SqlRig<'_>) -> bool| {
+        let start = StdInstant::now();
+        while !done(rig) {
+            assert!(start.elapsed() < StdDuration::from_secs(90), "{label}: {:?} {:?}", rig.connection_status(), rig.status());
+            settle(rig.visual);
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        eprintln!("{label}: after {:.1} s", start.elapsed().as_secs_f32());
+    };
+    wait(&mut rig, "the documents", &|rig| ready(&rig.status()));
+    assert_eq!(rig.rows(), 3);
+
+    docker(&name, "pause");
+    rig.app.update(rig.visual, |this, cx| this.run_tab_query(tab, cx));
+    wait(&mut rig, "the loss is noticed", &|rig| matches!(rig.connection_status(), ConnectionStatus::Failed(_)));
+    settle(rig.visual);
+    let shown: Vec<&str> = ["connection-lost-placeholder", "connection-lost-banner", "result-error-title", "result-error-retry", "connection-lost-reconnect", "connection-lost-edit"]
+        .into_iter()
+        .filter(|selector| rig.visual.debug_bounds(selector).is_some())
+        .collect();
+    let reason = match rig.connection_status() {
+        ConnectionStatus::Failed(reason) => reason,
+        other => panic!("{other:?}"),
+    };
+    let said = super::results::query_error::readable(&reason);
+    eprintln!("shown: {shown:?}\nquery: {:?}\nraw reason: {reason}\nsaid: {said}", rig.status());
+    docker(&name, "unpause");
+    assert!(!said.contains("Topology") && said.contains("127.0.0.1:27975"), "{said}");
+    assert!(shown.contains(&"connection-lost-reconnect"), "{shown:?}");
+
+    rig.click("connection-lost-reconnect");
+    wait(&mut rig, "the reconnect", &|rig| rig.connection_status() == ConnectionStatus::Connected);
+    wait(&mut rig, "the documents again", &|rig| ready(&rig.status()) && rig.rows() == 3);
+    seed.mongo_admin_command(serde_json::json!({"drop": "tablex_recover"}), false, None).expect("dropped");
+}

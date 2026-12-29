@@ -55,8 +55,18 @@ pub fn is_connection_lost_rejection(code: &str, message: &str) -> bool {
 
 /// Words for a server a live session can no longer reach (the network or a VPN went away). While connecting they
 /// are that attempt's own failure, not a lost session.
-const UNREACHABLE_WORDS: &[&str] =
-    &["server selection timeout", "no available servers", "network is unreachable", "no route to host", "host is unreachable", "host is down"];
+const UNREACHABLE_WORDS: &[&str] = &[
+    "server selection timeout",
+    "no available servers",
+    // What the MongoDB client says first, while a server it was talking to stops answering.
+    "server monitor timeout",
+    "connection pool for",
+    "i/o error: timed out",
+    "network is unreachable",
+    "no route to host",
+    "host is unreachable",
+    "host is down",
+];
 
 fn message_says_unreachable(message: &str) -> bool {
     let lower = message.to_lowercase();
@@ -382,6 +392,8 @@ mod tests {
             "driver rejected the request: query.failed: io error: os error 104",
             "driver rejected the request: query.failed: Kind: Server selection timeout: No available servers.",
             "driver rejected the request: metadata.failed: No route to host (os error 65)",
+            "driver rejected the request: query.failed: Kind: Connection to h:27017 interrupted due to server monitor timeout, labels: {}",
+            "driver rejected the request: query.failed: Kind: I/O error: timed out, labels: {}",
         ] {
             assert!(is_connection_lost_error(lost), "{lost}");
         }
