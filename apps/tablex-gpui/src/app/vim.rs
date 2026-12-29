@@ -27,6 +27,7 @@
 //! the Ctrl chords only Ctrl-R / Ctrl-D / Ctrl-U / Ctrl-[ are Vim's (and only with "Take Ctrl keys"):
 //! Ctrl-C and Ctrl-A (copy, select all) reach the editor in every mode; Ctrl-X and Ctrl-V are edits,
 //! refused outside Insert mode like Cmd-X and Cmd-V.
+//! On macOS the kit binds Ctrl-D to Delete; `theme::unbind_vim_ctrl_d` leaves it to Vim.
 //!
 //! Text that does not come as a key press (an input method's composition, dead keys, Option
 //! chords on macOS: the platform hands it to the editor's input handler without a key-down event)
@@ -360,6 +361,9 @@ impl AppRoot {
             return content;
         }
         div()
+            .when(self.settings.editor.vim_ctrl_keys && self.vim_mode(tab_id) != Mode::Insert, |this| {
+                this.key_context(theme::VIM_CTRL_KEYS_CONTEXT)
+            })
             .flex()
             .flex_col()
             .flex_1()

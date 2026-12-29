@@ -160,6 +160,19 @@ pub fn init(cx: &mut App) {
     register_sql_language();
     drop_javascript_injections();
     bind_dialog_enter(cx);
+    #[cfg(target_os = "macos")]
+    unbind_vim_ctrl_d(cx);
+}
+
+/// The key context around an editor whose Ctrl chords are Vim's now (Vim on, not in Insert mode).
+pub const VIM_CTRL_KEYS_CONTEXT: &str = "VimCtrlKeys";
+
+/// Ctrl-D is Vim's half page down there. Since 1.2.0 the kit binds it to Delete on macOS, and a bound
+/// key never reaches the listener Vim takes its keys from.
+#[cfg(target_os = "macos")]
+fn unbind_vim_ctrl_d(cx: &mut App) {
+    let context = format!("{VIM_CTRL_KEYS_CONTEXT} > Input");
+    cx.bind_keys([gpui::KeyBinding::new("ctrl-d", gpui::NoAction {}, Some(&context))]);
 }
 
 /// Enter in a dialog is the dialog's confirm action, whichever of its buttons has the focus.
