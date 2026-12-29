@@ -36,7 +36,9 @@ fn open_header_sort_menu(visual: &mut gpui::VisualTestContext, column: usize) {
 /// Moves down `downs` enabled entries of the open menu (labels and disabled entries are skipped)
 /// and confirms.
 fn pick_header_sort_entry(visual: &mut gpui::VisualTestContext, downs: usize) {
-    for _ in 0..downs {
+    // A menu opens at its checked entry: count from the first one.
+    visual.simulate_keystrokes("home");
+    for _ in 1..downs {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");

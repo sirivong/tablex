@@ -3345,7 +3345,8 @@ impl AssistantPanel {
                             .debug_selector(|| "assistant-send".into())
                             .label(t!("assistant.send"))
                             .small()
-                            .primary()
+                            // Always on screen: a faded primary would still stand out while there is nothing to send.
+                            .when(ready && !nothing, |button| button.primary())
                             .disabled(!ready || nothing)
                             .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx)))
                     }),

@@ -73,7 +73,9 @@ fn diagram_double_click(visual: &mut gpui::VisualTestContext, position: gpui::Po
 fn choose_mode(visual: &mut gpui::VisualTestContext, mode: DiagramMode) {
     diagram_click(visual, "diagram-mode");
     let index = DiagramMode::ALL.iter().position(|candidate| *candidate == mode).unwrap();
-    for _ in 0..=index {
+    // The menu opens at the mode in use: count from the first entry.
+    visual.simulate_keystrokes("home");
+    for _ in 0..index {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");
@@ -1117,10 +1119,12 @@ fn zoom_field_applies_on_blur(cx: &mut TestAppContext) {
 #[gpui::test]
 fn zoom_menu_offers_presets_and_fit(cx: &mut TestAppContext) {
     let (view, visual) = zoom_diagram_window(cx);
-    // Down N times then Enter picks the Nth entry of the open menu.
+    // Home, down N - 1 times, then Enter picks the Nth entry of the open menu.
     for (downs, expected) in [(1, 0.5), (2, 0.75), (3, 1.0), (4, 1.5), (5, 2.0)] {
         diagram_click(visual, "diagram-zoom-presets");
-        for _ in 0..downs {
+        // The menu opens at its checked entry: count from the first one.
+        visual.simulate_keystrokes("home");
+        for _ in 1..downs {
             visual.simulate_keystrokes("down");
         }
         visual.simulate_keystrokes("enter");
@@ -1130,7 +1134,8 @@ fn zoom_menu_offers_presets_and_fit(cx: &mut TestAppContext) {
     }
     // Fit returns the small diagram to the whole graph (100%, never magnified).
     diagram_click(visual, "diagram-zoom-presets");
-    for _ in 0..6 {
+    visual.simulate_keystrokes("home");
+    for _ in 1..6 {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");

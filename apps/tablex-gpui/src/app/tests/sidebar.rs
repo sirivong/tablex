@@ -1106,7 +1106,8 @@ fn sidebar_menu_hide_and_settings_restore_through_real_menus(cx: &mut TestAppCon
     // Settings menu: Manual, Ascending, Descending, All, Connections,
     // Databases, Objects, Show hidden, Toggle Pin, then Hide/Unhide at the
     // 10th keystroke (the first down skips the unclickable Sort label).
-    for _ in 0..10 {
+    visual.simulate_keystrokes("home");
+    for _ in 1..10 {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");
@@ -1127,7 +1128,8 @@ fn sidebar_menu_hide_and_settings_restore_through_real_menus(cx: &mut TestAppCon
     visual.simulate_click(settings.center(), Default::default());
     visual.run_until_parked();
     // Show hidden is the 8th clickable row (the Sort label is skipped).
-    for _ in 0..8 {
+    visual.simulate_keystrokes("home");
+    for _ in 1..8 {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");
@@ -1598,7 +1600,8 @@ fn hidden_connection_is_recoverable_from_scope_menu_after_reload(cx: &mut TestAp
     visual.simulate_click(scope.center(), Default::default());
     visual.run_until_parked();
     // Show hidden is the 8th clickable row (the Sort label is skipped).
-    for _ in 0..8 {
+    visual.simulate_keystrokes("home");
+    for _ in 1..8 {
         visual.simulate_keystrokes("down");
     }
     visual.simulate_keystrokes("enter");

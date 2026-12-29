@@ -909,6 +909,8 @@ impl AppRoot {
                 },
             )
             .debug_selector(|| "apply-edit".into())
+            // Always on screen and mostly with nothing to apply: a faded primary would still stand out.
+            .when(pending_count == 0, |button| button.with_variant(gpui_component::button::ButtonVariant::Default))
             .disabled(
                 pending_count == 0
                     || self

@@ -704,7 +704,7 @@ fn a_mongo_run_on_a_closed_connection_opens_it_first(cx: &mut TestAppContext) {
             this.disconnect_connection(&key, cx);
             let metadata = TabMetadata { connection_id: key.clone(), collection: "orders".into(), query_mode: Some(mode.clone()), ..Default::default() };
             let tab = this.workspace.open_query_tab_with_metadata("orders", metadata);
-            assert!(this.driver_runtime.sessions.get(&key).is_none());
+            assert!(!this.driver_runtime.sessions.contains_key(&key));
             this.run_active_mongo_request(tab, key.clone(), "main".into(), "orders".into(), ("{}".into(), String::new(), String::new(), None), aggregate, None, cx);
             tab
         });
