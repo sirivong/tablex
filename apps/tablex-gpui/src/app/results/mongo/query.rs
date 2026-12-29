@@ -151,6 +151,13 @@ impl AppRoot {
         };
         // A run is under way or queued: a restored tab that waited to load has nothing left to wait for.
         self.connection_ui.load_on_connect.remove(&tab_id);
+        // A closed connection opens first, as it does for a SQL or script run.
+        if pending_run.is_none() && !self.driver_runtime.sessions.contains_key(&connection) && !self.awaits_connection(&connection) {
+            // Reopening a dead session cancels the runs of the connection's tabs: not this one's.
+            self.recovery.queueing = Some(tab_id);
+            self.ensure_connected(connection.clone(), None, cx);
+            self.recovery.queueing = None;
+        }
         // The connection is still opening: the run waits for it, as a SQL or script run does.
         if let Some(epoch) = self.sessions.generation(&connection).filter(|_| self.awaits_connection(&connection)) {
             let kind = workspace::PendingRunKind::MongoRequest { database, collection, parts: (filter, sort, project, script), aggregate };

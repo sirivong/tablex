@@ -146,13 +146,21 @@ impl AppRoot {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            // One line, not a big icon over a title: the pane under an editor is often only a few lines high.
             .child(
                 div()
-                    .debug_selector(|| "result-error-icon".into())
-                    .child(Icon::empty().path("icons/circle-x.svg").size(px(20.0)).text_color(theme::danger())),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "result-error-icon".into())
+                            .flex_none()
+                            .child(Icon::empty().path("icons/circle-x.svg").size(px(16.0)).text_color(theme::danger())),
+                    )
+                    .child(div().debug_selector(|| "result-error-title".into()).text_size(px(14.0)).text_color(theme::text()).child(text.title)),
             )
-            .child(div().debug_selector(|| "result-error-title".into()).text_size(px(14.0)).text_color(theme::text()).child(text.title))
             .child(block("result-error-message", &text.message, 160.0).debug_selector(|| "result-error-text".into()).text_center().text_color(theme::text_muted()))
             .child(div().pt(px(4.0)).child(actions))
             .when_some(text.details.filter(|_| open), |this, details| {

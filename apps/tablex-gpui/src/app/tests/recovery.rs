@@ -693,6 +693,30 @@ fn a_database_sort_on_a_lost_connection_stays_offered_and_reconnects(cx: &mut Te
     assert_eq!(first.as_deref(), Some("5"), "sorted by id, descending, on the new session");
 }
 
+/// Run on a tab whose connection is closed opens it and runs, instead of saying that it is not connected.
+#[gpui::test]
+fn a_mongo_run_on_a_closed_connection_opens_it_first(cx: &mut TestAppContext) {
+    let db = SqliteDb::new(ITEMS_SEED);
+    let mut rig = recovery_rig(cx, &db);
+    let key = rig.key.clone();
+    for (mode, aggregate) in [(QueryMode::MongoFind, None), (QueryMode::MongoAggregate, Some(serde_json::json!({"pipeline": "[]"})))] {
+        let tab = rig.app.update(rig.visual, |this, cx| {
+            this.disconnect_connection(&key, cx);
+            let metadata = TabMetadata { connection_id: key.clone(), collection: "orders".into(), query_mode: Some(mode.clone()), ..Default::default() };
+            let tab = this.workspace.open_query_tab_with_metadata("orders", metadata);
+            assert!(this.driver_runtime.sessions.get(&key).is_none());
+            this.run_active_mongo_request(tab, key.clone(), "main".into(), "orders".into(), ("{}".into(), String::new(), String::new(), None), aggregate, None, cx);
+            tab
+        });
+        rig.app.read_with(rig.visual, |this, _| {
+            assert_eq!(this.sessions.status(&key), ConnectionStatus::Connecting, "{mode:?}");
+            assert!(this.query_tasks.pending_runs.contains_key(&tab), "{mode:?}: the run waits for the connection");
+        });
+        rig.wait_connection("the connect", |status| *status == ConnectionStatus::Connected);
+        rig.app.read_with(rig.visual, |this, _| assert!(!this.query_tasks.pending_runs.contains_key(&tab), "{mode:?}: it was sent"));
+    }
+}
+
 /// A MongoDB replica set that stops answering while a collection is open (a VPN that dropped): the tab says so in
 /// plain words, offers to reconnect, and shows its documents again once the server is back.
 ///
@@ -748,5 +772,18 @@ fn live_a_replica_set_that_stops_answering_is_said_plainly_and_comes_back(cx: &m
     rig.click("connection-lost-reconnect");
     wait(&mut rig, "the reconnect", &|rig| rig.connection_status() == ConnectionStatus::Connected);
     wait(&mut rig, "the documents again", &|rig| ready(&rig.status()) && rig.rows() == 3);
+
+    // Closed by the user: an aggregation opens the connection and runs.
+    let aggregate_key = rig.key.clone();
+    rig.tab = rig.app.update(rig.visual, |this, cx| {
+        this.disconnect_connection(&aggregate_key, cx);
+        let metadata = TabMetadata { connection_id: aggregate_key.clone(), database: "admin".into(), collection: "tablex_recover".into(), query_mode: Some(QueryMode::MongoAggregate), ..Default::default() };
+        let tab = this.workspace.open_query_tab_with_metadata("aggregation", metadata);
+        let payload = serde_json::json!({"pipeline": "[{\"$match\": {\"n\": {\"$gt\": 1}}}]"});
+        this.run_active_mongo_request(tab, aggregate_key.clone(), "admin".into(), "tablex_recover".into(), Default::default(), Some(payload), None, cx);
+        tab
+    });
+    wait(&mut rig, "the aggregation", &|rig| ready(&rig.status()));
+    assert_eq!(rig.rows(), 2);
     seed.mongo_admin_command(serde_json::json!({"drop": "tablex_recover"}), false, None).expect("dropped");
 }

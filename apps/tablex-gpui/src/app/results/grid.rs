@@ -1565,18 +1565,22 @@ impl AppRoot {
                 .into_any_element(),
         };
         div()
+            .id(("result-empty-state", tab_id))
             .debug_selector(|| "result-empty-state".into())
             .flex_1()
             .min_h_0()
             .min_w_0()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16.0))
+            .flex_col()
+            .overflow_y_scroll()
+            .px(px(16.0))
+            .py(px(8.0))
             .text_size(px(12.0))
             .text_color(theme::text_muted())
-            .child(content)
+            // The margins centre it while there is room; in a pane that is too low they are none, and it scrolls
+            // from its first line instead of running over what stands above.
+            .child(div().flex_none().w_full().my_auto().flex().justify_center().child(content))
             .into_any_element()
     }
 

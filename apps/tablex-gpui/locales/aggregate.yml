@@ -244,10 +244,6 @@ aggregate:
     en: "This pipeline writes data: use Run to run it again."
     vi: "Pipeline này ghi dữ liệu: hãy bấm Chạy để chạy lại."
     zh-CN: 此管道会写入数据：请使用“运行”再次运行它。
-  not_connected:
-    en: "MongoDB connection is not connected"
-    vi: "Kết nối MongoDB chưa được kết nối"
-    zh-CN: MongoDB 连接未连接
   write_text:
     en: "This pipeline ends with %{operator} and writes its output to \"%{target}\" in \"%{database}\". Existing documents in the target can be replaced or removed. Previews and Explain never run this stage."
     vi: "Pipeline này kết thúc bằng %{operator} và ghi kết quả vào \"%{target}\" trong \"%{database}\". Các tài liệu có sẵn ở đích có thể bị thay thế hoặc xoá. Xem trước và Giải thích không bao giờ chạy giai đoạn này."

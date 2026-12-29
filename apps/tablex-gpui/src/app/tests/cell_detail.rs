@@ -2452,9 +2452,26 @@ fn a_failed_run_shows_a_danger_icon_and_a_selectable_message_in_the_results_area
     let area = visual.debug_bounds("result-empty-state").expect("the results area");
     let icon = visual.debug_bounds("result-error-icon").expect("the error icon");
     let text = visual.debug_bounds("result-error-text").expect("the error text");
-    assert!(icon.size.width > gpui::px(0.0) && icon.bottom() <= text.top() + gpui::px(1.0), "the icon is above the message: {icon:?} {text:?}");
+    assert!(icon.size.width > gpui::px(0.0) && icon.top() < text.top(), "the icon is above the message: {icon:?} {text:?}");
     assert!(area.contains(&icon.center()) && area.contains(&text.center()), "both inside the results area");
     assert!(text.size.height > gpui::px(0.0) && text.size.width > gpui::px(40.0), "the message is laid out: {text:?}");
+}
+
+/// Under an editor the results are often a few lines high: the message must not run over what stands above.
+#[gpui::test]
+fn in_a_low_pane_the_error_starts_at_the_top_of_the_results_area(cx: &mut TestAppContext) {
+    let (_app, visual) = context_test_app(cx, "result-grid", "error");
+    let mut low = false;
+    for height in [850.0, 420.0, 340.0, 300.0, 260.0] {
+        visual.simulate_resize(gpui::size(gpui::px(1100.0), gpui::px(height)));
+        settle(visual);
+        let area = visual.debug_bounds("result-empty-state").expect("the results area");
+        let title = visual.debug_bounds("result-error-title").expect("the title");
+        let button = visual.debug_bounds("result-error-retry").expect("the button");
+        low |= button.bottom() > area.bottom();
+        assert!(title.top() >= area.top(), "{height}: the title {title:?} runs over the top of {area:?}");
+    }
+    assert!(low, "no window was low enough to try it");
 }
 
 #[gpui::test]

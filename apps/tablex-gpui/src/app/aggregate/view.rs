@@ -2252,7 +2252,8 @@ impl AppRoot {
                 }
             }
         });
-        let badge = editability.map(|state| {
+        // Without a result (the run failed) there is nothing to say this about.
+        let badge = editability.filter(|_| grid.column_count() > 0).map(|state| {
             let text = if state.editable {
                 t!("aggregate.editable_note").into_owned()
             } else {
