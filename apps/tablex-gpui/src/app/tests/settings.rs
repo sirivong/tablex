@@ -2930,7 +2930,7 @@ fn in_a_narrow_window_the_api_key_text_keeps_its_width_and_the_field_goes_under_
 }
 
 #[gpui::test]
-fn in_a_narrow_window_a_shortcut_tag_never_runs_into_its_keys(cx: &mut TestAppContext) {
+fn in_a_narrow_window_a_shortcut_title_never_runs_into_its_keys(cx: &mut TestAppContext) {
     cx.dispatcher.allow_parking();
     let (_app, visual) = context_test_app(cx, "settings-shortcuts", "sample");
     visual.update(|window, cx| {
@@ -2943,16 +2943,14 @@ fn in_a_narrow_window_a_shortcut_tag_never_runs_into_its_keys(cx: &mut TestAppCo
         let mut checked = 0;
         for def in shortcuts::all() {
             let id = def.id;
-            let (Some(text), Some(tag)) = (
-                visual.debug_bounds(leak(format!("shortcut-text-{id}"))),
-                visual.debug_bounds(leak(format!("shortcut-category-{id}"))),
-            ) else {
+            let Some(text) = visual.debug_bounds(leak(format!("shortcut-text-{id}"))) else {
                 continue;
             };
+            // The category stands above the card here: only a search result names it beside its title.
+            assert!(visual.debug_bounds(leak(format!("shortcut-category-{id}"))).is_none());
             let keys = [format!("shortcut-chip-{id}-0"), format!("shortcut-fixed-{id}"), format!("shortcut-record-{id}")];
             for key in keys {
                 if let Some(keys) = visual.debug_bounds(leak(key)) {
-                    assert!(!tag.intersects(&keys), "{width}: the tag of {id} {tag:?} runs into the keys {keys:?}");
                     assert!(!text.intersects(&keys), "{width}: the text of {id} {text:?} runs into the keys {keys:?}");
                 }
             }

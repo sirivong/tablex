@@ -421,8 +421,7 @@ impl AppRoot {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(4.0))
+            .pb(px(8.0))
             .child(
                 Button::new("ai-skills-new")
                     .debug_selector(|| "ai-skills-new".into())
@@ -444,7 +443,6 @@ impl AppRoot {
         let line = |selector: String, text: SharedString, color: gpui::Rgba| {
             div()
                 .debug_selector(move || selector)
-                .px(px(12.0))
                 .py(px(2.0))
                 .text_size(px(12.0))
                 .text_color(color)
@@ -533,17 +531,17 @@ impl AppRoot {
                         .child(SharedString::from(reason_text(&problem.reason).into_owned())),
                 )
         });
+        let mut card = Vec::new();
+        super::settings_view::push_card(
+            &mut card,
+            rows.into_iter().map(IntoElement::into_any_element).chain(problems.map(IntoElement::into_any_element)).collect(),
+        );
         div()
             .debug_selector(|| "ai-skills".into())
             .flex()
             .flex_col()
             .child(
-                div()
-                    .pt(px(12.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(theme::text_faint())
-                    .child(t!("settings_ai.skills").to_uppercase()),
+                super::settings_view::group_heading(t!("settings_ai.skills")),
             )
             .child(buttons)
             .when(empty, |this| {
@@ -556,8 +554,7 @@ impl AppRoot {
             .when_some(error, |this, error| {
                 this.child(line("ai-skills-error".into(), error, theme::danger()))
             })
-            .children(rows)
-            .children(problems)
+            .children(card)
             .into_any_element()
     }
 

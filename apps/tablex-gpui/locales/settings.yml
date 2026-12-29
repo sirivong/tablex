@@ -178,10 +178,6 @@ settings:
     en: "SHORTCUTS (%{count})"
     vi: "PHÍM TẮT (%{count})"
     zh-CN: 快捷键（%{count}）
-  api_key:
-    en: API KEY
-    vi: KHOÁ API
-    zh-CN: API 密钥
   developer:
     title:
       en: Developer mode
@@ -243,8 +239,8 @@ settings:
       vi: Thêm loại
       zh-CN: 添加类型
     heading:
-      en: CONNECTION TYPES
-      vi: LOẠI KẾT NỐI
+      en: Connection types
+      vi: Loại kết nối
       zh-CN: 连接类型
     help:
       en: A connection type gives its connections a color and safety presets. Pick one in the connection dialog (Environment); connections without a type follow the global settings only.

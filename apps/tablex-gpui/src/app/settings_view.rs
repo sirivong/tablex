@@ -18,7 +18,12 @@ use gpui_component::{IndexPath, InteractiveElementExt as _};
 const NAV_WIDTH: f32 = 208.0;
 const CONTROL_WIDTH: f32 = 220.0;
 const NUMBER_WIDTH: f32 = 150.0;
-const RESET_SLOT: f32 = 28.0;
+/// The widest the page's rows get: on a wide window a control stays within sight of its text.
+const CONTENT_MAX: f32 = 820.0;
+/// A description over this many characters takes four lines or more beside a wide control.
+const LONG_TEXT: usize = 200;
+/// The height of a row's title line, with or without its undo button.
+const TITLE_LINE: f32 = 22.0;
 /// The least width a setting's text keeps beside its control; below it the control drops under the text.
 pub(super) const SETTING_TEXT_MIN: f32 = 260.0;
 /// The same for a shortcut's title and category beside its keys.
@@ -71,6 +76,23 @@ impl Page {
         }
     }
 
+    fn icon(self) -> Lucide {
+        match self {
+            Self::Section(Section::Appearance) => Lucide::Palette,
+            Self::Section(Section::Editor) => Lucide::Code,
+            Self::Section(Section::Results) => Lucide::Table,
+            Self::Section(Section::Query) => Lucide::Database,
+            Self::Section(Section::Navigation) => Lucide::Compass,
+            Self::Section(Section::Ai) => Lucide::WandSparkles,
+            Self::Shortcuts => Lucide::Keyboard,
+            Self::Security => Lucide::Shield,
+            Self::Drivers => Lucide::Plug,
+            Self::SshProfiles => Lucide::SquareTerminal,
+            Self::Snippets => Lucide::Braces,
+            Self::About => Lucide::Info,
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Section(section) => section.key(),
@@ -82,6 +104,34 @@ impl Page {
             Self::About => "about",
         }
     }
+}
+
+/// The name of a group of rows, above its card.
+pub(super) fn group_heading(text: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .pt(px(20.0))
+        .pb(px(8.0))
+        .text_size(px(13.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::text())
+        .child(text.into())
+}
+
+/// Adds `rows` as one framed card with a line between them. Each row stays a child of the page of its own,
+/// so that the scroll handle can still go to one.
+pub(super) fn push_card(content: &mut Vec<AnyElement>, rows: Vec<AnyElement>) {
+    let last = rows.len().saturating_sub(1);
+    content.extend(rows.into_iter().enumerate().map(|(index, row)| {
+        div()
+            .border_x_1()
+            .border_b_1()
+            .when(index == 0, |this| this.border_t_1().rounded_t(px(8.0)))
+            .when(index == last, |this| this.rounded_b(px(8.0)))
+            .border_color(theme::border())
+            .overflow_hidden()
+            .child(row)
+            .into_any_element()
+    }));
 }
 
 // `SearchableVec`, not `Vec`: a plain `Vec` delegate never filters the search box.
@@ -1207,6 +1257,8 @@ impl AppRoot {
                 .map(|(_, message)| message.into_owned())
         });
         let control = self.render_setting_control(descriptor, &value, unavailable.is_some(), cx);
+        // Beside a long text the control stays at its title, not halfway down.
+        let long = descriptor.description_text().chars().count() > LONG_TEXT;
         div()
             .id(SharedString::from(format!("setting-row-{id}")))
             .debug_selector(move || format!("setting-{id}"))
@@ -1214,19 +1266,12 @@ impl AppRoot {
             // Too narrow for the text and its control side by side: the control goes under the text, which then
             // has the row's whole width (not a column squeezed beside a wide input).
             .flex_wrap()
-            .items_start()
+            .map(|this| if long { this.items_start() } else { this.items_center() })
             .justify_between()
-            .gap_x(px(16.0))
+            .gap_x(px(24.0))
             .gap_y(px(8.0))
             .px(px(12.0))
             .py(px(10.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if highlighted {
-                theme::accent()
-            } else {
-                gpui::rgba(0x0000_0000)
-            })
             .when(highlighted, |this| this.bg(theme::accent_surface()))
             .child(
                 div()
@@ -1241,7 +1286,15 @@ impl AppRoot {
                             .flex()
                             .flex_wrap()
                             .items_center()
+                            .min_h(px(TITLE_LINE))
                             .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(descriptor.title_text()),
+                            )
                             .child(
                                 div()
                                     .debug_selector(move || format!("setting-modified-{id}"))
@@ -1251,12 +1304,20 @@ impl AppRoot {
                                     .flex_shrink_0()
                                     .when(modified, |this| this.bg(theme::accent())),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme::text())
-                                    .child(descriptor.title_text()),
-                            )
+                            .when(not_default, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("setting-reset-{id}")))
+                                        .debug_selector(move || format!("setting-reset-{id}"))
+                                        .icon(Icon::empty().path("icons/undo-2.svg").size(px(12.0)))
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .tooltip(t!("settings.reset_to_default"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings_reset_one(id, cx);
+                                        })),
+                                )
+                            })
                             .when(breadcrumb, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("setting-goto-{id}")))
@@ -1266,6 +1327,7 @@ impl AppRoot {
                                             descriptor.section.title_text(),
                                             descriptor.group_text()
                                         ))
+                                        .xsmall()
                                         .compact()
                                         .ghost()
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1306,24 +1368,6 @@ impl AppRoot {
                     .gap(px(6.0))
                     .flex_shrink_0()
                     .child(control)
-                    .child(
-                        div()
-                            .w(px(RESET_SLOT))
-                            .flex_shrink_0()
-                            .when(not_default, |this| {
-                                this.child(
-                                    Button::new(SharedString::from(format!("setting-reset-{id}")))
-                                        .debug_selector(move || format!("setting-reset-{id}"))
-                                        .icon(Icon::empty().path("icons/undo-2.svg").size(px(14.0)))
-                                        .compact()
-                                        .ghost()
-                                        .tooltip(t!("settings.reset_to_default"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings_reset_one(id, cx);
-                                        })),
-                                )
-                            }),
-                    ),
             )
             .into_any_element()
     }
@@ -1368,9 +1412,11 @@ impl AppRoot {
                             .debug_selector(move || format!("settings-nav-{key}"))
                             // The label fills the button so it reads from the left
                             // (a plain `.label()` is centered).
+                            .child(Icon::new(target.icon()).size(px(15.0)).flex_shrink_0().text_color(theme::text_muted()))
                             .child(
                                 div()
                                     .debug_selector(move || format!("settings-nav-label-{key}"))
+                                    .pl(px(4.0))
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
@@ -1416,7 +1462,8 @@ impl AppRoot {
             .pb(px(4.0))
             .child(
                 div()
-                    .text_size(px(18.0))
+                    .text_size(px(20.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .child(title.into()),
             )
@@ -1481,6 +1528,7 @@ impl AppRoot {
             content.push(
                 div()
                     .debug_selector(|| "settings-result-count".into())
+                    .pb(px(10.0))
                     .text_size(px(12.0))
                     .text_color(theme::text_muted())
                     .child(match rows.len() {
@@ -1489,23 +1537,17 @@ impl AppRoot {
                     }.into_owned())
                     .into_any_element(),
             );
-            for descriptor in &rows {
-                content.push(self.render_setting_row(descriptor, true, cx));
-            }
+            let found = rows.iter().map(|descriptor| self.render_setting_row(descriptor, true, cx)).collect();
+            push_card(&mut content, found);
             let found = self.matching_shortcuts(&query);
             if !found.is_empty() {
                 content.push(
-                    div()
+                    group_heading(t!("settings.shortcuts_found", count = found.len()).into_owned())
                         .debug_selector(|| "settings-shortcut-results".into())
-                        .pt(px(12.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::text_faint())
-                        .child(t!("settings.shortcuts_found", count = found.len()).into_owned())
                         .into_any_element(),
                 );
-                for def in found {
-                    content.push(self.render_shortcut_row(def, cx));
-                }
+                let found = found.into_iter().map(|def| self.render_shortcut_row(def, true, cx)).collect();
+                push_card(&mut content, found);
             }
         } else {
             match target {
@@ -1513,14 +1555,9 @@ impl AppRoot {
                     content.push(self.render_section_heading(section.title_text(), Some(section), cx));
                     if ai_page {
                         content.push(
-                            div()
-                                .pt(px(12.0))
-                                .text_size(px(11.0))
-                                .text_color(theme::text_faint())
-                                .child(t!("settings.api_key"))
-                                .into_any_element(),
+                            div().h(px(12.0)).into_any_element(),
                         );
-                        content.push(self.render_ai_key_row(window, cx));
+                        push_card(&mut content, vec![self.render_ai_key_row(window, cx)]);
                     }
                     let mut groups: Vec<(&'static str, Vec<&'static SettingDescriptor>)> =
                         Vec::new();
@@ -1534,29 +1571,24 @@ impl AppRoot {
                         }
                     }
                     for (group, descriptors) in groups {
-                        content.push(
-                            div()
-                                .pt(px(12.0))
-                                .text_size(px(11.0))
-                                .text_color(theme::text_faint())
-                                .child(registry::group_text(group).to_uppercase())
-                                .into_any_element(),
-                        );
+                        content.push(group_heading(registry::group_text(group)).into_any_element());
+                        let mut card: Vec<AnyElement> = Vec::new();
                         for descriptor in descriptors {
                             if reveal == Some(descriptor.id) {
-                                scroll.scroll_to_item(content.len());
+                                scroll.scroll_to_item(content.len() + card.len());
                             }
-                            content.push(self.render_setting_row(descriptor, false, cx));
+                            card.push(self.render_setting_row(descriptor, false, cx));
                         }
                         if section == Section::Ai && group == "Model" {
-                            content.push(self.render_ai_models_row(cx));
+                            card.push(self.render_ai_models_row(cx));
                         }
                         if section == Section::Ai && group == "Conversations" {
-                            content.push(self.render_ai_conversations_row(cx));
+                            card.push(self.render_ai_conversations_row(cx));
                         }
                         if section == Section::Editor && group == "Format SQL" {
-                            content.push(self.render_format_tools_row(cx));
+                            card.push(self.render_format_tools_row(cx));
                         }
+                        push_card(&mut content, card);
                     }
                     if section == Section::Ai {
                         #[cfg(any(test, feature = "ui-scenarios"))]
@@ -1577,12 +1609,14 @@ impl AppRoot {
                 Page::Shortcuts => content.extend(self.render_shortcuts_page(cx)),
                 Page::Security => {
                     content.push(self.render_section_heading(t!("settings.nav.security"), None, cx));
-                    content.push(self.render_security_page(cx));
-                    content.push(self.render_master_password_section(window, cx));
+                    let rows = vec![self.render_security_page(cx), self.render_master_password_section(window, cx)];
+                    content.push(div().h(px(12.0)).into_any_element());
+                    push_card(&mut content, rows);
                 }
                 Page::Drivers => {
                     content.push(self.render_section_heading(t!("settings.nav.drivers"), None, cx));
-                    content.push(self.render_drivers_page(cx));
+                    content.push(div().h(px(12.0)).into_any_element());
+                    push_card(&mut content, vec![self.render_drivers_page(cx)]);
                 }
                 Page::SshProfiles => {
                     content.push(self.render_section_heading(t!("ssh_profiles.nav"), None, cx));
@@ -1594,7 +1628,8 @@ impl AppRoot {
                 }
                 Page::About => {
                     content.push(self.render_section_heading(t!("settings.nav.about"), None, cx));
-                    content.push(self.render_about_page());
+                    content.push(div().h(px(12.0)).into_any_element());
+                    push_card(&mut content, vec![div().py(px(8.0)).child(self.render_about_page()).into_any_element()]);
                 }
             }
         }
@@ -1606,14 +1641,13 @@ impl AppRoot {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .px(px(20.0))
+            .px(px(24.0))
             .py(px(16.0))
             .overflow_y_scroll()
             .lock_scroll_axis()
             .track_scroll(&scroll)
             // Direct children, so that the handle can scroll to one; none shrinks to fit the window.
-            .children(content.into_iter().map(|row| div().flex_none().flex().flex_col().child(row)));
+            .children(content.into_iter().map(|row| div().flex_none().w_full().max_w(px(CONTENT_MAX)).flex().flex_col().child(row)));
         div()
             .flex_1()
             .min_w_0()
@@ -1644,6 +1678,7 @@ impl AppRoot {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -1656,7 +1691,7 @@ impl AppRoot {
                             ),
                     )
                     .child(
-                        div().debug_selector(|| "settings-developer-mode".into()).child(
+                        div().flex_shrink_0().debug_selector(|| "settings-developer-mode".into()).child(
                             Switch::new("settings-developer-switch")
                                 .checked(developer)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1666,7 +1701,7 @@ impl AppRoot {
                     ),
             )
             .child(
-                div().px(px(12.0)).py(px(6.0)).child(
+                div().flex().px(px(12.0)).pb(px(12.0)).child(
                     Button::new("settings-open-driver-manager")
                         .debug_selector(|| "settings-open-driver-manager".into())
                         .label(t!("settings.developer.open_driver_manager"))
@@ -2126,21 +2161,14 @@ impl AppRoot {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .child(group_heading(t!("settings.types.heading")))
             .child(
                 div()
-                    .pt(px(12.0))
-                    .text_size(px(11.0))
-                    .text_color(theme::text_faint())
-                    .child(t!("settings.types.heading")),
-            )
-            .child(
-                div()
-                    .px(px(12.0))
                     .text_size(px(12.0))
                     .text_color(theme::text_muted())
                     .child(t!("settings.types.help")),
             )
-            .child(div().flex().items_start().gap(px(16.0)).px(px(12.0)).child(list).child(editor))
+            .child(div().flex().items_start().gap(px(16.0)).p(px(12.0)).rounded(px(8.0)).border_1().border_color(theme::border()).child(list).child(editor))
             .into_any_element()
     }
 
@@ -2270,13 +2298,14 @@ impl AppRoot {
                 div()
                     .debug_selector(|| "connection-type-agent".into())
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .justify_between()
                     .gap(px(16.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(SETTING_TEXT_MIN))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -2306,13 +2335,14 @@ impl AppRoot {
                 div()
                     .debug_selector(|| "connection-type-changes".into())
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .justify_between()
                     .gap(px(16.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(SETTING_TEXT_MIN))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -2571,7 +2601,8 @@ impl AppRoot {
                 .pb(px(4.0))
                 .child(
                     div()
-                        .text_size(px(18.0))
+                        .text_size(px(20.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text())
                         .child(t!("settings.nav.shortcuts")),
                 )
@@ -2587,7 +2618,6 @@ impl AppRoot {
         );
         content.push(
             div()
-                .px(px(12.0))
                 .text_size(px(12.0))
                 .text_color(theme::text_muted())
                 .child(t!("settings.shortcuts.intro"))
@@ -2601,16 +2631,13 @@ impl AppRoot {
         }
         for category in categories {
             content.push(
-                div()
-                    .pt(px(12.0))
-                    .text_size(px(11.0))
-                    .text_color(theme::text_faint())
-                    .child(shortcuts::category_text(category).to_uppercase())
-                    .into_any_element(),
+                group_heading(shortcuts::category_text(category)).into_any_element(),
             );
-            for def in shortcuts::all().filter(|def| def.category == category) {
-                content.push(self.render_shortcut_row(def, cx));
-            }
+            let rows = shortcuts::all()
+                .filter(|def| def.category == category)
+                .map(|def| self.render_shortcut_row(def, false, cx))
+                .collect();
+            push_card(&mut content, rows);
         }
         content
     }
@@ -2618,6 +2645,8 @@ impl AppRoot {
     fn render_shortcut_row(
         &self,
         def: &'static shortcuts::ShortcutDef,
+        // Among search results: under its own heading the category would only repeat it.
+        show_category: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = def.id;
@@ -2722,9 +2751,9 @@ impl AppRoot {
             .debug_selector(move || format!("shortcut-{id}"))
             .flex()
             .flex_wrap()
-            .items_start()
+            .items_center()
             .justify_between()
-            .gap_x(px(16.0))
+            .gap_x(px(24.0))
             .gap_y(px(4.0))
             .px(px(12.0))
             .py(px(8.0))
@@ -2743,7 +2772,15 @@ impl AppRoot {
                             // The category tag wraps under the title instead of running into the keys beside it.
                             .flex_wrap()
                             .items_center()
+                            .min_h(px(TITLE_LINE))
                             .gap_x(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(def.title_text()),
+                            )
                             .child(
                                 div()
                                     .debug_selector(move || format!("shortcut-modified-{id}"))
@@ -2753,13 +2790,21 @@ impl AppRoot {
                                     .flex_shrink_0()
                                     .when(modified, |this| this.bg(theme::accent())),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme::text())
-                                    .child(def.title_text()),
-                            )
-                            .child(
+                            .when(not_default && def.editable, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("shortcut-reset-{id}")))
+                                        .debug_selector(move || format!("shortcut-reset-{id}"))
+                                        .icon(Icon::empty().path("icons/undo-2.svg").size(px(12.0)))
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .tooltip(t!("settings.reset_to_default"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.shortcut_reset(id, cx);
+                                        })),
+                                )
+                            })
+                            .when(show_category, |this| this.child(
                                 div()
                                     .debug_selector(move || format!("shortcut-category-{id}"))
                                     .flex_shrink_0()
@@ -2767,7 +2812,7 @@ impl AppRoot {
                                     .text_size(px(11.0))
                                     .text_color(theme::text_faint())
                                     .child(def.category_text()),
-                            ),
+                            )),
                     )
                     .when_some(error, |this, message| {
                         this.child(
@@ -2786,22 +2831,6 @@ impl AppRoot {
                     .gap(px(6.0))
                     .flex_shrink_0()
                     .child(controls)
-                    .child(div().w(px(RESET_SLOT)).flex_shrink_0().when(
-                        not_default && def.editable,
-                        |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!("shortcut-reset-{id}")))
-                                    .debug_selector(move || format!("shortcut-reset-{id}"))
-                                    .icon(Icon::empty().path("icons/undo-2.svg").size(px(14.0)))
-                                    .compact()
-                                    .ghost()
-                                    .tooltip(t!("settings.reset_to_default"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.shortcut_reset(id, cx)
-                                    })),
-                            )
-                        },
-                    )),
             )
             .into_any_element()
     }

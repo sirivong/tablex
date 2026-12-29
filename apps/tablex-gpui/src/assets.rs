@@ -15,6 +15,8 @@ pub(crate) const KAFKA_BROKER_ICON: &str = "icons/server.svg";
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
+        Code,
+        Compass,
         CircleMinus,
         CircleStop,
         FileBraces,
@@ -23,6 +25,7 @@ gpui_kit_assets::icon_assets!(
         FileText,
         Group,
         Image,
+        Keyboard,
         Layers,
         MessagesSquare,
         Palette,
@@ -31,6 +34,7 @@ gpui_kit_assets::icon_assets!(
         PowerOff,
         Server,
         Radio,
+        Shield,
         ShieldCheck,
         Sparkles,
         Spline,

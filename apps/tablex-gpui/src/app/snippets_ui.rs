@@ -147,9 +147,9 @@ impl AppRoot {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().px(px(12.0)).text_size(px(12.0)).text_color(theme::text_muted()).child(t!("snippets.description")))
+            .child(div().text_size(px(12.0)).text_color(theme::text_muted()).child(t!("snippets.description")))
             .child(
-                div().px(px(12.0)).py(px(4.0)).child(
+                div().flex().py(px(4.0)).child(
                     Button::new("snippet-add")
                         .debug_selector(|| "snippet-add".into())
                         .label(t!("snippets.add"))
@@ -173,17 +173,16 @@ impl AppRoot {
             page = page.child(
                 div()
                     .debug_selector(|| "snippets-empty".into())
-                    .px(px(12.0))
                     .py(px(8.0))
                     .text_size(px(13.0))
                     .text_color(theme::text_muted())
                     .child(t!("snippets.empty")),
             );
         }
-        for snippet in ui.user.iter().chain(ui.source_snippets()) {
-            page = page.child(self.render_snippet_row(snippet, cx));
-        }
-        page.into_any_element()
+        let mut card = Vec::new();
+        let rows = ui.user.iter().chain(ui.source_snippets()).map(|snippet| self.render_snippet_row(snippet, cx)).collect();
+        super::settings_view::push_card(&mut card, rows);
+        page.child(div().flex().flex_col().children(card)).into_any_element()
     }
 
     fn render_snippet_row(&self, snippet: &Snippet, cx: &mut Context<Self>) -> AnyElement {
@@ -208,9 +207,6 @@ impl AppRoot {
             .gap(px(12.0))
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme::border())
             .child(
                 div()
                     .flex_1()

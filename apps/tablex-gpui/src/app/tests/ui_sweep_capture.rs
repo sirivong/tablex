@@ -297,6 +297,11 @@ const SWEEP_SCRIPTS: &[(&str, &str, &str, SweepScript)] = &[
     ("v019-agent-changes-type", "settings", "sample", sweep_v019_changes_type),
     ("v019-agent-changes-overrides", "connection-overrides", "sample", sweep_v019_changes_overrides),
     ("v019-agent-changes-folder", "connection-tree", "sample", sweep_v019_changes_folder),
+    ("v028-settings-drivers", "settings-ai", "sample", |c| sweep_settings_page(c, super::settings_view::Page::Drivers)),
+    ("v028-settings-ssh", "settings-ai", "sample", |c| sweep_settings_page(c, super::settings_view::Page::SshProfiles)),
+    ("v028-settings-snippets", "settings-ai", "sample", |c| sweep_settings_page(c, super::settings_view::Page::Snippets)),
+    ("v028-settings-about", "settings-ai", "sample", |c| sweep_settings_page(c, super::settings_view::Page::About)),
+    ("v028-settings-types", "settings-ai", "sample", sweep_settings_types),
     ("settings-map-tiles", "settings-ai", "sample", |c| sweep_settings_jump(c, "results.map_osm_tiles")),
     ("master-password-settings", "settings-ai", "sample", |c| sweep_master_password(c, SweepVault::Settings)),
     ("master-password-enable", "settings-ai", "sample", |c| sweep_master_password(c, SweepVault::Enable)),
@@ -1026,6 +1031,23 @@ fn sweep_palette_cai_dat(c: &mut SweepCapture) -> Result<(), String> {
 }
 
 /// The Settings page of a setting, highlighted (run at a tall size: the headless window does not scroll to a row).
+fn sweep_settings_page(c: &mut SweepCapture, page: super::settings_view::Page) -> Result<(), String> {
+    c.settle();
+    c.with_app(|this, _, cx| this.settings_go_to_page(page, cx));
+    c.settle();
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
+fn sweep_settings_types(c: &mut SweepCapture) -> Result<(), String> {
+    c.settle();
+    c.with_app(|this, window, cx| this.show_connection_types_for_capture(crate::settings::connection::AgentLevel::Off, window, cx));
+    c.settle();
+    c.wheel(900.0, 500.0, 6000.0);
+    let name = c.name.clone();
+    c.shot(&name, c.handle)
+}
+
 fn sweep_settings_jump(c: &mut SweepCapture, id: &'static str) -> Result<(), String> {
     c.settle();
     c.with_app(|this, window, cx| this.settings_jump_to(id, window, cx));

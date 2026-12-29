@@ -1410,7 +1410,8 @@ fn the_settings_nav_labels_are_left_aligned_with_one_padding(cx: &mut TestAppCon
         let button = visual.debug_bounds(leak(format!("settings-nav-{key}"))).expect("nav item");
         let label = visual.debug_bounds(leak(format!("settings-nav-label-{key}"))).expect("nav label");
         let offset = f32::from(label.left() - button.left());
-        assert!((0.0..24.0).contains(&offset), "{key}: label starts {offset}px from the left edge");
+        // Past the icon of the page, and no further.
+        assert!((24.0..40.0).contains(&offset), "{key}: label starts {offset}px from the left edge");
         assert!(
             label.right() <= button.right(),
             "{key}: the label stays inside the button"

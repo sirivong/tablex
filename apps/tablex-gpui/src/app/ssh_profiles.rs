@@ -110,13 +110,12 @@ impl AppRoot {
             .gap(px(8.0))
             .child(
                 div()
-                    .px(px(12.0))
                     .text_size(px(12.0))
                     .text_color(theme::text_muted())
                     .child(t!("ssh_profiles.description")),
             )
             .child(
-                div().px(px(12.0)).py(px(4.0)).child(
+                div().flex().py(px(4.0)).child(
                     Button::new("ssh-profile-add")
                         .debug_selector(|| "ssh-profile-add".into())
                         .label(t!("ssh_profiles.add"))
@@ -136,17 +135,15 @@ impl AppRoot {
             page = page.child(
                 div()
                     .debug_selector(|| "ssh-profiles-empty".into())
-                    .px(px(12.0))
                     .py(px(8.0))
                     .text_size(px(13.0))
                     .text_color(theme::text_muted())
                     .child(t!("ssh_profiles.empty")),
             );
         }
-        for row in &ui.rows {
-            page = page.child(self.render_ssh_profile_row(row, cx));
-        }
-        page.into_any_element()
+        let mut card = Vec::new();
+        super::settings_view::push_card(&mut card, ui.rows.iter().map(|row| self.render_ssh_profile_row(row, cx)).collect());
+        page.child(div().flex().flex_col().children(card)).into_any_element()
     }
 
     fn render_ssh_profile_row(&self, row: &ProfileRow, cx: &mut Context<Self>) -> AnyElement {
@@ -192,9 +189,6 @@ impl AppRoot {
             .gap(px(4.0))
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme::border())
             .child(
                 div()
                     .flex()
