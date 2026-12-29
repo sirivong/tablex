@@ -1724,7 +1724,8 @@ impl AppRoot {
             .compact()
             .font_family("Menlo")
             .text_size(px(11.0))
-            .selected(search.regex)
+            // On is the coloured glyph, as in "Link with editor": a grey fill alone reads as hover.
+            .text_color(if search.regex { theme::accent() } else { theme::text_muted() })
             .toggled(search.regex)
             .when(regex_invalid, |this| this.text_color(theme::danger()))
             .accessibility_label(t!("sidebar.regular_expression_search"))
@@ -1802,11 +1803,10 @@ impl AppRoot {
                                             // The same small ghost toggle as `.*` beside it (a 28px
                                             // switch with no label took the room of the text).
                                             Button::new("sidebar-global-search")
-                                                .icon(Icon::default().path("icons/zap.svg").size(px(12.0)))
+                                                .icon(Icon::default().path("icons/zap.svg").size(px(12.0)).text_color(if local_search { theme::accent() } else { theme::text_muted() }))
                                                 .ghost()
                                                 .xsmall()
                                                 .compact()
-                                                .selected(local_search)
                                                 .toggled(local_search)
                                                 .disabled(search.regex)
                                                 .accessibility_label(t!("sidebar.local_search"))
