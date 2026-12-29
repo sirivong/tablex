@@ -34,6 +34,7 @@ pub(super) mod plan_diagram;
 pub(super) mod plan_diagram_view;
 pub(super) mod properties;
 pub(super) mod properties_edit;
+pub(super) mod query_error;
 pub(super) mod query_result;
 pub(super) mod record_view;
 pub(super) mod related_rows;
@@ -158,6 +159,8 @@ pub(super) struct GridUiState {
     pub(super) pinned: usize,
     /// The grid area shows the current row as a record (see `record_view`).
     pub(super) record: bool,
+    /// The driver's own text of a failed run is unfolded (see `query_error`).
+    pub(super) error_details: bool,
     /// Pinned columns the last frame drew in the sticky block: `pinned`, or 0
     /// when they would cover most of the viewport (then they scroll like the
     /// rest and stay left of it).
@@ -194,6 +197,7 @@ impl Default for GridUiState {
             visible_columns: Vec::new(),
             pinned: 0,
             record: false,
+            error_details: false,
             frozen: 0,
             column_resize: None,
             selection: std::rc::Rc::new(std::cell::RefCell::new(

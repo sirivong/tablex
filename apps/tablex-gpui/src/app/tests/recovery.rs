@@ -269,12 +269,10 @@ fn a_plain_connection_closed_failure_is_retried_as_a_lost_connection(cx: &mut Te
         this.retry_run_after_loss(run, &request, &closed, super::transaction::TabRoute::Shared, cx)
     });
     assert!(retried, "the read reconnects and runs again");
-    let text = super::results::grid::failed_query_text("driver rejected the request: query.failed: connection closed");
-    assert!(text.starts_with("The connection to the database was lost (connection closed)"), "{text}");
-    assert_eq!(
-        super::results::grid::failed_query_text("driver rejected the request: query.failed: syntax error"),
-        "Query failed: driver rejected the request: query.failed: syntax error"
-    );
+    let text = super::results::query_error::error_text("driver rejected the request: query.failed: connection closed");
+    assert!(text.connection && text.message == "connection closed", "{text:?}");
+    let refused = super::results::query_error::error_text("driver rejected the request: query.failed: syntax error");
+    assert!(!refused.connection && refused.message == "syntax error", "{refused:?}");
 }
 
 #[gpui::test]

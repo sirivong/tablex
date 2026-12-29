@@ -2458,6 +2458,50 @@ fn a_failed_run_shows_a_danger_icon_and_a_selectable_message_in_the_results_area
 }
 
 #[gpui::test]
+fn a_failed_run_can_be_run_again_and_unfolds_the_drivers_text(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "error");
+    let tab = active_tab(&app, visual);
+    let begin = |visual: &mut gpui::VisualTestContext| app.update(visual, |this, _| this.workspace.runtime_mut(tab).unwrap().query.begin());
+    let fail = |visual: &mut gpui::VisualTestContext, run, error: &str| {
+        app.update(visual, |this, cx| {
+            this.apply_query_result(tab, run, Err(error.into()));
+            cx.notify();
+        });
+        settle(visual);
+    };
+    let run = begin(visual).expect("a run");
+    fail(visual, run, "driver rejected the request: query.failed: Kind: Command failed: no such operator, labels: {}, source: None");
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let button = visual.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        settle(visual);
+    };
+    assert!(visual.debug_bounds("result-error-details").is_none() && visual.debug_bounds("result-error-edit").is_none());
+    click(visual, "result-error-details-toggle");
+    assert!(visual.debug_bounds("result-error-details").is_some(), "the driver's text is unfolded");
+    // The next run would be the one after `run`, had the button started none.
+    let next = format!("{:?}", { let run = begin(visual).expect("a run"); fail(visual, run, "driver rejected the request: query.failed: no such table"); run });
+    assert!(visual.debug_bounds("result-error-details-toggle").is_none(), "nothing to unfold");
+    let number = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap();
+    click(visual, "result-error-retry");
+    let after = begin(visual).map(|run| number(&format!("{run:?}")));
+    assert!(after.is_none_or(|after| after > number(&next) + 1), "the click started a run: {next} {after:?}");
+}
+
+#[gpui::test]
+fn a_change_that_may_have_been_saved_is_not_offered_again(cx: &mut TestAppContext) {
+    let (app, visual) = context_test_app(cx, "result-grid", "error");
+    let tab = active_tab(&app, visual);
+    app.update(visual, |this, cx| {
+        let run = this.workspace.runtime_mut(tab).unwrap().query.begin().unwrap();
+        this.apply_query_result(tab, run, Err("driver rejected the request: query.commit_unknown: connection reset by peer".into()));
+        cx.notify();
+    });
+    settle(visual);
+    assert!(visual.debug_bounds("result-error-title").is_some() && visual.debug_bounds("result-error-retry").is_none());
+}
+
+#[gpui::test]
 fn an_empty_result_is_not_styled_as_an_error(cx: &mut TestAppContext) {
     let (_app, visual) = context_test_app(cx, "result-grid", "empty");
     settle(visual);

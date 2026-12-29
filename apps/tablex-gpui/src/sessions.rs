@@ -50,7 +50,17 @@ pub fn is_connection_lost_rejection(code: &str, message: &str) -> bool {
     if code.ends_with(".cancelled") || code.ends_with(".interrupted") {
         return false;
     }
-    message_says_connection_lost(message)
+    message_says_connection_lost(message) || (!code.starts_with("connect") && message_says_unreachable(message))
+}
+
+/// Words for a server a live session can no longer reach (the network or a VPN went away). While connecting they
+/// are that attempt's own failure, not a lost session.
+const UNREACHABLE_WORDS: &[&str] =
+    &["server selection timeout", "no available servers", "network is unreachable", "no route to host", "host is unreachable", "host is down"];
+
+fn message_says_unreachable(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    UNREACHABLE_WORDS.iter().any(|words| lower.contains(words))
 }
 
 /// Words of drivers and operating systems for a connection that dropped (not one that was never
@@ -370,6 +380,8 @@ mod tests {
             "driver rejected the request: query.failed: error communicating with database: Broken pipe (os error 32)",
             "driver rejected the request: query.failed: unexpected EOF",
             "driver rejected the request: query.failed: io error: os error 104",
+            "driver rejected the request: query.failed: Kind: Server selection timeout: No available servers.",
+            "driver rejected the request: metadata.failed: No route to host (os error 65)",
         ] {
             assert!(is_connection_lost_error(lost), "{lost}");
         }
@@ -378,6 +390,7 @@ mod tests {
             "driver rejected the request: query.failed: relation \"orders\" does not exist",
             "driver rejected the request: query.cancelled: connection closed by the user",
             "driver rejected the request: connect.failed: Connection refused (os error 61)",
+            "driver rejected the request: connect.failed: Kind: Server selection timeout: No available servers.",
             "plain text that mentions a connection closed but is not a driver rejection",
         ] {
             assert!(!is_connection_lost_error(kept), "{kept}");

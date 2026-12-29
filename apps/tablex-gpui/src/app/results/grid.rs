@@ -1503,7 +1503,6 @@ impl AppRoot {
     }
 
     fn render_result_empty_state(&self, tab_id: u64, cx: &mut Context<Self>) -> AnyElement {
-        // (see `failed_query_text` for a failure that lost the connection)
         use crate::query::QueryStatus;
         let status = self
             .workspace
@@ -1525,7 +1524,8 @@ impl AppRoot {
             Some(QueryStatus::Ready { .. }) => t!("grid.no_rows_returned").into_owned(),
             // The running layer over the area says it (after a moment, with the time and Cancel).
             Some(QueryStatus::Running { .. }) => String::new(),
-            Some(QueryStatus::Failed(error)) => failed_query_text(error),
+            // Drawn by `render_query_error`.
+            Some(QueryStatus::Failed(_)) => String::new(),
             Some(QueryStatus::Cancelled) => t!("grid.query_cancelled").into_owned(),
             _ if browse => t!("grid.load_the_data_to_see_rows").into_owned(),
             _ => t!("grid.run_a_query_to_see_results").into_owned(),
@@ -1548,24 +1548,21 @@ impl AppRoot {
                 .tooltip(shortcuts::with_label(&tooltip, &self.settings.shortcuts, "editor.run"))
                 .on_click(cx.listener(move |this, _, window, cx| this.run_tab_as_its_run_button(tab_id, window, cx)))
         });
-        // A failed run reads as an error: the danger icon and colour, the whole message selectable.
-        let failed = !shell_failed && matches!(status, Some(QueryStatus::Failed(_)));
-        let message = if failed {
-            div()
-                .id(("result-error-scroll", tab_id))
-                .debug_selector(|| "result-error-text".into())
-                .max_w(px(640.0))
-                .max_h(px(160.0))
-                .overflow_y_scroll()
-                .text_center()
-                .text_color(theme::danger())
-                .child(
-                    gpui_component::text::TextView::markdown(("result-error-message", tab_id), super::super::navigator_status::problem_markdown(&message))
-                        .selectable(true),
-                )
-                .into_any_element()
-        } else {
-            div().w_full().text_center().whitespace_normal().child(message).into_any_element()
+        let failure = match status {
+            Some(QueryStatus::Failed(error)) if !shell_failed => Some(error.to_string()),
+            _ => None,
+        };
+        let content = match failure {
+            Some(error) => self.render_query_error(tab_id, &error, browse, cx),
+            None => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w_full().text_center().whitespace_normal().child(message))
+                .children(run_button)
+                .into_any_element(),
         };
         div()
             .debug_selector(|| "result-empty-state".into())
@@ -1579,23 +1576,7 @@ impl AppRoot {
             .p(px(16.0))
             .text_size(px(12.0))
             .text_color(theme::text_muted())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when(failed, |this| {
-                        this.child(
-                            div().debug_selector(|| "result-error-icon".into()).child(
-                                Icon::empty().path("icons/circle-x.svg").size(px(20.0)).text_color(theme::danger()),
-                            ),
-                        )
-                    })
-                    .child(message)
-                    .children(run_button),
-            )
+            .child(content)
             .into_any_element()
     }
 
@@ -2525,43 +2506,6 @@ impl AppRoot {
         if self.view(tab_id).grid_ui.selection.borrow().range.is_some() {
             self.copy_format_to_clipboard(tab_id, super::copy::CopyFormat::Smart, cx);
         }
-    }
-}
-
-/// What the result area says about a failed run: a lost connection in plain words with what to
-/// do (the banner above has Reconnect), a server out of memory as a server problem first, anything
-/// else as the driver said it.
-pub(in crate::app) fn failed_query_text(error: &str) -> String {
-    let error = crate::sessions::redact_secrets(error);
-    // The write was sent and no answer said what became of it: it is not known to have failed, and must not be said to have. Read
-    // first: such a message often says the connection was reset, and "run it again" would write twice.
-    if let Some(rejection) = crate::error_log::DriverRejection::parse(&error).filter(|rejection| crate::sessions::is_commit_unknown_code(rejection.code)) {
-        return t!("grid.commit_unknown", detail = rejection.message_if_leading.unwrap_or(&error)).into_owned();
-    }
-    if crate::sessions::is_connection_lost_error(&error) {
-        let detail = crate::error_log::DriverRejection::parse(&error)
-            .and_then(|rejection| rejection.message_if_leading)
-            .unwrap_or(&error);
-        return t!("grid.connection_lost", detail = detail).into_owned();
-    }
-    let failed = t!("grid.query_failed", error = error);
-    if crate::error_log::is_server_out_of_memory(&error) {
-        return format!("{}\n{failed}", t!("grid.server_out_of_memory"));
-    }
-    failed.into_owned()
-}
-
-#[cfg(test)]
-mod commit_unknown_tests {
-    #[test]
-    fn a_write_with_no_answer_is_not_said_to_have_failed() {
-        let text = super::failed_query_text("driver rejected the request: query.commit_unknown: the reply never came");
-        assert!(text.contains("the reply never came") && text.contains("Reload"), "{text}");
-        assert!(!text.to_ascii_lowercase().contains("failed"), "{text}");
-        assert!(super::failed_query_text("driver rejected the request: query.failed: no such table").contains("failed"));
-        // A reply cut by the network: the words of a lost connection do not come before the code.
-        let cut = super::failed_query_text("driver rejected the request: query.commit_unknown: Connection reset by peer (os error 104)");
-        assert!(cut.starts_with("The server did not say whether") && cut.contains("Reload the table") && cut.contains("before you run it again"), "{cut}");
     }
 }
 

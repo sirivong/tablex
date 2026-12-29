@@ -1246,7 +1246,7 @@ impl AppRoot {
         match state {
             ResultConnectionState::Failed(reason) => (
                 saved,
-                reason.clone(),
+                results::query_error::readable(reason),
                 crate::connections::is_missing_password_error(reason),
             ),
             _ => {

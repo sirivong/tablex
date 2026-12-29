@@ -172,14 +172,46 @@ grid:
     en: Load the data
     vi: Tải dữ liệu
     zh-CN: 加载数据
-  connection_lost:
-    en: "The connection to the database was lost (%{detail}). Reconnect, then run the query again."
-    vi: "Mất kết nối đến cơ sở dữ liệu (%{detail}). Hãy kết nối lại rồi chạy lại truy vấn."
-    zh-CN: 与数据库的连接已断开（%{detail}）。请重新连接，然后再次运行查询。
-  query_failed:
-    en: "Query failed: %{error}"
-    vi: "Truy vấn thất bại: %{error}"
-    zh-CN: 查询失败：%{error}
+  error_title:
+    en: "The query failed"
+    vi: "Truy vấn thất bại"
+    zh-CN: 查询失败
+  error_connection_title:
+    en: "Cannot reach the server"
+    vi: "Không kết nối được tới máy chủ"
+    zh-CN: 无法连接到服务器
+  error_unknown_title:
+    en: "The change may not have been saved"
+    vi: "Chưa rõ thay đổi đã được lưu hay chưa"
+    zh-CN: 更改可能未保存
+  no_server_answered:
+    en: "No server answered in time. Check the network or VPN."
+    vi: "Không máy chủ nào trả lời kịp. Hãy kiểm tra mạng hoặc VPN."
+    zh-CN: 没有服务器及时响应。请检查网络或 VPN。
+  no_answer_from:
+    en: "No answer in time from %{hosts}. Check the network or VPN."
+    vi: "%{hosts} không trả lời kịp. Hãy kiểm tra mạng hoặc VPN."
+    zh-CN: "%{hosts} 未及时响应。请检查网络或 VPN。"
+  no_answer_from_more:
+    en: "No answer in time from %{hosts} and %{count} more. Check the network or VPN."
+    vi: "%{hosts} và %{count} máy chủ khác không trả lời kịp. Hãy kiểm tra mạng hoặc VPN."
+    zh-CN: "%{hosts} 等另外 %{count} 台服务器未及时响应。请检查网络或 VPN。"
+  run_again:
+    en: "Run again"
+    vi: "Chạy lại"
+    zh-CN: 重新运行
+  show_details:
+    en: "Details"
+    vi: "Chi tiết"
+    zh-CN: 详情
+  hide_details:
+    en: "Hide details"
+    vi: "Ẩn chi tiết"
+    zh-CN: 隐藏详情
+  copy_error:
+    en: "Copy error"
+    vi: "Sao chép lỗi"
+    zh-CN: 复制错误
   commit_unknown:
     en: "The server did not say whether the change was saved: %{detail}. Nothing is sent again by itself. Reload the table to see what is stored before you run it again."
     vi: "Máy chủ không trả lời thay đổi đã được lưu hay chưa: %{detail}. Không có gì tự gửi lại. Hãy tải lại bảng để xem dữ liệu đang lưu trước khi chạy lại."

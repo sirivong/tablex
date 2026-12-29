@@ -511,7 +511,7 @@ fn a_server_out_of_memory_failure_leads_with_a_plain_line_and_keeps_the_driver_t
         let crate::query::QueryStatus::Failed(error) = this.workspace.runtime(tab).unwrap().query.status() else {
             panic!("the run failed");
         };
-        let shown = super::results::grid::failed_query_text(error);
+        let shown = super::results::query_error::error_text(error).message;
         assert!(shown.starts_with("The database server ran out of memory."), "{shown}");
         assert!(shown.contains("not in tablex") && shown.contains("Failed on request of size 8192"), "{shown}");
         let entry = this.error_log.log.last().unwrap();
